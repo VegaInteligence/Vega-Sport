@@ -133,7 +133,7 @@ class ScoreVegaV10Test(unittest.TestCase):
 
 class AwardV2Test(unittest.TestCase):
     def test_aw2_1_retrospective_vor_no_predictive_shrinkage_and_centered_stakes(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.1")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
         self.assertLess(award.REPLACEMENT_RATE, 0.0)
         # Goalkeeper with +0.4 bias-centered goals prevented in a top league (env_elo = 1750)
         # uses the variance-matched GK_VOR_SCALE_DEFAULT (no predictive shrinkage, no 163.0 variance explosion).
@@ -229,24 +229,26 @@ class AwardV2Test(unittest.TestCase):
         self.assertGreater(rows_fp[2]["fair_play_score"], 0.5)
 
     def test_aw2_3_opta_prestige_and_migration_registered(self):
-        # Opta major tournaments must resolve canonical prestige > 1.0
-        for key, expected in (
-            ("World_Cup", 1.30),
-            ("UEFA_Euros", 1.20),
-            ("Copa_America", 1.20),
-            ("AFCON", 1.20),
-            ("AFC_Asian_Cup", 1.20),
-            ("CONCACAF_Gold_Cup", 1.20),
-            ("UCL", 1.15),
-            ("Club_World_Cup", 1.15),
-            ("CONMEBOL_Libertadores", 1.15),
-            ("AFC_Champions_League_Elite", 1.15),
-            ("CAF_Champions_League", 1.15),
-            ("Concacaf_Champions_Cup", 1.15),
-            ("UEL", 1.08),
-            ("Conference_League", 1.04),
+        # Opta major tournaments resolve canonical families & calibrated v2.2 trophy weights
+        for key, family, weight in (
+            ("World_Cup", "world_cup", 1.00),
+            ("UEFA_Euros", "euro", 0.75),
+            ("Copa_America", "copa_america", 0.55),
+            ("AFCON", "afcon", 0.35),
+            ("AFC_Asian_Cup", "asian_cup", 0.22),
+            ("CONCACAF_Gold_Cup", "gold_cup", 0.20),
+            ("UCL", "champions_league", 0.78),
+            ("Club_World_Cup", "club_world_cup", 0.36),
+            ("CONMEBOL_Libertadores", "copa_libertadores", 0.32),
+            ("AFC_Champions_League_Elite", "afc_champions_league", 0.16),
+            ("CAF_Champions_League", "caf_champions_league", 0.16),
+            ("Concacaf_Champions_Cup", "concacaf_champions", 0.12),
+            ("UEL", "europa_league", 0.42),
+            ("Conference_League", "conference_league", 0.20),
         ):
-            self.assertAlmostEqual(award._prestige(key, None), expected, places=2, msg=key)
+            self.assertEqual(award.family_of(opta_key=key), family, msg=key)
+            self.assertAlmostEqual(award.COMPETITION_VALUE[family], weight, places=2, msg=key)
+            self.assertGreater(award._prestige(key, None), 1.0, msg=key)
 
         # Migration 205 must exist and be registered in open_matchday_restore.REVIEWED_SCHEMAS
         self.assertTrue((ROOT / "sql" / "205_score_v10_and_award_v2.sql").exists())

@@ -16,8 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class TestCodexPR405(unittest.TestCase):
     def test_cb_405_1_opta_prestige_includes_caf_cl_and_migration_208(self):
+        self.assertEqual(award.family_of(opta_key="CAF_CL"), "caf_champions_league")
+        self.assertAlmostEqual(award.COMPETITION_VALUE["caf_champions_league"], 0.16)
         self.assertIn("CAF_CL", award.OPTA_PRESTIGE)
-        self.assertAlmostEqual(award.OPTA_PRESTIGE["CAF_CL"], 1.15)
+        self.assertGreater(award.OPTA_PRESTIGE["CAF_CL"], 1.0)
         self.assertIn("208_codex_p0_phase1_fixes.sql", open_matchday_restore.REVIEWED_SCHEMAS)
         sql = (ROOT / "sql" / "208_codex_p0_phase1_fixes.sql").read_text(encoding="utf-8")
         self.assertIn("CAF_CL", sql)

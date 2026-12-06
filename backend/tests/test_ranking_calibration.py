@@ -195,7 +195,7 @@ class RankingCalibrationUnitTest(unittest.TestCase):
         self.assertLess(cf_def, 0.5, f"Average CF defence skewed positive: {cf_def}")
         # Check version bumps (RC-6)
         self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.1")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
 
     def test_review_edge_cases_universe_isolation_unmeasured_gk_and_zero_sd_role(self):
         # 1. Unmeasured keeper receives strictly neutral blocks = 0.0 even when measured keeper has negative value.

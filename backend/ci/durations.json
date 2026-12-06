@@ -114,6 +114,7 @@
 "test_audit_player_aggregates": 3.9,
 "test_audit_xg_evaluation": 9.2,
 "test_award": 0.3,
+"test_award_v22_trophy_weighting": 4.0,
 "test_award_year_2020_order": 14.3,
 "test_bdd_optimisations": 7.5,
 "test_breakout_rule": 0.3,

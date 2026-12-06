@@ -144,7 +144,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #431 / VI-222: normalize compact formations, repair legacy Opta position_id=32 centre-backs via ops.position_repair_212.
          "212_ranking_calibration_and_opta_positions.sql",
          # GH #440 / VI-226: multi-phase & split league official standings stages in api.standings & rank-conflict checks.
-         "213_standings_phases.sql"]
+         "213_standings_phases.sql",
+         # GH #449 / VI-231: Ballon d'Or award v2.2 canonical trophy families on agg.player_award_honours & api.award_honours.
+         "214_award_v22_trophy_families.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

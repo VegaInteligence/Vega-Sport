@@ -2538,7 +2538,7 @@ WHERE p.kind = 'players' AND p.status = 'published' AND p.players > 0
 ORDER BY 1"""
 
 
-def stale_rankings(conn):
+def stale_rankings(conn, *, include_award=True):
     """The seasons whose published player ranking is of another method than METHOD_VERSION,
     and the partial award years (partial_year) without a published run of the present
     method, whose run started before the next year's last (its references may have
@@ -2548,9 +2548,10 @@ def stale_rankings(conn):
     deletes those references itself, so it is listed once. After them, oldest first, the
     years whose level (Score Vega v9.1) is missing, of another version or other settings, or
     older than the year before's (§49, §54), the years whose Ballon d'Or race on the level is
-    missing or out of date (award.stale, §60), and the years whose ranking read another national
-    Elo than the published run's: other national teams, or another national method
-    (NATION_STALE, §56). Ranked again, a year started after that run: it is listed once."""
+    missing or out of date (award.stale, §60, when include_award is true), and the years whose
+    ranking read another national Elo than the published run's: other national teams, or
+    another national method (NATION_STALE, §56). Ranked again, a year started after that run:
+    it is listed once."""
     stale = {s for (s,) in conn.execute(
         "SELECT season_id FROM agg.power_runs WHERE kind = 'players' AND status = 'published' AND method_version <> %s", (METHOD_VERSION,)
     ).fetchall()}
@@ -2572,7 +2573,7 @@ def stale_rankings(conn):
 
     from . import award
 
-    later = set(level.stale(conn)) | set(award.stale(conn)) | {s for (s,) in conn.execute(NATION_STALE).fetchall()}
+    later = set(level.stale(conn)) | (set(award.stale(conn)) if include_award else set()) | {s for (s,) in conn.execute(NATION_STALE).fetchall()}
     return sorted(stale, reverse=True) + sorted(later - stale)
 
 

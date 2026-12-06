@@ -181,6 +181,8 @@ REFS = {
 # 205 (GH #125 / VI-66) adds additive Score Vega v10 / Award v2 columns on agg.player_level*, agg.player_award,
 # canonical core.competition_prestige(competition_id) table (no match_id column), and appends read columns to
 # api.player_levels and api.award_race; no column of core.matches or agg.power_runs.
+# 214 (GH #449 / VI-231) adds nullable family text on agg.player_award_honours, appends family to api.award_honours,
+# and seeds canonical supercup/open-cups families into core.competition_prestige; no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -204,7 +206,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "209_codex_phase2_wiring.sql", "210_audit_secondary_refinements.sql",
                     "211_standings_playoff_authority.sql",
                     "212_ranking_calibration_and_opta_positions.sql",
-                    "213_standings_phases.sql")
+                    "213_standings_phases.sql",
+                    "214_award_v22_trophy_families.sql")
 
 
 class Refusal(RuntimeError):

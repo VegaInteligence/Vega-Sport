@@ -1220,9 +1220,19 @@ async function levelHistory(read, params) {
 
 const AWARD_INDIVIDUAL_CENTER_Z = 1.5;
 const AWARD_INDIVIDUAL_SCALE_Z = 1.8;
-const AWARD_COLLECTIVE_SCALE_C = 0.85;
+const AWARD_COLLECTIVE_SCALE_C_V21 = 0.85;
+const AWARD_COLLECTIVE_SCALE_C_V22 = 1.0;
 const AWARD_FAIR_PLAY_SCALE_Z = 1.8;
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+
+function awardCollectiveScaleC(version) {
+  const m = typeof version === "string" ? /^vega-award-v(\d+)(?:\.(\d+))?/.exec(version) : null;
+  if (m) {
+    const major = Number(m[1]), minor = Number(m[2] ?? 0);
+    if (major > 2 || (major === 2 && minor >= 2)) return AWARD_COLLECTIVE_SCALE_C_V22;
+  }
+  return AWARD_COLLECTIVE_SCALE_C_V21;
+}
 
 /** Bounded 0..100 sub-scores matching backend/vega/award.py (0.60 * I* + 0.30 * C* + 0.10 * F*).
  *  Prefers the persisted api.award_race columns (205_score_v10_and_award_v2.sql) when present,
@@ -1255,7 +1265,8 @@ export function awardCriteriaScores(r = {}) {
     if (zC != null && Number.isFinite(zC) && zC >= 0 && zC <= 1) {
       collectiveScore = round(100 * zC, 1);
     } else if (rawC != null && Number.isFinite(rawC)) {
-      collectiveScore = round(rawC > 0 ? 100 * (1 - Math.exp(-rawC / AWARD_COLLECTIVE_SCALE_C)) : 0, 1);
+      const scaleC = awardCollectiveScaleC(r.version);
+      collectiveScore = round(rawC > 0 ? 100 * (1 - Math.exp(-rawC / scaleC)) : 0, 1);
     }
   }
 

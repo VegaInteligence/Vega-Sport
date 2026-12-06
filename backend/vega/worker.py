@@ -240,6 +240,44 @@ def due_seasons(conn, now):
     ]
 
 
+def _run_award_upgrades(worker, now, stop):
+    """Run fast award-only upgrades (e.g. v2.1 -> v2.2) before stale_rankings(); returns the set of
+    seasons that failed or are waiting on retry backoff so they do not fall through to a full
+    Score Vega recompute when their only stale component is the compatible award."""
+    from . import award
+
+    _, upg = worker._daily_step(("award upgrade",), now, lambda: award.upgradeable(worker.calc_conn), persist_success=False)
+    deferred = set()
+    for season in sorted(upg or []):
+        if stop():
+            return deferred
+        ok, players = worker._daily_step(("award upgrade", season), now, lambda: award.reread(worker.calc_conn, season))
+        gc.collect()
+        if ok:
+            print(f"award upgrade season={season} version={award.AWARD_VERSION} players={players}", flush=True)
+        else:
+            deferred.add(season)
+    return deferred
+
+
+def _filter_deferred_award_stale(worker, now, stale, deferred):
+    """Remove seasons from `stale` whose award-only upgrade is in retry backoff unless they are
+    also stale for a non-award reason (Score Vega power, level, or national Elo)."""
+    if not deferred or not stale:
+        return stale
+    from . import power
+
+    def _non_award():
+        try:
+            return set(power.stale_rankings(worker.calc_conn, include_award=False))
+        except TypeError:
+            return set()
+
+    ok, non_award_stale = worker._daily_step(("stale non-award rankings",), now, _non_award, persist_success=False)
+    keep = non_award_stale if ok else set()
+    return [s for s in stale if s not in deferred or s in keep]
+
+
 # The complementary matches the Elo reads (power.ELO_MATCHES): a finished, scored match of a cup-source edition, the
 # season's other internationals included since §51 (23 Nov 2026; ELO_MATCHES' side rule then keeps the national pairs).
 _COMPLEMENTARY = """FROM core.matches m JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
@@ -977,9 +1015,17 @@ class Worker:
         # is missing, of another version or other settings, or older than the year before's (a
         # year's level reads the year before's), and the years whose ranking read another national
         # Elo than the one the step above published (§56).
-        from . import power
+        from . import award, power
+
+        # Fast award-only upgrade (e.g. v2.1 -> v2.2 trophy weights): when level is already current
+        # and stored individual VOR is version-compatible, reread honours & cards in seconds before
+        # power.stale_rankings() would otherwise schedule a full Score Vega recompute.
+        award_deferred = _run_award_upgrades(self, now, stop)
+        if stop():
+            return seasons
 
         _, stale = self._daily_step(("stale rankings",), now, lambda: power.stale_rankings(self.calc_conn))
+        stale = _filter_deferred_award_stale(self, now, stale, award_deferred)
         for season in (stale or [])[:STALE_RANKINGS]:
             if stop():
                 return seasons
@@ -990,7 +1036,6 @@ class Worker:
         # Then the Ballon d'Or race on the level (award.py, §60): a year whose matches or events of the award
         # year changed after its race started has its honours and cards read again, the ranking and the level as
         # they are. Asked once a UTC day (60x); a year whose reread failed is tried again after the wait that day.
-        from . import award
 
         if self._award != now.date() and not stop():
             ok, due = self._daily_step(("award due",), now, lambda: award.due(self.calc_conn), persist_success=False)

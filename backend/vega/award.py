@@ -26,59 +26,165 @@ whose editions changed after their race; stale() the years whose race is missing
 from collections import defaultdict
 from datetime import date
 from math import exp, log, sqrt
+import re
 
 from . import level, power
 
-AWARD_VERSION = "vega-award-v2.1"  # a race of another version is computed again (stale)
+AWARD_VERSION = "vega-award-v2.2"  # a race of another version is computed again (stale)
+COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({"vega-award-v2.1", AWARD_VERSION})
 WEIGHTS = {"individual": 0.6, "collective": 0.3, "fair_play": 0.1}
 Z_CAP = 4.0  # standard deviations, for z_F
 REPLACEMENT_RATE = -6.0  # fixed global replacement level in Elo points per 90 minutes (reduced from -12 to remove minutes subsidy)
 GK_VOR_SCALE_DEFAULT = 35.0  # fallback Elo-per-dampened-GP multiplier matched to outfield match-VOR SD
 GK_VOR_SCALE_BOUNDS = (15.0, 60.0)  # bounds on empirically matched goalkeeper match-VOR scale K_gk
 MIN_BLOCK_WEIGHT_SHARE = 0.50  # minimum fraction of position price weight required to rescale partial match blocks
-COLLECTIVE_SCALE_C = 0.85  # concave saturation scale: C* = 1 - exp(-H / c) in [0, 1)
+COLLECTIVE_SCALE_C = 1.00  # concave saturation scale: C* = 1 - exp(-H / c) in [0, 1); 1 World Cup = 1 - 1/e = 0.632
 INDIVIDUAL_CENTER_Z = 1.5  # tail-calibrated logistic center so +3..+5 SD candidates stay clearly separated
 INDIVIDUAL_SCALE_Z = 1.8
 FAIR_PLAY_SCALE_Z = 1.8
 SCALE_TOP = 30  # retained for diagnostic metadata
-NATIONAL_CUP_COUNTRIES = ("ENG", "ESP", "GER", "ITA", "FRA")  # legacy reference list; v2 auto-weights every national cup by club league factor
-LEAGUE_VALUE = 0.5  # a top division's title, its factor 1 and the season complete
-CUP_VALUE = 0.15  # a national cup won, its factor 1
+NATIONAL_CUP_COUNTRIES = ("ENG", "ESP", "GER", "ITA", "FRA")  # legacy reference list; v2 auto-weights every national cup by top-flight league factor
+LEAGUE_VALUE = 0.50  # a top division's title, its factor 1 and the season complete
+CUP_VALUE = 0.10  # a national cup won, its factor 1 (country top-flight)
+LEAGUE_SCALE = 240.0  # smooth Gaussian Elo scale for domestic league_factor: exp(-((gap / 240)^2))
 LEAGUE_RANKS = {1: 1.0, 2: 0.4, 3: 0.2, 4: 0.1}  # a league's value by final rank; any other rank 0
 ROUNDS = ("round_of_16", "quarter_final", "semi_final", "final", "winner")  # the best last
 ROUND_VALUE = {"winner": 1.0, "final": 0.6, "semi_final": 0.4, "quarter_final": 0.25, "round_of_16": 0.15}
-TOP_PRESTIGE = power.PRESTIGE["l_1XLtP0"]  # the World Cup's: an international competition's value 1
+TOP_PRESTIGE = 1.30  # legacy prestige normalization anchor (decoupled from power.PRESTIGE)
 CARD_PRIOR_MINUTES = 900  # minutes of the position's mean a player's card rate is pulled with
 NATIONAL_MATCHES = True  # the national teams' matches enter I, with their stakes
 NATIONAL_PROXY_SHARE = 0.0  # v2: no blind 50% participation gift without verified minutes
 KEEPER_IN_RACE = False  # a keeper not measured (level.keeper_measured) is computed, not ranked
 LEAGUE, NATIONAL_CUP, INTERNATIONAL = "league", "national_cup", "international"
 
-# Provider-agnostic canonical prestige map for Opta tournament keys (also seeded in core.competition_prestige).
+# Award v2.2 canonical competition-family trophy values (0..1, decoupled from power.PRESTIGE match stakes).
+COMPETITION_VALUE = {
+    # National teams
+    "world_cup": 1.00,
+    "euro": 0.75,
+    "copa_america": 0.55,
+    "afcon": 0.35,
+    "asian_cup": 0.22,
+    "gold_cup": 0.20,
+    "nations_league": 0.15,
+    # International club competitions
+    "champions_league": 0.78,
+    "europa_league": 0.42,
+    "club_world_cup": 0.36,           # 32-team expanded FIFA Club World Cup (award year >= 2024, i.e. 2025+)
+    "copa_libertadores": 0.32,
+    "conference_league": 0.20,
+    "caf_champions_league": 0.16,
+    "afc_champions_league": 0.16,
+    "copa_sudamericana": 0.14,
+    "concacaf_champions": 0.12,
+    "club_world_cup_legacy": 0.12,    # Pre-2025 7-team Club World Cup & annual FIFA Intercontinental Cup
+}
+
+# Explicitly excluded competitions (single-match supercups, qualifiers, friendlies): value 0.0, never national cups.
+EXCLUDED_FAMILIES = frozenset({
+    "uefa_super_cup",
+    "super_cup",
+    "community_shield",
+    "trophee_des_champions",
+    "supercopa",
+    "supercoppa",
+    "dfl_supercup",
+    "recopa_sudamericana",
+    "finalissima",
+    "qualifiers",
+    "friendlies",
+})
+
+PITCHAPI_FAMILY = {
+    "l_1XLtP0": "world_cup",
+    "l_0bfbkO": "champions_league",
+    "l_38d9HA": "europa_league",
+    "l_2WZ2tt": "conference_league",
+}
+
+OPTA_FAMILY = {
+    "World_Cup": "world_cup",
+    "FIFA_World_Cup": "world_cup",
+    "UEFA_Euros": "euro",
+    "Copa_America": "copa_america",
+    "AFCON": "afcon",
+    "AFC_Asian_Cup": "asian_cup",
+    "CONCACAF_Gold_Cup": "gold_cup",
+    "UCL": "champions_league",
+    "UEFA_Champions_League": "champions_league",
+    "Club_World_Cup": "club_world_cup",
+    "Intercontinental_Cup": "club_world_cup_legacy",
+    "CONMEBOL_Libertadores": "copa_libertadores",
+    "Copa_Libertadores": "copa_libertadores",
+    "AFC_Champions_League_Elite": "afc_champions_league",
+    "CAF_CL": "caf_champions_league",
+    "CAF_Champions_League": "caf_champions_league",
+    "Concacaf_Champions_Cup": "concacaf_champions",
+    "CONCACAF_Champions_Cup": "concacaf_champions",
+    "UEL": "europa_league",
+    "UEFA_Europa_League": "europa_league",
+    "CONMEBOL_Sudamericana": "copa_sudamericana",
+    "UEFA_Nations_League": "nations_league",
+    "Conference_League": "conference_league",
+    "UEFA_Conference_League": "conference_league",
+    "UEFA_Super_Cup": "uefa_super_cup",
+    "Finalissima": "finalissima",
+    "Intl_Friendlies": "friendlies",
+}
+
+CUP_FAMILY = {
+    "world-cup-history": "world_cup",
+    "euro": "euro",
+    "copa-america": "copa_america",
+    "afcon": "afcon",
+    "asian-cup": "asian_cup",
+    "gold-cup": "gold_cup",
+    "nations-league": "nations_league",
+    "club-world-cup": "club_world_cup",
+    "UEFA_1_champions-league": "champions_league",
+    "UEFA_1_europa-league": "europa_league",
+    "UEFA_1_conference-league": "conference_league",
+    "copa-libertadores": "copa_libertadores",
+    "copa-sudamericana": "copa_sudamericana",
+    "caf-champions-league": "caf_champions_league",
+    "afc-champions-league": "afc_champions_league",
+    "concacaf-champions": "concacaf_champions",
+}
+
+_SUPERCUP_NAME_RULES = (
+    (re.compile(r"\buefa\s+super\s*cup\b", re.I), "uefa_super_cup"),
+    (re.compile(r"\bcommunity\s+shield\b", re.I), "community_shield"),
+    (re.compile(r"troph[eé]e\s+des\s+champions", re.I), "trophee_des_champions"),
+    (re.compile(r"\bjohan\s+cru(?:ij|y)ff\s+(?:schaal|shield)\b", re.I), "super_cup"),
+    (re.compile(r"\bsuperta[cç]a\b", re.I), "super_cup"),
+    (re.compile(r"\bs[uü]per\s+kupa\b", re.I), "super_cup"),
+    (re.compile(r"\btrofeo\s+de\s+campeones\b", re.I), "super_cup"),
+    (re.compile(r"\bsupercopa\b", re.I), "supercopa"),
+    (re.compile(r"\bsupercoppa\b", re.I), "supercoppa"),
+    (re.compile(r"\bdfl[- ]?supercup\b", re.I), "dfl_supercup"),
+    (re.compile(r"\brecopa\b", re.I), "recopa_sudamericana"),
+    (re.compile(r"\bfinalissima\b", re.I), "finalissima"),
+    (re.compile(r"\bsuper\s*cup\b|\bsupercup\b|\bsupercoupe\b", re.I), "super_cup"),
+)
+_FIFA_INTERCONTINENTAL_RE = re.compile(r"\bfifa\s+intercontinental\s+cup\b", re.I)
+_QUALIFIER_RE = re.compile(r"qualif", re.I)
+_FRIENDLY_RE = re.compile(r"friendl", re.I)
+_INDIVIDUAL_SETTINGS_KEYS = (
+    "individual_mode",
+    "replacement_rate",
+    "gk_vor_scale_default",
+    "gk_vor_scale_bounds",
+    "min_block_weight_share",
+    "national_matches",
+    "level_version",
+)
+
+# Derived legacy prestige map for Opta tournament keys (for backwards-compatible introspection;
+# award v2.2 scoring always uses canonical COMPETITION_VALUE[family] directly).
 OPTA_PRESTIGE = {
-    "World_Cup": 1.30,
-    "FIFA_World_Cup": 1.30,
-    "UEFA_Euros": 1.20,
-    "Copa_America": 1.20,
-    "AFCON": 1.20,
-    "AFC_Asian_Cup": 1.20,
-    "CONCACAF_Gold_Cup": 1.20,
-    "UCL": 1.15,
-    "UEFA_Champions_League": 1.15,
-    "Club_World_Cup": 1.15,
-    "CONMEBOL_Libertadores": 1.15,
-    "Copa_Libertadores": 1.15,
-    "AFC_Champions_League_Elite": 1.15,
-    "CAF_CL": 1.15,
-    "CAF_Champions_League": 1.15,
-    "Concacaf_Champions_Cup": 1.15,
-    "CONCACAF_Champions_Cup": 1.15,
-    "UEL": 1.08,
-    "UEFA_Europa_League": 1.08,
-    "CONMEBOL_Sudamericana": 1.08,
-    "UEFA_Nations_League": 1.05,
-    "Conference_League": 1.04,
-    "UEFA_Conference_League": 1.04,
+    key: round(1.0 + 0.30 * COMPETITION_VALUE[fam], 4)
+    for key, fam in OPTA_FAMILY.items()
+    if fam in COMPETITION_VALUE
 }
 _CONTINENTAL_CODES = frozenset({"INT", "EUR", "SAM", "NAM", "AFR", "ASI", "OCE"})
 
@@ -99,9 +205,11 @@ def settings():
         "individual_center_z": INDIVIDUAL_CENTER_Z,
         "individual_scale_z": INDIVIDUAL_SCALE_Z,
         "fair_play_scale_z": FAIR_PLAY_SCALE_Z,
-        "national_cups_mode": "auto_league_factor",
+        "national_cups_mode": "country_top_flight_gaussian",
         "league_value": LEAGUE_VALUE,
         "cup_value": CUP_VALUE,
+        "league_scale": LEAGUE_SCALE,
+        "competition_value": dict(COMPETITION_VALUE),
         "league_ranks": {str(rank): value for rank, value in sorted(LEAGUE_RANKS.items())},
         "round_value": dict(ROUND_VALUE),
         "card_prior_minutes": CARD_PRIOR_MINUTES,
@@ -118,25 +226,83 @@ SETTINGS = settings()
 # Formulas ----------------------------------------------------------------------
 
 
-def competition_value(prestige):
-    """An international competition's value on 0..1: (prestige − 1) / (1.30 − 1)."""
-    return max(0.0, (prestige - 1.0) / (TOP_PRESTIGE - 1.0))
+def family_of(*, db_family=None, provider_key=None, opta_key=None, cup_key=None, name=None, season=None):
+    """Resolve canonical competition family across PitchAPI, Opta, open-cups, and competition names.
+    Never reads numeric prestige; splits Club World Cup into expanded 32-team (award year >= 2024)
+    vs pre-2025 legacy/Intercontinental format; maps supercups/qualifiers/friendlies to EXCLUDED_FAMILIES."""
+    for raw_key in (opta_key, provider_key):
+        if raw_key:
+            low = str(raw_key).lower()
+            if _QUALIFIER_RE.search(low):
+                return "qualifiers"
+            if _FRIENDLY_RE.search(low):
+                return "friendlies"
+            spaced = low.replace("_", " ").replace("-", " ")
+            for pattern, ex_fam in _SUPERCUP_NAME_RULES:
+                if pattern.search(spaced):
+                    return ex_fam
+
+    if name:
+        low_name = str(name).strip().lower()
+        if _FIFA_INTERCONTINENTAL_RE.search(low_name):
+            return "club_world_cup_legacy"
+        for pattern, fam in _SUPERCUP_NAME_RULES:
+            if pattern.search(low_name):
+                return fam
+
+    fam = None
+    if db_family:
+        norm = str(db_family).strip().lower()
+        if norm in COMPETITION_VALUE or norm in EXCLUDED_FAMILIES:
+            fam = norm
+    if fam is None and provider_key:
+        fam = PITCHAPI_FAMILY.get(provider_key) or OPTA_FAMILY.get(provider_key)
+    if fam is None and opta_key:
+        fam = OPTA_FAMILY.get(opta_key)
+    if fam is None and cup_key:
+        parts = str(cup_key).split(":")
+        if len(parts) == 3:
+            slug = parts[1]
+            fam = CUP_FAMILY.get(slug)
+            if fam is None:
+                for pattern, ex_fam in _SUPERCUP_NAME_RULES:
+                    if pattern.search(slug.replace("-", " ").replace("_", " ")):
+                        fam = ex_fam
+                        break
+
+    if fam == "club_world_cup" and season is not None and int(season) < 2024:
+        return "club_world_cup_legacy"
+    return fam
+
+
+def competition_value(prestige_or_family):
+    """An international competition's value on 0..1: canonical family lookup when given a string,
+    else legacy prestige scaling (prestige - 1) / (1.30 - 1)."""
+    if isinstance(prestige_or_family, str):
+        if prestige_or_family in EXCLUDED_FAMILIES:
+            return 0.0
+        return float(COMPETITION_VALUE.get(prestige_or_family, 0.0))
+    return max(0.0, (float(prestige_or_family) - 1.0) / (TOP_PRESTIGE - 1.0))
 
 
 def league_factor(league, strongest):
-    """A league's weight against the strongest men's top division: 2 / (1 + 10^(gap / 400))."""
-    return 2 / (1 + 10 ** ((strongest - league) / 400))
+    """A league's weight against the strongest men's top division: smooth Gaussian exp(-((gap / 240)^2))."""
+    gap = max(0.0, float(strongest) - float(league))
+    return exp(-((gap / LEAGUE_SCALE) ** 2))
 
 
-def honour_value(kind, *, reached=None, league_rank=None, progress=1.0, factor=1.0, prestige=1.0):
+def honour_value(kind, *, reached=None, league_rank=None, progress=1.0, factor=1.0, prestige=1.0, family=None):
     """The value of one honour, before the player's share."""
+    if family in EXCLUDED_FAMILIES:
+        return 0.0
     factor = 1.0 if factor is None else factor
     if kind == LEAGUE:
         return LEAGUE_VALUE * factor * LEAGUE_RANKS.get(league_rank, 0.0) * (1.0 if progress is None else progress)
     if kind == NATIONAL_CUP:
         return CUP_VALUE * factor * ROUND_VALUE.get(reached, 0.0)
     if kind == INTERNATIONAL:
-        return competition_value(1.0 if prestige is None else prestige) * ROUND_VALUE.get(reached, 0.0)
+        base = COMPETITION_VALUE.get(family, 0.0) if family is not None else competition_value(1.0 if prestige is None else prestige)
+        return base * ROUND_VALUE.get(reached, 0.0)
     return 0.0
 
 
@@ -509,11 +675,14 @@ def combine(people, spreads=None):
     fair_play_covered = False, explicitly separated from a verified clean 0-card season."""
     men = {p: r for p, r in people.items() if r.get("universe", "men") == "men"}
     own = own_spreads(men)
-    used = own if not spreads else spreads
+    missing_reference = spreads is not None and not spreads
+    used = own if not spreads else {**own, **{k: v for k, v in spreads.items() if k != "reference_used"}}
     individual_spread = used.get("individual") or own["individual"]
     z_individual = {p: zscore(r["individual"], individual_spread[0], individual_spread[1]) for p, r in men.items()}
     scale = {"mode": "concave_bounded", "c": COLLECTIVE_SCALE_C, "source": "fixed"}
     used = {**used, "collective_scale": scale}
+    if missing_reference:
+        used["reference_used"] = False
     out = {}
     for p, r in men.items():
         fair = (used.get("fair_play") or {}).get(r["position"]) or own["fair_play"].get(r["position"], [0.0, 0.0])
@@ -594,7 +763,7 @@ def evaluate(people, honours, cards, spreads=None):
     collective = defaultdict(float)
     for h in honours:
         h["value"] = h["share"] * honour_value(h["kind"], reached=h["reached"], league_rank=h["league_rank"], progress=h["progress"],
-                                               factor=h["factor"], prestige=h["prestige"])
+                                               factor=h["factor"], prestige=h["prestige"], family=h.get("family"))
         collective[h["player"]] += h["value"]
     own_means = card_means(people, cards)
     given = (spreads or {}).get("fair_play") or {}
@@ -614,19 +783,14 @@ def evaluate(people, honours, cards, spreads=None):
 
 # Reading the year's honours and cards ---------------------------------------------
 
-def _prestige(provider_key, cup_key, db_prestige=None, opta_key=None):
-    """Canonical provider-agnostic prestige: core.competition_prestige first, then PitchAPI
-    PRESTIGE, Opta OPTA_PRESTIGE, and complementary cup keys."""
-    if db_prestige is not None and float(db_prestige) > 1.0:
-        return float(db_prestige)
-    if provider_key in power.PRESTIGE:
-        return power.PRESTIGE[provider_key]
-    if provider_key in OPTA_PRESTIGE:
-        return OPTA_PRESTIGE[provider_key]
-    if opta_key and opta_key in OPTA_PRESTIGE:
-        return OPTA_PRESTIGE[opta_key]
-    cup = (cup_key or "").split(":")
-    return power.CUP_PRESTIGE.get(cup[1], 1.0) if len(cup) == 3 else 1.0
+def _prestige(provider_key, cup_key, db_prestige=None, opta_key=None, db_family=None, name=None, season=None):
+    """Equivalent award prestige derived from canonical family_of() and COMPETITION_VALUE.
+    Never lets stale numeric db_prestige override the calibrated v2.2 family table."""
+    fam = family_of(db_family=db_family, provider_key=provider_key, opta_key=opta_key, cup_key=cup_key, name=name, season=season)
+    if fam in EXCLUDED_FAMILIES or fam is None:
+        return 1.0
+    val = COMPETITION_VALUE.get(fam, 0.0)
+    return round(1.0 + 0.30 * val, 4) if val > 0.0 else 1.0
 
 
 def _national_cup_country(cup_key, country_code):
@@ -639,18 +803,40 @@ def _national_cup_country(cup_key, country_code):
 
 
 # The editions of the award year: those whose last match, played or to play, falls in it.
+# Reads each edition's own season league Elo (agg.league_level_seasons on cs.season_id), falling back to agg.league_levels.
 EDITIONS = """
-SELECT cs.id, cs.competition_id, c.kind::text, cs.cup_key, cp.provider_key, l.level,
-  coalesce(l.tier, 1) = 1 AND l.universe = 'men', c.country_code, pr.prestige, op.provider_key
+SELECT cs.id, cs.competition_id, c.kind::text, cs.cup_key, cp.provider_key, coalesce(ls.level, l.level),
+  coalesce(l.tier, 1) = 1 AND l.universe = 'men', c.country_code, pr.family, op.provider_key, c.name
 FROM core.competition_seasons cs
 JOIN core.competitions c ON c.id = cs.competition_id
 LEFT JOIN core.provider_ids cp ON cp.entity_type = 'competition' AND cp.provider = 'pitchapi' AND cp.is_current AND cp.entity_id = cs.competition_id
 LEFT JOIN core.provider_ids op ON op.entity_type = 'competition' AND op.provider = 'opta' AND op.is_current AND op.entity_id = cs.competition_id
 LEFT JOIN core.competition_prestige pr ON pr.competition_id = cs.competition_id
 LEFT JOIN agg.league_levels l ON l.competition_id = cs.competition_id
+LEFT JOIN agg.league_level_seasons ls ON ls.competition_id = cs.competition_id AND ls.season_id = cs.season_id
 JOIN LATERAL (SELECT max(m.match_date) AS last FROM core.matches m
               WHERE m.competition_season_id = cs.id AND m.status <> 'canceled') e ON true
 WHERE cs.season_id = ANY(%(seasons)s) AND cs.archive_key IS NULL AND e.last >= %(start)s AND e.last < %(end)s"""
+# Strongest measured (linked) top-division Elo for each country in the award season: prefer historical season rows
+# consistently (falling back to current league_levels only for countries missing from season rows).
+COUNTRY_LEAGUES = """
+WITH season_levels AS (
+  SELECT c.country_code, max(ls.level) AS level
+  FROM agg.league_level_seasons ls
+  JOIN agg.league_levels l ON l.competition_id = ls.competition_id
+  JOIN core.competitions c ON c.id = l.competition_id
+  WHERE ls.season_id = %(season)s AND coalesce(l.tier, 1) = 1 AND l.universe = 'men' AND l.linked AND c.country_code IS NOT NULL
+  GROUP BY 1
+), fallback_levels AS (
+  SELECT c.country_code, max(l.level) AS level
+  FROM agg.league_levels l
+  JOIN core.competitions c ON c.id = l.competition_id
+  WHERE coalesce(l.tier, 1) = 1 AND l.universe = 'men' AND l.linked AND c.country_code IS NOT NULL
+  GROUP BY 1
+)
+SELECT coalesce(s.country_code, f.country_code), coalesce(s.level, f.level)
+FROM fallback_levels f
+FULL JOIN season_levels s USING (country_code)"""
 # Each team's matches of those editions: finished, all, the first and the last.
 TEAM_MATCHES = """
 SELECT m.competition_season_id, t.team, count(*) FILTER (WHERE m.status = 'finished'), count(*), min(m.match_date), max(m.match_date),
@@ -701,14 +887,15 @@ WHERE position IS NOT NULL
 ORDER BY competition_season_id, team_id, (group_name IS NULL) DESC, position"""
 # A club's league of the year: the measured league it played most finished matches of.
 CLUB_LEAGUES = """
-SELECT DISTINCT ON (t.team) t.team, l.level
+SELECT DISTINCT ON (t.team) t.team, coalesce(ls.level, l.level)
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN agg.league_levels l ON l.competition_id = cs.competition_id
+LEFT JOIN agg.league_level_seasons ls ON ls.competition_id = cs.competition_id AND ls.season_id = cs.season_id
 CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team)
 WHERE m.season_id = ANY(%(seasons)s) AND m.status = 'finished' AND m.match_date >= %(start)s AND m.match_date < %(end)s
   AND t.team = ANY(%(teams)s)
-GROUP BY t.team, cs.competition_id, l.level
+GROUP BY t.team, cs.competition_id, ls.level, l.level
 ORDER BY t.team, count(*) DESC, cs.competition_id"""
 # Each player's minutes for his team in the editions' player rows.
 EDITION_MINUTES = """
@@ -765,14 +952,15 @@ GROUP BY 1"""
 COPIES = """
 WITH f AS (SELECT * FROM unnest(%(ids)s::integer[], %(editions)s::integer[], %(homes)s::integer[], %(aways)s::integer[], %(days)s::date[])
            AS f(final, edition, home, away, day))
-SELECT f.final, m.competition_season_id, cs.cup_key, cp.provider_key, m.match_date, m.home_team_id, m.away_team_id, m.home_score, m.away_score,
+SELECT f.final, m.competition_season_id, cs.cup_key, coalesce(cp.provider_key, op.provider_key), m.match_date, m.home_team_id, m.away_team_id, m.home_score, m.away_score,
   m.home_score_et, m.away_score_et, m.home_penalty_score, m.away_penalty_score
 FROM f
 JOIN core.matches m ON m.home_team_id IN (f.home, f.away) AND m.away_team_id IN (f.home, f.away) AND m.home_team_id <> m.away_team_id
   AND m.match_date BETWEEN f.day - 1 AND f.day + 1 AND m.id <> f.final AND m.competition_season_id <> f.edition AND m.status = 'finished'
   AND m.home_penalty_score IS NOT NULL AND m.away_penalty_score IS NOT NULL
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
-LEFT JOIN core.provider_ids cp ON cp.entity_type = 'competition' AND cp.provider = 'pitchapi' AND cp.is_current AND cp.entity_id = cs.competition_id"""
+LEFT JOIN core.provider_ids cp ON cp.entity_type = 'competition' AND cp.provider = 'pitchapi' AND cp.is_current AND cp.entity_id = cs.competition_id
+LEFT JOIN core.provider_ids op ON op.entity_type = 'competition' AND op.provider = 'opta' AND op.is_current AND op.entity_id = cs.competition_id"""
 # The PitchAPI key and the two teams' names of the finals REVIEWED_SHOOTOUTS may name (§60.3).
 LISTED = """
 SELECT m.id, p.provider_key, h.name, a.name
@@ -811,10 +999,27 @@ def _played(score, extra):
     return tuple(extra) if extra is not None and None not in extra else tuple(score)
 
 
+def _same_competition_for_shootout(copy_key, final_key, provider_key, cup_key):
+    """Match a shootout copy against a final across raw provider keys OR canonical international families
+    (e.g. Opta UEFA_Euros <-> open-cups:euro so deduplicating open-cups never drops penalty shootouts)."""
+    if copy_key == final_key:
+        return True
+    fam_copy = family_of(provider_key=provider_key, cup_key=cup_key)
+    if fam_copy is None:
+        return False
+    if isinstance(final_key, tuple) and len(final_key) == 2 and final_key[0] == "family":
+        fam_final = final_key[1]
+    elif isinstance(final_key, str):
+        fam_final = family_of(provider_key=final_key) or family_of(cup_key=f"{final_key}:-")
+    else:
+        fam_final = None
+    return fam_final is not None and fam_copy == fam_final
+
+
 def lent_shootouts(finals, copies, competitions):
     """{final: (home, away) shoot-out} its copy lends (§60.3, the copy test of rule 43.2). finals: [(match, edition,
     home, away, day, score home, score away, extra home, extra away)] without a shoot-out; copies: [(final, edition,
-    cup key, PitchAPI key, day, home, away, score home, score away, extra home, extra away, kicks home, kicks away)];
+    cup key, PitchAPI/Opta key, day, home, away, score home, score away, extra home, extra away, kicks home, kicks away)];
     competitions: {edition: _competition()} of the finals' editions. Copies that disagree lend nothing."""
     out = {}
     for match, edition, home, away, day, hs, as_, he, ae in finals:
@@ -823,7 +1028,8 @@ def lent_shootouts(finals, copies, competitions):
         for final, c_edition, cup_key, provider_key, c_day, c_home, c_away, chs, cas, che, cae, chp, cap in copies:
             if final != match or c_edition == edition or {c_home, c_away} != {home, away} or day is None or c_day is None:
                 continue
-            if abs((c_day - day).days) > 1 or None in (chp, cap) or chp == cap or _competition(c_edition, provider_key, cup_key)[0] != competitions[edition][0]:
+            copy_comp = _competition(c_edition, provider_key, cup_key)[0]
+            if abs((c_day - day).days) > 1 or None in (chp, cap) or chp == cap or not _same_competition_for_shootout(copy_comp, competitions[edition][0], provider_key, cup_key):
                 continue
             c_played = _played((chs, cas), (che, cae))
             same = c_home == home
@@ -922,14 +1128,77 @@ def _competition(edition, provider_key, cup_key):
     return same or family, SOURCE_ORDER.get(parts[0], 3)
 
 
-def one_per_competition(teams, competitions):
-    """`teams` ({(edition, team): facts}) less the editions a team has of a competition another source holds for it
-    first (competitions: {edition: _competition()})."""
-    first = {}
-    for edition, team in teams:
+def _edition_rank(edition, team, facts, order, honoured, minutes, fin_idx, max_fin):
+    """Priority tuple (smaller is better) to choose strictly one edition per (competition_key, team):
+    1. Completed/active coverage beats empty fixture-only shells (played == 0 and no reached round)
+       AND beats stale pending rounds (an unplayed scheduled round when another copy already holds a
+       finished knockout outcome at or beyond that round).
+    2. Source priority order (PitchAPI 0 < Opta 1 < OpenLigaDB 2 < OpenFootball 3 < other 4):
+       an authoritative source with a genuinely finished outcome is never overridden by a contradicting
+       lower-priority copy.
+    3. Tie-breakers within the same source tier: furthest resolved round, direct minutes, matches played, edition id."""
+    played = int((facts or {}).get("played") or 0)
+    reached, reason = (honoured or {}).get((edition, team), (None, None))
+    reached_idx = ROUNDS.index(reached) if reached in ROUNDS else -1
+    resolved = 0 if (reached is not None and reason is None) else 1
+    has_minutes = 0 if bool((minutes or {}).get((edition, team))) else 1
+    is_round_finished = reached_idx >= 0 and fin_idx >= reached_idx
+    stale_pending = reached_idx >= 0 and not is_round_finished and max_fin >= reached_idx
+    empty_shell = played == 0 and reached_idx < 0
+    return (1 if (empty_shell or stale_pending) else 0, order, -reached_idx, resolved, has_minutes, -played, edition)
+
+
+def one_per_competition(teams, competitions, *, honoured=None, minutes=None, finished_rounds=None):
+    """`teams` ({(edition, team): facts}) reduced to strictly ONE edition per `(competition_key, team)`,
+    preferring genuinely completed copies over empty fixture shells or stale scheduled knockout rounds,
+    while preserving higher-priority authoritative sources when outcomes are finished."""
+    fin_by_pair = {}
+    max_fin_by_group = {}
+    for (edition, team), facts in teams.items():
+        key, _order = competitions[edition]
+        if finished_rounds is not None:
+            fin_idx = int(finished_rounds.get((edition, team), -1))
+        else:
+            played = int((facts or {}).get("played") or 0)
+            reached, _ = (honoured or {}).get((edition, team), (None, None))
+            fin_idx = ROUNDS.index(reached) if (played > 0 and reached in ROUNDS) else -1
+        fin_by_pair[(edition, team)] = fin_idx
+        prev_max = max_fin_by_group.get((key, team), -1)
+        if fin_idx > prev_max:
+            max_fin_by_group[(key, team)] = fin_idx
+
+    chosen = {}
+    for (edition, team), facts in teams.items():
         key, order = competitions[edition]
-        first[(key, team)] = min(first.get((key, team), order), order)
-    return {(e, t): x for (e, t), x in teams.items() if competitions[e][1] == first[(competitions[e][0], t)]}
+        rank = _edition_rank(
+            edition,
+            team,
+            facts,
+            order,
+            honoured,
+            minutes,
+            fin_by_pair[(edition, team)],
+            max_fin_by_group.get((key, team), -1),
+        )
+        prev = chosen.get((key, team))
+        if prev is None or rank < prev[0]:
+            chosen[(key, team)] = (rank, edition)
+    winners = {(edition, team) for (_, team), (_, edition) in chosen.items()}
+    return {k: v for k, v in teams.items() if k in winners}
+
+
+def _international_key(family, *, provider_key=None, opta_key=None, cup_key=None):
+    """Canonical deduplication key for international competitions: collapses PitchAPI, Opta,
+    open-cups, and open-matchday copies of the same tournament family in an award year,
+    preferring sources with player-minute coverage (PitchAPI 0 < Opta 1 < OpenLigaDB 2 < OpenFootball 3 < other 4)."""
+    if provider_key:
+        order = 0
+    elif opta_key:
+        order = 1
+    else:
+        src = str(cup_key or "").split(":")[0]
+        order = {"openligadb": 2, "open-cups": 3}.get(src, 4)
+    return ("family", family), order
 
 
 def read_inputs(conn, season):
@@ -937,40 +1206,72 @@ def read_inputs(conn, season):
     the results, the rounds, the tables and the events (a dozen queries whatever the year's size)."""
     start, end = power.award_year(season)
     seasons = [season, season + 1]
-    window = {"seasons": seasons, "start": start, "end": end}
-    editions, competitions, held = {}, {}, set()
-    for edition, competition, kind, cup_key, provider_key, league_level, top, country_code, db_prestige, opta_key in conn.execute(EDITIONS, window).fetchall():
-        competitions[edition] = _competition(edition, provider_key or opta_key, cup_key)
-        prestige = _prestige(provider_key, cup_key, db_prestige=db_prestige, opta_key=opta_key)
-        if prestige > 1.0:
-            editions[edition] = (INTERNATIONAL, None, prestige, cup_key)
+    window = {"season": season, "seasons": seasons, "start": start, "end": end}
+    editions, competitions, dedup_competitions, held = {}, {}, {}, set()
+    for edition, competition, kind, cup_key, provider_key, league_level, top, country_code, db_family, opta_key, comp_name in conn.execute(EDITIONS, window).fetchall():
+        raw_comp = _competition(edition, provider_key or opta_key, cup_key)
+        competitions[edition] = raw_comp
+        dedup_competitions[edition] = raw_comp
+        fam = family_of(db_family=db_family, provider_key=provider_key, opta_key=opta_key, cup_key=cup_key, name=comp_name, season=season)
+        if fam in EXCLUDED_FAMILIES:
+            continue
+        if fam in COMPETITION_VALUE:
+            prestige = round(1.0 + 0.30 * COMPETITION_VALUE[fam], 4)
+            editions[edition] = (INTERNATIONAL, None, prestige, cup_key, fam, None)
+            dedup_competitions[edition] = _international_key(fam, provider_key=provider_key, opta_key=opta_key, cup_key=cup_key)
         elif kind == "cup" or power._cup_country(cup_key):
             cup_country = _national_cup_country(cup_key, country_code)
             if cup_country:
-                editions[edition] = (NATIONAL_CUP, None, None, cup_key)
+                editions[edition] = (NATIONAL_CUP, None, None, cup_key, None, cup_country)
                 held.add(cup_country)
         elif league_level is not None and top and cup_key is None and kind != "international":
-            editions[edition] = (LEAGUE, float(league_level), None, cup_key)
+            editions[edition] = (LEAGUE, float(league_level), None, cup_key, None, country_code)
     cups = national_cups(held)
     ids = sorted(editions)
     teams, progress = {}, defaultdict(lambda: [0, 0])
     for edition, team, finished, total, first, last, national in conn.execute(TEAM_MATCHES, {"editions": ids}).fetchall():
         teams[(edition, team)] = {"played": finished, "matches": total, "first": first, "last": last, "national": bool(national)}
-    teams = one_per_competition(teams, competitions)
     knockouts = with_shootouts(conn, editions, competitions, conn.execute(KNOCKOUTS, {"editions": [e for e in ids if editions[e][0] != LEAGUE]}).fetchall())
+    honoured = _reached(editions, knockouts)
+    finished_rounds = _reached_finished(editions, knockouts, honoured)
+    minutes = defaultdict(dict)
+    for edition, team, player, total in conn.execute(EDITION_MINUTES, {"seasons": seasons, "editions": ids}).fetchall():
+        minutes[(edition, team)][player] = total
+    all_teams = dict(teams)
+    teams = one_per_competition(teams, dedup_competitions, honoured=honoured, minutes=minutes, finished_rounds=finished_rounds)
+    # If a completed lower-priority copy won over an incomplete higher-priority copy that had player minutes,
+    # carry over the team's direct tournament minutes so verified minutes are not lost.
+    by_key_team = defaultdict(list)
+    for e, t in all_teams:
+        by_key_team[(dedup_competitions[e][0], t)].append(e)
+    for e_win, t in teams:
+        if (e_win, t) not in minutes:
+            donor = min(
+                (e for e in by_key_team[(dedup_competitions[e_win][0], t)] if (e, t) in minutes),
+                key=lambda e: (dedup_competitions[e][1], -int(all_teams[(e, t)].get("played") or 0), e),
+                default=None,
+            )
+            if donor is not None:
+                minutes[(e_win, t)] = dict(minutes[(donor, t)])
     leagues = [e for e in ids if editions[e][0] == LEAGUE]
     for edition, finished, total in conn.execute(
             "SELECT competition_season_id, count(*) FILTER (WHERE status = 'finished'), count(*) FROM core.matches "
             "WHERE competition_season_id = ANY(%s) AND status <> 'canceled' GROUP BY 1", (leagues,)).fetchall():
         progress[edition] = [finished, total]
     ranks = {(e, t): pos for e, t, pos in conn.execute(STANDINGS, {"editions": leagues}).fetchall()} if leagues else {}
-    strongest = conn.execute("SELECT max(level) FROM agg.league_levels WHERE coalesce(tier, 1) = 1 AND universe = 'men'").fetchone()[0]
+    strongest = conn.execute(
+        """SELECT coalesce(
+             (SELECT max(ls.level) FROM agg.league_level_seasons ls
+              JOIN agg.league_levels l ON l.competition_id = ls.competition_id
+              WHERE ls.season_id = %(season)s AND coalesce(l.tier, 1) = 1 AND l.universe = 'men'),
+             (SELECT max(l.level) FROM agg.league_levels l
+              WHERE coalesce(l.tier, 1) = 1 AND l.universe = 'men')
+           )""",
+        {"season": season},
+    ).fetchone()[0]
+    country_leagues = {c: float(lv) for c, lv in conn.execute(COUNTRY_LEAGUES, {"season": season}).fetchall() if lv is not None}
     cup_clubs = sorted({t for (e, t), x in teams.items() if editions[e][0] == NATIONAL_CUP and not x["national"]})
     club_leagues = dict(conn.execute(CLUB_LEAGUES, {**window, "teams": cup_clubs}).fetchall()) if cup_clubs else {}
-    minutes = defaultdict(dict)
-    for edition, team, player, total in conn.execute(EDITION_MINUTES, {"seasons": seasons, "editions": ids}).fetchall():
-        minutes[(edition, team)][player] = total
-    honoured = _reached(editions, knockouts)
     wanted = [(e, t) for (e, t), x in teams.items() if (e, t) not in minutes and (editions[e][0] == LEAGUE or (e, t) in honoured)]
     window_rows = [(e, t) for e, t in wanted if not teams[(e, t)]["national"]]
     windows = {}
@@ -987,7 +1288,8 @@ def read_inputs(conn, season):
     for player, yellow, second, red in conn.execute(CARDS, window).fetchall():
         cards[player] += _points({k for k, on in (("yellow_card", yellow), ("second_yellow", second), ("red_card", red)) if on})
     covered = dict(conn.execute(COVERED, window).fetchall())
-    return {"editions": editions, "teams": teams, "progress": dict(progress), "ranks": ranks, "strongest": strongest, "club_leagues": club_leagues,
+    return {"editions": editions, "teams": teams, "progress": dict(progress), "ranks": ranks, "strongest": strongest,
+            "country_leagues": country_leagues, "club_leagues": club_leagues,
             "minutes": dict(minutes), "honoured": honoured, "windows": windows, "seen": seen, "national_cups": cups,
             "cards": {p: (cards.get(p, 0), covered.get(p, 0.0)) for p in set(cards) | set(covered)}}
 
@@ -1067,6 +1369,31 @@ def _reached(editions, knockouts):
     return best
 
 
+def _reached_finished(editions, knockouts, honoured):
+    """{(edition, team): highest ROUNDS index backed by a completely finished knockout tie (-1 if none)}.
+    Requires every leg of a tie (including two-legged finals) to be finished before marking the round
+    finished, so a stale unplayed second leg never suppresses a completed copy from another provider."""
+    ties = defaultdict(list)
+    for edition, _day, home, away, finished, _hs, _as, _he, _ae, _hp, _ap, stage, name in knockouts:
+        reached = reached_round(None if editions[edition][3] else stage, name)
+        if reached is None or home is None or away is None:
+            continue
+        ties[(edition, reached, frozenset((home, away)))].append(bool(finished))
+    best = {}
+    for (edition, reached, pair), states in ties.items():
+        if not states or not all(states):
+            continue
+        idx = ROUNDS.index(reached)
+        for team in pair:
+            if idx > best.get((edition, team), -1):
+                best[(edition, team)] = idx
+    winner_idx = ROUNDS.index("winner")
+    for key, (reached, _reason) in honoured.items():
+        if reached == "winner":
+            best[key] = winner_idx
+    return best
+
+
 def aggregate_winner(legs):
     """The team that wins a final of two legs [(day, finished, home, away, score, extra, shootout)], in order: the
     goals of both legs (a leg's score after extra time when it has one), then the second leg's shoot-out; None when
@@ -1093,8 +1420,12 @@ def honours_of(inputs, players):
     out = []
     editions, teams = inputs["editions"], inputs["teams"]
     strongest = inputs["strongest"]
+    country_leagues = inputs.get("country_leagues") or {}
     for (edition, team), facts in sorted(teams.items()):
-        kind, league_level, prestige, _ = editions[edition]
+        ed = editions[edition]
+        kind, league_level, prestige = ed[0], ed[1], ed[2]
+        family = ed[4] if len(ed) > 4 else None
+        cup_country = ed[5] if len(ed) > 5 else None
         reason, reached, rank, progress, factor = None, None, None, None, None
         if kind == LEAGUE:
             finished, total = inputs["progress"].get(edition, (0, 0))
@@ -1107,9 +1438,10 @@ def honours_of(inputs, players):
             if kind == NATIONAL_CUP:
                 if facts["national"]:
                     continue
-                club = inputs["club_leagues"].get(team)
-                factor = league_factor(float(club), strongest) if club is not None and strongest is not None else 0.0
-                if club is None:
+                top_flight = country_leagues.get(cup_country) if cup_country else None
+                lvl = top_flight if top_flight is not None else inputs["club_leagues"].get(team)
+                factor = league_factor(float(lvl), strongest) if lvl is not None and strongest is not None else 0.0
+                if lvl is None:
                     reason = reason or "no_league"
             else:
                 factor = 1.0
@@ -1124,7 +1456,7 @@ def honours_of(inputs, players):
         for p, s in sorted(shares.items()):
             if s > 0:
                 out.append({"player": p, "team": team, "edition": edition, "kind": kind, "reached": reached, "league_rank": rank, "progress": progress,
-                            "factor": factor, "prestige": prestige, "share": s, "value": None, "reason": reason})
+                            "factor": factor, "prestige": prestige, "family": family, "share": s, "value": None, "reason": reason})
     return out
 
 
@@ -1133,20 +1465,40 @@ def honours_of(inputs, players):
 _ROW = ("player_id", "team_id", "position", "universe", "eligible", "linked", "top_division", "measured", "individual", "collective", "card_points",
         "fair_play_minutes", "fair_play", "z_individual", "z_collective", "z_fair_play", "level", "score", "rank", "reason",
         "fair_play_covered", "individual_score", "collective_score", "fair_play_score")
-_HONOUR = ("player_id", "team_id", "competition_season_id", "kind", "reached", "league_rank", "progress", "factor", "prestige", "share", "value", "reason")
+_HONOUR = ("player_id", "team_id", "competition_season_id", "kind", "reached", "league_rank", "progress", "factor", "prestige", "share", "value", "reason", "family")
+
+
+def _compatible_individual_settings(old_settings, current=None, *, include_fair_play=False):
+    if not isinstance(old_settings, dict):
+        return False
+    cur = settings() if current is None else current
+    keys = _INDIVIDUAL_SETTINGS_KEYS + (("card_prior_minutes",) if include_fair_play else ())
+    return all(old_settings.get(k) == cur[k] for k in keys)
 
 
 def reference_spreads(conn, season, reference_season):
     """The spreads a year is placed on: None for a year that is its own reference (it measures its own); else those its
-    reference year's published race of this version kept, when that year has a race of players; else {} (§60.3): the
-    year's own spreads, and no k of its own (a year in progress never measures its k)."""
+    reference year's published race of this version (or a compatible individual/fair-play version during mixed-version
+    upgrades) kept, when that year has a race of players; else {} (§60.3): the year's own spreads, marked missing."""
     if reference_season == season:
         return None
     if reference_season is None:
         return {}
-    row = conn.execute("""SELECT spreads FROM agg.award_runs WHERE season_id = %s AND status = 'published' AND version = %s
-                            AND reference_season = season_id AND players > 0""", (reference_season, AWARD_VERSION)).fetchone()
-    return row[0] if row and row[0] else {}
+    row = conn.execute(
+        """SELECT spreads, version, settings FROM agg.award_runs
+           WHERE season_id = %s AND status = 'published' AND version = ANY(%s)
+             AND reference_season = season_id AND players > 0
+           ORDER BY (version = %s) DESC, id DESC LIMIT 1""",
+        (reference_season, sorted(COMPATIBLE_INDIVIDUAL_VERSIONS), AWARD_VERSION),
+    ).fetchone()
+    if not row or not row[0]:
+        return {}
+    ref_spreads, ref_version, ref_settings = row
+    if ref_version == AWARD_VERSION:
+        return ref_spreads
+    if not _compatible_individual_settings(ref_settings, include_fair_play=True):
+        return {}
+    return {k: ref_spreads[k] for k in ("individual", "fair_play") if k in ref_spreads}
 
 
 def _store(conn, season, started, level_run, reference_season, people, rows, honours, spreads):
@@ -1171,7 +1523,7 @@ def _store(conn, season, started, level_run, reference_season, people, rows, hon
         for h in honours:
             if h["player"] in rows:
                 copy.write_row((season, h["player"], h["team"], h["edition"], h["kind"], h["reached"], h["league_rank"], h["progress"], h["factor"],
-                                h["prestige"], h["share"], h["value"], h["reason"], run))
+                                h["prestige"], h["share"], h["value"], h["reason"], h.get("family"), run))
     conn.execute("UPDATE agg.award_runs SET status = 'superseded' WHERE season_id = %s AND status = 'published'", (season,))
     conn.execute("UPDATE agg.award_runs SET status = 'published', finished_at = clock_timestamp() WHERE id = %s", (run,))
     return run
@@ -1213,8 +1565,8 @@ def write(conn, season, started, people, computed, level_run, reference_season):
 
 
 def _stored(conn, season):
-    """The published race's run (id, level run, reference year, its national_cups fact, version) and its people as stored."""
-    run = conn.execute("""SELECT id, level_run_id, reference_season, spreads -> 'national_cups', version FROM agg.award_runs
+    """The published race's run (id, level run, reference year, its national_cups fact, version, settings) and its people as stored."""
+    run = conn.execute("""SELECT id, level_run_id, reference_season, spreads -> 'national_cups', version, settings FROM agg.award_runs
                           WHERE season_id = %s AND status = 'published'""", (season,)).fetchone()
     if run is None:
         return None, {}, {}
@@ -1238,11 +1590,11 @@ def refresh(conn, season):
     run, people, cards = _stored(conn, season)
     if run is None or run[4] != AWARD_VERSION:
         return 0
-    names = ("player", "team", "edition", "kind", "reached", "league_rank", "progress", "factor", "prestige", "share", "reason")
+    names = ("player", "team", "edition", "kind", "reached", "league_rank", "progress", "factor", "prestige", "share", "reason", "family")
     honours = [dict(zip(names, r)) for r in conn.execute(
-        """SELECT player_id, team_id, competition_season_id, kind, reached, league_rank, progress, factor, prestige, share, reason
+        """SELECT player_id, team_id, competition_season_id, kind, reached, league_rank, progress, factor, prestige, share, reason, family
            FROM agg.player_award_honours WHERE season_id = %s ORDER BY player_id, competition_season_id, team_id""", (season,)).fetchall()]
-    _, level_run, reference_season, cups, _ = run
+    _, level_run, reference_season, cups, _, _ = run
     spreads = reference_spreads(conn, season, reference_season)
     rows, honours, used = evaluate(people, honours, cards, spreads) if people else ({}, [], {})
     used = {k: v for k, v in used.items() if k != "national_cups"}  # never the reference run's fact
@@ -1256,11 +1608,15 @@ def refresh(conn, season):
 def reread(conn, season):
     """The race again with the year's honours and cards read again (results, rounds, tables,
     events), the individual parts as stored: the ranking and the level are not run again.
-    Refuses runs of another AWARD_VERSION so stale() triggers a full recomputation."""
+    Accepts compatible individual-VOR versions (e.g. v2.1 -> v2.2 trophy-weight upgrade) while
+    refusing incompatible older versions or changed individual settings so stale() triggers a
+    full recomputation."""
     run, people, _ = _stored(conn, season)
-    if run is None or run[4] != AWARD_VERSION:
+    if run is None or run[4] not in COMPATIBLE_INDIVIDUAL_VERSIONS:
         return 0
-    _, level_run, reference_season, _, _ = run
+    _, level_run, reference_season, _, run_version, run_settings = run
+    if run_version != AWARD_VERSION and not _compatible_individual_settings(run_settings):
+        return 0
     started = conn.execute("SELECT clock_timestamp()").fetchone()[0]
     inputs = read_inputs(conn, season)
     spreads = reference_spreads(conn, season, reference_season)
@@ -1268,6 +1624,36 @@ def reread(conn, season):
     with conn.transaction():
         _store(conn, season, started, level_run, reference_season, people, rows, honours, used)
     return len(rows)
+
+
+def upgradeable(conn):
+    """Years whose published level is current and whose published award run has identical
+    individual-VOR settings on a compatible version (e.g. v2.1 -> v2.2 trophy weights, or a
+    dependent year waiting for its reference year to publish): can be upgraded in seconds via
+    award.reread() without re-running Score Vega."""
+    from psycopg.types.json import Jsonb
+
+    cur = settings()
+    rows = conn.execute(
+        """SELECT l.season_id, a.settings FROM agg.level_runs l
+           JOIN agg.power_runs p ON p.season_id = l.season_id AND p.kind = 'players' AND p.status = 'published' AND p.players > 0
+           JOIN agg.award_runs a ON a.season_id = l.season_id AND a.status = 'published' AND a.players > 0
+           LEFT JOIN LATERAL (SELECT f.status, f.version, f.settings, f.started_at FROM agg.award_runs f
+                              WHERE f.season_id = l.season_id ORDER BY f.id DESC LIMIT 1) last ON true
+           WHERE l.status = 'published' AND l.version = %(level)s AND l.players > 0
+             AND a.started_at >= l.started_at
+             AND a.version = ANY(%(compat)s)
+             AND (a.version <> %(version)s OR a.settings IS DISTINCT FROM %(settings)s
+                  OR (a.reference_season <> a.season_id
+                      AND coalesce((a.spreads ->> 'reference_used')::boolean, true) = false
+                      AND EXISTS (SELECT 1 FROM agg.award_runs r WHERE r.season_id = a.reference_season AND r.status = 'published'
+                                    AND r.version = %(version)s AND r.reference_season = r.season_id AND r.players > 0)))
+             AND NOT coalesce(last.status = 'failed' AND last.version = %(version)s AND last.settings = %(settings)s
+                              AND last.started_at >= l.started_at, false)
+           ORDER BY 1""",
+        {"level": level.LEVEL_VERSION, "compat": sorted(COMPATIBLE_INDIVIDUAL_VERSIONS), "version": AWARD_VERSION, "settings": Jsonb(cur)},
+    ).fetchall()
+    return [season_id for season_id, old_settings in rows if _compatible_individual_settings(old_settings, cur)]
 
 
 def due(conn):
@@ -1292,8 +1678,8 @@ def stale(conn):
     race is missing, of another AWARD_VERSION or other settings(), or started before that level; not
     a year whose last run failed with this version and these settings at or after that level's start
     (§60, 60z): the next level run, another version or other settings list it again. Also a year placed on another
-    year whose k it did not take (§60.3: `collective_scale.source` not `reference`) once that year has a published race
-    of this version with players: whatever the order of the years, the year in progress ends on its reference's k."""
+    year whose reference spreads it did not obtain (reference_used = false or legacy collective_scale.source not
+    in reference/fixed) once that year has a published race of this version with players."""
     from psycopg.types.json import Jsonb
 
     return [s for (s,) in conn.execute(
@@ -1304,7 +1690,9 @@ def stale(conn):
                               WHERE f.season_id = l.season_id ORDER BY f.id DESC LIMIT 1) last ON true
            WHERE l.status = 'published' AND l.version = %(level)s AND l.players > 0
              AND (a.id IS NULL OR a.version <> %(version)s OR a.settings IS DISTINCT FROM %(settings)s OR a.started_at < l.started_at
-                  OR (a.reference_season <> a.season_id AND coalesce(a.spreads #>> '{collective_scale,source}', '') NOT IN ('reference', 'fixed')
+                  OR (a.reference_season <> a.season_id
+                      AND (coalesce((a.spreads ->> 'reference_used')::boolean, true) = false
+                           OR coalesce(a.spreads #>> '{collective_scale,source}', '') NOT IN ('reference', 'fixed'))
                       AND EXISTS (SELECT 1 FROM agg.award_runs r WHERE r.season_id = a.reference_season AND r.status = 'published'
                                     AND r.version = %(version)s AND r.reference_season = r.season_id AND r.players > 0)))
              AND NOT coalesce(last.status = 'failed' AND last.version = %(version)s AND last.settings = %(settings)s
