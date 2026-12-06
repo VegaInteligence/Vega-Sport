@@ -242,7 +242,7 @@ LEFT JOIN core.competition_zones z ON z.competition_season_id = merged.competiti
 
 -- Bump edition versions only where api.standings switched from 'vega' to 'sportscore'.
 INSERT INTO ops.resource_versions(resource_kind, resource_id)
-SELECT DISTINCT 'competition_season', s.competition_season_id
+SELECT DISTINCT 'competition_season'::ops.resource_kind, s.competition_season_id
 FROM api.standings s
 JOIN _gh432_vega_before b ON b.competition_season_id = s.competition_season_id
 WHERE s.source = 'sportscore'
