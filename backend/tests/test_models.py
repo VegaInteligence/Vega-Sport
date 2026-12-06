@@ -1158,7 +1158,7 @@ class ModelsTest(unittest.TestCase):
         cup = self.honours(70)
         self.assertEqual(len(cup), 22)
         self.assertTrue(all(abs(h["share"] - 1.0) < 1e-9 for h in cup))
-        self.assertTrue(all(abs(h["value"] - (0.15 if h["team"] == 1 else 0.09)) < 1e-6 for h in cup))
+        self.assertTrue(all(abs(h["value"] - (award.CUP_VALUE if h["team"] == 1 else award.CUP_VALUE * 0.6)) < 1e-6 for h in cup))
 
     def test_60g_quarter_finalists_eliminated_or_still_to_play(self):
         from vega import award
@@ -1270,7 +1270,7 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual({(h["team"], h["reached"]) for h in self.honours(73)}, {(1, "winner"), (3, "final")})
         rows = self.award_rows()
         for p, r in rows.items():
-            gained = {1: 0.15, 3: 0.09}.get(p // 100, 0.0)
+            gained = {1: award.CUP_VALUE, 3: award.CUP_VALUE * 0.6}.get(p // 100, 0.0)
             self.assertAlmostEqual(r["collective"], collective[p] + gained, places=6)
         self.assertEqual(self.snapshot(self.LEVEL_TABLES), before)
         self.assertNotEqual(self.award_run()[0], run)  # a new run of the race, published
@@ -1692,8 +1692,8 @@ class ModelsTest(unittest.TestCase):
                                    (8, "national_cup", "semi_final", None), (3, "national_cup", "quarter_final", None),
                                    (4, "national_cup", "quarter_final", None), (5, "national_cup", "quarter_final", None),
                                    (7, "national_cup", "quarter_final", None)})
-        values = {1: 0.15, 2: 0.09, 6: 0.06, 8: 0.06}
-        self.assertTrue(all(abs(h["value"] - values.get(h["team"], 0.15 * 0.25)) < 1e-6 for h in self.honours(84)))
+        values = {1: award.CUP_VALUE, 2: award.CUP_VALUE * 0.6, 6: award.CUP_VALUE * 0.4, 8: award.CUP_VALUE * 0.4}
+        self.assertTrue(all(abs(h["value"] - values.get(h["team"], award.CUP_VALUE * 0.25)) < 1e-6 for h in self.honours(84)))
         self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
 
     def test_60al_the_fa_cup_archive_written_as_openfootball_writes_it(self):

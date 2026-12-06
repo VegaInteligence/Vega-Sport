@@ -6,6 +6,7 @@ migration in test_deploy_migrations.py (60u), the reads in backend/api/test/rank
 
 import importlib
 import json
+import math
 from pathlib import Path
 import random
 import sys
@@ -176,30 +177,30 @@ class HonoursTest(unittest.TestCase):
         a = award()
         self.assertEqual(a.ROUND_VALUE, {"winner": 1.0, "final": 0.6, "semi_final": 0.4, "quarter_final": 0.25, "round_of_16": 0.15})
         self.assertEqual(a.LEAGUE_RANKS, {1: 1.0, 2: 0.4, 3: 0.2, 4: 0.1})
-        self.assertEqual((a.LEAGUE_VALUE, a.CUP_VALUE), (0.5, 0.15))
-        # The prestige of power.PRESTIGE / CUP_PRESTIGE on 0..1: the World Cup 1, the Champions League 0.5, the Euro 2/3.
+        self.assertEqual((a.LEAGUE_VALUE, a.CUP_VALUE, a.LEAGUE_SCALE), (0.5, 0.10, 240.0))
+        # Canonical family values on 0..1 (award v2.2) plus legacy numeric prestige scaling.
+        self.assertAlmostEqual(a.competition_value("world_cup"), 1.0)
+        self.assertAlmostEqual(a.competition_value("champions_league"), 0.78)
+        self.assertAlmostEqual(a.competition_value("euro"), 0.75)
+        self.assertAlmostEqual(a.competition_value("europa_league"), 0.42)
         self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_1XLtP0"]), 1.0)
-        self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_0bfbkO"]), 0.5)
-        self.assertAlmostEqual(a.competition_value(power.CUP_PRESTIGE["euro"]), 2 / 3)
-        self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_2WZ2tt"]), 0.04 / 0.30)
         self.assertAlmostEqual(a.competition_value(1.0), 0.0)
-        # The league factor: 1 for the strongest league, 2 / (1 + 10^(gap / 400)) below it.
+        # The league factor: 1 for the strongest league, smooth Gaussian exp(-((gap / 240)^2)) below it.
         self.assertAlmostEqual(a.league_factor(1700.0, 1700.0), 1.0)
-        self.assertAlmostEqual(a.league_factor(1500.0, 1700.0), 2 / (1 + 10 ** 0.5))
-        self.assertAlmostEqual(a.league_factor(1500.0, 1700.0), 0.4805, places=4)
+        self.assertAlmostEqual(a.league_factor(1500.0, 1700.0), math.exp(-((200.0 / 240.0) ** 2)))
         # Values: a league by its rank, its factor and its progress; a national cup by its round and factor; an
-        # international competition by its round and prestige.
+        # international competition by its round and canonical family (or legacy prestige).
         self.assertAlmostEqual(a.honour_value("league", league_rank=1), 0.5)
         self.assertAlmostEqual(a.honour_value("league", league_rank=2), 0.2)
         self.assertAlmostEqual(a.honour_value("league", league_rank=4), 0.05)
         self.assertAlmostEqual(a.honour_value("league", league_rank=5), 0.0)
         self.assertAlmostEqual(a.honour_value("league", league_rank=1, progress=0.5), 0.25)
-        self.assertAlmostEqual(a.honour_value("league", league_rank=1, factor=0.4805), 0.5 * 0.4805)
-        self.assertAlmostEqual(a.honour_value("national_cup", reached="winner", factor=0.5), 0.075)
-        self.assertAlmostEqual(a.honour_value("national_cup", reached="semi_final"), 0.06)
-        self.assertAlmostEqual(a.honour_value("international", reached="winner", prestige=1.15), 0.5)
-        self.assertAlmostEqual(a.honour_value("international", reached="final", prestige=1.30), 0.6)
-        self.assertAlmostEqual(a.honour_value("international", reached="quarter_final", prestige=1.20), 0.25 * 2 / 3)
+        self.assertAlmostEqual(a.honour_value("league", league_rank=1, factor=0.5), 0.25)
+        self.assertAlmostEqual(a.honour_value("national_cup", reached="winner", factor=0.5), 0.05)
+        self.assertAlmostEqual(a.honour_value("national_cup", reached="semi_final"), 0.04)
+        self.assertAlmostEqual(a.honour_value("international", reached="winner", family="champions_league"), 0.78)
+        self.assertAlmostEqual(a.honour_value("international", reached="final", family="world_cup"), 0.6)
+        self.assertAlmostEqual(a.honour_value("international", reached="quarter_final", family="euro"), 0.25 * 0.75)
         # The share: minutes over the team's matches of 90, at most 1.
         self.assertAlmostEqual(a.share(630, 14), 0.5)
         self.assertAlmostEqual(a.share(1260, 14), 1.0)
@@ -313,7 +314,7 @@ class RaceTest(unittest.TestCase):
         self.assertEqual(a.WEIGHTS, {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
         self.assertAlmostEqual(a.combined(0.8, 0.5, 0.5), 0.6 * 0.8 + 0.3 * 0.5 + 0.1 * 0.5)
         self.assertAlmostEqual(a.collective_score(0.0), 0.0)
-        self.assertAlmostEqual(a.collective_score(0.85), 1.0 - 2.718281828459045 ** -1.0, places=9)
+        self.assertAlmostEqual(a.collective_score(a.COLLECTIVE_SCALE_C), 1.0 - 2.718281828459045 ** -1.0, places=9)
         self.assertAlmostEqual(a.fair_play_score(0.0), 0.5)
         self.assertAlmostEqual(a.score(10.0, 10.0), 50.0)
         self.assertAlmostEqual(a.score(46.0, 10.0), 100 / 1.1)  # ten to one 36 points above the median
@@ -721,10 +722,12 @@ class SettingsTest(unittest.TestCase):
 
     def test_60p_60u_the_version_and_the_settings(self):
         a = award()
-        self.assertEqual(a.AWARD_VERSION, "vega-award-v2.1")
+        self.assertEqual(a.AWARD_VERSION, "vega-award-v2.2")
         self.assertEqual(a.SETTINGS["weights"], {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
         self.assertEqual(a.SETTINGS["collective_scale"], "concave_bounded")
-        self.assertEqual(a.SETTINGS["collective_scale_c"], 0.85)
+        self.assertEqual(a.SETTINGS["collective_scale_c"], 1.00)
+        self.assertEqual(a.SETTINGS["league_scale"], 240.0)
+        self.assertEqual(a.SETTINGS["cup_value"], 0.10)
         self.assertEqual(a.SETTINGS["national_proxy_share"], 0.0)
         self.assertEqual(a.SETTINGS["replacement_rate"], -6.0)
         self.assertEqual(a.SETTINGS["gk_vor_scale_default"], 35.0)

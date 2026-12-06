@@ -94,6 +94,26 @@ test("BD-1a: awardCriteriaScores matches award.py bounded [0..100] sub-scores an
   });
   assert.equal(legacyDefaultCoverage.fairPlayCovered, true);
   assert.equal(legacyDefaultCoverage.fairPlayScore, 57.4);
+
+  // Version-aware raw collective fallback: v2.2 uses c=1.00, while legacy v2.1 keeps c=0.85
+  const v22Fallback = awardCriteriaScores({
+    version: "vega-award-v2.2",
+    z_individual: 1.5,
+    collective: 1.0,
+    z_collective: 2.0,
+    z_fair_play: 0,
+    fair_play_minutes: 900,
+  });
+  assert.equal(v22Fallback.collectiveScore, 63.2);
+  const v21Fallback = awardCriteriaScores({
+    version: "vega-award-v2.1",
+    z_individual: 1.5,
+    collective: 1.0,
+    z_collective: 2.0,
+    z_fair_play: 0,
+    fair_play_minutes: 900,
+  });
+  assert.equal(v21Fallback.collectiveScore, 69.2);
 });
 
 test("BD-1b: /api/rankings/award and /api/rankings/award/player expose 3-criteria sub-scores", async () => {
