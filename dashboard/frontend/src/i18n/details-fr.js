@@ -1569,6 +1569,7 @@ const detailsFr = {
   "player.provisional.league": "Rang provisoire : le niveau de son championnat n’est encore mesuré qu’à peu près.",
   "player.provisional.no_league": "Rang provisoire : son club ne joue dans aucun championnat suivi par Vega ; son niveau ne vient que de ses matchs de coupe d’Europe.",
   "player.provisional.national": "Rang provisoire : il n’est connu que par ses matchs en sélection, sans club suivi par Vega.",
+  "player.provisional.keeper_data": "Rang provisoire : données d’arrêts partielles sur ses matchs dans le but ; son indice repose surtout sur ses titularisations et le niveau de son club.",
   "player.filter.aria": "Filtres du joueur",
   "player.filter.period": "Période",
   "player.filter.fullSeason": "Toute la saison",

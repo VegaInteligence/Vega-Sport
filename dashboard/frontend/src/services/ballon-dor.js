@@ -1,37 +1,56 @@
 /**
- * The STATARENA Ballon d'Or ranking of each season, shared by the ranking page and the
- * home: the player power ranking (/api/rankings/power, the method of
- * docs/METHODE_CLASSEMENT_BALLON_D_OR.md), its 30 first entries
+ * The STATARENA Ballon d'Or / Trophée Saison ranking of each season, shared by the ranking page
+ * and the home: the award race (/api/rankings/award, falling back to /api/rankings/level when
+ * the season's award race is not yet published), its 30 first entries
  * ({ rank, playerId, name, imageUrl, team, teamImageUrl, position, score }), or null
  * for a season without a published ranking.
  */
 import { useResource, json } from "./resources.js";
 
+const isNotFound = (error) => error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "");
+
+const normalizePlayerLevel = (p) =>
+  p
+    ? {
+        ...p,
+        role: p.positionKey ?? p.role ?? null,
+        roleRank: p.positionRank ?? p.roleRank ?? null,
+        roleCount: p.positionCount ?? p.roleCount ?? null,
+        ownContribution: p.own ?? p.ownContribution ?? null,
+        clubLevel: p.club ?? p.clubLevel ?? null,
+      }
+    : null;
+
 export function useBallonDorRanking(season, enabled = true) {
   const resource = useResource(
     `power-ranking:players:${season || "none"}`,
     () =>
-      json("/api/rankings/power?" + new URLSearchParams({ kind: "players", season, limit: "30" }))
+      json("/api/rankings/award?" + new URLSearchParams({ season, limit: "30" }))
         .then((body) => body.rows || null)
-        // A season without a published ranking yet (HTTP 404) has none.
-        .catch((error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error))),
+        // Before the season's award race is published (HTTP 404), fall back to the top-30 level ranking.
+        .catch((error) => {
+          if (!isNotFound(error)) return Promise.reject(error);
+          return json("/api/rankings/level?" + new URLSearchParams({ season, universe: "men", limit: "30" }))
+            .then((body) => body.rows || null)
+            .catch((fallbackErr) => (isNotFound(fallbackErr) ? null : Promise.reject(fallbackErr)));
+        }),
     Boolean(season) && enabled,
   );
   return resource.value ?? null;
 }
 
 /**
- * One player's power ranking of a season, for his page (/api/rankings/power/player):
- * { score, role, position, roleRank, roleCount, … }; null for a player or a season
- * without one, undefined while it loads.
+ * One player's Score Vega level of a season, for his page (/api/rankings/level/player):
+ * { score, role, position, roleRank, roleCount, ownContribution, clubLevel, … };
+ * null for a player or a season without one, undefined while it loads.
  */
 /** The player's ranking read of a season: its key and loader, shared by the hook and the page's first reads. */
 export const playerPowerResource = (season, id) => [
   `power-ranking:player:${season || "none"}:${id || "none"}`,
   ({ signal } = {}) =>
-    json("/api/rankings/power/player?" + new URLSearchParams({ season, player: id }), { signal })
-      .then((body) => body.player || null)
-      .catch((error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error))),
+    json("/api/rankings/level/player?" + new URLSearchParams({ season, player: id }), { signal })
+      .then((body) => normalizePlayerLevel(body?.player || null))
+      .catch((error) => (isNotFound(error) ? null : Promise.reject(error))),
 ];
 
 export function usePlayerPower(season, id) {
@@ -49,8 +68,8 @@ const points = (value) =>
  * produced on the pitch and what the level of his club adds. Null without both.
  */
 export function vegaParts(power) {
-  const own = power?.ownContribution,
-    club = power?.clubLevel;
+  const own = power?.own ?? power?.ownContribution,
+    club = power?.club ?? power?.clubLevel;
   if (!Number.isFinite(own) || !Number.isFinite(club)) return null;
   return `Ce qu’il produit : ${points(own)} · niveau de son club : ${points(club)} (points du classement de la saison).`;
 }

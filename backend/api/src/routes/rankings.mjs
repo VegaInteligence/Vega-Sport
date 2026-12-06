@@ -104,7 +104,8 @@ const READS = {
   "/api/rankings/power/player": [...POWER, "api.player_breakouts", "api.breakout_runs", "api.power_role_counts"],
   "/api/rankings/power/history": ["api.power_players", ID],
   "/api/rankings/level": ["api.player_levels", SEASON],
-  "/api/rankings/level/player": ["api.player_levels", "api.player_level_positions", SEASON, ID],
+  "/api/rankings/level/player": ["api.player_levels", "api.player_level_positions", "api.player_breakouts", "api.breakout_runs", SEASON, ID],
+  "/api/rankings/level/history": ["api.player_levels", ID],
   "/api/rankings/award": ["api.award_race", SEASON],
   "/api/rankings/award/player": ["api.award_race", "api.award_honours", SEASON, ID],
   "/api/rankings/leagues": ["api.league_levels", "api.league_level_seasons"],
@@ -133,6 +134,7 @@ const LONG_RANKING_PATHS = new Set([
   "/api/rankings/power/history",
   "/api/rankings/level",
   "/api/rankings/level/player",
+  "/api/rankings/level/history",
   "/api/rankings/award",
   "/api/rankings/award/player",
   "/api/rankings/leagues",
@@ -1140,35 +1142,79 @@ async function levelRanking(read, params) {
   };
 }
 
-/** One player's level of a season: its parts, and each position he played, the judged ones first. */
+/** One player's level of a season: its parts, its position peer count, any breakout flag, and each position he played, the judged ones first. */
 async function levelPlayer(read, params) {
   validateParams(params, ["season", "player"]);
   const season = params.get("season"), id = params.get("player");
   if (!/^\d{4}\/\d{4}$/.test(season || "") || !PLAYER.test(id || "")) reject(400, "Paramètre invalide.");
-  const [r] = await read(
-    `SELECT r.*,
+  const [snap] = await read(
+    `WITH k AS MATERIALIZED (
+       SELECT ${SEASON_KEY} AS season_id, api.internal_id('player',$2) AS player_key
+     ),
+     r AS MATERIALIZED (
+       SELECT * FROM api.player_levels
+       WHERE season_id=(SELECT season_id FROM k) AND player_key=(SELECT player_key FROM k)
+       LIMIT 1
+     )
+     SELECT
+       (SELECT row_to_json(r) FROM r) AS level_row,
        coalesce((SELECT json_agg(row_to_json(p) ORDER BY p.acquired DESC, p.share DESC NULLS LAST, p.minutes_two_seasons DESC, p.position)
          FROM api.player_level_positions p
-         WHERE p.season_id=r.season_id AND p.player_key=r.player_key), '[]'::json) AS position_rows
-     FROM api.player_levels r
-     WHERE r.season_id=${SEASON_KEY} AND r.player_key=api.internal_id('player',$2)`,
-    [season, id],
+         WHERE EXISTS (SELECT 1 FROM r)
+           AND p.season_id=(SELECT season_id FROM k) AND p.player_key=(SELECT player_key FROM k)), '[]'::json) AS position_rows,
+       (SELECT count(*)::int FROM api.player_levels c
+         WHERE EXISTS (SELECT 1 FROM r)
+           AND c.season_id=(SELECT season_id FROM k)
+           AND c.universe=(SELECT universe FROM r)
+           AND c.position=(SELECT position FROM r)) AS position_count,
+       (SELECT row_to_json(b) FROM api.player_breakouts b
+         JOIN api.breakout_runs br ON br.season_id=b.season_id AND br.version=$3
+         WHERE b.season_id=(SELECT season_id FROM k) AND b.player_key=(SELECT player_key FROM k)
+         LIMIT 1) AS flag`,
+    [season, id, BREAKOUT_RULE],
   );
-  if (!r) reject(404, "Donnée indisponible.");
-  const positions = r.position_rows;
+  const r = snap?.level_row ?? null;
+  const flag = snap?.flag ?? null;
+  if (!r && !flag) reject(404, "Donnée indisponible.");
+  const breakout = flag ? breakoutOf(flag) : null;
+  if (!r) return { season, player: { id, breakout } };
+  const positions = snap.position_rows || [];
   return {
-    season, method: { version: r.version, computedAt: iso(r.computed_at) },
+    season, method: { version: r.version, computedAt: isoTs(r.computed_at) },
     player: {
-      id, rank: r.rank, positionRank: r.position_rank, position: POSITION_LABEL[r.position] ?? r.position, positionKey: r.position,
+      id, rank: r.rank, positionRank: r.position_rank, positionCount: snap.position_count ?? null,
+      position: POSITION_LABEL[r.position] ?? r.position, positionKey: r.position,
       score: round(r.score, 1), level: round(r.level, 1), own: round(r.own, 1), blocks: round(r.blocks, 1), starts: round(r.starts, 1), club: round(r.club, 1),
       startShare: round(r.start_share, 3), minutes: Math.round(r.minutes), universe: r.universe, eligible: r.eligible !== false, linked: r.linked !== false,
       measured: r.measured !== false, provisional: levelReason(r) !== null, provisionalReason: levelReason(r),
+      breakout,
       positions: positions.map((p) => ({
         position: POSITION_LABEL[p.position] ?? p.position, positionKey: p.position, judged: p.acquired, minutes: Math.round(p.minutes),
         minutesTwoSeasons: Math.round(p.minutes_two_seasons), share: round(p.share, 3), value: round(p.value, 1), level: round(p.level, 1),
         talents: p.acquired && LEVEL_BLOCKS.some((b) => p[b] != null) ? Object.fromEntries(LEVEL_BLOCKS.map((b) => [b, round(p[b], 2)])) : null,
       })),
     },
+  };
+}
+
+/** A player's Score Vega level season by season, oldest first. */
+async function levelHistory(read, params) {
+  validateParams(params, ["player"]);
+  const id = params.get("player");
+  if (!PLAYER.test(id || "")) reject(400, "Paramètre invalide.");
+  const rows = await read(
+    `SELECT season, rank, position_rank, position, team, score, minutes, eligible, linked, measured, universe
+     FROM api.player_levels WHERE player_key=api.internal_id('player',$1) AND score IS NOT NULL ORDER BY season`,
+    [id],
+  );
+  if (!rows.length) reject(404, "Donnée indisponible.");
+  return {
+    id,
+    seasons: rows.map((r) => ({
+      season: r.season, score: round(r.score, 1), rank: r.rank ?? null, positionRank: r.position_rank ?? null, roleRank: r.position_rank ?? null,
+      position: POSITION_LABEL[r.position] ?? r.position ?? null, positionKey: r.position ?? null, team: r.team ?? null,
+      minutes: r.minutes != null ? Math.round(r.minutes) : null, provisional: levelReason(r) !== null, provisionalReason: levelReason(r),
+    })),
   };
 }
 
@@ -1417,6 +1463,7 @@ export function createRankingRoute(read, { versioned = createDataVersions(read) 
     if (path === "/api/rankings/power/history") return serve(powerHistory);
     if (path === "/api/rankings/level") return serve(levelRanking);
     if (path === "/api/rankings/level/player") return serve(levelPlayer);
+    if (path === "/api/rankings/level/history") return serve(levelHistory);
     if (path === "/api/rankings/award") return serve(awardRanking);
     if (path === "/api/rankings/award/player") return serve(awardPlayer);
     if (path === "/api/rankings/leagues") return serve(leagueLevels);
