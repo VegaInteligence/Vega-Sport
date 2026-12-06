@@ -1,3 +1,16 @@
+## Score Vega v11 (`score-vega-v11`) & Award v3 (`vega-award-v3`) | 6 décembre 2026 | branche `feat/score-vega-v11`
+
+- **Objectif & périmètre** (rebasée sur `origin/main@5ba2887174`, worktree isolé) : ajouter proprement au-dessus de la PR #434 (`score-vega-v10.1` / `vega-award-v2.1`) les briques statistiques manquantes qui laissaient 6 joueurs de ligues mineures dans le Top 10 Ballon d'Or live (Union SG #3, Twente #5, Dunajská Streda Slovaquie #6, Lech Poznań #7, LASK #9, Al Sadd Qatar #10) et le gardien mono-stat Verbruggen #6 en `/power-ranking`, tout en préservant 100 % des acquis de la PR #434 (réparation Opta, centrage biais xGOT, `keeper_scale`, `PSI = 10.0` uniforme, `start_share_prior` centré par poste, `prematch_ctx` 2-features, tri déterministe, arrondi JSONB). Coordination Linear MCP non disponible (accès refusé sur l'espace Vega Inteligence).
+- **Modes de défaillance & TDD rouge-avant-code** : [FAILURE_MODES_SCORE_V11_AND_AWARD_V3.md](docs/FAILURE_MODES_SCORE_V11_AND_AWARD_V3.md) (`V11-1`..`V11-4`, `AW3-1`) et `backend/tests/test_score_v11_and_award_v3.py` (5/5 rouge sur `v10.1/v2.1` → 5/5 vert après implémentation).
+- **Briques ajoutées** :
+  - `V11-1` : `dom_club_weight(league_c)` modulée par la force de la ligue (`0.25` ≤ 1400 Elo → `0.85` ≥ 1700 Elo ; dominance négative toujours à `0.85`) avec `PSI = 10.0` uniforme conservé.
+  - `V11-2` : facteur de traduction de ligue asymétrique `league_translation(league_c) ∈ [0.55, 1.00]` sur `blocks > 0`.
+  - `V11-3` : désatténuation Empirical Bayes $\tau = \sqrt{\mathrm{Var}(\text{raw}) / \mathbb{E}[k_c]}$, poids exacts $k_c$ (dont `finishing_execution` sur `npxg`), garde-fou composante `±4.0`, `BLOCK_BOUND = 3.0`.
+  - `V11-4` : modèle gardien multi-blocs (`shot_stopping` 60 % centré xGOT + `distribution` 20 % + `aerial` 10 % + `depth` 10 %) combiné à `keeper_scale`.
+  - `AW3-1` (`award.py`, `vega-award-v3`) : `env_elo` incluant la dominance modulée, traduction de ligue `league_translation(league_c)` sur le VOR individuel positif, plafond anti-glitch GK `±3.0/90` et garde-fou `x/sd` par match (`±10.0`, `±8.0` défense).
+- **Validation** ([EVIDENCE.md](docs/audits/2026-12-06/preuves/score-vega-v11/EVIDENCE.md)) : **81/81 tests Python non-DB PASS** (dont l'intégralité des tests unitaires PR #434 `test_ranking_calibration`, `test_level`, `test_award`, `test_phase1_v10_and_award_v2`, `test_score_v11_and_award_v3` ; 2 tests PG18 skippés localement faute de DSN), `evaluate_level.py` OK, `py_compile` OK, `tests/frontend-v10-cutover.test.mjs` 5/5 PASS.
+- **Prochaine action** : pousser `feat/score-vega-v11` (`--force-with-lease`), ouvrir la PR vers `main`, vérifier CI PG18 + revue Codex avant fusion.
+
 ## Power Ranking (navbar + onglet Nations) & refonte `/nations/` | 6 décembre 2026 | branche `feat/gh445-power-ranking-nations-nav`
 
 - **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#445` · Linear `VI-229` (statut `In Progress`).

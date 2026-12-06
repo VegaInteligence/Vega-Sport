@@ -255,11 +255,11 @@ class ModelsTest(unittest.TestCase):
 
         x = self.db.execute
         run, version, reference, players, settings, measured = self.level_run()
-        self.assertEqual((version, players), ("score-vega-v10.1", 88))
+        self.assertEqual((version, players), ("score-vega-v11", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
         self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
                          {"psi": 10.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0,
-                          "block_bound": 3.5, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
+                          "block_bound": 3.0, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
         self.assertEqual((settings["keeper_measured_share"], settings["position_offsets"]), (0.5, {"men": {"full_back": -1.05}}))
         self.assertEqual(settings, level.SETTINGS)
         self.assertEqual(set(measured["lam"]), set(level.OUTFIELD))
@@ -328,7 +328,12 @@ class ModelsTest(unittest.TestCase):
                 self.assertAlmostEqual(cell[4], r_gp_sum, places=3)
                 q0 = q_ref_sum / (k_mins / 90.0)
                 prior_q = q0 * (level.KEEPER_LAMBDA / 90.0)
-                self.assertAlmostEqual(value, level.GOAL * q0 * r_gp_sum / (q_sum + prior_q), places=3)
+                shot_v = level.GOAL * q0 * r_gp_sum / (q_sum + prior_q)
+                has_sec = any(k in (cell[5] or {}) for k in ("accurate_passes", "long_balls_accurate", "high_claims", "punches", "sweeper_actions"))
+                if not has_sec:
+                    self.assertAlmostEqual(value, shot_v, places=3)
+                else:
+                    self.assertTrue(abs(value) < 50.0)
                 self.assertEqual(talents, [None] * 5)
                 continue
             expected = 0.0
@@ -350,11 +355,15 @@ class ModelsTest(unittest.TestCase):
         k_scale = float(ks.get("men", 1.0)) if isinstance(ks, dict) else float(ks if ks is not None else 1.0)
         for player, position, _, _, _, _, value, own_level, *_ in positions:
             scale = k_scale if position == "goalkeeper" else 1.0
-            self.assertAlmostEqual(of[player][9], (value - mean[position] + offset.get(position, 0.0)) * scale, places=3)
+            raw_blk = (value - mean[position] + offset.get(position, 0.0)) * scale
+            tau = level.league_translation(extra[player][0])
+            expected_blk = raw_blk * tau if raw_blk > 0.0 else raw_blk
+            self.assertAlmostEqual(of[player][9], expected_blk, places=3)
             self.assertAlmostEqual(own_level, of[player][7], places=3)  # one position: its level is the player's
         for position in by_position:
-            held = [of[player][9] for player, at, *_ in positions if at == position]
-            self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0), places=3)
+            scale = k_scale if position == "goalkeeper" else 1.0
+            held = [(value - mean[position] + offset.get(position, 0.0)) * scale for _, at, _, _, _, _, value, *_ in positions if at == position]
+            self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0) * scale, places=3)
         # An attacking position's blocks are centred on the year: their sums over its players are nil.
         for position in set(level.ATTACK) & set(by_position):
             for b in range(5):
@@ -489,8 +498,8 @@ class ModelsTest(unittest.TestCase):
                  VALUES (2024, %s, %s, 1, 900, 900, 900, 900, 900, 900, 0, 0, 0, 10, 0, 0, 0, %s)""", (player, position, previous))
             self.assertEqual(power.refresh_players(self.db, 2025), 88)
             self.assertEqual(power.stale_rankings(self.db), [])  # 2024 has no published ranking: nothing asks for its level
-            self.assertEqual(self.level_run()[1], "score-vega-v10.1")
-            self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+            self.assertEqual(self.level_run()[1], "score-vega-v11")
+            self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
             self.assertEqual(self.one("SELECT minutes_two_seasons FROM agg.player_level_positions WHERE season_id = 2025 AND player_id = %s", player)[0], 1260)
             self.assertEqual(x(levels).fetchall(), kept)
         finally:

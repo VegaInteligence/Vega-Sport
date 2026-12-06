@@ -19,7 +19,7 @@ from vega import award, level, open_matchday_restore, power  # noqa: E402
 
 class ScoreVegaV10Test(unittest.TestCase):
     def test_v10_1_finishing_drops_big_chances_missed_and_separates_execution(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         fin = level.V10_OUTFIELD_BLOCKS["finishing"]
         names = [spec[0] for spec in fin]
         self.assertNotIn("big_chances_missed", names)
@@ -133,10 +133,10 @@ class ScoreVegaV10Test(unittest.TestCase):
 
 class AwardV2Test(unittest.TestCase):
     def test_aw2_1_retrospective_vor_no_predictive_shrinkage_and_centered_stakes(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.1")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
         self.assertLess(award.REPLACEMENT_RATE, 0.0)
         # Goalkeeper with +0.4 bias-centered goals prevented in a top league (env_elo = 1750)
-        # uses the variance-matched GK_VOR_SCALE_DEFAULT (no predictive shrinkage, no 163.0 variance explosion).
+        # uses the variance-matched GK_VOR_SCALE_DEFAULT + asymmetric league translation.
         gk_val = award.match_vor_value(
             position=level.GOALKEEPER,
             minutes=90.0,
@@ -145,8 +145,12 @@ class AwardV2Test(unittest.TestCase):
             env_elo=1750.0,
             stakes=1.0,
         )
-        # Realized GK value = K_gk * 0.4 + psi_GK * (1750-1500)/400 - REPLACEMENT_RATE
-        expected_gk = award.GK_VOR_SCALE_DEFAULT * 0.4 + level.PSI_BY_POSITION[level.GOALKEEPER] * (250.0 / 400.0) - award.REPLACEMENT_RATE
+        env_c = 250.0 / 400.0
+        expected_gk = (
+            award.GK_VOR_SCALE_DEFAULT * 0.4 * level.league_translation(env_c)
+            + level.PSI_BY_POSITION[level.GOALKEEPER] * env_c
+            - award.REPLACEMENT_RATE
+        )
         self.assertAlmostEqual(gk_val, expected_gk, places=6)
 
         # Unmeasured keeper match (goals_prevented is None) MUST return 0.0 (never free -REPLACEMENT_RATE credit!)
@@ -265,6 +269,7 @@ class WalkForwardHarnessesTest(unittest.TestCase):
         self.assertIn("walk_forward", report)
         self.assertIn("v9_1", report["walk_forward"])
         self.assertIn("v10", report["walk_forward"])
+        self.assertIn("v11", report["walk_forward"])
         self.assertIn("v10_scale_challenger", report["walk_forward"])
         self.assertEqual(len(report["sha256"]), 64)
         # Canonical deterministic output
