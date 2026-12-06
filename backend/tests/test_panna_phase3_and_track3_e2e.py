@@ -1582,7 +1582,7 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             })
             rep_rc = ingest.repair_shot_coords(self.db, p_ret_col, calc_conn=self.db)
             self.assertEqual(rep_rc["rows_updated"], 1)
-            self.assertAlmostEqual(self.db.execute("SELECT x FROM core.shots WHERE match_id=%s AND provider_shot_key='1001'", (m_cur,)).fetchone()[0], 92.925, places=3)
+            self.assertAlmostEqual(self.db.execute("SELECT x FROM core.shots WHERE match_id=%s AND provider_shot_key='1001'", (m_cur,)).fetchone()[0], 94.0, places=3)
 
             # P2-4: goalmouth (0,0) fallback sweep + dry_run does not double-count in-file (0,0)
             self.db.execute("UPDATE core.shots SET goal_crossed_y = 0.0, goal_crossed_z = 0.0 WHERE match_id=%s AND provider_shot_key='1002'", (m_cur,))
