@@ -215,20 +215,22 @@ LEFT JOIN core.assets ph ON ph.id = p.photo_asset_id
 GROUP BY c.season_id, c.player_key, c.partner, p.name, ph.source_url;
 GRANT SELECT ON api.player_pass_partners TO vega_read;
 
--- 4b. api.team_pass_edges: PitchAPI pass_network_edges + LATERAL Opta core.match_actions fallback (finished only).
+-- 4b. api.team_pass_edges: PitchAPI pass_network_edges + pushdown-safe Opta core.match_actions fallback (finished only).
+-- Four flat UNION ALL branches (no multi-referenced CTE) so WHERE season_id = $1 AND team_key = $2 pushes
+-- directly into core.matches(season_id, home_team_id) / (season_id, away_team_id) index scans.
 CREATE OR REPLACE VIEW api.team_pass_edges AS
-WITH sides AS (
-  SELECT m.season_id, m.id AS match_id, m.home_team_id AS team_key FROM core.matches m WHERE m.status = 'finished' AND m.home_team_id IS NOT NULL
-  UNION ALL
-  SELECT m.season_id, m.id AS match_id, m.away_team_id AS team_key FROM core.matches m WHERE m.status = 'finished' AND m.away_team_id IS NOT NULL
-)
-SELECT s.season_id, s.team_key, s.match_id, e.from_player_id, e.to_player_id, coalesce(e.passes, 0)::integer AS passes
-FROM sides s
-JOIN core.pass_network_edges e ON e.season_id = s.season_id AND e.match_id = s.match_id AND e.team_id = s.team_key
-WHERE e.from_player_id <> e.to_player_id
+SELECT m.season_id, m.home_team_id AS team_key, e.match_id, e.from_player_id, e.to_player_id, coalesce(e.passes, 0)::integer AS passes
+FROM core.matches m
+JOIN core.pass_network_edges e ON e.season_id = m.season_id AND e.match_id = m.id AND e.team_id = m.home_team_id
+WHERE m.status = 'finished' AND e.from_player_id <> e.to_player_id
 UNION ALL
-SELECT s.season_id, s.team_key, s.match_id, o.from_player_id, o.to_player_id, o.passes
-FROM sides s
+SELECT m.season_id, m.away_team_id AS team_key, e.match_id, e.from_player_id, e.to_player_id, coalesce(e.passes, 0)::integer AS passes
+FROM core.matches m
+JOIN core.pass_network_edges e ON e.season_id = m.season_id AND e.match_id = m.id AND e.team_id = m.away_team_id
+WHERE m.status = 'finished' AND e.from_player_id <> e.to_player_id
+UNION ALL
+SELECT m.season_id, m.home_team_id AS team_key, m.id AS match_id, o.from_player_id, o.to_player_id, o.passes
+FROM core.matches m
 CROSS JOIN LATERAL (
   SELECT seq.from_player_id, seq.to_player_id, count(*)::integer AS passes
   FROM (
@@ -236,18 +238,42 @@ CROSS JOIN LATERAL (
       lead(a.player_id) OVER (PARTITION BY a.period_code ORDER BY a.ordinal) AS to_player_id,
       lead(a.team_id) OVER (PARTITION BY a.period_code ORDER BY a.ordinal) AS next_team_id
     FROM core.match_actions a
-    WHERE a.season_id = s.season_id AND a.match_id = s.match_id
+    WHERE a.season_id = m.season_id AND a.match_id = m.id
       AND a.team_id IS NOT NULL AND a.player_id IS NOT NULL
       AND (a.type_code IS NULL OR a.type_code NOT IN (17, 43))
   ) seq
-  WHERE seq.team_id = s.team_key AND seq.type_code = 1 AND seq.outcome_code = 1
+  WHERE seq.team_id = m.home_team_id AND seq.type_code = 1 AND seq.outcome_code = 1
     AND seq.next_team_id = seq.team_id
     AND seq.to_player_id IS NOT NULL AND seq.from_player_id <> seq.to_player_id
   GROUP BY seq.from_player_id, seq.to_player_id
 ) o
-WHERE NOT EXISTS (
-  SELECT 1 FROM core.pass_network_edges e WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.team_id = s.team_key
-);
+WHERE m.status = 'finished' AND m.home_team_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM core.pass_network_edges e WHERE e.season_id = m.season_id AND e.match_id = m.id AND e.team_id = m.home_team_id
+  )
+UNION ALL
+SELECT m.season_id, m.away_team_id AS team_key, m.id AS match_id, o.from_player_id, o.to_player_id, o.passes
+FROM core.matches m
+CROSS JOIN LATERAL (
+  SELECT seq.from_player_id, seq.to_player_id, count(*)::integer AS passes
+  FROM (
+    SELECT a.player_id AS from_player_id, a.team_id, a.type_code, a.outcome_code,
+      lead(a.player_id) OVER (PARTITION BY a.period_code ORDER BY a.ordinal) AS to_player_id,
+      lead(a.team_id) OVER (PARTITION BY a.period_code ORDER BY a.ordinal) AS next_team_id
+    FROM core.match_actions a
+    WHERE a.season_id = m.season_id AND a.match_id = m.id
+      AND a.team_id IS NOT NULL AND a.player_id IS NOT NULL
+      AND (a.type_code IS NULL OR a.type_code NOT IN (17, 43))
+  ) seq
+  WHERE seq.team_id = m.away_team_id AND seq.type_code = 1 AND seq.outcome_code = 1
+    AND seq.next_team_id = seq.team_id
+    AND seq.to_player_id IS NOT NULL AND seq.from_player_id <> seq.to_player_id
+  GROUP BY seq.from_player_id, seq.to_player_id
+) o
+WHERE m.status = 'finished' AND m.away_team_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM core.pass_network_edges e WHERE e.season_id = m.season_id AND e.match_id = m.id AND e.team_id = m.away_team_id
+  );
 GRANT SELECT ON api.team_pass_edges TO vega_read;
 
 -- 4c. api.player_pass_share: PitchAPI pass_network_edges + LATERAL Opta core.match_actions fallback (finished only).
