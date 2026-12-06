@@ -137,7 +137,7 @@ const num = (v) => (v == null ? null : Number(v));
 const put = (o, k, v) => (v === null || v === undefined ? o : ((o[k] = v), o));
 
 // Each path's statements' relations (FAILURE_MODES_OPTIMISATIONS.md GH137A); the bodies ({ data }) and former tags unchanged.
-const NATIONS = ["api.nation_list", "api.season_keys", "api.power_clubs"];
+const NATIONS = ["api.nation_list", "api.season_keys", "api.power_clubs_keys"];
 const nations = (reads) => ({ family: "nations", data: true, ttl: 300, maxBytes: 2 * 1024 * 1024, reads });
 export const NATIONS_SPEC = nations(NATIONS);
 export const NATION_SPEC = nations(["api.nation_summary", "api.season_keys", "api.power_clubs", "api.internal_id", "api.nation_matches", "api.nation_elo", "api.nation_players", "api.international_goals"]);
@@ -194,12 +194,12 @@ async function nationAnswer(read, path, params) {
   {
     if (path === "/api/nations") {
       const season = seasonParam(params);
-      // Single batched query joining api.nation_list with provisional flags from api.power_clubs (PERF-API-3).
+      // Single batched query joining api.nation_list with provisional flags from lean api.power_clubs_keys (PERF-API-3).
       const listed = await read(
         `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
          SELECT n.*, coalesce(p.provisional, false) AS provisional
          FROM api.nation_list((SELECT season_id FROM sk)) n
-         LEFT JOIN api.power_clubs p
+         LEFT JOIN api.power_clubs_keys p
            ON p.season_id=(SELECT season_id FROM sk) AND p.scope='nations' AND p.team_key=n.team_key`,
         [season],
       );

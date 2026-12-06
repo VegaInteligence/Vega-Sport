@@ -11,11 +11,58 @@ const config = {
   env: buildFlags(),
   // « Données & méthode » was removed (VI-41): old links land on the home page.
   // /calendrier redirects to /matchs at the edge (eliminates dynamic SSR hop).
+  // When NEXT_PUBLIC_API_ORIGIN is set, also redirect public read-API routes at the CDN edge
+  // so legacy/direct `/api/*` calls never wake a `cle1` serverless function just to emit a 307.
   async redirects() {
-    return [
+    const base = [
       { source: "/methode", destination: "/", permanent: false },
       { source: "/calendrier", destination: "/matchs", permanent: false },
       { source: "/site.webmanifest", destination: "/manifest.webmanifest", permanent: true },
+    ];
+    let apiOrigin = "";
+    try {
+      const raw = (process.env.NEXT_PUBLIC_API_ORIGIN || "").trim();
+      if (raw) {
+        const parsed = new URL(raw);
+        if (parsed.protocol === "https:" && /^d[a-z0-9]+\.cloudfront\.net$/.test(parsed.hostname)) {
+          apiOrigin = parsed.origin;
+        }
+      }
+    } catch {}
+    if (!apiOrigin) return base;
+    const edgeApiRoutes = [
+      "/api/fixtures",
+      "/api/fixtures/:path*",
+      "/api/standings",
+      "/api/matchdays",
+      "/api/read/:path*",
+      "/api/rankings/:path*",
+      "/api/forecasts/:path*",
+      "/api/matches/:path*",
+      "/api/players/:path*",
+      "/api/clubs/:path*",
+      "/api/nations",
+      "/api/nations/:path*",
+      "/api/dashboard/:path*",
+      "/api/competitions",
+      "/api/search",
+      "/api/status",
+      "/api/archives/:path*",
+      "/api/cups/:path*",
+      "/api/cup-index",
+      "/api/cup-snapshot",
+      "/api/league-history",
+      "/api/club-facts",
+      "/api/club-links",
+      "/api/player-market-values",
+    ];
+    return [
+      ...base,
+      ...edgeApiRoutes.map((source) => ({
+        source,
+        destination: `${apiOrigin}${source}`,
+        permanent: false,
+      })),
     ];
   },
   // Every response, pages, routes and static files alike (security-headers.mjs),

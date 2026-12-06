@@ -98,15 +98,15 @@ function validate(p, spec) {
 // Each path's statements' relations (FAILURE_MODES_OPTIMISATIONS.md GH137A): its validator is their data version,
 // read before the answer. The body and its former tag (W/"catalog-v1-<SHA-256 of the body>") are unchanged.
 const SEASON = "api.season_keys", ID = "api.internal_id";
-const POWER = ["api.power_players", "api.power_player_roles", SEASON, ID];
+const POWER = ["api.power_players", "api.power_players_keys", "api.power_player_roles", SEASON, ID];
 const READS = {
-  "/api/rankings/power": [...POWER, "api.power_clubs", "api.league_levels"],
+  "/api/rankings/power": [...POWER, "api.power_clubs", "api.power_clubs_keys", "api.league_levels"],
   "/api/rankings/power/player": [...POWER, "api.player_breakouts", "api.breakout_runs", "api.power_role_counts"],
   "/api/rankings/power/history": ["api.power_players", ID],
-  "/api/rankings/level": ["api.player_levels", SEASON],
-  "/api/rankings/level/player": ["api.player_levels", "api.player_level_positions", "api.player_breakouts", "api.breakout_runs", SEASON, ID],
+  "/api/rankings/level": ["api.player_levels", "api.player_levels_keys", "api.level_run_times", SEASON],
+  "/api/rankings/level/player": ["api.player_levels", "api.player_levels_keys", "api.player_level_positions", "api.player_breakouts", "api.breakout_runs", SEASON, ID],
   "/api/rankings/level/history": ["api.player_levels", ID],
-  "/api/rankings/award": ["api.award_race", SEASON],
+  "/api/rankings/award": ["api.award_race", "api.award_race_keys", "api.award_run_times", SEASON],
   "/api/rankings/award/player": ["api.award_race", "api.award_honours", SEASON, ID],
   "/api/rankings/leagues": ["api.league_levels", "api.league_level_seasons"],
   "/api/rankings/breakouts": ["api.breakout_runs", "api.player_breakouts", SEASON],
@@ -992,14 +992,18 @@ async function powerRanking(read, params) {
     // in a provisional league, and the race keeps the others).
     const rows = await read(
       // By the year's own index (index_season): last season's prior plays no part in the award race (power-ranking-v8).
-      // Orders by player_key to align with agg.player_power_award_race and inlines roles via LATERAL (PERF-API-3).
-      `SELECT p.*, coalesce(rl.roles, '[]'::jsonb) AS role_rows
-       FROM (
-         SELECT * FROM api.power_players
-         WHERE season_id=${SEASON_KEY} AND rank IS NOT NULL AND top_division AND eligible AND linked
-         ORDER BY coalesce(index_season, index) DESC NULLS LAST, rank, player_key
+      // Pick top-N keys via lean api.power_players_keys (agg.player_power_award_race) before joining display views.
+      `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
+       page_keys AS MATERIALIZED (
+         SELECT k.season_id, k.player_key
+         FROM api.power_players_keys k
+         WHERE k.season_id=(SELECT season_id FROM sk) AND k.rank IS NOT NULL AND k.top_division AND k.eligible AND k.linked
+         ORDER BY coalesce(k.index_season, k.index) DESC NULLS LAST, k.rank, k.player_key
          LIMIT $2
-       ) p
+       )
+       SELECT p.*, coalesce(rl.roles, '[]'::jsonb) AS role_rows
+       FROM api.power_players p
+       JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
        LEFT JOIN LATERAL (
          SELECT jsonb_agg(to_jsonb(r) ORDER BY r.minutes DESC, r.role) AS roles
          FROM api.power_player_roles r
@@ -1024,9 +1028,17 @@ async function powerRanking(read, params) {
     };
   }
   const rows = await read(
-    `SELECT c.*, count(*) OVER ()::integer AS total, (${REFERENCE_LEVEL}) AS reference_level
-     FROM api.power_clubs c WHERE c.season_id=${SEASON_KEY} AND c.scope=$2
-     ORDER BY c.rank, c.team_key LIMIT $3 OFFSET $4`,
+    `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
+     page_keys AS MATERIALIZED (
+       SELECT k.season_id, k.team_key
+       FROM api.power_clubs_keys k
+       WHERE k.season_id=(SELECT season_id FROM sk) AND k.scope=$2
+       ORDER BY k.rank, k.team_key LIMIT $3 OFFSET $4
+     )
+     SELECT c.*, ${kind === "nations" ? "(SELECT count(*)::int FROM api.power_clubs_keys k WHERE k.season_id=(SELECT season_id FROM sk) AND k.scope=$2)" : "NULL::integer"} AS total, (${REFERENCE_LEVEL}) AS reference_level
+     FROM api.power_clubs c
+     JOIN page_keys pk ON pk.season_id=c.season_id AND pk.team_key=c.team_key
+     ORDER BY c.rank, c.team_key`,
     [season, kind, limit, (page - 1) * limit],
   );
   if (!rows.length) reject(404, "Donnée indisponible.");
@@ -1059,20 +1071,30 @@ async function wholeRanking(read, params, season, limit) {
   if (!/^[1-9]\d{0,4}$/.test(pageRaw) || (role && !Object.hasOwn(ROLE_LABEL, role)) || !["men", "women"].includes(universe))
     reject(400, "Paramètre invalide.");
   const page = Number(pageRaw);
-  const where = `season_id=${SEASON_KEY} AND rank IS NOT NULL AND universe=$2${role ? " AND role=$5" : ""}`;
+  const keyWhere = `season_id=(SELECT season_id FROM sk) AND rank IS NOT NULL AND universe=$2${role ? " AND role=$5" : ""}`;
   const values = [season, universe, limit, (page - 1) * limit, ...(role ? [role] : [])];
-  // Single query with scalar count + indexed LIMIT/OFFSET (PERF-API-3 / PERF-BDD-5):
-  // unlike count(*) OVER (), PostgreSQL stops the 7-table view join at LIMIT rows using the composite rank index.
+  // Lean key index-only scan for both page keys and scalar total before joining display views.
   const rows = await read(
-    `SELECT p.*, (SELECT count(*)::int FROM api.power_players WHERE ${where}) AS total
-     FROM api.power_players p WHERE ${where}
-     ORDER BY ${role ? "p.role_rank" : "p.rank"}, p.player_key LIMIT $3 OFFSET $4`,
+    `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
+     page_keys AS MATERIALIZED (
+       SELECT season_id, player_key FROM api.power_players_keys
+       WHERE ${keyWhere}
+       ORDER BY ${role ? "role_rank" : "rank"}, player_key LIMIT $3 OFFSET $4
+     )
+     SELECT p.*, (SELECT count(*)::int FROM api.power_players_keys WHERE ${keyWhere}) AS total
+     FROM api.power_players p
+     JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
+     ORDER BY ${role ? "p.role_rank" : "p.rank"}, p.player_key`,
     values,
   );
   let total = rows.length ? rows[0].total : 0;
   if (!rows.length) {
     if (page === 1) reject(404, "Donnée indisponible.");
-    const [count] = await read(`SELECT count(*)::int AS total FROM api.power_players WHERE ${where.replace("$5", "$3")}`, [season, universe, ...(role ? [role] : [])]);
+    const [count] = await read(
+      `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+       SELECT count(*)::int AS total FROM api.power_players_keys WHERE ${keyWhere.replace("$5", "$3")}`,
+      [season, universe, ...(role ? [role] : [])],
+    );
     total = count?.total || 0;
     if (!total) reject(404, "Donnée indisponible.");
   }
@@ -1109,12 +1131,19 @@ async function levelRanking(read, params) {
     || !/^[1-9]\d{0,2}$/.test(limitRaw) || Number(limitRaw) > 200 || !/^[1-9]\d{0,4}$/.test(pageRaw))
     reject(400, "Paramètre invalide.");
   const limit = Number(limitRaw), page = Number(pageRaw);
-  const where = `season_id=${SEASON_KEY} AND universe=$2${position ? " AND position=$3" : ""}`;
+  const keyWhere = `season_id=(SELECT season_id FROM sk) AND universe=$2${position ? " AND position=$3" : ""}`;
   const values = [season, universe, ...(position ? [position] : [])];
   const rows = await read(
-    `SELECT p.*, (SELECT count(*)::int FROM api.player_levels WHERE ${where}) AS total
-     FROM api.player_levels p WHERE ${where}
-     ORDER BY p.rank, p.player_key LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+    `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
+     page_keys AS MATERIALIZED (
+       SELECT season_id, player_key FROM api.player_levels_keys
+       WHERE ${keyWhere}
+       ORDER BY rank, player_key LIMIT $${values.length + 1} OFFSET $${values.length + 2}
+     )
+     SELECT p.*, (SELECT count(*)::int FROM api.player_levels_keys WHERE ${keyWhere}) AS total
+     FROM api.player_levels p
+     JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
+     ORDER BY p.rank, p.player_key`,
     [...values, limit, (page - 1) * limit],
   );
   let total, version, computedAt;
@@ -1124,7 +1153,16 @@ async function levelRanking(read, params) {
     computedAt = iso(rows[0].computed_at);
   } else {
     if (page === 1) reject(404, "Donnée indisponible.");
-    const [count] = await read(`SELECT count(*)::int AS total, max(version) AS version, max(computed_at) AS computed_at FROM api.player_levels WHERE ${where}`, values);
+    const [count] = await read(
+      `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+       SELECT count(*)::int AS total,
+         (SELECT max(r.version) FROM api.level_run_times r WHERE r.season_id=(SELECT season_id FROM sk)
+           AND EXISTS (SELECT 1 FROM api.player_levels_keys k WHERE k.season_id=r.season_id AND k.run_id=r.id)) AS version,
+         (SELECT max(r.finished_at) FROM api.level_run_times r WHERE r.season_id=(SELECT season_id FROM sk)
+           AND EXISTS (SELECT 1 FROM api.player_levels_keys k WHERE k.season_id=r.season_id AND k.run_id=r.id)) AS computed_at
+       FROM api.player_levels_keys WHERE ${keyWhere}`,
+      values,
+    );
     if (!count?.total) reject(404, "Donnée indisponible.");
     total = count.total;
     version = count.version;
@@ -1162,7 +1200,7 @@ async function levelPlayer(read, params) {
          FROM api.player_level_positions p
          WHERE EXISTS (SELECT 1 FROM r)
            AND p.season_id=(SELECT season_id FROM k) AND p.player_key=(SELECT player_key FROM k)), '[]'::json) AS position_rows,
-       (SELECT count(*)::int FROM api.player_levels c
+       (SELECT count(*)::int FROM api.player_levels_keys c
          WHERE EXISTS (SELECT 1 FROM r)
            AND c.season_id=(SELECT season_id FROM k)
            AND c.universe=(SELECT universe FROM r)
@@ -1298,11 +1336,18 @@ async function awardRanking(read, params) {
   if (!/^\d{4}\/\d{4}$/.test(season || "") || !/^[1-9]\d{0,2}$/.test(limitRaw) || Number(limitRaw) > 200 || !/^[1-9]\d{0,4}$/.test(pageRaw))
     reject(400, "Paramètre invalide.");
   const limit = Number(limitRaw), page = Number(pageRaw);
-  const where = `season_id=${SEASON_KEY} AND rank IS NOT NULL`;
+  const keyWhere = "season_id=(SELECT season_id FROM sk) AND rank IS NOT NULL";
   const rows = await read(
-    `SELECT p.*, (SELECT count(*)::int FROM api.award_race WHERE ${where}) AS total
-     FROM api.award_race p WHERE ${where}
-     ORDER BY p.rank, p.player_key LIMIT $2 OFFSET $3`,
+    `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
+     page_keys AS MATERIALIZED (
+       SELECT season_id, player_key FROM api.award_race_keys
+       WHERE ${keyWhere}
+       ORDER BY rank, player_key LIMIT $2 OFFSET $3
+     )
+     SELECT p.*, (SELECT count(*)::int FROM api.award_race_keys WHERE ${keyWhere}) AS total
+     FROM api.award_race p
+     JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
+     ORDER BY p.rank, p.player_key`,
     [season, limit, (page - 1) * limit],
   );
   let total, version, computedAt;
@@ -1312,7 +1357,16 @@ async function awardRanking(read, params) {
     computedAt = iso(rows[0].computed_at);
   } else {
     if (page === 1) reject(404, "Donnée indisponible.");
-    const [count] = await read(`SELECT count(*)::int AS total, max(version) AS version, max(computed_at) AS computed_at FROM api.award_race WHERE ${where}`, [season]);
+    const [count] = await read(
+      `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+       SELECT count(*)::int AS total,
+         (SELECT max(r.version) FROM api.award_run_times r WHERE r.season_id=(SELECT season_id FROM sk)
+           AND EXISTS (SELECT 1 FROM api.award_race_keys k WHERE k.season_id=r.season_id AND k.run_id=r.id)) AS version,
+         (SELECT max(r.finished_at) FROM api.award_run_times r WHERE r.season_id=(SELECT season_id FROM sk)
+           AND EXISTS (SELECT 1 FROM api.award_race_keys k WHERE k.season_id=r.season_id AND k.run_id=r.id)) AS computed_at
+       FROM api.award_race_keys WHERE ${keyWhere}`,
+      [season],
+    );
     if (!count?.total) reject(404, "Donnée indisponible.");
     total = count.total;
     version = count.version;

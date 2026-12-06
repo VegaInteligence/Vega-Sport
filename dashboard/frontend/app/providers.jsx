@@ -26,6 +26,9 @@ const DIRECTORY_BOOTSTRAPPED_PATHS = new Set([
 ]);
 
 function routeHasServerBootstrap(rawPathname, params) {
+  if (/^\/loc\/[a-z]{2}\/(?:home-shell|(?:joueurs|clubs|matchs)\/s)(?:\/|$)/.test(rawPathname || "")) {
+    return false;
+  }
   const normalized = publicPathname(rawPathname);
   if (normalized === "/") return true;
   if (DIRECTORY_BOOTSTRAPPED_PATHS.has(normalized)) return true;

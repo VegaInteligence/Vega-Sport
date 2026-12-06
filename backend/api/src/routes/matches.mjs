@@ -224,6 +224,15 @@ export async function fixturePage(req, p, read) {
   }
   if (seasons.length) {
     const k = bind(seasons);
+    // Push indexed season_id pruning onto core.matches (matches_season_day_id) so broad
+    // /api/fixtures?season=... queries never scan historical seasons across the whole table.
+    terms.push(
+      "f.season_id=ANY(ARRAY(SELECT DISTINCT e.season_id FROM api.edition_keys e WHERE e.season=ANY(" +
+        k +
+        "::text[]) OR e.native_label=ANY(" +
+        k +
+        "::text[])))",
+    );
     terms.push("(f.season=ANY(" + k + "::text[]) OR f.native_season=ANY(" + k + "::text[]))");
   }
   if (teams.length) {

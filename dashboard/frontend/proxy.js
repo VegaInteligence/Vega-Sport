@@ -43,6 +43,9 @@ function parseDefaultHomeCookie(rawCookie) {
   const decoded = decodeHomeState(rawCookie);
   if (!decoded || decoded.clientOnly) return { custom: true, season: "" };
   const p = decoded.preferences;
+  // `onboardingComplete: true` only changes the home scope when `focus === "all"` (OverviewPage.jsx),
+  // which is already caught by `p.focus !== "europe"`. Allowing default-europe onboarded visitors onto
+  // the cached ISR home eliminates uncached `home-dynamic` misses for signed-in/returning users.
   const hasPersonal =
     decoded.personalTeams.length > 0 ||
     decoded.personalPlayers.length > 0 ||
@@ -50,8 +53,7 @@ function parseDefaultHomeCookie(rawCookie) {
     p.homeCountry !== "" ||
     (p.homePriority && p.homePriority !== "location") ||
     p.defaultSeason !== "" ||
-    p.focus !== "europe" ||
-    p.onboardingComplete !== false;
+    p.focus !== "europe";
   if (hasPersonal) return { custom: true, season: "" };
   if (decoded.season && !/^\d{4}\/\d{4}$/.test(decoded.season)) {
     return { custom: true, season: "" };
@@ -59,11 +61,14 @@ function parseDefaultHomeCookie(rawCookie) {
   return { custom: false, season: decoded.season };
 }
 
-function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCookie }) {
+function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCookie, isRsc = false }) {
   if (!PUBLIC_ROUTES.has(cleanPath)) {
     return `${INTERNAL_PREFIX}/${lang}/not-found-page`;
   }
   if (cleanPath === "/") {
+    // Client-side soft navigations (`RSC: 1`) already have `FootballProvider` & cached resources mounted:
+    // serve the build-time static `/home-shell` (~8 KB edge HIT) instead of blocking on uncached SSR/ISR.
+    if (isRsc) return `${INTERNAL_PREFIX}/${lang}/home-shell`;
     const rawFocus = (searchParams.get("focus") || "").trim();
     const rawSeason = (searchParams.get("season") || "").trim();
     const validFocus = !rawFocus || rawFocus === "europe" || rawFocus === "all";
@@ -86,6 +91,9 @@ function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCoo
   if (entityPattern) {
     const rawId = (searchParams.get("id") || "").trim();
     if (entityPattern.test(rawId)) {
+      // Soft-nav entity clicks (`RSC: 1`) hit the build-time static `/s` shell (~35 ms CDN HIT) instead of
+      // stalling 1.5-3.5 s on cold per-entity ISR misses (while cold HTML loads & bots keep full `/e/[id]` SSR).
+      if (isRsc) return `${INTERNAL_PREFIX}/${lang}${cleanPath}/s`;
       const rawSeason = (searchParams.get("season") || "").trim();
       const validSeason = !rawSeason || /^\d{4}\/\d{4}$/.test(rawSeason);
       if (searchParams.get("v") || !validSeason) {
@@ -123,11 +131,12 @@ export function proxy(request) {
       if (/^\d{4}-\d{4}$/.test(rawSeason || "")) {
         redirectUrl.searchParams.set("season", rawSeason.replace("-", "/"));
       }
-    } else if (/^\/(joueurs|clubs|matchs)\/d$/.test(stripped)) {
+    } else if (/^\/(joueurs|clubs|matchs)\/(?:d|s)$/.test(stripped)) {
       stripped = stripped.slice(0, -2);
     } else if (
       /^\/home(?:\/[^/]+)?$/.test(stripped) ||
       stripped === "/home-dynamic" ||
+      stripped === "/home-shell" ||
       stripped === "/not-found-page"
     ) {
       stripped = "/";
@@ -157,10 +166,12 @@ export function proxy(request) {
   });
   const langSource = existingCookie ? "cookie" : validIpCountry ? "ip" : "default";
 
+  const isRsc = Boolean(request.headers.get("rsc"));
   const targetPath = resolveInternalTarget(cleanPath, request.nextUrl.searchParams, {
     lang,
     country: validIpCountry ? trimmedCountry : null,
     homeCookie: request.cookies.get(HOME_STATE_COOKIE)?.value || "",
+    isRsc,
   });
 
   // Preserve the exact incoming origin from request.url so Next.js treats this as an internal

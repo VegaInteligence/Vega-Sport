@@ -6,7 +6,7 @@ import {
 } from "../../../../../../../src/server/entity-route.jsx";
 
 export const dynamic = "force-static";
-export const revalidate = 120;
+export const revalidate = 300;
 export const dynamicParams = true;
 
 export function generateStaticParams() {

@@ -9,10 +9,11 @@ import { matchResourceKey } from "../services/match-resources.js";
 import { finishedAppearances } from "../services/season-player.js";
 import { API_ORIGIN } from "../api-origin.js";
 import { edgeKeyHeaders } from "./api-edge-key.js";
+import { runWithDeadline } from "./bootstrap-deadline.js";
 import { currentSeason, gradeOf } from "./report-data.js";
 
 const origin = process.env.NEXT_PUBLIC_API_ORIGIN || API_ORIGIN;
-const BOOTSTRAP_BUDGET_MS = 2500;
+const BOOTSTRAP_BUDGET_MS = 1800;
 const ENTITY_ID = {
   player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   club: /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
@@ -274,209 +275,220 @@ export async function prepareEntityBootstrap(
   search,
   fetchJson = serverJson,
   now = Date.now(),
-  { timeoutMs = BOOTSTRAP_BUDGET_MS } = {},
+  { timeoutMs } = {},
 ) {
   const id = resolveEntityId(kind, search?.get?.("id"));
   if (!id || search?.get?.("v")) return null;
-  const budget = fetchJson === serverJson ? AbortSignal.timeout(timeoutMs) : undefined;
+  const effectiveTimeout =
+    timeoutMs !== undefined
+      ? timeoutMs
+      : fetchJson === serverJson
+        ? BOOTSTRAP_BUDGET_MS
+        : 0;
   const requestedSeason = /^\d{4}\/\d{4}$/.test(search?.get?.("season") || "")
     ? search.get("season")
     : null;
   const optimisticSeason = requestedSeason || currentSeason(new Date(now));
   try {
-    if (kind === "match") {
-      // 1-RTT parallel fetch: manifest and match summary have zero sequential dependency.
-      const [manifest, summary] = await Promise.all([
-        fetchJson("/api/dashboard/manifest", { revalidate: 15, signal: budget }),
-        fetchJson(`/api/matches/${encodeURIComponent(id)}/summary`, {
-          revalidate: 60,
-          signal: budget,
-        }),
-      ]);
-      if (!manifest || manifest.storage !== "aws-relational") return null;
-      const match = summary?.data?.match;
-      if (!match) return null;
-      const seo = summarizeMatch(match);
-      if (!seo) return null;
-      const season = [requestedSeason, seo.season, manifest.defaultSeason].find((value) =>
-        manifest.seasons?.some((entry) => entry.id === value),
-      );
-      const resources = {
-        manifest,
-        [matchResourceKey(manifest, "summary", id)]: match,
-      };
-      return {
-        resources,
-        state: { page: ENTITY_PAGE.match, season: seo.season || season || manifest.defaultSeason },
-        now,
-        createdAt: now,
-        entityReady: { kind: "match", id, season: seo.season || season || null, seo },
-        media: summary?.media || null,
-      };
-    }
-
-    // 1-RTT parallel fetch for player & club: omit `media=1` to match production's `resolvedMedia: false`
-    // so the optimistic request is reused directly on the happy path without a second sequential round-trip.
-    const optimisticQuery = compactQuery({
-      season: optimisticSeason,
-      [kind === "player" ? "player" : "team"]: id,
-      leagues: "all",
-      detail: "summary",
-      limit: 100,
-    });
-    const manifestPromise = fetchJson("/api/dashboard/manifest", {
-      revalidate: 15,
-      signal: budget,
-    });
-    const optimisticReadPromise = quiet(
-      fetchJson(`/api/read/${kind}?${optimisticQuery}`, {
-        revalidate: 60,
-        signal: budget,
-      }),
-    );
-    const extraPromises =
-      kind === "player"
-        ? [
-            quiet(
-              fetchJson(`/api/players/${encodeURIComponent(id)}`, {
-                revalidate: 300,
-                signal: budget,
-              }),
-            ),
-            quiet(
-              fetchJson(
-                `/api/rankings/level/player?${compactQuery({ season: optimisticSeason, player: id })}`,
-                { revalidate: 300, signal: budget },
-              ),
-            ),
-          ]
-        : [
-            quiet(
-              fetchJson(
-                `/api/rankings/power?${compactQuery({ kind: "clubs", season: optimisticSeason, limit: 200 })}`,
-                { revalidate: 300, signal: budget },
-              ),
-            ),
-          ];
-
-    const [manifest, optimisticRead, ...extras] = await Promise.all([
-      manifestPromise,
-      optimisticReadPromise,
-      ...extraPromises,
-    ]);
-    if (!manifest || manifest.storage !== "aws-relational") return null;
-    const season = [requestedSeason, manifest.defaultSeason].find((value) =>
-      manifest.seasons?.some((entry) => entry.id === value),
-    );
-    if (!season || !supportsCompactRead(manifest, kind)) return null;
-
-    const generation = compactGeneration(manifest);
-    const media = manifest.capabilities?.resolvedMedia ? { media: 1 } : {};
-    const actorParams = actorReadParams(manifest, kind, {
-      id,
-      season,
-      leagues: "all",
-      include: "",
-    });
-    const exactQuery = httpActorQuery(actorParams, media);
-    const read =
-      exactQuery === optimisticQuery && optimisticRead?.data
-        ? optimisticRead
-        : await fetchJson(`/api/read/${kind}?${exactQuery}`, {
-            revalidate: 60,
-            signal: budget,
-          });
-    if (!read?.data) return null;
-
-    const versioned = actorParams.versioned === 1;
-    const meta =
-      versioned && generation && read.meta
-        ? { ...read.meta, generation: String(generation) }
-        : read.meta || {};
-    const totalPages = Math.max(1, Number(read.pagination?.pages ?? 1));
-    let pages = [read.data];
-    let mergedMedia = read.media ? { ...read.media } : null;
-    let complete = totalPages === 1 && !read.meta?.hasMore;
-
-    if (totalPages > 1 && totalPages <= 4) {
-      const rest = await Promise.all(
-        Array.from({ length: totalPages - 1 }, (_, index) => {
-          const nextParams = new URLSearchParams(exactQuery);
-          nextParams.set("page", String(index + 2));
-          if (read.meta?.version) nextParams.set("v", String(read.meta.version));
-          return quiet(
-            fetchJson(`/api/read/${kind}?${nextParams.toString()}`, {
+    return await runWithDeadline(
+      async (budget) => {
+        if (kind === "match") {
+          // 1-RTT parallel fetch: manifest and match summary have zero sequential dependency.
+          const [manifest, summary] = await Promise.all([
+            fetchJson("/api/dashboard/manifest", { revalidate: 60, signal: budget }),
+            fetchJson(`/api/matches/${encodeURIComponent(id)}/summary`, {
               revalidate: 60,
               signal: budget,
             }),
+          ]);
+          if (!manifest || manifest.storage !== "aws-relational") return null;
+          const match = summary?.data?.match;
+          if (!match) return null;
+          const seo = summarizeMatch(match);
+          if (!seo) return null;
+          const season = [requestedSeason, seo.season, manifest.defaultSeason].find((value) =>
+            manifest.seasons?.some((entry) => entry.id === value),
           );
-        }),
-      );
-      if (rest.every((item) => item?.data)) {
-        pages = [read.data, ...rest.map((item) => item.data)];
-        for (const item of rest) {
-          if (item.media) mergedMedia = { ...(mergedMedia || {}), ...item.media };
+          const resources = {
+            manifest,
+            [matchResourceKey(manifest, "summary", id)]: match,
+          };
+          return {
+            resources,
+            state: { page: ENTITY_PAGE.match, season: seo.season || season || manifest.defaultSeason },
+            now,
+            createdAt: now,
+            entityReady: { kind: "match", id, season: seo.season || season || null, seo },
+            media: summary?.media || null,
+          };
         }
-        complete = true;
-      }
-    }
 
-    const resources = { manifest };
-    let summarySource = read.data;
-    if (complete) {
-      const merged = mergeActorPages({ pages, meta }, manifest, season);
-      merged.meta.actorScope = "all";
-      resources[actorReadKey(kind, actorParams)] = merged;
-      summarySource = merged;
-    }
+        // 1-RTT parallel fetch for player & club: omit `media=1` to match production's `resolvedMedia: false`
+        // so the optimistic request is reused directly on the happy path without a second sequential round-trip.
+        const optimisticQuery = compactQuery({
+          season: optimisticSeason,
+          [kind === "player" ? "player" : "team"]: id,
+          leagues: "all",
+          detail: "summary",
+          limit: 100,
+        });
+        const manifestPromise = fetchJson("/api/dashboard/manifest", {
+          revalidate: 60,
+          signal: budget,
+        });
+        const optimisticReadPromise = quiet(
+          fetchJson(`/api/read/${kind}?${optimisticQuery}`, {
+            revalidate: 60,
+            signal: budget,
+          }),
+        );
+        const extraPromises =
+          kind === "player"
+            ? [
+                quiet(
+                  fetchJson(`/api/players/${encodeURIComponent(id)}`, {
+                    revalidate: 300,
+                    signal: budget,
+                  }),
+                ),
+                quiet(
+                  fetchJson(
+                    `/api/rankings/level/player?${compactQuery({ season: optimisticSeason, player: id })}`,
+                    { revalidate: 300, signal: budget },
+                  ),
+                ),
+              ]
+            : [
+                quiet(
+                  fetchJson(
+                    `/api/rankings/power?${compactQuery({ kind: "clubs", season: optimisticSeason, limit: 200 })}`,
+                    { revalidate: 300, signal: budget },
+                  ),
+                ),
+              ];
 
-    if (kind === "player") {
-      const [profile, optimisticPower] = extras;
-      const power =
-        season === optimisticSeason
-          ? optimisticPower
-          : await quiet(
-              fetchJson(
-                `/api/rankings/level/player?${compactQuery({ season, player: id })}`,
-                { revalidate: 300, signal: budget },
-              ),
-            );
-      const seo = summarizePlayer(id, season, summarySource, profile, power, {
-        partial: !complete,
-      });
-      if (!seo) return null;
-      return {
-        resources,
-        state: { page: ENTITY_PAGE.player, season },
-        now,
-        createdAt: now,
-        entityReady: { kind: "player", id, season, seo },
-        media: mergedMedia,
-      };
-    }
+        const [manifest, optimisticRead, ...extras] = await Promise.all([
+          manifestPromise,
+          optimisticReadPromise,
+          ...extraPromises,
+        ]);
+        if (!manifest || manifest.storage !== "aws-relational") return null;
+        const season = [requestedSeason, manifest.defaultSeason].find((value) =>
+          manifest.seasons?.some((entry) => entry.id === value),
+        );
+        if (!season || !supportsCompactRead(manifest, kind)) return null;
 
-    const [optimisticPowerList] = extras;
-    const powerList =
-      season === optimisticSeason
-        ? optimisticPowerList
-        : await quiet(
-            fetchJson(
-              `/api/rankings/power?${compactQuery({ kind: "clubs", season, limit: 200 })}`,
-              { revalidate: 300, signal: budget },
-            ),
+        const generation = compactGeneration(manifest);
+        const media = manifest.capabilities?.resolvedMedia ? { media: 1 } : {};
+        const actorParams = actorReadParams(manifest, kind, {
+          id,
+          season,
+          leagues: "all",
+          include: "",
+        });
+        const exactQuery = httpActorQuery(actorParams, media);
+        const read =
+          exactQuery === optimisticQuery && optimisticRead?.data
+            ? optimisticRead
+            : await fetchJson(`/api/read/${kind}?${exactQuery}`, {
+                revalidate: 60,
+                signal: budget,
+              });
+        if (!read?.data) return null;
+
+        const versioned = actorParams.versioned === 1;
+        const meta =
+          versioned && generation && read.meta
+            ? { ...read.meta, generation: String(generation) }
+            : read.meta || {};
+        const totalPages = Math.max(1, Number(read.pagination?.pages ?? 1));
+        let pages = [read.data];
+        let mergedMedia = read.media ? { ...read.media } : null;
+        let complete = totalPages === 1 && !read.meta?.hasMore;
+
+        if (totalPages > 1 && totalPages <= 4) {
+          const rest = await Promise.all(
+            Array.from({ length: totalPages - 1 }, (_, index) => {
+              const nextParams = new URLSearchParams(exactQuery);
+              nextParams.set("page", String(index + 2));
+              if (read.meta?.version) nextParams.set("v", String(read.meta.version));
+              return quiet(
+                fetchJson(`/api/read/${kind}?${nextParams.toString()}`, {
+                  revalidate: 60,
+                  signal: budget,
+                }),
+              );
+            }),
           );
-    const seo = summarizeClub(id, season, summarySource, powerList, {
-      partial: !complete,
-    });
-    if (!seo) return null;
-    return {
-      resources,
-      state: { page: ENTITY_PAGE.club, season },
-      now,
-      createdAt: now,
-      entityReady: { kind: "club", id, season, seo },
-      media: mergedMedia,
-    };
+          if (rest.every((item) => item?.data)) {
+            pages = [read.data, ...rest.map((item) => item.data)];
+            for (const item of rest) {
+              if (item.media) mergedMedia = { ...(mergedMedia || {}), ...item.media };
+            }
+            complete = true;
+          }
+        }
+
+        const resources = { manifest };
+        let summarySource = read.data;
+        if (complete) {
+          const merged = mergeActorPages({ pages, meta }, manifest, season);
+          merged.meta.actorScope = "all";
+          resources[actorReadKey(kind, actorParams)] = merged;
+          summarySource = merged;
+        }
+
+        if (kind === "player") {
+          const [profile, optimisticPower] = extras;
+          const power =
+            season === optimisticSeason
+              ? optimisticPower
+              : await quiet(
+                  fetchJson(
+                    `/api/rankings/level/player?${compactQuery({ season, player: id })}`,
+                    { revalidate: 300, signal: budget },
+                  ),
+                );
+          const seo = summarizePlayer(id, season, summarySource, profile, power, {
+            partial: !complete,
+          });
+          if (!seo) return null;
+          return {
+            resources,
+            state: { page: ENTITY_PAGE.player, season },
+            now,
+            createdAt: now,
+            entityReady: { kind: "player", id, season, seo },
+            media: mergedMedia,
+          };
+        }
+
+        const [optimisticPowerList] = extras;
+        const powerList =
+          season === optimisticSeason
+            ? optimisticPowerList
+            : await quiet(
+                fetchJson(
+                  `/api/rankings/power?${compactQuery({ kind: "clubs", season, limit: 200 })}`,
+                  { revalidate: 300, signal: budget },
+                ),
+              );
+        const seo = summarizeClub(id, season, summarySource, powerList, {
+          partial: !complete,
+        });
+        if (!seo) return null;
+        return {
+          resources,
+          state: { page: ENTITY_PAGE.club, season },
+          now,
+          createdAt: now,
+          entityReady: { kind: "club", id, season, seo },
+          media: mergedMedia,
+        };
+      },
+      effectiveTimeout,
+      null,
+    );
   } catch {
     return null;
   }

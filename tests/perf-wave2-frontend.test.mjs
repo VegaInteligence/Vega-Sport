@@ -716,15 +716,43 @@ test("FM-W2.9: proxy.js routes default-state vega.home.v1 and Header Logo focus=
   const warmTarget = new URL(warmHome.headers.get("x-middleware-rewrite")).pathname;
   assert.equal(warmTarget, "/loc/fr/home/FR~_~2026-2027");
 
-  // Header Logo `/?season=2026%2F2027&focus=europe` with default cookie shares the EXACT SAME ISR key
+  // Cold document load of `/?season=2026%2F2027&focus=europe` with default cookie shares the EXACT SAME ISR key
   const logoWithCookie = proxy(
     makeReq(`${SITE}/?season=2026%2F2027&focus=europe`, {
-      headers: { "x-vercel-ip-country": "FR", rsc: "1" },
+      headers: { "x-vercel-ip-country": "FR" },
       cookies: { [HOME_STATE_COOKIE]: defaultCookie, "vega.lang": "fr" },
     }),
   );
   const logoTarget = new URL(logoWithCookie.headers.get("x-middleware-rewrite")).pathname;
   assert.equal(logoTarget, warmTarget);
+
+  // Client soft-navigation (RSC: 1) routes to the static home-shell for instant navigation without cle1 blocking
+  const softNavLogo = proxy(
+    makeReq(`${SITE}/?season=2026%2F2027&focus=europe`, {
+      headers: { "x-vercel-ip-country": "FR", rsc: "1" },
+      cookies: { [HOME_STATE_COOKIE]: defaultCookie, "vega.lang": "fr" },
+    }),
+  );
+  assert.equal(
+    new URL(softNavLogo.headers.get("x-middleware-rewrite")).pathname,
+    "/loc/fr/home-shell",
+  );
+
+  // Onboarded visitor with default European focus and no favourites STILL shares the ISR home key
+  const onboardedDefaultCookie = encodeHomeState({
+    preferences: { focus: "europe", onboardingComplete: true },
+    season: "2026/2027",
+  });
+  const onboardedWarmHome = proxy(
+    makeReq(`${SITE}/`, {
+      headers: { "x-vercel-ip-country": "FR" },
+      cookies: { [HOME_STATE_COOKIE]: onboardedDefaultCookie, "vega.lang": "fr" },
+    }),
+  );
+  assert.equal(
+    new URL(onboardedWarmHome.headers.get("x-middleware-rewrite")).pathname,
+    warmTarget,
+  );
 
   // Explicit URL ?season overrides cookie season on ISR
   const explicitSeason = proxy(
@@ -759,7 +787,7 @@ test("FM-W2.9: proxy.js routes default-state vega.home.v1 and Header Logo focus=
     encodeHomeState({ preferences: { focus: "europe", homeCountry: "none" }, season: "2026/2027" }),
     encodeHomeState({ preferences: { focus: "europe", defaultSeason: "2025/2026" }, season: "2025/2026" }),
     encodeHomeState({ preferences: { focus: "all", onboardingComplete: false }, season: "2026/2027" }),
-    encodeHomeState({ preferences: { focus: "europe", onboardingComplete: true }, season: "2026/2027" }),
+    encodeHomeState({ preferences: { focus: "all", onboardingComplete: true }, season: "2026/2027" }),
     encodeHomeState({ preferences: { focus: "europe" }, season: "2026" }),
     encodeURIComponent(JSON.stringify({ v: 1, clientOnly: true })),
     "%malformed-cookie",

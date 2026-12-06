@@ -7,8 +7,8 @@ export function publicPathname(pathname) {
   const locMatch = /^\/loc\/[a-z]{2}(\/.*)?$/.exec(clean);
   if (locMatch) {
     clean = locMatch[1] || "/";
-    if (clean === "/home-dynamic" || clean.startsWith("/home/")) return "/";
-    const entityMatch = /^(\/(?:joueurs|clubs|matchs))\/(?:e\/[^/]+|d)$/.exec(clean);
+    if (clean === "/home-dynamic" || clean === "/home-shell" || clean.startsWith("/home/")) return "/";
+    const entityMatch = /^(\/(?:joueurs|clubs|matchs))\/(?:e\/[^/]+|d|s)$/.exec(clean);
     if (entityMatch) return entityMatch[1];
   }
   return clean;

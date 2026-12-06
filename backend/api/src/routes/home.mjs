@@ -710,12 +710,12 @@ function homeVersion(read, filters, now) {
      WHERE m.season_id=${seasonId}
        AND ($2::text[] IS NULL OR m.competition_season_id=ANY(ARRAY(SELECT ek.competition_season_id FROM api.edition_keys ek WHERE ek.season=$1 AND ek.league_id=ANY($2::text[]))))
        AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisDay}-2 AND ${parisDay}+greatest(10,(SELECT upcoming_days FROM api.home_rules_v1)+2)),
-    (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts f WHERE f.season_id=${seasonId}),
+    (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts_meta f WHERE f.season_id=${seasonId}),
     (SELECT json_build_array(count(*),max(l.computed_at)) FROM api.match_lineup_forecasts l WHERE l.season_id=${seasonId}),
-    (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log fl WHERE fl.season_id=${seasonId}),
+    (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log_meta fl WHERE fl.season_id=${seasonId}),
     ${intlSql},
     (SELECT coalesce(json_agg(json_build_array(l.list_kind,l.entity_type,l.entity_key,l.seq) ORDER BY l.list_kind,l.entity_type,l.seq),'[]'::json) FROM api.editorial_lists l),
-    (SELECT max(w.computed_at) FROM api.power_clubs w WHERE w.season_id=${seasonId} AND w.scope='clubs')
+    (SELECT max(r.finished_at) FROM api.power_run_times r WHERE r.kind='elo' AND EXISTS(SELECT 1 FROM api.power_clubs_keys w WHERE w.season_id=${seasonId} AND w.scope='clubs' AND w.run_id=r.id))
   )`;
   return editionsVersion(
     read,
@@ -1108,9 +1108,9 @@ export function createHomeLocalRoute(read, clock = Date.now) {
             now,
             {
               extra: `SELECT json_build_array(
-                (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts f WHERE f.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
+                (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts_meta f WHERE f.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
                 (SELECT json_build_array(count(*),max(l.computed_at)) FROM api.match_lineup_forecasts l WHERE l.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
-                (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log fl WHERE fl.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
+                (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log_meta fl WHERE fl.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
                 ${
                   tableEdition != null
                     ? `(SELECT json_build_array(count(*),coalesce(sum(r.points),0),coalesce(max(r.played),0)) FROM (SELECT r.points,r.played,dense_rank() OVER (ORDER BY CASE WHEN r.stage IS NULL THEN 0 WHEN r.stage='clausura' THEN 1 WHEN r.stage='regular' THEN 2 WHEN r.stage='apertura' THEN 3 ELSE 4 END) AS stage_rk FROM api.standing_rows r WHERE r.competition_season_id=${Number(tableEdition)} AND r.group_name IS NULL) r WHERE r.stage_rk=1)`

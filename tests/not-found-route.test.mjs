@@ -18,10 +18,10 @@ const pageRoutes = [
         // Strip internal locale segment `loc/[lang]`.
         const rel = clean[0] === "loc" && clean[1] === "[lang]" ? clean.slice(2) : clean;
         if (rel.some((part) => part.startsWith("[...")) || rel[0] === "not-found-page") return null;
-        if (rel[0] === "home" || rel[0] === "home-dynamic") return "/";
-        // Entity ISR (`/e/[id]`) and dynamic override (`/d`) map to their public directory route.
+        if (rel[0] === "home" || rel[0] === "home-dynamic" || rel[0] === "home-shell") return "/";
+        // Entity ISR (`/e/[id]`), soft-nav shell (`/s`), and dynamic override (`/d`) map to their public directory route.
         const pub =
-          rel.length >= 2 && (rel[1] === "e" || rel[1] === "d")
+          rel.length >= 2 && (rel[1] === "e" || rel[1] === "d" || rel[1] === "s")
             ? [rel[0]]
             : rel;
         return "/" + pub.join("/");

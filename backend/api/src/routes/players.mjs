@@ -473,7 +473,7 @@ const formatPlayerLevelPower = (lv) => ({
 });
 
 const vegaScoreJoinSql = (sidBind, idExpr) =>
-  `\n LEFT JOIN (SELECT coalesce(lv.player_key,pp.player_key) player_key,coalesce(lv.score,pp.score) score FROM (SELECT player_key,score FROM api.player_levels WHERE season_id=${sidBind}::smallint) lv FULL OUTER JOIN (SELECT player_key,score FROM api.power_players WHERE season_id=${sidBind}::smallint) pp USING(player_key)) vs ON vs.player_key=${idExpr}`;
+  `\n LEFT JOIN (SELECT coalesce(lv.player_key,pp.player_key) player_key,coalesce(lv.score,pp.score) score FROM (SELECT player_key,score FROM api.player_levels_keys WHERE season_id=${sidBind}::smallint) lv FULL OUTER JOIN (SELECT player_key,score FROM api.power_players_keys WHERE season_id=${sidBind}::smallint) pp USING(player_key)) vs ON vs.player_key=${idExpr}`;
 
 const inlinePlayerPowerSql = (sidBind) => `,
  coalesce((SELECT jsonb_agg(jsonb_build_object('level',to_jsonb(lv),'row',to_jsonb(pp),'roles',coalesce(pr.roles,'[]'::jsonb)))
@@ -1140,8 +1140,10 @@ export async function resolveDirectoryState(read, scope, now) {
        (SELECT json_build_array(count(*),sum(r.matches),sum(r.total_minutes),sum(r.unknown_matches)) FROM api.player_list_editions r
          WHERE r.season_id=ed.season_id AND r.competition_season_id=ANY(ed.ids)) AS list,
        greatest(
-         (SELECT max(w.computed_at) FROM api.power_players w WHERE w.season_id=ed.season_id),
-         (SELECT max(l.computed_at) FROM api.player_levels l WHERE l.season_id=ed.season_id)
+         (SELECT max(r.finished_at) FROM api.power_run_times r WHERE r.season_id=ed.season_id AND r.kind='players'
+           AND EXISTS(SELECT 1 FROM api.power_players_keys w WHERE w.season_id=ed.season_id AND w.run_id=r.id)),
+         (SELECT max(r.finished_at) FROM api.level_run_times r WHERE r.season_id=ed.season_id
+           AND EXISTS(SELECT 1 FROM api.player_levels_keys l WHERE l.season_id=ed.season_id AND l.run_id=r.id))
        ) AS power_at
      FROM ed`,
     [scope.season, scope.leagueIds],

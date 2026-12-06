@@ -8,7 +8,7 @@ import { loadMessages, translate } from "../../../../../../src/i18n/engine.js";
 
 // ISR-cached default home shell per (lang, visitor country): zero cookies()/headers() bailout.
 export const dynamic = "force-static";
-export const revalidate = 60;
+export const revalidate = 120;
 export const dynamicParams = true;
 
 export function generateStaticParams() {

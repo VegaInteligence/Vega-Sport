@@ -1,5 +1,5 @@
 "use client";
-import React, { useCallback, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import useImageIntent from "../hooks/useImageIntent.js";
 import { apiUrl } from "../data-url.js";
 import { safeResolvedMedia } from "../services/resolved-media.js";
@@ -14,8 +14,9 @@ export default function ApiImage({
   priority = false,
   ...props
 }) {
-  const [visibilityRef, visible] = useImageIntent(src, Boolean(src));
-  const ready = priority || visible;
+  const directUrl = src ? safeResolvedMedia(src) : "";
+  const [visibilityRef, visible] = useImageIntent(src, Boolean(src) && !directUrl && !priority);
+  const ready = priority || Boolean(directUrl) || visible;
   const imageRef = useRef(null);
   const requestRef = useRef(null);
   const handlersRef = useRef({ onLoad, onError });
@@ -29,9 +30,58 @@ export default function ApiImage({
   useEffect(() => {
     handlersRef.current = { onLoad, onError };
   }, [onLoad, onError]);
+  const settle = useCallback((handler, event) => {
+    const request = requestRef.current;
+    if (
+      !request?.started ||
+      request.settled ||
+      request.controller.signal.aborted ||
+      request.node !== event.currentTarget
+    )
+      return;
+    request.settled = true;
+    // The network is finished; decoding must not occupy an API permit.
+    request.release?.();
+    const current = () =>
+      requestRef.current === request && !request.controller.signal.aborted;
+    if (handler === "onError") {
+      if (current()) handlersRef.current.onError?.(event);
+      return;
+    }
+    Promise.resolve()
+      .then(() => request.node.decode?.())
+      .then(() => {
+        if (current()) handlersRef.current.onLoad?.(event);
+      })
+      .catch((error) => {
+        if (current()) handlersRef.current.onError?.(error);
+      });
+  }, []);
+  useLayoutEffect(() => {
+    const node = imageRef.current;
+    if (!directUrl || !node) return;
+    const controller = new AbortController();
+    const request = {
+      node,
+      controller,
+      started: true,
+      settled: false,
+      release: null,
+    };
+    requestRef.current = request;
+    if (node.complete && node.naturalWidth) {
+      settle("onLoad", { currentTarget: node });
+    } else if (node.complete && node.currentSrc) {
+      settle("onError", { currentTarget: node });
+    }
+    return () => {
+      if (requestRef.current === request) requestRef.current = null;
+      controller.abort();
+    };
+  }, [directUrl, settle]);
   useEffect(() => {
     const node = imageRef.current;
-    if (!src || !ready || !node) return;
+    if (!src || !ready || !node || directUrl) return;
     const controller = new AbortController();
     const request = {
       node,
@@ -85,39 +135,13 @@ export default function ApiImage({
       controller.abort();
       request.release?.();
     };
-  }, [src, ready]);
-  const settle = (handler, event) => {
-    const request = requestRef.current;
-    if (
-      !request?.started ||
-      request.settled ||
-      request.controller.signal.aborted ||
-      request.node !== event.currentTarget
-    )
-      return;
-    request.settled = true;
-    // The network is finished; decoding must not occupy an API permit.
-    request.release?.();
-    const current = () =>
-      requestRef.current === request && !request.controller.signal.aborted;
-    if (handler === "onError") {
-      if (current()) handlersRef.current.onError?.(event);
-      return;
-    }
-    Promise.resolve()
-      .then(() => request.node.decode?.())
-      .then(() => {
-        if (current()) handlersRef.current.onLoad?.(event);
-      })
-      .catch((error) => {
-        if (current()) handlersRef.current.onError?.(error);
-      });
-  };
+  }, [src, ready, directUrl]);
   return (
     <img
       {...props}
       key={src}
       ref={ref}
+      src={directUrl || undefined}
       loading={priority || visible ? "eager" : loading}
       fetchPriority={priority ? "high" : undefined}
       decoding="async"

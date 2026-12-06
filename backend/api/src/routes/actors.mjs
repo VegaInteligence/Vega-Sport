@@ -160,8 +160,8 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
          FROM f JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
          WHERE a.team_id=${actorId} AND ${paged("a")}
        ) sp
-       LEFT JOIN api.player_levels lv ON lv.season_id=${season} AND lv.player_key=sp.player_key
-       LEFT JOIN api.power_players pp ON pp.season_id=${season} AND pp.player_key=sp.player_key
+       LEFT JOIN api.player_levels_keys lv ON lv.season_id=${season} AND lv.player_key=sp.player_key
+       LEFT JOIN api.power_players_keys pp ON pp.season_id=${season} AND pp.player_key=sp.player_key
        WHERE coalesce(lv.score, pp.score) IS NOT NULL) player_scores,`
           : ""
       }
