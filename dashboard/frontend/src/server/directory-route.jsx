@@ -6,8 +6,9 @@ const loadDirectoryBootstrap = cache(async (kind) => prepareDirectoryBootstrap(k
 
 export async function renderDirectoryRoute(kind, Page) {
   const bootstrap = await loadDirectoryBootstrap(kind);
+  // These pages are static (force-static, ISR): their HTML is made without the query, at this time (GH #439).
   return (
-    <Providers scoped bootstrap={bootstrap}>
+    <Providers scoped bootstrap={bootstrap} renderedAt={bootstrap?.createdAt ?? Date.now()}>
       <Page />
     </Providers>
   );

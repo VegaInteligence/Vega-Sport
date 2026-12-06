@@ -2,6 +2,7 @@
 import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
@@ -66,7 +67,8 @@ export default function MatchesPage() {
   const f = useFootball(),
     { t } = useI18n(),
     [page, setPage] = useState(1),
-    search = useSearchParams(),
+    // The static page's HTML had no query: none while it hydrates, then the real one (GH #439).
+    search = useStaticQuery(useSearchParams()),
     // An archived World Cup match (its key in the Fjelstul World Cup Database): its own page.
     archived = search.get("cdm"),
     id = search.get("id") || archived || f.entityId || null,
