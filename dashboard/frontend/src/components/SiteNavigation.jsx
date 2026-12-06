@@ -22,6 +22,7 @@ import {
   competitionHref,
   currentSection,
   isCurrent,
+  itemHref,
 } from "./navigation.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 
@@ -30,6 +31,7 @@ const SECTION_LABEL_KEYS = {
   competitions: "nav.competitions",
   teams: "nav.teams",
   players: "nav.players",
+  "power-ranking": "nav.powerRanking",
   calendar: "nav.calendar",
 };
 const ITEM_LABEL_KEYS = {
@@ -39,6 +41,9 @@ const ITEM_LABEL_KEYS = {
   nations: "nav.nations",
   players: "nav.allPlayers",
   "power-ranking": "nav.powerRanking",
+  "power-clubs": "nav.clubs",
+  "power-players": "nav.players",
+  "power-nations": "nav.nations",
   "player-ranking": "nav.playerRanking",
 };
 export function translateNavSection(section, t) {
@@ -91,13 +96,13 @@ function useDismiss(open, close, path, ref) {
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
-function MenuLink({ item, path, href, onPick, icon = true }) {
+function MenuLink({ item, path, href, onPick, icon = true, searchParams = null }) {
   const { t } = useI18n();
   return (
     <Link prefetch={false}
       className="nav-menu-item"
-      href={href(item.path)}
-      aria-current={isCurrent(path, item) ? "page" : undefined}
+      href={itemHref(href, item)}
+      aria-current={isCurrent(path, item, searchParams) ? "page" : undefined}
       onClick={onPick}
     >
       {icon && <NavIcon name={item.icon || SECTION_ICON[item.key]} />}
@@ -137,15 +142,19 @@ function LeagueTiles({ href, onPick }) {
 
 /** A section's pages: for competitions the pages in pills beside the leagues in tiles, for the
  * others large tiles (piste 1 of the menus' mock-up, § 76). */
+const liveSearchParams = () =>
+  typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+
 function MenuPanel({ section, path, href, onPick }) {
   const { t } = useI18n();
+  const searchParams = liveSearchParams();
   if (section.key === "competitions")
     return (
       <div className="nav-menu-panel is-wide">
         <div className="nav-menu-list">
           <p className="nav-menu-cap">{t("nav.pagesCap")}</p>
           {section.items.map((item) => (
-            <MenuLink key={item.key} {...{ item, path, href, onPick }} />
+            <MenuLink key={item.key} {...{ item, path, href, onPick, searchParams }} />
           ))}
         </div>
         <div>
@@ -160,8 +169,8 @@ function MenuPanel({ section, path, href, onPick }) {
         <Link prefetch={false}
           key={item.key}
           className="nav-menu-item nav-tile"
-          href={href(item.path)}
-          aria-current={isCurrent(path, item) ? "page" : undefined}
+          href={itemHref(href, item)}
+          aria-current={isCurrent(path, item, searchParams) ? "page" : undefined}
           onClick={onPick}
         >
           <NavIcon name={item.icon || SECTION_ICON[item.key]} size={20} />
@@ -381,6 +390,7 @@ export function HeaderMenus({ path, href }) {
 export function PhoneSheet({ section, path, href, onClose }) {
   const { t } = useI18n();
   if (!section) return null;
+  const searchParams = liveSearchParams();
   return (
     <div
       className="nav-sheet-layer"
@@ -390,7 +400,7 @@ export function PhoneSheet({ section, path, href, onClose }) {
         {section.key === "competitions" && <LeagueTiles href={href} onPick={onClose} />}
         <div className={`nav-menu-list${section.key === "competitions" ? " nav-sheet-pages" : ""}`}>
           {(section.items || []).map((item) => (
-            <MenuLink key={item.key} {...{ item, path, href }} onPick={onClose} />
+            <MenuLink key={item.key} {...{ item, path, href, searchParams }} onPick={onClose} />
           ))}
         </div>
       </div>

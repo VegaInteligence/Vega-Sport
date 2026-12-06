@@ -57,6 +57,9 @@
 :root :is(.power-ranking-page .power-tabs, .players-page) .segmented-control button,
 :root .players-page .research-tabs button {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 34px;
   min-height: 0;
   margin: 0;
@@ -85,28 +88,50 @@
   display: none;
 }
 
-/* Cards of the veil. */
+/* Cards of the veil (vercel.com/design.md monochrome restraint + crisp hairlines). */
 :root :is(.ranking-page, .power-ranking-page, .players-page) .card {
   margin: 0 0 14px;
   padding: 4px 18px 10px;
   border: 0;
   border-radius: 22px;
   background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
   overflow: hidden;
 }
 :root :is(.ranking-page, .power-ranking-page, .players-page) .card > .card-header {
   min-height: 44px;
-  padding: 10px 0 2px;
+  padding: 10px 0 6px;
   border-bottom: 0;
+}
+:root .power-ranking-page .power-card-count {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 :root :is(.ranking-page, .power-ranking-page, .players-page) .card-note {
   margin: 0 0 8px;
   color: var(--muted);
   font-size: 12.5px;
 }
+:root :is(.power-ranking-page, .players-page) .data-table thead th {
+  border-top: 1px solid var(--veil-line);
+  border-bottom-color: var(--veil-line);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: normal;
+  vertical-align: bottom;
+}
 :root :is(.power-ranking-page, .players-page) .data-table :is(th, td) {
   border-bottom-color: var(--veil-line);
   background-color: transparent;
+  font-variant-numeric: tabular-nums;
+}
+:root .power-ranking-page .power-ranking-table :is(th.is-num, td.is-num) {
+  text-align: right;
 }
 :root :is(.power-ranking-page, .players-page) .data-table tbody tr:last-child > * {
   border-bottom: 0;
@@ -439,12 +464,18 @@
   padding: 14px 20px;
   border-radius: 22px;
   background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+  transition: background-color 0.14s ease;
+}
+:root .power-ranking-page .power-top3-card:hover {
+  background: color-mix(in srgb, var(--veil), var(--ink-strong) 3%);
 }
 :root .power-ranking-page .power-top3-1 {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gold) 40%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gold) 42%, transparent);
 }
 :root .power-ranking-page .power-top3-rank {
-  font: 700 30px / 1 var(--font-display);
+  font: 650 28px / 1 var(--font-display);
+  letter-spacing: -0.04em;
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
@@ -465,7 +496,7 @@
   color: inherit;
   text-decoration: none;
 }
-:root .power-ranking-page .power-top3-who > :is(.player-avatar, .crest) {
+:root .power-ranking-page .power-top3-who > :is(.player-avatar, .crest, .power-nation-flag) {
   flex: none;
   width: var(--media-48);
   height: var(--media-48);
@@ -477,20 +508,27 @@
 }
 :root .power-ranking-page .power-top3-who strong {
   overflow: hidden;
-  font-size: 16px;
-  font-weight: 650;
+  color: var(--ink-strong);
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 :root .power-ranking-page .power-top3-who small {
-  display: block;
-  text-overflow: ellipsis;
+  display: flex;
   align-items: center;
   gap: 6px;
-  overflow: hidden;
+  min-width: 0;
   color: var(--muted);
   font-size: 12.5px;
   white-space: nowrap;
+}
+:root .power-ranking-page .power-top3-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 :root .power-ranking-page .power-top3-provisional {
   justify-self: start;
@@ -503,23 +541,21 @@
   white-space: nowrap;
 }
 :root .power-ranking-page .power-top3-who small .crest {
-  display: inline-block;
-  margin-right: 6px;
-  vertical-align: -3px;
+  flex: none;
   width: var(--media-16);
   height: var(--media-16);
 }
 :root .power-ranking-page .power-score {
   display: inline-grid;
   place-items: center;
-  min-width: 48px;
+  min-width: 50px;
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
   background: var(--pill-quiet);
   color: var(--ink-strong);
   font-size: 13.5px;
-  font-weight: 750;
+  font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
 :root .power-ranking-page .power-score.is-high {
@@ -528,19 +564,94 @@
 }
 :root .power-ranking-page .power-top3-card .power-score {
   height: 32px;
-  font-size: 16px;
+  min-width: 54px;
+  padding: 0 12px;
+  font-size: 15px;
 }
 :root .power-ranking-page .power-ranking-table tbody tr {
   content-visibility: auto;
   contain-intrinsic-size: auto 52px;
 }
-:root .power-ranking-page .power-ranking-table td {
+:root .power-ranking-page .power-ranking-table tbody :is(td, th) {
   height: 52px;
 }
-:root .power-ranking-page .power-rank,
+:root .power-ranking-page .power-ranking-table tbody th {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  color: var(--ink);
+  font-size: inherit;
+  font-weight: 400;
+  text-align: left;
+}
+:root .power-ranking-page .power-rank {
+  width: 56px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 :root .power-ranking-page .power-muted {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+:root .power-ranking-page .power-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+:root .power-ranking-page .power-delta-up {
+  color: light-dark(#0f8a5f, #34d399);
+  font-weight: 500;
+}
+:root .power-ranking-page .power-delta-down {
+  color: light-dark(#c0272d, #f87171);
+  font-weight: 500;
+}
+:root .power-ranking-page .power-delta-flat {
+  color: var(--muted);
+}
+/* Square W/D/L data marks (vercel.com/design.md: marks are square). */
+:root .power-ranking-page .power-record {
+  display: inline-flex;
+  justify-content: flex-end;
+  gap: 3px;
+}
+:root .power-ranking-page .power-record b {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--pill-quiet);
+  color: var(--muted);
+}
+:root .power-ranking-page .power-record b[data-r="V"] {
+  background: color-mix(in srgb, light-dark(#0f8a5f, #34d399) 16%, transparent);
+  color: light-dark(#0f8a5f, #34d399);
+}
+:root .power-ranking-page .power-record b[data-r="D"] {
+  background: color-mix(in srgb, light-dark(#c0272d, #f87171) 16%, transparent);
+  color: light-dark(#c0272d, #f87171);
+}
+:root .power-ranking-page .power-nation-flag {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--pill-quiet);
+}
+:root .power-ranking-page .power-nation-flag .national-flag {
+  width: 100%;
+  height: 100%;
+  background-size: cover;
+}
+:root .power-ranking-page .power-ranking-name > :is(.crest, .power-nation-flag) {
+  flex: none;
+  width: var(--media-24);
+  height: var(--media-24);
 }
 :root .power-ranking-page .power-club > :is(a, .crest) {
   display: inline-flex;
@@ -560,6 +671,58 @@
   background: var(--pill-quiet);
   font-size: 11.5px;
 }
+/* Nations index heading search pill on the title line. */
+:root .nations-index-page .nations-heading-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+:root .nations-index-page .nations-heading-bar .settings-picker {
+  height: 36px;
+  border-radius: 999px;
+  background: var(--pill-track);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+}
+:root .nations-index-page .nations-search {
+  width: 240px;
+  min-width: 0;
+  height: 36px;
+  margin: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-track);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+}
+:root .nations-index-page .nations-search:focus-within {
+  background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+@media (max-width: 1180px) {
+  :root .power-ranking-page .power-top3-card {
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 14px 16px;
+  }
+  :root .power-ranking-page .power-top3-rank {
+    font-size: 24px;
+  }
+  :root .power-ranking-page .power-top3-who {
+    gap: 10px;
+  }
+  :root .power-ranking-page .power-top3-who > :is(.player-avatar, .crest, .power-nation-flag) {
+    width: var(--media-40);
+    height: var(--media-40);
+  }
+  :root .power-ranking-page .power-top3-card .power-score {
+    min-width: 48px;
+    padding: 0 10px;
+    font-size: 14px;
+  }
+}
 
 /* ----------------------------------------------------------------- phone */
 @media (max-width: 1000px) {
@@ -578,6 +741,41 @@
   :root :is(.ranking-page, .power-ranking-page, .players-page) > .page-heading > .heading-actions {
     width: 100%;
     margin-left: 0;
+  }
+  :root .power-ranking-page .power-tabs .segmented-control {
+    width: 100%;
+  }
+  :root .power-ranking-page .power-tabs .segmented-control button {
+    flex: 1 0 auto;
+    height: 36px;
+  }
+  :root .nations-index-page .nations-heading-bar {
+    width: 100%;
+    overflow: visible;
+  }
+  :root .nations-index-page .nations-heading-bar .settings-picker {
+    flex: 0 0 auto;
+    height: 40px;
+  }
+  :root .nations-index-page .nations-search {
+    flex: 1 1 160px;
+    width: auto;
+    height: 40px;
+  }
+  :root .power-ranking-page .power-ranking-table {
+    min-width: 0;
+  }
+  :root .power-ranking-page .power-ranking-table :is(th, td) {
+    padding-inline: 10px;
+  }
+  :root .power-ranking-page .power-rank {
+    width: 38px;
+  }
+  :root .power-ranking-page .power-ranking-name strong {
+    max-width: 136px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   :root :is(.ranking-page, .power-ranking-page, .players-page) .heading-actions .home-settings {
     display: flex;

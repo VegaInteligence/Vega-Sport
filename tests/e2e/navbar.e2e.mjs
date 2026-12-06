@@ -220,7 +220,7 @@ try {
     await p.keyboard.press("Escape");
     await p.waitForTimeout(500);
     const after = await place();
-    const ok = during.opacity > 0.99 && during.visibility === "visible" && during.buttons.length === 5 && during.buttons.every((w) => w >= 30) && during.names.every(Boolean) &&
+    const ok = during.opacity > 0.99 && during.visibility === "visible" && during.buttons.length === 6 && during.buttons.every((w) => w >= 30) && during.names.every(Boolean) &&
       during.nav[0] >= during.brand + 8 && during.field[0] >= during.nav[1] + 8 && during.field[2] >= 220 && during.field[1] <= during.window && during.focused &&
       Math.abs(after.nav[0] - before.nav[0]) <= 1 && Math.abs(after.nav[1] - before.nav[1]) <= 1 && after.field[2] === 40;
     roomAt.push({ width, ok, before: before.nav, during: { nav: during.nav, field: during.field, buttons: during.buttons, opacity: during.opacity }, after: after.nav });

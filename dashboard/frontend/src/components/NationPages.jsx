@@ -17,7 +17,9 @@ import BackLink from "./BackLink.jsx";
 import Icon from "./Icon.jsx";
 import NationSkeleton from "./NationSkeleton.jsx";
 import Link from "next/link";
-import { Empty, Media, Segments, Skeleton } from "./UI.jsx";
+import { Empty, Media, Segments } from "./UI.jsx";
+import { NationsRankingView } from "./PowerRankingUI.jsx";
+import RankingSkeleton from "./RankingSkeleton.jsx";
 import { BookmarkButton, ResearchTabs } from "./ResearchUI.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { nationsOpeningScope } from "../services/preference-effects.js";
@@ -115,9 +117,9 @@ function Record({ wins, draws, losses }) {
 
 /* ---------------------------------------------------------------- index */
 
-export function NationIndex() {
+export function NationIndex({ query: externalQuery, onQueryChange } = {}) {
   const f = useFootballData();
-  const { t, lang, locale, formatDate, formatNumber } = useI18n();
+  const { t, lang } = useI18n();
   const nations = useNations(f.season);
   const research = useResearch();
   const saved = useMemo(
@@ -131,10 +133,12 @@ export function NationIndex() {
       ),
     [research?.ready, research?.data.lists],
   );
-  // Effect 8: opens on « Mes sélections » when a nation is saved (as Clubs on « Mes clubs »), until the visitor picks.
+  // Effect 8: opens on « Favoris » when a nation is saved (as Clubs on « Mes clubs »), until the visitor picks.
   const [picked, setScope] = useState(null);
   const scope = picked ?? nationsOpeningScope(saved.size);
-  const [query, setQuery] = useState("");
+  const [localQuery, setLocalQuery] = useState("");
+  const query = externalQuery ?? localQuery;
+  const setQuery = onQueryChange ?? setLocalQuery;
   const data = nations.value;
   const rows = useMemo(() => {
     const all = data?.nations || [];
@@ -146,38 +150,44 @@ export function NationIndex() {
       .filter(
         (n) =>
           !needle ||
-          normalizeText(`${nationName(n.name)} ${n.name} ${displayNation(n.name, lang)}`).includes(needle),
+          normalizeText(
+            `${nationName(n.name)} ${n.name} ${displayNation(n.name, lang)}`,
+          ).includes(needle),
       );
   }, [data, scope, query, saved, lang]);
-  if (nations.loading && !data)
-    return (
-      <Skeleton
-        data-page-loading=""
-        label={t("nations.loading")}
-        lines={8}
-      />
-    );
-  if (nations.error)
+  if (nations.loading && !data) {
+    return <RankingSkeleton kind="power" label={t("nations.loading")} />;
+  }
+  if (nations.error) {
     return (
       <p role="alert" className="notice notice-warning">
         {t("nations.unavailable")} {String(nations.error.message || nations.error)}
       </p>
     );
+  }
   if (!data) return <Empty>{t("nations.empty")}</Empty>;
   const ranked = scope === "ranked";
+  const hasSearch = Boolean(query.trim());
+  const emptyMessage =
+    scope === "saved" && !saved.size
+      ? t("nations.emptySaved")
+      : t("nations.emptyFiltered");
+  const countLabel = t("ranking.nationsCount", { count: number(rows.length) });
   return (
-    <div className={s.page}>
-      <div className={s.bar}>
-        <label className={`home-settings-search ${s.search}`}>
-          <Icon name="search" />
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t("nations.searchPlaceholder")}
-            aria-label={t("nations.searchPlaceholder")}
-          />
-        </label>
+    <>
+      <div className="power-tabs">
+        {externalQuery === undefined && (
+          <label className={`home-settings-search ${s.search}`}>
+            <Icon name="search" />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t("nations.searchPlaceholder")}
+              aria-label={t("nations.searchPlaceholder")}
+            />
+          </label>
+        )}
         <Segments
           label={t("nations.scopeAria")}
           value={scope}
@@ -189,105 +199,15 @@ export function NationIndex() {
           ]}
         />
       </div>
-      <section className={`card ${s.tableCard}`}>
-        <div className="table-scroll">
-          <table className={`data-table ${s.table}`}>
-            <thead>
-              <tr>
-                {ranked && <th scope="col">{t("ranking.rank")}</th>}
-                <th scope="col">{t("nations.colTeam")}</th>
-                <th scope="col">
-                  <Term label="Elo Vega">{t("nations.colElo")}</Term>
-                </th>
-                {ranked ? (
-                  <>
-                    <th scope="col">
-                      <Term hint={t("nations.colEvolutionHint")}>
-                        {t("nations.colEvolution")}
-                      </Term>
-                    </th>
-                    <th scope="col">{t("ranking.matches")}</th>
-                    <th scope="col">{t("nations.colRecord")}</th>
-                    <th scope="col">
-                      <Term hint={t("nations.colResultsMinusExpectedHint")}>
-                        {t("nations.colResultsMinusExpected")}
-                      </Term>
-                    </th>
-                  </>
-                ) : (
-                  <>
-                    <th scope="col">{t("ranking.matches")}</th>
-                    <th scope="col">{t("nations.colLastMatch")}</th>
-                  </>
-                )}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((n) => {
-                const r = n.ranking;
-                const diff =
-                  r && r.results != null && r.expected != null
-                    ? r.results - r.expected
-                    : null;
-                return (
-                  <tr key={n.id}>
-                    {ranked && <td>{r.rank}</td>}
-                    <th scope="row">
-                      <Link prefetch={false}
-                        className={s.who}
-                        href={f.href("/nations/", { id: n.id })}
-                      >
-                        <NationMark nation={n} className={s.mark} />
-                        {displayNation(n.name, lang)}
-                      </Link>
-                    </th>
-                    <td>
-                      <b>{fmtNum(ranked ? r.elo : n.elo, 0, false, locale)}</b>
-                    </td>
-                    {ranked ? (
-                      <>
-                        <td className={tone(r.eloChange)}>
-                          {signed(r.eloChange, 1, locale)}
-                        </td>
-                        <td>{r.matches}</td>
-                        <td>
-                          <Record
-                            wins={r.wins}
-                            draws={r.draws}
-                            losses={r.losses}
-                          />
-                        </td>
-                        <td className={tone(diff)}>{signed(diff, 2, locale)}</td>
-                      </>
-                    ) : (
-                      <>
-                        <td>{formatNumber(n.matches)}</td>
-                        <td>
-                          {n.lastMatch
-                            ? formatDate
-                              ? formatDate(n.lastMatch)
-                              : formatShortDate(n.lastMatch, locale)
-                            : "—"}
-                        </td>
-                      </>
-                    )}
-                  </tr>
-                );
-              })}
-              {!rows.length && (
-                <tr>
-                  <td colSpan={7} className={s.muted}>
-                    {scope === "saved" && !saved.size
-                      ? t("nations.emptySaved")
-                      : t("nations.emptyFiltered")}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-    </div>
+      <NationsRankingView
+        rows={rows}
+        ranked={ranked}
+        showTop3={ranked && !hasSearch}
+        emptyMessage={emptyMessage}
+        title={t("nations.worldRankingTitle")}
+        countLabel={countLabel}
+      />
+    </>
   );
 }
 

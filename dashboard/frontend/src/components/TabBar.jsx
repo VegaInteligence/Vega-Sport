@@ -80,7 +80,11 @@ export default function TabBar({ path, href }) {
               onClick={() => setSheet((open) => (open === item.key ? "" : item.key))}
             >
               <NavIcon name={item.icon} size={21} />
-              <span>{translateNavSection(item, t)}</span>
+              <span>
+                {item.key === "power-ranking"
+                  ? t("nav.powerRankingShort")
+                  : translateNavSection(item, t)}
+              </span>
             </button>
           ) : (
             <Link
