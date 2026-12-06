@@ -253,6 +253,9 @@ export default Object.freeze({
   "home.levelOnPoints": "Поровну очков",
   "home.pointsAhead": "+{diff} очк. отрыва",
   "home.pointsBehind": "−{diff} очк.",
+  "home.titleRacePlayedShort": "{played} м.",
+  "home.titleRacePlayedTitle": "Сыграно матчей: {played}",
+  "home.titleRaceUneven": "По сыгранным матчам · от {min} до {max} матчей",
 
   "home.nextKicker": "В фокусе",
   "home.nextBillboard": "Главные матчи",

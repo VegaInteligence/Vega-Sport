@@ -40,6 +40,9 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   assert.doesNotMatch(sql, /\bmatches AS MATERIALIZED/, "homeReadQuery must not copy all finished fixtures into a full-season CTE");
   assert.doesNotMatch(sql, /window_fixtures AS MATERIALIZED/, "GH374-5: must not join api.fixtures across all window matches before ranking");
   assert.match(sql, /api\.season_finished_matches/, "last_finished must use lean api.season_finished_matches");
+  assert.doesNotMatch(sql, /SELECT m\.kickoff,m\.local_day FROM api\.season_finished_matches/, "last_finished must select only m.kickoff for Index-Only Scan on matches_finished_season_kickoff");
+  assert.match(sql, /api\.home_forecast_log/, "liveForecastSql must use lean zero-join api.home_forecast_log");
+  assert.doesNotMatch(sql, /FROM api\.match_forecast_log\b/, "homeReadQuery must not join 5-table api.match_forecast_log");
   assert.match(sql, /api\.home_match_dates/, "GH374-5: window_raw and next_change_kickoffs must use zero-extra-join api.home_match_dates");
   assert.match(sql, /api\.home_window_matches/, "GH374-5: dirty league_sides must use lean api.home_window_matches");
   assert.match(sql, /api\.home_team_names/, "GH374-5: window team name checks must use pure api.home_team_names (no provider_ids)");
@@ -77,6 +80,15 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   assert.match(mig201Sql, /player_grade_editions_home_leaders/, "201_home_read_ultra.sql must create covering index player_grade_editions_home_leaders");
   assert.match(mig201Sql, /player_match_grades_home_week/, "201_home_read_ultra.sql must create covering index player_match_grades_home_week");
   assert.match(mig201Sql, /player_match_stats_home_weekly/, "PR #378 Codex P2 (4803225610): 201_home_read_ultra.sql must create covering index player_match_stats_home_weekly for live minutes_played >= 60");
+  // 216_home_read_timeout_and_freshness.sql creates an index on core.matches (SHARE lock) and must NOT carry `-- vega:online`.
+  const mig216Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/216_home_read_timeout_and_freshness.sql");
+  assert.ok(fs.existsSync(mig216Path), "216_home_read_timeout_and_freshness.sql must exist");
+  const mig216Sql = fs.readFileSync(mig216Path, "utf8");
+  assert.doesNotMatch(mig216Sql, /^\s*--\s*vega:online\b/m, "216_home_read_timeout_and_freshness.sql builds an index on core.matches and must NOT be marked -- vega:online");
+  assert.match(mig216Sql, /matches_finished_season_kickoff/, "216 must create covering expression index matches_finished_season_kickoff");
+  assert.match(mig216Sql, /CREATE OR REPLACE VIEW api\.home_forecast_log/, "216 must create lean api.home_forecast_log view");
+  assert.match(mig216Sql, /m\.season_id = e\.season_id/, "216 must partition-prune api.home_internationals via m.season_id = e.season_id");
+  assert.match(mig216Sql, /AT TIME ZONE 'UTC'\)::date\) BETWEEN start_day - 1 AND end_day \+ 1/, "216 must push UTC-day range into matches_season_utc_day in api.home_internationals");
 });
 
 test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL raceOpen, empty scope and generation fence", { skip }, async () => {

@@ -254,6 +254,9 @@ export default Object.freeze({
   "home.levelOnPoints": "Gelijk in punten",
   "home.pointsAhead": "+{diff} ptn voorsprong",
   "home.pointsBehind": "−{diff} ptn",
+  "home.titleRacePlayedShort": "{played} wed.",
+  "home.titleRacePlayedTitle": "Gespeeld: {played}",
+  "home.titleRaceUneven": "Op gespeelde wedstrijden · {min} tot {max} gespeeld",
 
   "home.nextKicker": "Op het programma",
   "home.nextBillboard": "Affiches van het moment",

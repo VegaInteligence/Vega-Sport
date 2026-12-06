@@ -35,6 +35,8 @@ const RACE_COLORS = [
 ];
 const RACE_SIZE = 6;
 const P = { l: 26, r: 30, t: 12, b: 22 };
+const playedOf = (team) =>
+  Number.isFinite(team?.played) ? team.played : (team?.cumulative?.length ?? 0);
 
 /** Points after every matchday; hovering shows the table at that matchday. */
 function RaceChart({ table, focus, onFocus }) {
@@ -54,7 +56,10 @@ function RaceChart({ table, focus, onFocus }) {
   const W = width,
     H = Math.round(Math.max(210, Math.min(360, width * 0.56)));
   const teams = table.rows.slice(0, RACE_SIZE);
-  const n = Math.max(1, ...teams.map((t) => t.cumulative.length)),
+  const counts = teams.map((team) => team.cumulative.length);
+  const n = Math.max(1, ...counts),
+    minPlayed = counts.length ? Math.min(...counts) : n,
+    uneven = minPlayed < n,
     top = Math.max(3, ...teams.map((t) => t.points)) + 2;
   const X = (i) => P.l + (i / n) * (W - P.l - P.r),
     Y = (v) => H - P.b - (v / top) * (H - P.t - P.b);
@@ -76,8 +81,14 @@ function RaceChart({ table, focus, onFocus }) {
   const standings =
     day &&
     teams
-      .map((t, i) => ({ t, i, points: points(t, day) }))
-      .sort((a, b) => b.points - a.points);
+      .map((t, i) => ({
+        t,
+        i,
+        played: t.cumulative.length,
+        pending: day > t.cumulative.length,
+        points: points(t, day),
+      }))
+      .sort((a, b) => b.points - a.points || b.played - a.played);
   return (
     <div className="home-viz" ref={container}>
       <svg
@@ -154,7 +165,7 @@ function RaceChart({ table, focus, onFocus }) {
                 r="3.5"
                 fill={RACE_COLORS[i]}
               />
-              {day && (
+              {day && day <= t.cumulative.length && (
                 <circle
                   cx={X(day)}
                   cy={Y(points(t, day))}
@@ -169,14 +180,30 @@ function RaceChart({ table, focus, onFocus }) {
       {standings && (
         <ChartTip x={(X(day) / W) * 100} y={(Y(standings[0].points) / H) * 100}>
           <b>{t("common.matchday", { day })}</b>
-          {standings.map(({ t: team, i, points: pts }) => (
-            <span className="home-tip-row" key={team.id}>
+          {standings.map(({ t: team, i, played, pending, points: pts }) => (
+            <span
+              className={`home-tip-row${pending ? " is-pending" : ""}`}
+              key={team.id}
+            >
               <i style={{ background: RACE_COLORS[i] }} />
               {team.name}
-              <b>{pts} {t("common.pts")}</b>
+              <b>
+                {pts} {t("common.pts")}
+                {pending && (
+                  <small>
+                    {" "}
+                    ({t("home.titleRacePlayedShort", { played })})
+                  </small>
+                )}
+              </b>
             </span>
           ))}
         </ChartTip>
+      )}
+      {uneven && (
+        <p className="home-race-note">
+          {t("home.titleRaceUneven", { min: minPlayed, max: n })}
+        </p>
       )}
     </div>
   );
@@ -209,8 +236,13 @@ export function TitleRace({ tables, competitions, initial }) {
   }, [tables]);
   const table = tables.find((tbl) => tbl.leagueId === league) || tables[0];
   if (!table) return null;
-  const leader = table.rows[0],
-    second = table.rows[1];
+  const topTeams = table.rows.slice(0, RACE_SIZE),
+    leader = topTeams[0],
+    second = topTeams[1],
+    playedCounts = topTeams.map(playedOf),
+    maxPlayed = playedCounts.length ? Math.max(...playedCounts) : 0,
+    minPlayed = playedCounts.length ? Math.min(...playedCounts) : 0,
+    uneven = minPlayed < maxPlayed;
   return (
     <article className="card home-race">
       <div className="home-card-head">
@@ -260,35 +292,48 @@ export function TitleRace({ tables, competitions, initial }) {
           onFocus={setFocus}
         />
         <div className="home-race-legend">
-          {table.rows.slice(0, RACE_SIZE).map((team, i) => (
-            <Link
-              key={team.id}
-              className={`home-race-row${focus && focus !== team.id ? " is-dim" : ""}`}
-              href={f.href("/clubs/", { id: team.id })}
-              prefetch={false}
-              onPointerEnter={() => setFocus(team.id)}
-              onPointerLeave={() => setFocus(null)}
-              onFocus={() => setFocus(team.id)}
-              onBlur={() => setFocus(null)}
-            >
-              <i style={{ background: RACE_COLORS[i] }} />
-              <Media name={team.name} url={team.imageUrl} className="crest" />
-              <span>
-                <strong>{team.name}</strong>
-                <small>
-                  {i
-                    ? leader.points > team.points
-                      ? t("home.pointsBehind", { diff: leader.points - team.points })
-                      : t("home.levelOnPoints")
-                    : second && leader.points > second.points
-                      ? t("home.pointsAhead", { diff: leader.points - second.points })
-                      : t("home.levelOnPoints")}{" "}
-                  · <FormDots form={team.form} />
-                </small>
-              </span>
-              <b>{team.points}</b>
-            </Link>
-          ))}
+          {topTeams.map((team, i) => {
+            const teamPlayed = playedOf(team);
+            return (
+              <Link
+                key={team.id}
+                className={`home-race-row${focus && focus !== team.id ? " is-dim" : ""}`}
+                href={f.href("/clubs/", { id: team.id })}
+                prefetch={false}
+                onPointerEnter={() => setFocus(team.id)}
+                onPointerLeave={() => setFocus(null)}
+                onFocus={() => setFocus(team.id)}
+                onBlur={() => setFocus(null)}
+              >
+                <i style={{ background: RACE_COLORS[i] }} />
+                <Media name={team.name} url={team.imageUrl} className="crest" />
+                <span>
+                  <strong>{team.name}</strong>
+                  <small>
+                    {i
+                      ? leader.points > team.points
+                        ? t("home.pointsBehind", { diff: leader.points - team.points })
+                        : t("home.levelOnPoints")
+                      : second && leader.points > second.points
+                        ? t("home.pointsAhead", { diff: leader.points - second.points })
+                        : t("home.levelOnPoints")}{" "}
+                    · <FormDots form={team.form} />
+                  </small>
+                </span>
+                <span className="home-race-pts">
+                  <b>{team.points}</b>
+                  {uneven && (
+                    <small
+                      className={teamPlayed < maxPlayed ? "is-behind" : undefined}
+                      title={t("home.titleRacePlayedTitle", { played: teamPlayed })}
+                    >
+                      {t("home.titleRacePlayedShort", { played: teamPlayed })}
+                    </small>
+                  )}
+                </span>
+              </Link>
+            );
+          })}
         </div>
       </div>
     </article>

@@ -88,8 +88,9 @@ test("SITE-SPEED-2: homeReadQuery and clubReadQuery use precomputed tables for c
   }
 });
 
-test("SITE-SPEED-3: home SWR is 3600s, versionedReads advertises home/home-local/clubs, and dynamic TTL uses next_change", { skip }, async () => {
-  assert.equal(HOME_STALE.revalidate, 3600);
+test("SITE-SPEED-3: home SWR is 300s, stale-if-error is 1800s, versionedReads advertises home/home-local/clubs, and dynamic TTL uses next_change", { skip }, async () => {
+  assert.equal(HOME_STALE.revalidate, 300);
+  assert.equal(HOME_STALE.error, 1800);
   assert.equal(CAPABILITIES.versionedReads.home, true);
   assert.equal(CAPABILITIES.versionedReads["home-local"], true);
   assert.equal(CAPABILITIES.versionedReads.clubs, true);
@@ -97,7 +98,8 @@ test("SITE-SPEED-3: home SWR is 3600s, versionedReads advertises home/home-local
   const { response } = await get("/api/read/home?season=2025/2026&leagues=l_3FJFUl");
   assert.equal(response.status, 200);
   const cc = response.headers.get("cache-control") || "";
-  assert.match(cc, /stale-while-revalidate=3600/);
+  assert.match(cc, /stale-while-revalidate=300/);
+  assert.match(cc, /stale-if-error=1800/);
 });
 
 test("SITE-SPEED-12: clean homeReadQuery computes live alphabetical rank after joining current team names", { skip }, async () => {

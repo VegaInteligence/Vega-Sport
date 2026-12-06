@@ -185,6 +185,8 @@ REFS = {
 # and seeds canonical supercup/open-cups families into core.competition_prestige; no column of core.matches or agg.power_runs.
 # 215 adds covering indexes on core.*/agg.*, lean key/metadata api views, and optimizes api.competitions, api.edition_keys,
 # api.home_internationals, and api.nation_list; no new table, no column of core.matches or agg.power_runs.
+# 216 adds matches_finished_season_kickoff on core.matches, lean api.home_forecast_log view, and partition-pruned
+# UTC-day-indexed api.home_internationals; no new table, no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -210,7 +212,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "212_ranking_calibration_and_opta_positions.sql",
                     "213_standings_phases.sql",
                     "214_award_v22_trophy_families.sql",
-                    "215_perf_read_api_hotpaths.sql")
+                    "215_perf_read_api_hotpaths.sql",
+                    "216_home_read_timeout_and_freshness.sql")
 
 
 class Refusal(RuntimeError):

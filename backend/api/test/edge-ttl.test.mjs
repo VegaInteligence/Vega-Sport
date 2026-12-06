@@ -75,8 +75,8 @@ test("GH145-d: the longest freshness the read API's helpers can say fits the def
   assert.ok(longest <= max, `a year said, the default policy keeps ${max} s at most`);
   // The home's windows (stale-while-revalidate, stale-if-error) beyond its freshness fit as well.
   const home = said.at(-1);
-  assert.deepEqual([home["s-maxage"], home["stale-while-revalidate"], home["stale-if-error"]], [60, 3600, 86400]);
-  assert.ok(home["s-maxage"] + home["stale-if-error"] <= max, "the home's day of stale-if-error within the ceiling");
+  assert.deepEqual([home["s-maxage"], home["stale-while-revalidate"], home["stale-if-error"]], [60, 300, 1800]);
+  assert.ok(home["s-maxage"] + home["stale-if-error"] <= max, "the home's stale-if-error window within the ceiling");
 });
 
 test("GH145-d: errors, answers without freshness and personal answers are kept by no one", async () => {

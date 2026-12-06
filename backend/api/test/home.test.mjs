@@ -69,7 +69,7 @@ test("home: tables, ranks, leaders, highlights and markers", { skip }, async () 
 
 test("home: the common read is cached per scope, served stale rather than failing", { skip }, async () => {
   const { response } = await get(home);
-  assert.match(response.headers.get("cache-control"), /^public, max-age=30, s-maxage=(?:120|[1-9]\d{2}), stale-while-revalidate=3600, stale-if-error=86400$/);
+  assert.match(response.headers.get("cache-control"), /^public, max-age=30, s-maxage=(?:120|[1-9]\d{2}), stale-while-revalidate=300, stale-if-error=1800$/);
   // Favourites are not a parameter of the common read: they never split its cache.
   assert.equal((await get(home + "&personalTeams=t_aaaaa3")).response.status, 400);
 });

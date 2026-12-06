@@ -966,6 +966,26 @@ html[data-theme="light"] {
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
+.home-race-pts {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1;
+}
+.home-race-pts small {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.home-race-pts small.is-behind {
+  color: var(--ink);
+}
+.home-race-note {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
 .home-progress {
   margin-top: auto;
   padding-top: 8px;
@@ -2008,6 +2028,13 @@ html[data-theme="light"] {
 }
 .home-scorers-list a {
   grid-template-columns: 16px 28px minmax(0, 1fr) auto;
+}
+.home-tip-row.is-pending {
+  opacity: 0.72;
+}
+.home-tip-row small {
+  color: var(--muted-light);
+  font-weight: 500;
 }
 .home-tip-row b {
   white-space: nowrap;

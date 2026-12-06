@@ -255,6 +255,9 @@ export default Object.freeze({
   "home.levelOnPoints": "Empatados a puntos",
   "home.pointsAhead": "+{diff} pts de ventaja",
   "home.pointsBehind": "−{diff} pts",
+  "home.titleRacePlayedShort": "{played} PJ",
+  "home.titleRacePlayedTitle": "Partidos jugados: {played}",
+  "home.titleRaceUneven": "Por partidos jugados · de {min} a {max} partidos disputados",
 
   "home.nextKicker": "En cartel",
   "home.nextBillboard": "Partidos destacados",

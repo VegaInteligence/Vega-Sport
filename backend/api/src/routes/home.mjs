@@ -58,9 +58,9 @@ export const HOME_UEFA = EUROPE_FOCUS.slice(7).map(({ id }) => id);
 // Upcoming matches the common read offers: more than five, so that a match leaving at
 // kick-off or taken by a favourite still leaves the five places filled.
 export const UPCOMING_OFFERED = 12;
-// The common read: fresh for 60–300 s (dynamic from next_change), then served stale for 1 hour while CloudFront
-// computes it again, and for a day if that fails.
-export const HOME_STALE = { revalidate: 3600, error: 86400 };
+// The common read: fresh for 120–300 s (dynamic from next_change), then served stale for 5 minutes while CloudFront
+// computes it again, and for 30 minutes if that fails (avoiding multi-hour/24h stale standings on matchdays).
+export const HOME_STALE = { revalidate: 300, error: 1800 };
 // The order of the offered upcoming matches: v1's editorial weight. Switching to v2 is
 // "weight2 DESC NULLS LAST,kickoff,id" (VI-48, after the user validates it).
 const HIGHLIGHT_ORDER = "editorial_weight DESC,kickoff,id";
@@ -74,7 +74,7 @@ const parisDateKey = (now) => PARIS_DAY_FMT.format(new Date(now));
 const importanceSql = (season, keys) => `SELECT i.* FROM api.home_importance_v2(${season}::smallint,ARRAY(${keys})) i`;
 // Enriched forecast JSON for active (upcoming/in_play/suspended) home window rows: keeps pre-match shares from
 // api.match_forecasts (existing contract), prefers confirmed lineup expected-goal rates (home_goals/away_goals),
-// and falls back to api.match_forecast_log (then api.match_lineup_forecasts) when forecast.refresh wipes
+// and falls back to api.home_forecast_log (then api.match_lineup_forecasts) when forecast.refresh wipes
 // agg.match_forecasts after kick-off (GH #399).
 const liveForecastSql = (alias, fallback) => `coalesce(
  CASE
@@ -93,7 +93,7 @@ const liveForecastSql = (alias, fallback) => `coalesce(
    (SELECT jsonb_build_object(
      'home_win',mfl.home_win,'draw',mfl.draw,'away_win',mfl.away_win,
      'home_goals',coalesce(mlf.home_goals,mfl.home_goals),'away_goals',coalesce(mlf.away_goals,mfl.away_goals))
-    FROM api.match_forecast_log mfl LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mfl.match_key
+    FROM api.home_forecast_log mfl LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mfl.match_key
     WHERE mfl.match_key=${alias}.match_id LIMIT 1),
    (SELECT jsonb_build_object(
      'home_win',mlf.home_win,'draw',mlf.draw,'away_win',mlf.away_win,
@@ -224,7 +224,7 @@ scope_editions AS MATERIALIZED (
  WHERE ek.season_id=${season}::smallint AND ek.competition_season_id=ANY(${ids}::int[])
 ),
 last_finished AS (
- SELECT m.kickoff,m.local_day FROM api.season_finished_matches m
+ SELECT m.kickoff FROM api.season_finished_matches m
  WHERE ${inScope("m")}${fence} AND m.kickoff<=${instant}
  ORDER BY m.kickoff DESC,m.match_id LIMIT 1
 ), period AS MATERIALIZED (
@@ -829,7 +829,7 @@ export function homeFavouritesQuery(filters, params, now, editions) {
 WITH publication AS MATERIALIZED (${publication}),
 rules AS MATERIALIZED (SELECT * FROM api.home_rules_v1),
 last_finished AS (
- SELECT m.kickoff,m.local_day FROM api.season_finished_matches m
+ SELECT m.kickoff FROM api.season_finished_matches m
  WHERE ${seasonPin("m")} AND m.competition_season_id=ANY(${ids}::int[])${fence} AND m.kickoff<=${instant}
  ORDER BY m.kickoff DESC,m.match_id LIMIT 1
 ), period AS MATERIALIZED (

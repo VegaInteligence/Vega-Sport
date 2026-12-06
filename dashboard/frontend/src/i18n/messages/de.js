@@ -254,6 +254,9 @@ export default Object.freeze({
   "home.levelOnPoints": "Punktgleich",
   "home.pointsAhead": "+{diff} Pkt. Vorsprung",
   "home.pointsBehind": "−{diff} Pkt.",
+  "home.titleRacePlayedShort": "{played} Sp.",
+  "home.titleRacePlayedTitle": "Spiele: {played}",
+  "home.titleRaceUneven": "Nach absolvierten Spielen · {min} bis {max} Spiele",
 
   "home.nextKicker": "Im Fokus",
   "home.nextBillboard": "Topspiele im Blick",

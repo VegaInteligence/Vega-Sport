@@ -148,7 +148,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #449 / VI-231: Ballon d'Or award v2.2 canonical trophy families on agg.player_award_honours & api.award_honours.
          "214_award_v22_trophy_families.sql",
          # Read API hotpath covering indexes, lean key/metadata views, and single-pass manifest/nation views.
-         "215_perf_read_api_hotpaths.sql"]
+         "215_perf_read_api_hotpaths.sql",
+         # Home read timeout & freshness: matches_finished_season_kickoff, lean api.home_forecast_log, and partition-pruned api.home_internationals.
+         "216_home_read_timeout_and_freshness.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
@@ -295,6 +297,7 @@ class DeploymentMigrationsTest(unittest.TestCase):
                     "SELECT count(*) FROM api.player_team_fit", "SELECT count(home_penalty_score) FROM api.match_strengths",
                     "SELECT count(*) FROM api.award_race", "SELECT count(*) FROM api.award_honours",
                     "SELECT count(*) FROM api.home_rules_v2",
+                    "SELECT count(*) FROM api.home_forecast_log",
                     "SELECT count(*) FROM api.home_importance_v2(2026::smallint, ARRAY[]::integer[])",
                     "SELECT count(*) FROM api.player_suspensions", "SELECT count(*) FROM api.player_suspension_reads",
                     "SELECT count(*) FROM api.team_absence_players", "SELECT count(*) FROM api.team_absences",
