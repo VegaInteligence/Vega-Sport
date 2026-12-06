@@ -1218,6 +1218,59 @@ async function levelHistory(read, params) {
   };
 }
 
+const AWARD_INDIVIDUAL_CENTER_Z = 1.5;
+const AWARD_INDIVIDUAL_SCALE_Z = 1.8;
+const AWARD_COLLECTIVE_SCALE_C = 0.85;
+const AWARD_FAIR_PLAY_SCALE_Z = 1.8;
+const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+
+/** Bounded 0..100 sub-scores matching backend/vega/award.py (0.60 * I* + 0.30 * C* + 0.10 * F*).
+ *  Prefers the persisted api.award_race columns (205_score_v10_and_award_v2.sql) when present,
+ *  falling back cleanly to the bounded z_* formulas for legacy rows. */
+export function awardCriteriaScores(r = {}) {
+  const persistedUnit = (v) => {
+    if (v == null) return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 && n <= 1 ? round(100 * n, 1) : null;
+  };
+
+  let individualScore = persistedUnit(r.individual_score);
+  if (individualScore === null) {
+    const zI = r.z_individual == null ? null : Number(r.z_individual);
+    if (zI != null && Number.isFinite(zI)) {
+      individualScore = round(100 / (1 + Math.exp(-clamp((zI - AWARD_INDIVIDUAL_CENTER_Z) / AWARD_INDIVIDUAL_SCALE_Z, -30, 30))), 1);
+    }
+  }
+
+  let collectiveScore = persistedUnit(r.collective_score);
+  if (collectiveScore === null) {
+    const zC = r.z_collective == null ? null : Number(r.z_collective);
+    const rawC = r.collective == null ? null : Number(r.collective);
+    if (zC != null && Number.isFinite(zC) && zC >= 0 && zC <= 1) {
+      collectiveScore = round(100 * zC, 1);
+    } else if (rawC != null && Number.isFinite(rawC)) {
+      collectiveScore = round(rawC > 0 ? 100 * (1 - Math.exp(-rawC / AWARD_COLLECTIVE_SCALE_C)) : 0, 1);
+    }
+  }
+
+  const fpMin = r.fair_play_minutes == null ? null : Number(r.fair_play_minutes);
+  const fairPlayCovered =
+    typeof r.fair_play_covered === "boolean"
+      ? r.fair_play_covered
+      : fpMin != null && Number.isFinite(fpMin) && fpMin > 0;
+  let fairPlayScore = persistedUnit(r.fair_play_score);
+  if (fairPlayScore === null) {
+    const zF = r.z_fair_play == null ? null : Number(r.z_fair_play);
+    if ((typeof r.fair_play_covered === "boolean" && !fairPlayCovered) || (fpMin != null && Number.isFinite(fpMin) && !fairPlayCovered)) {
+      fairPlayScore = 50;
+    } else if (zF != null && Number.isFinite(zF)) {
+      fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / AWARD_FAIR_PLAY_SCALE_Z, -30, 30))), 1);
+    }
+  }
+
+  return { individualScore, collectiveScore, fairPlayScore, fairPlayCovered };
+}
+
 /** The Ballon d'Or race on the level of a season (§60): its ranked players, a page of `limit` at a time. */
 async function awardRanking(read, params) {
   validateParams(params, ["season", "limit", "page"]);
@@ -1251,6 +1304,7 @@ async function awardRanking(read, params) {
       rank: r.rank, playerId: r.player_id, name: r.name, imageUrl: r.image_url ?? null, teamId: r.team_id ?? null, team: r.team ?? null,
       teamImageUrl: r.team_image_url ?? null, position: POSITION_LABEL[r.position] ?? r.position, score: round(r.score, 1),
       individual: round(r.individual, 1), collective: round(r.collective, 2), fairPlay: round(r.fair_play, 2), level: round(r.level, 1),
+      ...awardCriteriaScores(r),
     })),
   };
 }
@@ -1277,7 +1331,7 @@ async function awardPlayer(read, params) {
       id, rank: r.rank, reason: r.reason ?? null, position: POSITION_LABEL[r.position] ?? r.position, positionKey: r.position,
       teamId: r.team_id ?? null, team: r.team ?? null, score: round(r.score, 1), individual: round(r.individual, 1), collective: round(r.collective, 2),
       fairPlay: round(r.fair_play, 2), level: round(r.level, 1), zIndividual: round(r.z_individual, 2), zCollective: round(r.z_collective, 2),
-      zFairPlay: round(r.z_fair_play, 2), cardPoints: r.card_points, fairPlayMinutes: Math.round(r.fair_play_minutes),
+      zFairPlay: round(r.z_fair_play, 2), ...awardCriteriaScores(r), cardPoints: r.card_points, fairPlayMinutes: Math.round(r.fair_play_minutes),
       eligible: r.eligible !== false, linked: r.linked !== false, topDivision: r.top_division !== false, measured: r.measured !== false,
       honours: honours.map((h) => ({
         competition: h.competition, teamId: h.team_id, team: h.team, kind: h.kind, reached: h.reached ?? null, leagueRank: h.league_rank ?? null,

@@ -6,6 +6,40 @@
  * for a season without a published ranking.
  */
 import { useResource, json } from "./resources.js";
+import { archiveSeason } from "./home-insights.js";
+
+/**
+ * Bounded 0..100 sub-scores of the 3 Ballon d'Or criteria (60% individual, 30% collective,
+ * 10% fair play) from `/api/rankings/award`, or null on level-fallback / legacy payloads.
+ */
+export function awardCriteria(entry) {
+  if (!entry) return null;
+  const individual = Number(entry.individualScore);
+  const collective = Number(entry.collectiveScore);
+  const fairPlay = Number(entry.fairPlayScore);
+  if (
+    entry.individualScore == null ||
+    entry.collectiveScore == null ||
+    entry.fairPlayScore == null ||
+    !Number.isFinite(individual) ||
+    !Number.isFinite(collective) ||
+    !Number.isFinite(fairPlay)
+  ) {
+    return null;
+  }
+  return {
+    individual,
+    collective,
+    fairPlay,
+    fairPlayCovered: entry.fairPlayCovered !== false,
+  };
+}
+
+/** True when a Ballon d'Or season is finished and its winner is settled (never "Leading the race"). */
+export function isAwardSeasonSettled(season, seasons = [], defaultSeason = null, now = Date.now()) {
+  const latest = defaultSeason || seasons?.[0]?.id || null;
+  return archiveSeason(season, latest, now);
+}
 
 const isNotFound = (error) => error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "");
 
