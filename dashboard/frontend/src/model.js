@@ -1,5 +1,9 @@
 import { playerSearchAliases } from "./services/player-aliases.js";
-import { activeLocale } from "./i18n/engine.js";
+
+const currentLocale = () =>
+  typeof globalThis.__vegaActiveLocale === "function"
+    ? globalThis.__vegaActiveLocale()
+    : "fr-FR";
 
 /** Pure, null-aware helpers shared by the views and regression tests. */
 export const isNumber = (value) =>
@@ -67,7 +71,7 @@ function cachedSeasonLabel(value) {
 // One formatter per locale & precision: constructing Intl formatters is costly and
 // tables and charts format thousands of values per render.
 const numberFormats = new Map();
-export const formatNumber = (value, digits = 0, locale = activeLocale()) => {
+export const formatNumber = (value, digits = 0, locale = currentLocale()) => {
   if (!isNumber(value)) return "—";
   const key = `${locale}:${digits}`;
   let format = numberFormats.get(key);

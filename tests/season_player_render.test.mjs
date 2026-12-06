@@ -118,7 +118,9 @@ test("Messi keeps his portrait and published trophies when filters leave no matc
     portrait,
     "the known portrait remains available without match rows",
   );
-  assert.match(portrait, /<img[^>]+loading="lazy"/);
+  // OPT-1C: above-the-fold hero portrait is eagerly prioritized for LCP.
+  assert.match(portrait, /<img[^>]+loading="eager"/);
+  assert.match(portrait, /<img[^>]+fetchPriority="high"/i);
   // The portrait's copy is read from the distribution as it is, in the server's HTML
   // already: it takes none of the API's shared budget.
   assert.match(

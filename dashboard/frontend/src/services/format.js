@@ -1,6 +1,10 @@
 import { acceptedImageSource } from "./image-source.js";
 import { apiUrl } from "../data-url.js";
-import { activeLocale } from "../i18n/engine.js";
+
+const currentLocale = () =>
+  typeof globalThis.__vegaActiveLocale === "function"
+    ? globalThis.__vegaActiveLocale()
+    : "fr-FR";
 export {
   formatNumber as number,
   isNumber,
@@ -21,7 +25,7 @@ function getDateFormatter(locale) {
   }
   return fmt;
 }
-export const date = (value, locale = activeLocale()) =>
+export const date = (value, locale = currentLocale()) =>
   value && !Number.isNaN(Date.parse(value))
     ? getDateFormatter(locale).format(
         new Date(value.includes("T") ? value : `${value}T12:00:00Z`),
