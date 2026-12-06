@@ -1,6 +1,7 @@
 "use client";
 import "../competitions-pills.css";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import BackLink from "../components/BackLink.jsx";
 import Link from "next/link";
 import React, { useState, useEffect, useMemo } from "react";
@@ -162,7 +163,8 @@ export default function CompetitionsPage() {
   const { t } = useI18n();
   const research = useResearch(),
     favourites = useFavourites();
-  const params = useSearchParams();
+  // No address while the static page hydrates, as its HTML was made without it (GH #443); then the address's competition.
+  const params = useStaticQuery(useSearchParams());
   const id = params.get("id");
   const requestedEdition = params.get("edition") || "";
   // A cup edition's view and the team followed through it (a nation's tile leads here) are in the address.
