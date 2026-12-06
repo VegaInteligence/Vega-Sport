@@ -67,6 +67,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEPLOY_COMMIT_SHA: ${{ inputs.commit_sha }}
         run: python3 infra/aws/ci/check_deploy_ci.py
+      # Security: switch workspace to the verified CI-green commit BEFORE any script, Buildx, or AWS OIDC session runs
+      # so no unverified HEAD repository code ever executes with deploy-role credentials or secrets.
+      - name: Check out verified CI-green commit
+        if: steps.ci_gate.outputs.deploy_sha != github.sha
+        env:
+          DEPLOY_SHA: ${{ steps.ci_gate.outputs.deploy_sha }}
+        run: |
+          git checkout --force --detach "$DEPLOY_SHA"
+          git clean -fdx
+          test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"
       # Node 24 stays unconditional: needed by offline artifact verification and Steps 11b/11c/12 smokes (D10-6).
       - uses: actions/setup-node@v7
         with: {node-version: '24', package-manager-cache: false}

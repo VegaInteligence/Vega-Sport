@@ -362,9 +362,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([line for line in gate if re.match(r"\s+(- )?(if|continue-on-error):", line)], [],
                          "a refusal stops the job")
         sessions = [i for i, step in enumerate(steps) if any("aws-actions/configure-aws-credentials@" in line for line in step)]
-        self.assertTrue(sessions and min(sessions) > 1, "every AWS session after the gate")
+        self.assertTrue(sessions and min(sessions) > 2, "every AWS session after gate and verified checkout")
         buildx = [i for i, step in enumerate(steps) if any("docker/setup-buildx-action@" in line for line in step)]
-        self.assertTrue(buildx and min(buildx) > 1, "buildx setup after the gate")
+        self.assertTrue(buildx and min(buildx) > 2, "buildx setup after gate and verified checkout")
+        verified_checkout = steps[2]
+        self.assertTrue(any('git checkout --force --detach "$DEPLOY_SHA"' in line for line in verified_checkout), verified_checkout)
+        self.assertTrue(any('test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"' in line for line in verified_checkout), verified_checkout)
+        verify_pkg = [i for i, step in enumerate(steps) if any("package_api.py verify" in line for line in step)]
+        self.assertTrue(verify_pkg and min(verify_pkg) > 2, "package verification runs from verified commit checkout")
         deploy = [step for step in steps if any("bash infra/aws/deploy.sh" in line for line in step)]
         self.assertEqual(len(deploy), 1)
         self.assertIn("          IMAGE_TAG: ${{ steps.ci_gate.outputs.deploy_sha }}", deploy[0], "the image of the commit the gate verified")
