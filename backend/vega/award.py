@@ -1370,18 +1370,22 @@ def _reached(editions, knockouts):
 
 
 def _reached_finished(editions, knockouts, honoured):
-    """{(edition, team): highest ROUNDS index backed by a genuinely finished knockout outcome (-1 if none)}.
-    Distinguishes finished finals/winners from stale scheduled fixtures during cross-provider deduplication."""
-    best = {}
+    """{(edition, team): highest ROUNDS index backed by a completely finished knockout tie (-1 if none)}.
+    Requires every leg of a tie (including two-legged finals) to be finished before marking the round
+    finished, so a stale unplayed second leg never suppresses a completed copy from another provider."""
+    ties = defaultdict(list)
     for edition, _day, home, away, finished, _hs, _as, _he, _ae, _hp, _ap, stage, name in knockouts:
-        if not finished:
-            continue
         reached = reached_round(None if editions[edition][3] else stage, name)
-        if reached is None:
+        if reached is None or home is None or away is None:
+            continue
+        ties[(edition, reached, frozenset((home, away)))].append(bool(finished))
+    best = {}
+    for (edition, reached, pair), states in ties.items():
+        if not states or not all(states):
             continue
         idx = ROUNDS.index(reached)
-        for team in (home, away):
-            if team is not None and idx > best.get((edition, team), -1):
+        for team in pair:
+            if idx > best.get((edition, team), -1):
                 best[(edition, team)] = idx
     winner_idx = ROUNDS.index("winner")
     for key, (reached, _reason) in honoured.items():

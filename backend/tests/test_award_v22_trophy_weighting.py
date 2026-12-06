@@ -251,6 +251,35 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
         self.assertEqual(hon[(302, 50)], ("winner", None))
         self.assertEqual(fin[(302, 50)], award.ROUNDS.index("winner"))
 
+        # Codex P2 (two-legged final): leg 1 finished + leg 2 still scheduled must NOT mark the final as finished
+        two_leg_eds = {
+            401: (award.INTERNATIONAL, None, 1.048, None, "caf_champions_league", None),
+            402: (award.INTERNATIONAL, None, 1.048, "open-cups:caf-champions-league:2024/2025", "caf_champions_league", None),
+        }
+        two_leg_ko = [
+            (401, date(2025, 5, 10), 50, 52, True, 2, 0, None, None, None, None, "knockout", "Semi-finals"),
+            (401, date(2025, 5, 24), 50, 51, True, 1, 0, None, None, None, None, "knockout", "Final"),
+            (401, date(2025, 6, 1), 51, 50, False, None, None, None, None, None, None, "knockout", "Final"),
+            (402, date(2025, 5, 24), 50, 51, True, 1, 0, None, None, None, None, None, "Final"),
+            (402, date(2025, 6, 1), 51, 50, True, 0, 1, None, None, None, None, None, "Final"),
+        ]
+        hon2 = award._reached(two_leg_eds, two_leg_ko)
+        fin2 = award._reached_finished(two_leg_eds, two_leg_ko, hon2)
+        self.assertEqual(hon2[(401, 50)], ("final", None))
+        self.assertEqual(fin2[(401, 50)], award.ROUNDS.index("semi_final"), "One finished leg of a two-legged final must not mark the final finished")
+        self.assertEqual(hon2[(402, 50)], ("winner", None))
+        self.assertEqual(fin2[(402, 50)], award.ROUNDS.index("winner"))
+        comp_caf_opta = award._international_key("caf_champions_league", opta_key="CAF_CL")
+        comp_caf_open = award._international_key("caf_champions_league", cup_key="open-cups:caf-champions-league:2024/2025")
+        deduped_two_leg = award.one_per_competition(
+            {(401, 50): {"played": 2, "matches": 3, "national": False}, (402, 50): {"played": 2, "matches": 2, "national": False}},
+            {401: comp_caf_opta, 402: comp_caf_open},
+            honoured=hon2,
+            minutes={(401, 50): {1: 180.0}},
+            finished_rounds=fin2,
+        )
+        self.assertEqual(list(deduped_two_leg.keys()), [(402, 50)])
+
         # Codex P2: higher-priority provider played earlier rounds (6 matches through SF) with a STALE scheduled final
         # must yield to a lower-priority provider that holds the finished final / winner (and NOT suppress the champion)
         stale_final_teams = {
