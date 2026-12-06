@@ -8,13 +8,13 @@ const query = (advanced) => new URLSearchParams(Object.entries(advancedQuery(adv
 
 test('advanced filters survive a URL round trip and ignore invalid parameters', () => {
   const advanced = {
-    positions: ['D', 'M'], role: 'starter', venue: 'home', result: 'win', grade: 72,
+    positions: ['D', 'M'], role: 'starter', venue: 'home', result: 'win', grade: 72, minScore: 70,
     from: '2026-10-01', to: '2026-10-31', conditions: [{ key: 'goals', min: 1 }, { key: 'xg', min: 0.5 }],
   };
   assert.deepEqual(parseAdvanced(query(advanced)), advanced);
   // One chip per criterion (both dates share one) and one per statistic.
-  assert.equal(advancedChips(advanced).length, 8);
-  assert.equal(countAdvanced(advanced), 8);
+  assert.equal(advancedChips(advanced).length, 9);
+  assert.equal(countAdvanced(advanced), 9);
   const junk = parseAdvanced(new URLSearchParams('pos=X,D&role=bench&venue=moon&gmin=abc&from=10/01/2026&stats=goals:x,unknown:2,assists:1'));
   assert.deepEqual(junk, { ...EMPTY_ADVANCED, positions: ['D'], conditions: [{ key: 'assists', min: 1 }] });
   assert.equal(advancedTest(EMPTY_ADVANCED, new Map()), null);

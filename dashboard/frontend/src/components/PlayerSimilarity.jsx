@@ -48,6 +48,7 @@ export default function PlayerSimilarity({ profile, cohorts }) {
                     id: item.profile.id,
                     q: "",
                     gmin: "",
+                    smin: "",
                     stats: "",
                     minutes: "1",
                     playerView: "overview",

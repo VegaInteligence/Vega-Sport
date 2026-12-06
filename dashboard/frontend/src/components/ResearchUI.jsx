@@ -221,9 +221,9 @@ export function MetricPicker({
   const all = [
     ...(includeMeta
       ? [
+          ["score", { label: t("players.colVegaScore") }],
           ["matches", { label: t("ranking.matches") }],
           ["minutes", { label: t("research.avgMinutes") }],
-          ["grade", { label: t("common.vegaGrade") }],
         ]
       : []),
     ...Object.entries(SCOUT_METRICS).map(([key, def]) => [
@@ -616,6 +616,7 @@ export function ResearchLists({ kind = "players" }) {
                     league: "all",
                     q: "",
                     gmin: "",
+                    smin: "",
                     stats: "",
                   })}
                   prefetch={false}

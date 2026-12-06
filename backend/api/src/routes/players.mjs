@@ -108,7 +108,7 @@ const TEAM_ID = /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/;
 export function parsePlayerRead(params) {
   validateParams(params, [
     "season", "league", "leagues", "generation", "q", "minutes", "minTotalMinutes", "teams", "pos", "role", "venue", "result",
-    "gmin", "from", "to", "stats", "match", "basis", "sort", "direction", "ranking", "page", "limit", "whole", "group",
+    "gmin", "smin", "from", "to", "stats", "match", "basis", "sort", "direction", "ranking", "page", "limit", "whole", "group",
     "detail", "v",
   ]);
   const detail = params.get("detail");
@@ -167,6 +167,7 @@ export function parsePlayerRead(params) {
     minutes: numberParam(params, "minutes", 1, { min: 0, max: 150 }),
     minTotalMinutes: numberParam(params, "minTotalMinutes", 0, { min: 0, max: 10000 }),
     grade: numberParam(params, "gmin", null, { min: 0, max: 100 }),
+    minScore: numberParam(params, "smin", null, { min: 0, max: 100 }),
     role: option(params, "role", ["all", "starter", "sub"], "all"),
     venue: option(params, "venue", ["all", "home", "away"], "all"),
     result: option(params, "result", ["all", "win", "draw", "loss"], "all"),
@@ -386,6 +387,8 @@ function playerSelection(filters, values, nameSort) {
   if (filters.minTotalMinutes)
     thresholds.push(`${comparisonNumberSql("d.total_minutes")}>=${comparisonNumberSql(b(filters.minTotalMinutes))}`);
   if (filters.grade !== null) thresholds.push(`${comparisonNumberSql("d.grade")}>=${comparisonNumberSql(b(filters.grade))}`);
+  if (filters.minScore !== null)
+    thresholds.push(`d.vega_score IS NOT NULL AND ${comparisonNumberSql("d.vega_score")}>=${comparisonNumberSql(b(filters.minScore))}`);
   if (filters.positions.length)
     thresholds.push(`CASE WHEN d.role_code IN('AM','M') THEN 'M' ELSE d.role_code END=ANY(${b(filters.positions)}::text[])`);
   if (filters.groups.length)
@@ -498,8 +501,8 @@ export function playerReadQuery(filters, params, editions, { includePower = fals
   const earlyAggregates = [countProjectionFor(earlyCounts), ratioProjectionFor(earlyRatios), finishingRequired ? finishingProjectionFor("p") : ""]
     .filter(Boolean)
     .join(",\n");
-  // The Vega score of the season, read only for a ranking or a sort by it.
-  const scored = filters.ranking === "score" || filters.sort === "score";
+  // The Vega score of the season, read for ranking, sorting or filtering (smin) by it.
+  const scored = filters.ranking === "score" || filters.sort === "score" || filters.minScore !== null;
   const identityColumns = `s.player_id,s.player_name AS name,s.image_url,s.match_id,s.date,s.team,s.team_id,s.league_id,s.league,s.position_number`;
   const identityJson = (alias) =>
     `CASE WHEN ${alias}.player_id IS NULL THEN NULL ELSE json_build_object('id',api.public_id('match',${alias}.match_id)||':'||p.player_id,
@@ -717,8 +720,8 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
     ? ` AND EXISTS(SELECT 1 FROM publication WHERE generation=${bindValue(values, params.get("generation"))})`
     : "";
   const earlyAggregates = [rollupCounts(earlyCounts), rollupRatios(earlyRatios), finishingRequired ? rollupFinishing : ""].filter(Boolean).join(",\n");
-  // The Vega score of the season, read only for a ranking or a sort by it.
-  const scored = filters.ranking === "score" || filters.sort === "score";
+  // The Vega score of the season, read for ranking, sorting or filtering (smin) by it.
+  const scored = filters.ranking === "score" || filters.sort === "score" || filters.minScore !== null;
   // What the thresholds read beyond the sums; everything else waits for the page.
   const needsRole = filters.positions.length > 0 || filters.groups.length > 0,
     needsText = Boolean(filters.q);

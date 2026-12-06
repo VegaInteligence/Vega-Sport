@@ -284,6 +284,7 @@ function ProfileLayout({
           identity={identity}
           profile={profile}
           team={team}
+          vega={vega}
           actions={stripActions}
         />
       )}

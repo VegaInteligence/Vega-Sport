@@ -7,6 +7,7 @@ const kinds = { players: "p", clubs: "t", nations: "t", matches: "m" };
 const text = (value, length = 100) =>
   typeof value === "string" ? value.slice(0, length) : "";
 export const DEFAULT_COLUMNS = [
+  "score",
   "matches",
   "minutes",
   "goals",
@@ -24,6 +25,7 @@ export const EMPTY_RESEARCH = {
   comparison: [],
   settings: {
     columns: DEFAULT_COLUMNS,
+    scoreColumnMigrated: true,
     scatter: { x: "xg", y: "xa" },
     comparisonMetrics: METRIC_PRESETS.overview.keys,
     index: DEFAULT_INDEX,
@@ -144,12 +146,18 @@ export function cleanSettings(value = {}) {
     const valid = [...new Set(Array.isArray(items) ? items : fallback)].filter(
       (key) =>
         SCOUT_METRICS[key] ||
-        (meta && ["matches", "minutes", "grade"].includes(key)),
+        (meta && ["score", "matches", "minutes"].includes(key)),
     );
     return valid.length ? valid.slice(0, 32) : fallback;
   };
+  let columns = keys(value.columns, DEFAULT_COLUMNS, true);
+  // One-time migration for returning users whose saved columns predate first-class Score Vega (GH #441).
+  if (value.scoreColumnMigrated !== true && !columns.includes("score")) {
+    columns = ["score", ...columns].slice(0, 32);
+  }
   return {
-    columns: keys(value.columns, DEFAULT_COLUMNS, true),
+    columns,
+    scoreColumnMigrated: true,
     scatter: {
       x: SCOUT_METRICS[value.scatter?.x] ? value.scatter.x : "xg",
       y: SCOUT_METRICS[value.scatter?.y] ? value.scatter.y : "xa",
@@ -217,6 +225,7 @@ export function cleanResearch(value) {
         "venue",
         "result",
         "gmin",
+        "smin",
         "from",
         "to",
         "stats",

@@ -472,18 +472,17 @@ function FormCard({ match, clubs }) {
   );
 }
 
-/** « Meilleures notes de la saison » (§ 81.5): the three best of each club, the six by grade. */
-/** The three best season grades of each club (300 minutes or more), best first (§ 81.5). */
+/** The three best season Score Vega players of each club (300 minutes or more), best first (GH #441). */
 function bestNotes(clubs) {
   return ["home", "away"]
     .flatMap((side) =>
       clubSquad(clubs.value.data, clubs[side])
-        .profiles.filter((p) => p.minutes >= SEASON_MINUTES && isNumber(p.grade))
-        .sort((a, b) => b.grade - a.grade)
+        .profiles.filter((p) => p.minutes >= SEASON_MINUTES && isNumber(p.score))
+        .sort((a, b) => b.score - a.score)
         .slice(0, 3)
         .map((p) => ({ side, p })),
     )
-    .sort((a, b) => b.p.grade - a.p.grade);
+    .sort((a, b) => b.p.score - a.p.score);
 }
 
 function NotesCard({ match, rows, absents, season }) {
@@ -515,7 +514,7 @@ function NotesCard({ match, rows, absents, season }) {
                 </span>
               </Link>
               <span className={s.minutes}>{number(p.minutes)}′</span>
-              <Grade value={p.grade} scale={10} />
+              <Grade value={p.score} title={t("players.scoreTitle")} />
             </li>
           );
         })}

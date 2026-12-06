@@ -150,7 +150,8 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
     if (chip.key === "role") return t(`filters.role.${f.filters.advanced.role}`);
     if (chip.key === "venue") return t(`filters.venue.${f.filters.advanced.venue}`);
     if (chip.key === "result") return t(`filters.result.${f.filters.advanced.result}`);
-    if (chip.key === "gmin") return `${t("common.vegaGrade")} ≥ ${f.filters.advanced.grade}`;
+    if (chip.key === "smin") return `${t("players.colVegaScore")} ≥ ${f.filters.advanced.minScore}`;
+    if (chip.key === "gmin") return `${t("common.matchGrade")} ≥ ${f.filters.advanced.grade}`;
     if (chip.key === "dates") {
       const from = f.filters.advanced.from ? formatDate(f.filters.advanced.from) : "";
       const to = f.filters.advanced.to ? formatDate(f.filters.advanced.to) : "";

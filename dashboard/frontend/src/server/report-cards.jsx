@@ -58,11 +58,17 @@ function Img({ src, images, size, round = true, name }) {
   );
 }
 
-function Pill({ value, size = 34, lang = "fr" }) {
+function Pill({ value, size = 34, lang = "fr", scale = 100 }) {
+  const shown =
+    value == null
+      ? "—"
+      : scale === 10
+        ? fr(Math.round(value) / 10, 1, lang)
+        : fr(value, 0, lang);
   return (
     <div style={{ display: "flex", padding: `${Math.round(size / 4)}px ${Math.round(size / 2)}px`, borderRadius: 999, border: `2px solid ${gradeColor(value)}`,
       color: gradeColor(value), fontSize: size, fontWeight: 700 }}>
-      {value == null ? "—" : fr(value, 0, lang)}
+      {shown}
     </div>
   );
 }
@@ -200,7 +206,7 @@ function playerCard(r, n, images, lang = "fr") {
           { label: "xG", value: num(s.totals.xg, 1), sub: `${num(s.per90.xg, 2)} ${copy.per90Min}` },
           { label: "xA", value: num(s.totals.xa, 1), sub: `${num(s.per90.xa, 2)} ${copy.per90Min}` },
           { label: copy.shotsOnTargetPair, value: `${num(s.totals.shots)} (${num(s.totals.shotsOnTarget)})`, sub: `${num(s.per90.shots, 1)} ${copy.per90Min}` },
-          { label: copy.vegaGrade, value: s.grade == null ? "—" : num(s.grade, 0), sub: `/100 · ${cardFormat(copy.matchesShort, { count: s.graded })}`, color: gradeColor(s.grade) },
+          { label: copy.vegaScore, value: power?.score == null ? "—" : num(power.score, 0), sub: power?.score == null ? copy.unrankedYet : "/100", color: gradeColor(power?.score) },
         ]} />
       </Frame>
     );
@@ -392,7 +398,7 @@ function clubCard(r, n, images, lang = "fr") {
   }
   if (n === 4)
     return (
-      <Frame report={r} n={n} lang={lang} subtitle={copy.vegaGrade}>
+      <Frame report={r} n={n} lang={lang} subtitle={copy.matchGrade}>
         {r.top.length ? r.top.map((p, i) => (
           <div key={p.id} style={{ display: "flex", alignItems: "center", padding: "20px 0", borderBottom: `2px solid ${LINE}` }}>
             <div style={{ display: "flex", width: 56, fontSize: 36, fontWeight: 700, color: MUTED }}>{String(i + 1)}</div>
@@ -401,7 +407,7 @@ function clubCard(r, n, images, lang = "fr") {
               <div style={{ display: "flex", fontSize: 34, fontWeight: 700 }}>{p.name}</div>
               <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 4 }}>{`${cardFormat(copy.matchesLong, { count: p.matches })} · ${num(p.minutes)} ${copy.minUnit} · ${cardFormat(copy.goalsShort, { count: p.goals })} · ${cardFormat(copy.assistsShort, { count: p.assists })}`}</div>
             </div>
-            <Pill value={p.grade} lang={lang} />
+            <Pill value={p.grade} scale={10} lang={lang} />
           </div>
         )) : <Empty text={copy.notEnoughGraded} />}
       </Frame>
@@ -540,7 +546,7 @@ function matchCard(r, n, images, lang = "fr") {
   }
   if (n === 4)
     return (
-      <Frame report={r} n={n} lang={lang} subtitle={copy.vegaGrade}>
+      <Frame report={r} n={n} lang={lang} subtitle={copy.matchGrade}>
         {[["home", m.home], ["away", m.away]].map(([side, team]) => (
           <div key={side} style={{ display: "flex", flexDirection: "column", marginBottom: 30 }}>
             <div style={{ display: "flex", alignItems: "center", marginBottom: 12 }}>
@@ -561,7 +567,7 @@ function matchCard(r, n, images, lang = "fr") {
                     ].filter(Boolean).join(" · ")}
                   </div>
                 </div>
-                <Pill value={matchGradeForDisplay(p)} size={30} lang={lang} />
+                <Pill value={matchGradeForDisplay(p)} size={30} scale={10} lang={lang} />
               </div>
             ))}
           </div>

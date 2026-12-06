@@ -54,6 +54,11 @@ function merge(pages) {
         pages.flatMap((page) => page[name] || []).map((row) => [row.id, row]),
       ).values(),
     ];
+  const playerScores = Object.assign(
+    {},
+    ...pages.map((page) => page?.playerScores || {}),
+  );
+  if (Object.keys(playerScores).length) out.playerScores = playerScores;
   return out;
 }
 async function readActor(params, signal) {
@@ -242,6 +247,7 @@ async function loadDossier(
       ...shots,
       fixtures: [...fixtures.values()],
       appearances: apps.appearances,
+      ...(apps.playerScores ? { playerScores: apps.playerScores } : {}),
     };
   }
   const { competitions, league } = clubLeagues(data, id);

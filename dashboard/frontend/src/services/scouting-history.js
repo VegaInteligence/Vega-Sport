@@ -294,8 +294,13 @@ export function mergeSeasonData(parts) {
     "competitions",
     "metrics",
   ];
+  const playerScores = Object.assign(
+    {},
+    ...parts.map((part) => part?.playerScores || {}),
+  );
   return {
     ...parts[0],
+    ...(Object.keys(playerScores).length ? { playerScores } : {}),
     ...Object.fromEntries(
       names.map((name) => [
         name,

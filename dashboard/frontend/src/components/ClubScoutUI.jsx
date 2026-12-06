@@ -3,7 +3,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Icon from "./Icon.jsx";
 import ClubSkeleton from "./ClubSkeleton.jsx";
-import { Media, Skeleton } from "./UI.jsx";
+import { Grade, Media, Skeleton } from "./UI.jsx";
 import { useCardFold } from "./PhoneFold.jsx";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import { PercentileBar, toneVar } from "./PlayerScoutCharts.jsx";
@@ -20,7 +20,6 @@ import {
   pairedXg,
   sumKnown,
 } from "../services/club-supported.js";
-import { matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { useGlossary } from "../i18n/glossary-client.js";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
@@ -1653,7 +1652,7 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
             <th scope="col"><Term label="Buts">{td("club.shots.fig.goals")}</Term></th>
             <th scope="col"><Term label="PD">{td("club.squadTable.assists")}</Term></th>
             <th scope="col"><Term>xG + xA</Term></th>
-            <th scope="col"><Term label="Note /10">{td("club.squadTable.vegaGrade")}</Term></th>
+            <th scope="col"><Term label="Score Vega">{t("players.colVegaScore")}</Term></th>
           </tr>
         </thead>
         <tbody>
@@ -1706,7 +1705,13 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
                     ? "—"
                     : fmtNum((xg || 0) + (xa || 0), 1, false, locale)}
                 </td>
-                <td>{fmtNum(matchGrade10(player.grade), 1, false, locale)}</td>
+                <td>
+                  {player.score == null ? (
+                    "—"
+                  ) : (
+                    <Grade value={player.score} title={t("players.scoreTitle")} />
+                  )}
+                </td>
               </tr>
             );
           })}

@@ -82,10 +82,7 @@ export default function PlayersPage() {
   const f = useFootball(),
     fData = useFootballData(),
     fFilters = useFootballFilters(),
-    [manualSort, setManualSort] = useState({
-      key: "grade",
-      direction: "desc",
-    }),
+    [manualSort, setManualSort] = useState(null),
     [directoryPage, setDirectoryPage] = useState({ key: "", page: 1 }),
     [directoryFence, setDirectoryFence] = useState({ key: "", version: "" }),
     [comparisonIntent, setComparisonIntent] = useState(""),
@@ -147,7 +144,11 @@ export default function PlayersPage() {
     !id && ["table", "replace"].includes(directoryView),
     f.compactMode,
   );
-  const sort = PLAYER_RANKINGS[ranking]?.sort || manualSort;
+  const defaultSort = useMemo(
+    () => ({ key: f.compactMode ? "score" : "grade", direction: "desc" }),
+    [f.compactMode],
+  );
+  const sort = PLAYER_RANKINGS[ranking]?.sort || manualSort || defaultSort;
   const setSort = (next) => {
     setManualSort(next);
     if (ranking) f.setFilters((current) => ({ ...current, ranking: "all" }));
@@ -361,8 +362,7 @@ export default function PlayersPage() {
       sort,
       ranking,
       f.compactMode,
-      id,
-      directoryView,
+      directoryRead,
       directory.value,
     ],
   );
