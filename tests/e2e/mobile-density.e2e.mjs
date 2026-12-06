@@ -19,6 +19,9 @@
 //      columns shown (the player, the chosen metric), a row 64 px tall at most. The player's column takes
 //      most of the row (60 % at least; the metric is a number), and its « position · club » line is text
 //      alone, without a crest (review of the first green run: crest kept, « FC Barcelona » cut to « FC … »).
+//  D6b Active sorted metric stays visible (PR #435 Codex P2): selecting « Buteurs » shows the Buts column
+//      (aria-sort descending); tapping the Buts column heading reverses its sort (aria-sort ascending)
+//      and keeps Buts as the visible metric column instead of hiding it behind Score Vega.
 //  D7  A detail's actions are in the top bar: on a club's page the top bar holds the bookmark (a toggle) and
 //      the report link, the page's own copies are hidden; on a player's page bookmark, compare and report;
 //      on a match's page bookmark and report. No search button in a detail's top bar. A tap on the top bar's
@@ -313,6 +316,40 @@ try {
       { sideways: list.sideways, tableWidth: list.tableWidth, heads: list.heads, rows: list.rows },
       list.sideways !== null && list.sideways <= 1 && list.heads === 2 && list.rows.length > 0 &&
         list.rows.every((r) => r.h <= 64 && r.name && r.cells === 2 && r.playerShare >= 0.6 && r.ctxImages === 0),
+    );
+    // D6b: selecting Buteurs ranking and tapping the Buts column heading keeps Buts visible as the active sorted metric.
+    await page.locator("#player-ranking-filter").click();
+    await page.waitForTimeout(300);
+    await page.getByRole("button", { name: /^Buteurs$/i }).first().click();
+    await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
+    await page.locator(".player-directory-table thead th").filter({ hasText: /Buts/i }).first().waitFor({ state: "visible", timeout: 15000 });
+    await page.waitForTimeout(300);
+    const readVisibleMetricHead = () =>
+      page.evaluate(() => {
+        const ths = [...document.querySelectorAll(".player-directory-table thead th")].filter((e) => window.__shown(e));
+        const metric = ths[1];
+        return {
+          count: ths.length,
+          label: metric?.querySelector("button")?.textContent.replace(/[↑↓↕]/g, "").trim() || null,
+          ariaSort: metric?.getAttribute("aria-sort") || null,
+        };
+      });
+    const beforeReverse = await readVisibleMetricHead();
+    await page.locator(".player-directory-table thead th").filter({ hasText: /Buts/i }).locator("button").first().click();
+    await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
+    await page.locator(".player-directory-table thead th").nth(1).waitFor({ state: "visible", timeout: 15000 });
+    await page.waitForTimeout(400);
+    const afterReverse = await readVisibleMetricHead();
+    check(
+      "D6b",
+      "players list: selecting Buteurs and reversing the Buts sort keeps Buts visible (aria-sort ascending, 2 columns)",
+      { beforeReverse, afterReverse },
+      beforeReverse.count === 2 &&
+        /Buts/i.test(beforeReverse.label || "") &&
+        beforeReverse.ariaSort === "descending" &&
+        afterReverse.count === 2 &&
+        /Buts/i.test(afterReverse.label || "") &&
+        afterReverse.ariaSort === "ascending",
     );
     await page.context().close();
   }

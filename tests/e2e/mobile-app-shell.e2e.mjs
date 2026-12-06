@@ -28,6 +28,9 @@
 //  M7b External deep link ownership (PR #435 Codex P2): after visiting Home (/), opening a player deep link
 //      directly in the same browser tab (fresh document navigation, empty referrer) assigns that player to
 //      Joueurs (not Accueil) and keeps Home's remembered URL at /.
+//  M7c Per-history-entry detail ownership (PR #435 Codex P2): opening the same player URL from Accueil and
+//      later from Joueurs, then navigating browser Back twice, restores Accueil on the original entry (and
+//      browser Forward twice restores Joueurs on the second entry) without cross-tab clobbering.
 //  M8  The top bar on a tab's root (home): the logo shown, no back button; a search button named
 //      « Rechercher un joueur, un club ou une compétition » (44 px at least) opens the search dialog with
 //      its field focused; Escape closes it; no calendar button in the top bar.
@@ -490,6 +493,64 @@ try {
     { playerUrl, extCurrent, extHomeUrl },
     extCurrent.join() === "Joueurs" && extHomeUrl.split("?")[0] === "/" && !/[?&]id=/.test(extHomeUrl),
   );
+
+  // M7c: per-history-entry detail ownership across same URL visited from two different tabs (PR #435 Codex P2).
+  {
+    const histPage = await phonePage("m7c-history");
+    await open(histPage, "/");
+    const homePlayerLink = histPage.locator("#main a[href*='id=p_']").first();
+    await homePlayerLink.waitFor({ timeout: 30000 });
+    const sharedPlayerHref = await homePlayerLink.getAttribute("href");
+    const sharedPlayerId = new URL(sharedPlayerHref, base).searchParams.get("id");
+    // 1. Open player A from Home (Accueil owns this entry).
+    await homePlayerLink.click();
+    await histPage.waitForURL(new RegExp(`[?&]id=${sharedPlayerId}\\b`), { timeout: 30000 });
+    await histPage.locator("#main h1").first().waitFor({ timeout: 30000 });
+    await settle(histPage, 800);
+    const sharedPlayerName = (await histPage.locator("#main h1").first().textContent())?.trim() || "";
+    const firstVisitTab = (await readBar(histPage))?.items.filter((i) => i.current === "page").map((i) => i.name) || [];
+    // 2. Tap Joueurs root.
+    await tab(histPage, "Joueurs").tap();
+    await histPage.waitForURL((u) => /^\/joueurs\/?$/.test(new URL(u).pathname) && !new URL(u).searchParams.get("id"), { timeout: 20000 });
+    await settle(histPage, 800);
+    // 3. Open the exact same player A from Joueurs (click matching link, or search for it if not on page 1).
+    let playersMatch = histPage.locator(`#main a[href*='id=${sharedPlayerId}']`).first();
+    if (!(await playersMatch.count()) && sharedPlayerName) {
+      const searchBox = histPage.locator("#main input[type='search'], #main .players-search input").first();
+      await searchBox.fill(sharedPlayerName);
+      await settle(histPage, 1000);
+      playersMatch = histPage.locator(`#main a[href*='id=${sharedPlayerId}']`).first();
+    }
+    await playersMatch.waitFor({ timeout: 20000 });
+    await playersMatch.click();
+    await histPage.waitForURL(new RegExp(`[?&]id=${sharedPlayerId}\\b`), { timeout: 30000 });
+    await settle(histPage, 800);
+    const secondVisitTab = (await readBar(histPage))?.items.filter((i) => i.current === "page").map((i) => i.name) || [];
+    // 4. Press browser Back twice: must land on the original Home-owned player A entry with Accueil active.
+    await histPage.goBack();
+    await settle(histPage, 700);
+    await histPage.goBack();
+    await settle(histPage, 800);
+    const backTwiceUrl = pathOf(histPage);
+    const backTwiceTab = (await readBar(histPage))?.items.filter((i) => i.current === "page").map((i) => i.name) || [];
+    // 5. Press browser Forward twice: must restore the Joueurs-owned entry.
+    await histPage.goForward();
+    await settle(histPage, 700);
+    await histPage.goForward();
+    await settle(histPage, 800);
+    const fwdTwiceTab = (await readBar(histPage))?.items.filter((i) => i.current === "page").map((i) => i.name) || [];
+    check(
+      "M7c",
+      "same player URL opened from Accueil then Joueurs: Back twice restores Accueil, Forward twice restores Joueurs",
+      { sharedPlayerId, firstVisitTab, secondVisitTab, backTwiceUrl, backTwiceTab, fwdTwiceTab },
+      firstVisitTab.join() === "Accueil" &&
+        secondVisitTab.join() === "Joueurs" &&
+        backTwiceUrl.includes(`id=${sharedPlayerId}`) &&
+        backTwiceTab.join() === "Accueil" &&
+        fwdTwiceTab.join() === "Joueurs",
+    );
+    await histPage.context().close();
+  }
 
   // M9c: TopBarBack without Navigation API after replaceState tab switch (PR #435 Codex P2).
   {

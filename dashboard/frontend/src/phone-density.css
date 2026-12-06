@@ -160,8 +160,7 @@
     width: 100%;
     min-width: 0;
   }
-  :root main.workspace .player-directory-table :is(th, td):first-child,
-  :root main.workspace .player-directory-table :is(th, td):nth-child(n + 4) {
+  :root main.workspace .player-directory-table :is(th, td):not([data-phone-col]) {
     display: none;
   }
   :root main.workspace .player-directory-table :is(th, td) {
@@ -171,8 +170,8 @@
     height: 28px;
     font-size: 11px;
   }
-  /* The metric is a number: its column as narrow as its heading, the player's takes the rest. */
-  :root main.workspace .player-directory-table :is(th, td):nth-child(3) {
+  /* The active sorted metric is a number: its column as narrow as its heading, the player's takes the rest. */
+  :root main.workspace .player-directory-table :is(th, td)[data-phone-col="metric"] {
     width: 1%;
     text-align: right;
     white-space: nowrap;

@@ -9,6 +9,38 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /* Set by the browser's back and forward buttons, read by the next page's visit. */
 let traversed = false;
+/* Per-history-slot fallback key when the Navigation API is absent (Safari/Firefox). */
+let fallbackSeq = 0;
+let lastSlotKey = "";
+let lastSlotPage = "";
+function historyEntryKey(url, isTraversed) {
+  if (typeof window === "undefined") return "";
+  const navKey = window.navigation?.currentEntry?.key;
+  if (typeof navKey === "string" && navKey) return `n:${navKey}`;
+  const existing = window.history.state?.__vegaTabKey;
+  const pageId = pageIdentity(url);
+  if (typeof existing === "string" && existing) {
+    lastSlotKey = existing;
+    lastSlotPage = pageId;
+    return existing;
+  }
+  const key =
+    !isTraversed && lastSlotKey && pageId === lastSlotPage
+      ? lastSlotKey
+      : `h:${Date.now().toString(36)}:${++fallbackSeq}`;
+  lastSlotKey = key;
+  lastSlotPage = pageId;
+  try {
+    const nextState =
+      window.history.state && typeof window.history.state === "object"
+        ? { ...window.history.state, __vegaTabKey: key }
+        : { __vegaTabKey: key };
+    History.prototype.replaceState.call(window.history, nextState, "", window.location.href);
+  } catch {
+    // Blocked replaceState: keep the in-memory key for this render.
+  }
+  return key;
+}
 /* Distinguishes a fresh external document entry (address bar, bookmark, external link) from in-app
  * navigations within this document, so stale sessionStorage `state.active` never hijacks a deep link.
  * Keyed by pageIdentity so mount-time query normalization (?season=&focus=) stays part of initial entry. */
@@ -75,7 +107,8 @@ export function usePhoneTab() {
     queueMicrotask(() => {
       traversed = false;
     });
-    setActive(visit({ lang, url, section, root, traversed: back, external }));
+    const entryKey = historyEntryKey(url, back);
+    setActive(visit({ lang, url, section, root, traversed: back, external, entryKey }));
     setVisits((count) => count + 1);
   }, [lang, internal, search, section, root]);
   const watcher = (

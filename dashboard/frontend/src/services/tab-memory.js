@@ -72,11 +72,17 @@ function write(state) {
  * `url` is the address as the browser shows it (path and query), `section` the phone tab its path
  * belongs to (or ""), `root` whether it is a list page, `traversed` whether the browser's back or
  * forward buttons brought it, `external` whether a fresh document was opened directly from outside
- * the app (address bar, bookmark, external link — never inherits a stale `state.active`).
+ * the app (address bar, bookmark, external link — never inherits a stale `state.active`), and
+ * `entryKey` uniquely identifies the current browser history slot so visiting the same detail URL
+ * from two different tabs preserves each history entry's originating tab across Back/Forward.
  */
-export function visit({ lang, url, section, root, traversed, external = false }) {
+export function visit({ lang, url, section, root, traversed, external = false, entryKey = "" }) {
   const state = read(lang);
-  const owned = state.owners.find((entry) => entry[0] === url)?.[1];
+  const ownerKey = entryKey || url;
+  const owned =
+    (entryKey && state.owners.find((entry) => entry[0] === entryKey)?.[1]) ||
+    (!entryKey ? state.owners.find((entry) => entry[0] === url)?.[1] : undefined) ||
+    (traversed ? state.owners.find((entry) => entry[0] === url)?.[1] : undefined);
   let active;
   if (root && section) active = section;
   else if (traversed && owned) active = owned;
@@ -85,8 +91,8 @@ export function visit({ lang, url, section, root, traversed, external = false })
   else active = section || "overview";
   state.active = active;
   state.last[active] = url;
-  state.owners = state.owners.filter((entry) => entry[0] !== url);
-  state.owners.push([url, active]);
+  state.owners = state.owners.filter((entry) => entry[0] !== ownerKey);
+  state.owners.push([ownerKey, active]);
   state.owners = state.owners.slice(-OWNERS_KEPT);
   write(state);
   return active;

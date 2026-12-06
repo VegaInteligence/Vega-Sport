@@ -63,12 +63,18 @@ export default function PlayerDirectory({
       url.searchParams.delete("playersView");
     window.history.replaceState(null, "", url.pathname + url.search);
   };
+  const activeSortMetric =
+    sort?.key && sort.key !== "name" && (LABEL_KEYS[sort.key] || SCOUT_METRICS[sort.key])
+      ? sort.key
+      : "";
   const columns = [
     ...new Set([
       ...(PLAYER_RANKINGS[ranking]?.columns || []),
       ...r.data.settings.columns,
+      ...(activeSortMetric ? [activeSortMetric] : []),
     ]),
   ];
+  const phoneMetric = activeSortMetric || columns[0] || "";
   const fields = columns.map((key) => [
     key,
     LABEL_KEYS[key] ? t(LABEL_KEYS[key]) : localizeMetricLabel(key, t, SCOUT_METRICS[key]?.label),
@@ -166,6 +172,13 @@ export default function PlayerDirectory({
                   <th
                     key={key}
                     scope="col"
+                    data-phone-col={
+                      key === "name"
+                        ? "player"
+                        : key === phoneMetric
+                          ? "metric"
+                          : undefined
+                    }
                     aria-sort={
                       sort.key === key
                         ? sort.direction === "asc"
@@ -228,7 +241,7 @@ export default function PlayerDirectory({
                         />
                       </span>
                     </td>
-                    <td>
+                    <td data-phone-col="player">
                       <Link prefetch={false}
                         className="table-player"
                         href={f.href("/joueurs/", { id: row.playerId, q: "" })}
@@ -263,6 +276,7 @@ export default function PlayerDirectory({
                       return (
                         <td
                           key={key}
+                          data-phone-col={key === phoneMetric ? "metric" : undefined}
                           title={
                             observed != null
                               ? t("players.matchesRecorded", { observed, total: row.matches })

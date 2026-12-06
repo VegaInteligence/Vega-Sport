@@ -173,10 +173,15 @@ Build Next.js 16.4.6 : OK (build rebasée, densité comprise).
 
 | Mesure | Valeur | Budget |
 | --- | --- | --- |
-| total CSS gz | 133 041 o | 163 840 o |
-| CSS max gz | 21 757 o | 32 768 o |
-| chunk JS max gz | 78 694 o | 112 640 o |
-| total JS gz | 1 248 076 o | 1 310 720 o |
+| total CSS gz | 136 494 o | 163 840 o |
+| CSS max gz | 21 820 o | 32 768 o |
+| chunk JS max gz | 101 509 o | 112 640 o |
+| total JS gz | 1 282 713 o | 1 310 720 o |
+
+### Correctifs revue Codex rev 2 (PR #435)
+
+- **M7c (Codex P2 `4817234867`, `tab-memory.js` / `usePhoneTab.js`)** : clé de propriété des fiches par entrée d'historique (`window.navigation.currentEntry.key`, repli `history.state.__vegaTabKey` via `History.prototype.replaceState`) afin qu'ouvrir la même fiche joueur depuis `Accueil` puis depuis `Joueurs` restaure `Accueil` après deux Retours navigateur et `Joueurs` après deux Avances. Rouge avant code : **19/20** (seul `M7c` échoue : `backTwiceTab: ["Joueurs"]`) → Vert après code : **20/20 PASS** (`backTwiceTab: ["Accueil"]`, `fwdTwiceTab: ["Joueurs"]`).
+- **D6b (Codex P2 `4817234876`, `PlayerDirectory.jsx` / `phone-density.css`)** : marquage explicite `data-phone-col="player" | "metric"` sur la colonne du joueur et la métrique activement triée (`sort.key`), en l'incluant dans les colonnes rendues si absente des colonnes par défaut. Rouge avant code : **25/26** (seul `D6b` échoue : `afterReverse.label: "Score Vega"`, `ariaSort: "none"`) → Vert après code : **26/26 PASS** (`beforeReverse: Buts/descending`, `afterReverse: Buts/ascending`, 2 colonnes).
 
 ## 4. Limites connues (non vérifiées ou hors périmètre)
 
