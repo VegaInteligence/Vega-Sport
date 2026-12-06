@@ -1063,7 +1063,7 @@ export function FootballProvider({
   };
   // Site navigation restores the destination page's selection. Links to a
   // specific match, player or club keep using href with their source context.
-  const navigationHref = (page) => {
+  const navigationHref = (page, params = {}) => {
     const destination = seasonPage(page);
     const saved =
       destination === currentPage ? chosen : pageSeasons[destination];
@@ -1080,6 +1080,7 @@ export function FootballProvider({
             q: "",
           }
         : {}),
+      ...params,
     });
   };
   function changeFocus(next) {

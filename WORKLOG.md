@@ -1,3 +1,21 @@
+## Power Ranking (navbar + onglet Nations) & refonte `/nations/` | 6 décembre 2026 | branche `feat/gh445-power-ranking-nations-nav`
+
+- **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#445` · Linear `VI-229` (statut `In Progress`).
+  1. Aligner `/nations/` (`NationIndex`) sur le design Power Ranking Club (Top 3 + tableau plein cadre, même grammaire `vercel.com/design.md`, profils nationaux `/nations/?id=...` inchangés).
+  2. Ajouter l'onglet **Nations** dans `/power-ranking/` (ordre `Clubs · Joueurs · Nations`, défaut `Clubs`, rétrocompatibilité `?role=` → `Joueurs`).
+  3. Ajouter l'entrée de premier niveau **Power Ranking** dans la navbar avec menu survol **Clubs · Joueurs · Nations** et retirer le doublon dans **Joueurs**.
+- **Maquette & décisions clés** :
+  - Skill `https://vercel.com/design.md` (`v2.3.0`) + `vercel-brand.css` synchronisés sous `~/.agents/skills/vercel-brand-guidelines/`.
+  - Maquette interactive `docs/maquettes/power-ranking-nations-navbar.html` validée explicitement par l'utilisateur (« envoie »).
+  - Composants partagés extraits dans `dashboard/frontend/src/components/PowerRankingUI.jsx` (`RankingScore`, `RankingTopThree`, `NationCrest`, `NationRecord`, `NationsRankingView`, seuil élite uniforme `NATION_ELITE_ELO = 2050`, cellules nom nation en `<th scope="row">` pour l'accessibilité et la compatibilité `nation-page.e2e.mjs` `S2`).
+  - Suppression des paragraphes `.card-note` au profit d'un compteur discret dans l'en-tête de carte, alignement numérique à droite sur tous les `th`/`td`, badges `V/N/D` carrés (`border-radius: 0`), et `min-width: 0` sous 640 px pour afficher `Rang · Sélection · Elo Vega` ensemble sur mobile 390 px.
+  - Aucune modification des fichiers appartenant aux chantiers parallèles (`VI-228` `national-flags.js`, `VI-219`/`VI-224` shell mobile).
+- **Validation** ([EVIDENCE.md](docs/audits/2026-12-06/preuves/gh445-power-ranking-nations-nav/EVIDENCE.md)) :
+  - Tests ciblés : **42/42 PASS** ; suite complète `node --test tests/*.test.mjs` : **1 373/1 375 PASS** (2 échecs locaux préexistants liés à l'espace dans le répertoire `Coding Project`).
+  - Build Next.js : **167/167 pages** en 3,1 s ; **4/4 budgets CI verts** (CSS `128,6/160 KiB`, max CSS `21,2/32 KiB`, max JS `73,3/110 KiB`, JS total `1 227,5/1 280 KiB`).
+  - E2E Playwright : `power-ranking-nations-nav.e2e.mjs` **8/8 PASS**, `navbar.e2e.mjs` **20/20 PASS**, `nation-page.e2e.mjs` **31/32 PASS** (seul `X1` préexistant `VI-228`), `header.e2e.mjs` **35/37 PASS** (tous les contrôles `.topbar` passent ; 2 échecs `sideways` à 641/660 px causés par `a.card.home-number` sur `/`).
+- **Prochaine action** : commiter sur `feat/gh445-power-ranking-nations-nav` (`Fixes #445`), synchroniser le commentaire de validation sur `VI-229`, puis pousser / ouvrir la PR selon instruction utilisateur.
+
 ## Optimisations site (Lots 1–4) | 5–6 décembre 2026 | branche `perf/site-optimizations`
 
 - **Objectif & périmètre** (rebasée sur `origin/main@952231b20a`, worktree isolé `/home/romai/.gemini/antigravity/brain/5fcd7b0e-c53c-41f3-baa4-3885a67ca7b0/scratch/wt`, zéro modification du checkout principal) : livrer les 4 lots d'optimisations frontend/SSR/sécurité/i18n/brand-readiness sans régression visuelle ni rupture de contrat API/URL. Coordination Linear non effectuée via MCP (serveur connecté à un autre espace de travail, accès refusé).

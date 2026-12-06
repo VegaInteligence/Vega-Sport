@@ -76,7 +76,7 @@ function playwright() {
 }
 
 const WIDTHS = [641, 660, 667, 680, 700, 720, 744, 760, 761, 768, 800, 820, 860, 900, 919, 920, 960, 1000, 1023, 1024, 1031, 1080, 1119, 1120, 1180, 1181, 1200];
-const MENUS = ["Compétitions", "Équipes", "Joueurs", "Calendrier"];
+const MENUS = ["Compétitions", "Équipes", "Joueurs", "Power Ranking", "Calendrier"];
 const SEARCH_NAME = "Rechercher un joueur, un club ou une compétition";
 const QUERY = "mbappe";
 const results = [];
@@ -237,10 +237,10 @@ try {
   }
   const brief = (h) => ({ width: h.width, height: h.height, menus: h.menus.map((m) => m.text).join(" · "), covered: h.menus.filter((m) => !m.reached).map((m) => m.text), room: h.room, partsOverlap: h.partsOverlap, actionsOverlap: h.actionsOverlap, right: h.right, sideways: h.sideways });
   const whole = (h) =>
-    h.height === 56 && h.menus.length === 5 && h.menus.every((m) => m.reached) && h.menus.slice(1).every((m, i) => m.text === MENUS[i]) &&
+    h.height === 56 && h.menus.length === 6 && h.menus.every((m) => m.reached) && h.menus.slice(1).every((m, i) => m.text === MENUS[i]) &&
     h.room >= 12 && h.partsOverlap <= 0 && h.actionsOverlap <= 0 && h.right <= h.window && h.sideways <= 0;
   const brokenAt = sweep.filter((h) => !whole(h));
-  check("H1", `at each of ${WIDTHS.length} widths from 641 to 1200 px: header 56 px, five whole menus that answer a pointer, 12 px at least before the search, nothing overlapping or leaving the window`,
+  check("H1", `at each of ${WIDTHS.length} widths from 641 to 1200 px: header 56 px, six whole menus that answer a pointer, 12 px at least before the search, nothing overlapping or leaving the window`,
     brokenAt.length ? { failing: brokenAt.map(brief) } : { widths: WIDTHS.length, leastRoom: Math.min(...sweep.map((h) => h.room)), at: sweep.reduce((a, b) => (b.room < a.room ? b : a)).width },
     brokenAt.length === 0);
 
@@ -294,7 +294,7 @@ try {
     await page.screenshot({ path: path.join(out, `search-results-${width}.png`), clip: { x: 0, y: 0, width, height: 420 } });
     check(`H3a-${width}`, `${width} px: a click opens the field beside the menus (220 px at least, focused, inside the window, right of the logo), the menus stay, 8 px left of it, no theme button, the account answers; « ${QUERY} » gives the results panel inside the window`,
       { field: empty.search, brandRight: empty.brandRight, menusOpacity: empty.menusOpacity, room: empty.room, menus: empty.menus.length, theme: empty.themeReached, account: empty.accountReached, actionsOverlap: empty.actionsOverlap, sideways: typed.sideways, panel },
-      opened(empty) && empty.search.left >= empty.brandRight && empty.search.right <= empty.window && empty.menusOpacity === 1 && empty.menus.length === 5 && empty.room >= 8 && empty.themeReached && empty.accountReached && empty.actionsOverlap <= 0 && empty.height === 56 &&
+      opened(empty) && empty.search.left >= empty.brandRight && empty.search.right <= empty.window && empty.menusOpacity === 1 && empty.menus.length === 6 && empty.room >= 8 && empty.themeReached && empty.accountReached && empty.actionsOverlap <= 0 && empty.height === 56 &&
         typed.sideways <= 0 && panel && panel.left >= 0 && panel.right <= width && panel.top >= 34);
 
     // b. the clear button
@@ -315,7 +315,7 @@ try {
     const twice = await header(page);
     check(`H3c-${width}`, `${width} px: Escape closes the results and keeps the field; Escape again closes the field: the icon, the menus back, the text gone`,
       { once: { panel: once.panel, field: once.search }, twice: { field: twice.search, menusOpacity: twice.menusOpacity, menus: twice.menus.length } },
-      once.panel === 0 && opened(once) && closed(twice) && !twice.search.focused && twice.search.value === "" && twice.menusOpacity === 1 && twice.menus.length === 5 && twice.menus.every((m) => m.reached));
+      once.panel === 0 && opened(once) && closed(twice) && !twice.search.focused && twice.search.value === "" && twice.menusOpacity === 1 && twice.menus.length === 6 && twice.menus.every((m) => m.reached));
 
     // d. a click elsewhere
     await input.click();
@@ -374,8 +374,8 @@ try {
   check("H7a", "640 px: the phone layout, no menus and no search in the header, the tab bar shown", phone, !phone.menus && !phone.search && phone.tabbar && phone.sideways <= 0);
   await resize(page, 1365);
   const wide = await header(page);
-  check("H7b", "1365 px: the search is its icon, the five menus whole before it", { field: wide.search?.width, room: wide.room, first: wide.menus[0]?.text },
-    closed(wide) && wide.room >= 12 && wide.menus.length === 5 && wide.menus[0].text === "Vue d’ensemble");
+  check("H7b", "1365 px: the search is its icon, the six menus whole before it", { field: wide.search?.width, room: wide.room, first: wide.menus[0]?.text },
+    closed(wide) && wide.room >= 12 && wide.menus.length === 6 && wide.menus[0].text === "Vue d’ensemble");
   await page.context().close();
 
   // ---- H5: touch
@@ -392,7 +392,7 @@ try {
     const looks = areas.logo && areas.account && areas.logo.look.join() === "40,40" && (width >= 1024 ? areas.account.look[1] === 40 : areas.account.look.join() === "40,40") && (iconMode ? closed(h) : h.search.height === 34);
     check(`H5a-${width}`, `touch, ${width} px: the logo, the search and the account answer on 44 × 44 px around their middle; their look is unchanged; every menu is 44 px wide at least and answers a finger 21 px above and below its middle`,
       { coarse, areas, searchLook: h.search && [h.search.width, h.search.height], menus: h.menus.map((m) => `${m.text} ${m.width}×${m.height}`) },
-      coarse && Object.values(areas).every((a) => a && a.reached === a.of) && looks && h.menus.length === 5 && h.menus.every((m) => m.width >= 44 && m.finger) && whole({ ...h, width }));
+      coarse && Object.values(areas).every((a) => a && a.reached === a.of) && looks && h.menus.length === 6 && h.menus.every((m) => m.width >= 44 && m.finger) && whole({ ...h, width }));
     if (iconMode) {
       // A finger 4 px outside the icon's square, inside its 44 px.
       const [cx, cy] = areas.search.middle;

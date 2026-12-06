@@ -264,7 +264,7 @@ button.nav-button {
   }
 }
 /* Where the bar has the room, the track sits in its exact middle: two equal sides around it. */
-@media (min-width: 1120px) {
+@media (min-width: 1180px) {
   .topbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
@@ -289,17 +289,45 @@ button.nav-button {
     transform: translateY(-50%);
   }
 }
-/* Narrower, the pills tighten; under 761px the menus also drop their arrows (still announced
-   as menus), so the track keeps clear of the account at 641px. */
-@media (min-width: 641px) and (max-width: 919px) {
+/* Narrower, the 6 pills tighten progressively so the track stays clear of logo and actions at every width down to 641px. */
+@media (min-width: 920px) and (max-width: 1179px) {
+  .topbar {
+    gap: 16px;
+  }
   .topbar .nav-button {
     gap: 4px;
-    padding: 0 10px;
+    padding: 0 11px;
+  }
+}
+@media (min-width: 761px) and (max-width: 919px) {
+  .topbar {
+    gap: 12px;
+    padding: 0 16px;
+  }
+  .topbar .main-nav {
+    gap: 1px;
+  }
+  .topbar .nav-button {
+    gap: 3px;
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  .topbar .nav-caret {
+    display: none;
   }
 }
 @media (min-width: 641px) and (max-width: 760px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 14px;
+  }
+  .topbar .main-nav {
+    gap: 1px;
+  }
   .topbar .nav-button {
-    padding: 0 9px;
+    gap: 2px;
+    padding: 0 7px;
+    font-size: 12px;
   }
   .topbar .nav-caret {
     display: none;
@@ -426,10 +454,10 @@ html[data-theme="dark"]
   .tabbar-item {
     flex: none;
     flex-direction: row;
-    gap: 7px;
-    min-width: 48px;
-    height: 48px;
-    padding: 0 14px;
+    gap: 6px;
+    min-width: 44px;
+    height: 46px;
+    padding: 0 12px;
     border-radius: 999px;
     font-size: 12.5px;
     font-weight: 600;
@@ -509,12 +537,20 @@ html[data-theme="dark"]
     white-space: normal;
   }
 }
-@media (max-width: 359px) {
+@media (max-width: 389px) {
+  .tabbar {
+    padding-inline: 4px;
+  }
   .tabbar-item {
-    padding: 0 8px;
+    flex: 1 1 0;
+    min-width: 30px;
+    padding: 0 6px;
   }
   .tabbar-item[aria-current="page"] {
-    padding: 0 12px;
+    flex: 0 0 auto;
+    gap: 5px;
+    padding: 0 10px;
+    font-size: 12px;
   }
 }
 @keyframes nav-fade {
