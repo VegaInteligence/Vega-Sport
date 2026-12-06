@@ -36,6 +36,52 @@ import {
 } from "./club-analysis.js";
 
 const INTERNATIONAL = new Set(["INT", "INT-2", "UEFA", "FIFA", "EUR", "WORLD"]);
+const UEFA_LEAGUE_PHASE_IDS = new Set(
+  EUROPE_FOCUS.filter((c) => c.country === "UEFA").map((c) => c.id),
+);
+const LEAGUE_PHASE_ROUND = /^(?:league stage - round )?[0-9]+$/i;
+const hasRoundMeta = (match) =>
+  match?.roundName != null || match?.hasPlayoff != null;
+
+/**
+ * Whether a match belongs to the league/group phase of a UEFA club competition
+ * (Champions League, Europa League, Conference League). Mirrors the backend
+ * standings predicate (`NOT has_playoff AND round_name ~* '^(league stage - round )?[0-9]+$'`)
+ * so summer qualifying rounds and knock-out ties are excluded from single-competition
+ * UEFA cohorts and expected standings tables. Non-UEFA competitions pass through.
+ */
+export function isUefaLeaguePhaseMatch(match) {
+  if (!match || !UEFA_LEAGUE_PHASE_IDS.has(match.leagueId)) return true;
+  if (match.hasPlayoff === true) return false;
+  return LEAGUE_PHASE_ROUND.test(String(match.roundName ?? "").trim());
+}
+
+/**
+ * Apply the UEFA league-phase filter only when the match set carries round
+ * metadata (`roundName` / `hasPlayoff`), matching published API payloads while
+ * preserving minimal synthetic fixtures that omit round fields.
+ */
+function shouldFilterUefaLeaguePhase(leagueId, matches) {
+  if (!leagueId || !UEFA_LEAGUE_PHASE_IDS.has(leagueId)) return false;
+  for (const match of matches) {
+    if (match?.leagueId === leagueId && hasRoundMeta(match)) return true;
+  }
+  return false;
+}
+
+function competitionRows(allRows, leagueId) {
+  const rows = (allRows || []).filter((row) => row.match?.leagueId === leagueId);
+  if (
+    !rows.length ||
+    !shouldFilterUefaLeaguePhase(
+      leagueId,
+      rows.map((row) => row.match),
+    )
+  ) {
+    return rows;
+  }
+  return rows.filter((row) => isUefaLeaguePhaseMatch(row.match));
+}
 
 /* ------------------------------------------------------------------ load */
 
@@ -1799,12 +1845,43 @@ function measuredSelf(member, fullRows) {
   return { ...member, rows, values, coverage };
 }
 
-function buildCohort({ league, cohortClubs, summaries, scope = null }) {
+function buildCohort({
+  league,
+  cohortClubs,
+  summaries,
+  scope = null,
+  leaguePhaseOnly = true,
+}) {
+  const singleLeagueId = !scope ? league?.id : null;
+  let filterUefa = false;
+  if (
+    leaguePhaseOnly &&
+    singleLeagueId &&
+    UEFA_LEAGUE_PHASE_IDS.has(singleLeagueId)
+  ) {
+    for (const read of new Set(summaries.values())) {
+      if (shouldFilterUefaLeaguePhase(singleLeagueId, read?.matches || [])) {
+        filterUefa = true;
+        break;
+      }
+    }
+  }
+  const filteredMatches = filterUefa ? new Map() : null;
+  const matchesFor = (read) => {
+    if (!read?.matches) return [];
+    if (!filterUefa) return read.matches;
+    let list = filteredMatches.get(read);
+    if (!list) {
+      list = read.matches.filter(isUefaLeaguePhaseMatch);
+      filteredMatches.set(read, list);
+    }
+    return list;
+  };
   const clubs = cohortClubs
     .map((club) => {
       const read = summaries.get(club.id);
       const rows = read
-        ? teamRows(read.matches, club.id, scope || league?.id)
+        ? teamRows(matchesFor(read), club.id, scope || league?.id)
         : [];
       const xpts = rows
         .filter((x) => finite(x.xpts))
@@ -2013,7 +2090,9 @@ export function rebase(dossier, cohorts, label, options = {}) {
 /**
  * Competitions in which the club has played finished matches (`allRows`), for
  * the « Résultats et attendus » selector: the club's primary league first, then
- * every other engaged competition ordered by played matches descending.
+ * every other engaged competition ordered by played matches descending. For
+ * UEFA club competitions, only league/group-phase matches count so clubs
+ * eliminated in qualifying are not offered an empty standings table.
  */
 export function expectedCompetitions(base, dossier = base) {
   const source = base || dossier;
@@ -2022,27 +2101,38 @@ export function expectedCompetitions(base, dossier = base) {
   for (const comp of source.competitions || []) {
     if (comp?.id) byId.set(comp.id, comp);
   }
-  const played = new Map();
+  const rowsById = new Map();
   for (const row of source.allRows || []) {
     const id = row.match?.leagueId;
     if (!id) continue;
-    const prev = played.get(id);
-    if (prev) {
-      prev.played++;
-    } else {
-      const meta = byId.get(id);
-      played.set(id, {
-        id,
-        name: meta?.name || row.match.league || id,
-        country: meta?.country,
-        imageUrl: meta?.imageUrl,
-        played: 1,
-      });
+    let list = rowsById.get(id);
+    if (!list) {
+      list = [];
+      rowsById.set(id, list);
     }
+    list.push(row);
   }
-  if (!played.size) return [];
+  const played = [];
+  for (const [id, compRows] of rowsById) {
+    const kept = shouldFilterUefaLeaguePhase(
+      id,
+      compRows.map((row) => row.match),
+    )
+      ? compRows.filter((row) => isUefaLeaguePhaseMatch(row.match))
+      : compRows;
+    if (!kept.length) continue;
+    const meta = byId.get(id);
+    played.push({
+      id,
+      name: meta?.name || kept[0].match.league || id,
+      country: meta?.country,
+      imageUrl: meta?.imageUrl,
+      played: kept.length,
+    });
+  }
+  if (!played.length) return [];
   const primaryId = source.league?.id;
-  return [...played.values()].sort((a, b) => {
+  return played.sort((a, b) => {
     if (a.id === primaryId) return -1;
     if (b.id === primaryId) return 1;
     return b.played - a.played || a.name.localeCompare(b.name, "fr");
@@ -2055,9 +2145,7 @@ export function expectedCompetitions(base, dossier = base) {
  * competition's full cohort table has loaded.
  */
 export function competitionSelf(dossier, leagueId) {
-  const rows = (dossier?.allRows || []).filter(
-    (row) => row.match?.leagueId === leagueId,
-  );
+  const rows = competitionRows(dossier?.allRows, leagueId);
   return {
     id: dossier.id,
     name: dossier.name,
@@ -2086,6 +2174,7 @@ export function buildDossier({
     league,
     cohortClubs: [{ id, name: summary.name, imageUrl: summary.imageUrl }],
     summaries: new Map([[id, data]]),
+    leaguePhaseOnly: false,
   });
   const ranked = cohort?.clubs.some((club) => club.id === id)
     ? cohort
