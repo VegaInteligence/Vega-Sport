@@ -198,12 +198,18 @@ export function ogCard(kind, entityReady, images = {}, lang = "fr") {
 
   if (kind === "player") {
     const sub = [cardPosition(seo.position, lang), seo.club, seo.league].filter(Boolean).join(" · ") || copy.playerFallback;
+    const hasScore = seo.powerScore != null;
+    const tileLabel = hasScore ? copy.vegaScore : copy.matchGrade;
+    const tileValue = hasScore
+      ? num(seo.powerScore, 0)
+      : seo.grade != null
+        ? num(Math.round(seo.grade) / 10, 1)
+        : "—";
+    const tileColor = gradeColor(hasScore ? seo.powerScore : seo.grade);
     const gradeSub =
-      seo.powerScore != null && seo.powerRank != null
-        ? cardFormat(copy.scoreIndex, { score: num(seo.powerScore, 0), rank: seo.powerRank })
-        : seo.powerRank != null
-          ? cardFormat(copy.rankEurope, { rank: seo.powerRank })
-          : copy.currentSeason;
+      hasScore && seo.powerRank != null
+        ? cardFormat(copy.rankEurope, { rank: seo.powerRank })
+        : copy.currentSeason;
     return (
       <Frame kicker={season ? `${copy.playerKicker} · ${season}` : copy.playerKicker}>
         <div style={{ display: "flex", alignItems: "center", gap: 28, marginTop: 8 }}>
@@ -217,10 +223,10 @@ export function ogCard(kind, entityReady, images = {}, lang = "fr") {
         </div>
         <div style={{ display: "flex", gap: 22 }}>
           <Tile
-            label={copy.vegaGrade}
-            value={seo.grade != null ? num(seo.grade, 0) : "—"}
+            label={tileLabel}
+            value={tileValue}
             sub={gradeSub}
-            color={gradeColor(seo.grade)}
+            color={tileColor}
           />
           <Tile
             label={copy.goals}

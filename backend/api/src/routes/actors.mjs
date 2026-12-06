@@ -39,6 +39,12 @@ import { appearanceRecord } from "./performance.mjs";
 
 const ACTOR = { player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/, club: /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/ };
 
+const clubScoresFreshness = (season) =>
+  `SELECT greatest(
+    (SELECT max(computed_at) FROM api.player_levels WHERE season_id=${season}),
+    (SELECT max(computed_at) FROM api.power_players WHERE season_id=${season})
+  )`;
+
 /** The club's matches to come in the scope and their forecasts, as one value. forecast.refresh
  * rewrites them without an edition's version or a publication (GH139): the club's validators
  * read them. `season`, `club`, `editions` (null: the season's every edition): bound parameters. */
@@ -145,7 +151,20 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
          FROM f JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
          WHERE a.${kind === "player" ? "player_id" : "team_id"}=${actorId} AND ${paged("a")}) r)`
           : "'[]'::json"
-      } appearances,
+      } appearances,${
+        kind === "club" && withAppearances
+          ? `
+      (SELECT coalesce(jsonb_object_agg(api.public_id('player', sp.player_key), round(coalesce(lv.score, pp.score)::numeric, 1)), '{}'::jsonb)
+       FROM (
+         SELECT DISTINCT a.player_id AS player_key
+         FROM f JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
+         WHERE a.team_id=${actorId} AND ${paged("a")}
+       ) sp
+       LEFT JOIN api.player_levels lv ON lv.season_id=${season} AND lv.player_key=sp.player_key
+       LEFT JOIN api.power_players pp ON pp.season_id=${season} AND pp.player_key=sp.player_key
+       WHERE coalesce(lv.score, pp.score) IS NOT NULL) player_scores,`
+          : ""
+      }
       (SELECT coalesce(json_agg(r ORDER BY r.id),'[]'::json) FROM (
          SELECT k.public_id AS id,k.name,k.image_url,k.country,
            (SELECT array_agg(DISTINCT x.league_id ORDER BY x.league_id) FROM api.fixtures x
@@ -162,7 +181,8 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
 // The form of each kind's answer (its version names it): to change with it.
 // 2: each side's scoring (VI-23 stage 8): a read cached before it would read as unknown.
 // club-3: the matches to come's forecasts (GH139): a read cached before has none to show.
-const SHAPE = { league: "league-2", club: "club-3", player: "player-2" };
+// club-4: squad player season Score Vega map (`playerScores`, GH #441) on club reads with appearances.
+const SHAPE = { league: "league-2", club: "club-4", player: "player-2" };
 
 /**
  * The version of an actor's read that names no publication. A league's is its edition's.
@@ -171,7 +191,7 @@ const SHAPE = { league: "league-2", club: "club-3", player: "player-2" };
  * matches, the fixtures of a club and the appearances of a player. A club's takes its
  * matches to come's forecasts too, in the same statement.
  */
-function actorVersion(read, kind, scope, actor, resolved, now, { played = false } = {}) {
+function actorVersion(read, kind, scope, actor, resolved, now, { played = false, withAppearances = false } = {}) {
   if (kind === "league") return scopeVersion(read, SHAPE.league, scope, now);
   const values = [resolved.seasonId, resolved.actorId];
   const editions = scope.leagueIds === null ? null : `${bindValue(values, resolved.ids)}::int[]`;
@@ -179,14 +199,24 @@ function actorVersion(read, kind, scope, actor, resolved, now, { played = false 
     kind === "player"
       ? `api.player_appearances x WHERE x.player_id=$2::int`
       : `api.fixtures x WHERE (x.home_internal_id=$2::int OR x.away_internal_id=$2::int)`;
-  const shape = kind === "club" && played ? "club-played-1" : SHAPE[kind];
+  const shape = kind === "club" && played ? "club-played-2" : SHAPE[kind];
+  const clubExtra =
+    kind === "club"
+      ? !played && withAppearances
+        ? `SELECT json_build_array((${clubForecasts("$1::smallint", "$2::int", editions)}), (${clubScoresFreshness("$1::smallint")}))`
+        : !played
+          ? clubForecasts("$1::smallint", "$2::int", editions)
+          : withAppearances
+            ? clubScoresFreshness("$1::smallint")
+            : undefined
+      : undefined;
   return editionsVersion(
     read,
     [shape, scope.season, actor],
     `SELECT DISTINCT x.competition_season_id AS id FROM ${matches} AND x.season_id=$1::smallint${editions ? ` AND x.competition_season_id=ANY(${editions})` : ""}`,
     values,
     now,
-    kind === "club" && !played ? { extra: clubForecasts("$1::smallint", "$2::int", editions) } : undefined,
+    clubExtra ? { extra: clubExtra } : undefined,
   );
 }
 
@@ -233,7 +263,14 @@ export function createActorRoute(read, { clock = Date.now } = {}) {
     if (gate?.unchanged) return gate.unchanged;
     const resolved = await resolveActor(read, kind, scope, actor);
     if (versioned && !gate) {
-      gate = versionGate(req, params, await actorVersion(read, kind, scope, actor, resolved, clock(), { played: playedOnly }));
+      gate = versionGate(
+        req,
+        params,
+        await actorVersion(read, kind, scope, actor, resolved, clock(), {
+          played: playedOnly,
+          withAppearances: kind === "player" || includes.has("appearances"),
+        }),
+      );
       if (gate.unchanged) return gate.unchanged;
     }
     const request = actorQuery(kind, scope, actor, includes, pagination, params.get("generation"), resolved, { played: playedOnly, detail });
@@ -279,6 +316,7 @@ export function createActorRoute(read, { clock = Date.now } = {}) {
       fixtures: (snapshot.fixtures || []).map(kind === "club" ? clubFixture : fixture),
       matches,
       appearances,
+      ...(kind === "club" && request.withAppearances ? { playerScores: snapshot.player_scores || {} } : {}),
     };
     const total = Number(snapshot.total || 0);
     return readResponse(req, params, snapshot, data, {

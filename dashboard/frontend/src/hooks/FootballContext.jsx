@@ -139,7 +139,7 @@ const seasonPage = (path) => publicPathname(path);
 const metricBasis = (value) =>
   value === "per90" || value === "total" ? value : "perMatch";
 const FILTER_QUERY_KEYS = ["q", "league", "minutes", "basis", "ranking", "leagues"];
-const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "from", "to", "stats"];
+const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "smin", "from", "to", "stats"];
 const Context = FootballContext;
 export const useFootball = () => useContext(Context);
 export const useFootballData = () => useContext(FootballDataContext) || useContext(Context);

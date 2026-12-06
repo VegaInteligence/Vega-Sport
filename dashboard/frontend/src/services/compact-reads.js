@@ -97,8 +97,13 @@ export function playerReadParams(
 ) {
   const filters = f.filters,
     advanced = cohort
-      ? { ...filters.advanced, positions: [], grade: null, conditions: [] }
+      ? { ...filters.advanced, positions: [], grade: null, minScore: null, conditions: [] }
       : filters.advanced || EMPTY_ADVANCED;
+  const advQuery = advancedQuery(advanced);
+  // Zero-downtime progressive capability: only forward smin when advertised by the API (GH #441).
+  if (!cohort && f.manifest?.capabilities?.playerScoreMin !== true) {
+    delete advQuery.smin;
+  }
   // A cohort is its players' profiles. Where the API gives them alone, the request names
   // no publication: the API validates the answer by what it is made from, and whoever
   // holds it (this browser, the distribution) keeps it until that changes. Named by the
@@ -132,9 +137,9 @@ export function playerReadParams(
     ...(cleanTeams ? { teams: cleanTeams } : {}),
     basis: cohort ? "total" : filters.basis,
     match: filters.match !== "all" ? filters.match : "",
-    ...advancedQuery(advanced),
+    ...advQuery,
     ranking: cohort || ranking === "all" ? "" : ranking,
-    sort: cohort ? "name" : sort?.key || "grade",
+    sort: cohort ? "name" : sort?.key || "score",
     direction: cohort ? "asc" : sort?.direction || "desc",
     page,
     limit,
@@ -468,6 +473,10 @@ export function mergeActorPages(result, manifest, season) {
     "competitions",
     "metrics",
   ];
+  const playerScores = Object.assign(
+    {},
+    ...result.pages.map((page) => page?.playerScores || {}),
+  );
   return {
     meta: {
       storage: manifest.storage,
@@ -476,6 +485,7 @@ export function mergeActorPages(result, manifest, season) {
       ...result.meta,
       complete: true,
     },
+    ...(Object.keys(playerScores).length ? { playerScores } : {}),
     ...Object.fromEntries(
       names.map((name) => [
         name,

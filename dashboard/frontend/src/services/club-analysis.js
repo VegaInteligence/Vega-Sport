@@ -363,9 +363,15 @@ export function clubSquad(data, club, options = {}) {
   const rows = data.appearances.filter(
     (row) => row.teamId === club.id && valid.has(row.matchId),
   );
-  const profiles = aggregateSeasonPlayers(rows).sort(
-    (a, b) => b.minutes - a.minutes || a.name.localeCompare(b.name, "fr"),
-  );
+  const scores = data.playerScores || {};
+  const profiles = aggregateSeasonPlayers(rows)
+    .map((p) => {
+      const s = Number(scores[p.id]);
+      return { ...p, score: scores[p.id] != null && Number.isFinite(s) ? s : null };
+    })
+    .sort(
+      (a, b) => b.minutes - a.minutes || a.name.localeCompare(b.name, "fr"),
+    );
   const lineups = new Map();
   for (const row of rows)
     if (row.starter === true) {

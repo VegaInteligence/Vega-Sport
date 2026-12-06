@@ -59,6 +59,7 @@ export const EMPTY_ADVANCED = Object.freeze({
   venue: "all",
   result: "all",
   grade: null,
+  minScore: null,
   from: "",
   to: "",
   conditions: [],
@@ -66,6 +67,7 @@ export const EMPTY_ADVANCED = Object.freeze({
 
 export function parseAdvanced(params) {
   const grade = Number.parseFloat(params.get("gmin") ?? "");
+  const minScore = Number.parseFloat(params.get("smin") ?? "");
   return {
     positions: (params.get("pos") || "")
       .split(",")
@@ -74,6 +76,7 @@ export function parseAdvanced(params) {
     venue: option(params.get("venue"), VENUES),
     result: option(params.get("result"), RESULTS),
     grade: Number.isFinite(grade) ? grade : null,
+    minScore: Number.isFinite(minScore) && minScore >= 0 && minScore <= 100 ? minScore : null,
     from: day(params.get("from")),
     to: day(params.get("to")),
     conditions: (params.get("stats") || "")
@@ -97,6 +100,7 @@ export function advancedQuery(advanced = EMPTY_ADVANCED) {
     venue: advanced.venue === "all" ? "" : advanced.venue,
     result: advanced.result === "all" ? "" : advanced.result,
     gmin: isNumber(advanced.grade) ? String(advanced.grade) : "",
+    smin: isNumber(advanced.minScore) ? String(advanced.minScore) : "",
     from: advanced.from,
     to: advanced.to,
     stats: advanced.conditions
@@ -213,10 +217,16 @@ export function advancedChips(advanced) {
       label: labelOf(RESULTS, advanced.result),
       clear: (a) => ({ ...a, result: "all" }),
     });
+  if (isNumber(advanced.minScore))
+    chips.push({
+      key: "smin",
+      label: `Score Vega ≥ ${String(advanced.minScore).replace(".", ",")}`,
+      clear: (a) => ({ ...a, minScore: null }),
+    });
   if (isNumber(advanced.grade))
     chips.push({
       key: "gmin",
-      label: `Note Vega ≥ ${String(advanced.grade).replace(".", ",")}`,
+      label: `Note ≥ ${String(advanced.grade).replace(".", ",")}`,
       clear: (a) => ({ ...a, grade: null }),
     });
   if (advanced.from || advanced.to)

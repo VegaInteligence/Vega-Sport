@@ -98,7 +98,7 @@ const TERMS = {
   "défense de surface": "Rôle de défenseur central : dégagements, duels aériens, tirs bloqués.",
   "points forts": "Ses statistiques aux centiles les plus élevés.",
   "points faibles": "Ses statistiques aux centiles les plus bas.",
-  "forme récente": "Sa note Vega sur ses derniers matchs.",
+  "forme récente": "Sa note sur 10 lors de ses derniers matchs.",
   "profil de jeu": "Où il joue et comment il frappe, d'après ses actions et ses tirs.",
   "contexte d'équipe": "Le style de son club dans son championnat.",
 

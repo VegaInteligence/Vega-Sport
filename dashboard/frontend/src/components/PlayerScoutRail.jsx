@@ -31,7 +31,6 @@ import {
   nationalTeamName,
 } from "../services/national-flags.js";
 import { PositionsPitch } from "./PlayerScoutCharts.jsx";
-import { matchGrade10 } from "../services/grades.js";
 import { availability, injuryRows, usePlayerInjuries } from "../services/player-availability.js";
 import { Term } from "./Hint.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -476,6 +475,7 @@ export function PlayerScoutStrip({
   identity,
   profile,
   team,
+  vega = null,
   actions,
 }) {
   const { t, td, locale } = useI18n();
@@ -518,10 +518,10 @@ export function PlayerScoutStrip({
       label: td("player.rail.goalsAssists"),
       value: `${formatLocalizedNumber(goals, 0, locale)} · ${formatLocalizedNumber(assists ?? 0, 0, locale)}`,
     },
-    profile?.grade != null && {
-      termLabel: "Note / match",
-      label: td("player.overview.matchGradeAvg"),
-      value: formatLocalizedNumber(matchGrade10(profile.grade), 1, locale),
+    vega?.value != null && {
+      termLabel: "Score Vega",
+      label: td("player.tile.vegaIndex"),
+      value: formatLocalizedNumber(vega.value, 0, locale),
     },
   ].filter(Boolean);
   if (!mounted) return null;
