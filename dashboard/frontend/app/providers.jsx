@@ -1,7 +1,8 @@
 "use client";
-import React, { useLayoutEffect, useRef } from "react";
+import React, { useLayoutEffect, useMemo, useRef } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import { FootballProvider, useFootball } from "../src/hooks/FootballContext.jsx";
+import { StaticRenderContext, useStaticQuery } from "../src/hooks/useStaticRender.js";
 import { ResearchProvider } from "../src/hooks/ResearchContext.jsx";
 import { publicPathname, routeEntitySegment, routeExists, routeNeedsSeason } from "../src/services/route-data.js";
 import ResourceBootstrap from "../src/components/ResourceBootstrap.jsx";
@@ -47,15 +48,18 @@ function routeHasServerBootstrap(rawPathname, params) {
  *   the shared cache and (only on cold SSR hydration before the persistent provider has `manifest`)
  *   provides the initial request-scoped SSR context for zero-skeleton byte-0 paint.
  */
-export default function Providers({ children, bootstrap, home = false, scoped = false }) {
+export default function Providers({ children, bootstrap, home = false, scoped = false, renderedAt = null }) {
   const rawPathname = usePathname();
   const pathname = publicPathname(rawPathname);
+  // A static page (renderedAt given by its route): hydrate as its HTML was made, without the query (GH #439).
+  const staticRender = useMemo(() => (renderedAt == null ? null : { renderedAt }), [renderedAt]);
   if (home || scoped) {
-    return (
+    const seed = (
       <BootstrapSeed rawPathname={rawPathname} pathname={pathname} bootstrap={bootstrap}>
         {children}
       </BootstrapSeed>
     );
+    return staticRender ? <StaticRenderContext.Provider value={staticRender}>{seed}</StaticRenderContext.Provider> : seed;
   }
   useBackMemory();
   if (!routeExists(pathname)) return children;
@@ -103,7 +107,7 @@ function BootstrapSeed({ children, rawPathname, pathname, bootstrap }) {
 }
 
 function DataProviders({ children, rawPathname, pathname, bootstrap, persistent = false }) {
-  const params = useSearchParams();
+  const params = useStaticQuery(useSearchParams());
   const deferToPageBootstrap = persistent && routeHasServerBootstrap(rawPathname || pathname, params);
   return (
     <ResourceBootstrap bootstrap={bootstrap}>

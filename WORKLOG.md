@@ -1,3 +1,17 @@
+# WORKLOG — GH #439 / VI-225 : hydratation de `/matchs` (React #418)
+
+- **Goal** : `/matchs` s'hydrate sans erreur, quelles que soient la query de l'adresse et l'horloge du visiteur. ISR conservé.
+- **Issue** : `GH #439` / `VI-225` (In Progress). Branche `fix/matchs-hydration-418`, rebasée sur `origin/main@5447dd56`, worktree `Vega-Sport-matchs418`. Défaut relevé pendant VI-224.
+- **Cause** : la page est `force-static` (ISR 300 s). Son HTML est rendu sans query (`useSearchParams()` vide côté serveur) et à l'heure de génération. Le client hydratait avec la vraie query (`day`, `week`, `tab`, `league`, `focus`, `season`) et `Date.now()`.
+- **Key decisions** :
+  - `StaticRenderContext` (`src/hooks/useStaticRender.js`) posé par `renderDirectoryRoute` via `Providers` (`renderedAt = bootstrap.createdAt ?? Date.now()`).
+  - `useStaticQuery(useSearchParams())` utilisé dans `FootballProvider`, `DataProviders`, `MatchesPage` et `CalendarPage`.
+  - Horloge du calendrier initialisée à `renderedAt` pendant l'hydratation, puis `Date.now()` au montage ; `useLiveScores` attend la fin de l'hydratation (`H9`).
+  - Harnais des tests de composants (`tests/support/render-component.mjs`) résout `useStaticRender.js` vers le vrai module.
+- **Progress** : rebasé sur `origin/main@5447dd56`, validé (`matchs-hydration.e2e.mjs` **10/10 PASS**, unitaires **1 399/1 401**, budgets **4/4 PASS** : CSS `134 729 / 163 840 o`, max CSS `21 687 / 32 768 o`, max JS `97 280 / 112 640 o`, JS total `1 277 386 / 1 310 720 o`), commité et PR ouverte (`Fixes #439`). Preuves : `docs/audits/2026-12-06/preuves/gh439-matchs-hydration/EVIDENCE.md`.
+
+---
+
 ## CloudWatch anti-flap & live freshness tuning | 6 décembre 2026 | branche `fix/gh450-alerts-anti-flap`
 
 - **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#450` · Linear `VI-232` (statut `In Progress`, lié à `VI-195`).
@@ -7,6 +21,8 @@
   - Élimination systémique du flapping modulo-5 sur les 14 alarmes multi-périodes `Period: 300` non-heartbeat (`alerts.yaml` + `alerts-edge.yaml`) en fenêtres glissantes uniques `1/1` (`600/900/1800 s`) avec statistiques résistantes aux pics d'une minute (`Sum`, `Average`, `p90`/`p95`, `INSIGHT_RULE_METRIC` — jamais `Maximum`/`Minimum` sur `Period >= 600`).
   - Preuve & tests-first : [EVIDENCE.md](docs/audits/2026-12-06/preuves/gh450-alerts-anti-flap/EVIDENCE.md) (`FM-1`..`FM-10`, RED `28 failures` avant édition YAML).
 - **Prochaine action** : valider tests GREEN + `cfn-lint`, ouvrir PR (`Fixes #450`), résoudre les retours Codex/CI, merger, déployer `components=alerts` (`us-east-2` & `us-east-1`) et vérifier live dans CloudWatch.
+
+---
 
 ## Power Ranking (navbar + onglet Nations) & refonte `/nations/` | 6 décembre 2026 | branche `feat/gh445-power-ranking-nations-nav`
 
@@ -25,6 +41,8 @@
   - Build Next.js : **167/167 pages** en 3,1 s ; **4/4 budgets CI verts** (CSS `128,6/160 KiB`, max CSS `21,2/32 KiB`, max JS `73,3/110 KiB`, JS total `1 227,5/1 280 KiB`).
   - E2E Playwright : `power-ranking-nations-nav.e2e.mjs` **8/8 PASS**, `navbar.e2e.mjs` **20/20 PASS**, `nation-page.e2e.mjs` **31/32 PASS** (seul `X1` préexistant `VI-228`), `header.e2e.mjs` **35/37 PASS** (tous les contrôles `.topbar` passent ; 2 échecs `sideways` à 641/660 px causés par `a.card.home-number` sur `/`).
 - **Prochaine action** : commiter sur `feat/gh445-power-ranking-nations-nav` (`Fixes #445`), synchroniser le commentaire de validation sur `VI-229`, puis pousser / ouvrir la PR selon instruction utilisateur.
+
+---
 
 ## Optimisations site (Lots 1–4) | 5–6 décembre 2026 | branche `perf/site-optimizations`
 

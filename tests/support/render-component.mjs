@@ -16,6 +16,8 @@ import * as i18nDetailsClient from "../../dashboard/frontend/src/i18n/details-cl
 import * as i18nFormatters from "../../dashboard/frontend/src/i18n/formatters.js";
 import * as brandConfig from "../../dashboard/frontend/src/brand-config.js";
 import detailsFr from "../../dashboard/frontend/src/i18n/details-fr.js";
+// GH #439: the real module (it only needs React): outside a static page it passes the query and the time through.
+import * as staticRender from "../../dashboard/frontend/src/hooks/useStaticRender.js";
 import frMessages from "../../dashboard/frontend/src/i18n/messages/fr.js";
 
 const glossaryClientStub = Object.freeze({
@@ -83,6 +85,9 @@ export function resolveI18nStub(name) {
   }
   if (name === "../brand-config.js" || name === "./brand-config.js") {
     return brandConfig;
+  }
+  if (name === "../hooks/useStaticRender.js" || name === "./useStaticRender.js") {
+    return staticRender;
   }
   if (name === "../i18n/details-fr.js" || name === "./i18n/details-fr.js") {
     return { __esModule: true, default: detailsFr };

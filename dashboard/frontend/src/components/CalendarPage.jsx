@@ -7,6 +7,7 @@
 import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { useStaticHydration, useStaticQuery, useStaticRender } from "../hooks/useStaticRender.js";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useFavourites from "../hooks/useFavourites.js";
@@ -65,7 +66,17 @@ function nextParisMidnightMs(now) {
   return hi + 1000;
 }
 function useClock(active = true, wakeAt = null) {
-  const [now, setNow] = useState(() => Date.now());
+  // A static page's HTML shows the days and the matches' states at the time it was made: hydrate with that
+  // time, then take the real one at once (GH #439).
+  const staticRender = useStaticRender();
+  const serverTime = useStaticHydration() ? staticRender.renderedAt : null;
+  const [now, setNow] = useState(() => serverTime ?? Date.now());
+  const fromServer = useRef(serverTime != null);
+  useEffect(() => {
+    if (!fromServer.current) return;
+    fromServer.current = false;
+    setNow(Date.now());
+  }, []);
   useEffect(() => {
     const update = () => setNow(Date.now());
     const timer = active ? window.setInterval(update, 30_000) : null;
@@ -428,7 +439,8 @@ const Empty = ({ text, children }) => (
 export default function CalendarPage({ saved = false }) {
   const f = useFootball(),
     { lang, t } = useI18n(),
-    search = useSearchParams();
+    // The static page's HTML had no query: none while it hydrates, then the real one (GH #439).
+    search = useStaticQuery(useSearchParams());
   const [clockActive, setClockActive] = useState(false);
   const [clockWakeAt, setClockWakeAt] = useState(null);
   const now = useClock(clockActive, clockWakeAt),
@@ -514,7 +526,10 @@ export default function CalendarPage({ saved = false }) {
         .map((e) => e.fixture.id),
     [entries, now],
   );
-  const liveScores = useLiveScores(liveCandidateIds, !saved && liveCandidateIds.length > 0);
+  // Not while a static page hydrates: that render still draws the served day, whose live work would be
+  // started for nothing when the address asks for another one (GH #439).
+  const staticHydration = useStaticHydration();
+  const liveScores = useLiveScores(liveCandidateIds, !staticHydration && !saved && liveCandidateIds.length > 0);
   const { hasLiveWindow, nextWakeAt } = useMemo(() => {
     let earliestWake = nextParisMidnightMs(now);
     if (!entries?.length) return { hasLiveWindow: false, nextWakeAt: earliestWake };

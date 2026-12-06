@@ -1,5 +1,6 @@
 "use client";
 import { usePathname, useSearchParams } from "next/navigation";
+import { useStaticQuery } from "./useStaticRender.js";
 import React, {
   createContext,
   useCallback,
@@ -151,7 +152,8 @@ export function FootballProvider({
   initialState,
   passthroughWhileBootstrapping = false,
 }) {
-  const initial = useSearchParams();
+  // On a static page, the query its HTML was made with (none) while it hydrates, then the real one (GH #439).
+  const initial = useStaticQuery(useSearchParams());
   const rawPathname = usePathname();
   const pathname = publicPathname(rawPathname);
   const entitySeg = routeEntitySegment(rawPathname);
