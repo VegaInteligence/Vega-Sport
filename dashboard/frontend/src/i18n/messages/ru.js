@@ -489,6 +489,7 @@ export default Object.freeze({
   "competitions.unnamedPhases": "Названия некоторых стадий не указаны.",
   "competitions.phaseAria": "Этап таблицы",
   "competitions.bracketSeriesAria": "Сетка плей-офф",
+  "competitions.seriesGame": "М{num}",
   "competitions.phase.regular": "Регулярный сезон",
   "competitions.phase.playoffs": "Плей-офф",
   "competitions.phase.playout": "Стыковые матчи",

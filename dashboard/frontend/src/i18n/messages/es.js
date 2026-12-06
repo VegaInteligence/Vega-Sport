@@ -489,6 +489,7 @@ export default Object.freeze({
   "competitions.unnamedPhases": "El nombre de algunas fases no está especificado.",
   "competitions.phaseAria": "Fase de la clasificación",
   "competitions.bracketSeriesAria": "Cuadro de playoffs",
+  "competitions.seriesGame": "P{num}",
   "competitions.phase.regular": "Fase regular",
   "competitions.phase.playoffs": "Playoffs",
   "competitions.phase.playout": "Play-out",

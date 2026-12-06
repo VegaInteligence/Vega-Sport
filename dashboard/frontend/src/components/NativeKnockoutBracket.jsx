@@ -77,8 +77,11 @@ export default function NativeKnockoutBracket({
 
   const domesticBrackets = useMemo(() => {
     if (!domesticPlayoff || !resource.value) return [];
-    return domesticPlayoffBrackets(matches, resource.value.rounds, { standings: resource.value.standings });
-  }, [domesticPlayoff, matches, resource.value]);
+    return domesticPlayoffBrackets(matches, resource.value.rounds, {
+      standings: resource.value.standings,
+      competitionId: competition.id,
+    });
+  }, [domesticPlayoff, matches, resource.value, competition.id]);
 
   const bracketMatches = useMemo(() => {
     if (!resource.value) return [];

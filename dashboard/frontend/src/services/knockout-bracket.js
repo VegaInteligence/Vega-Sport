@@ -33,37 +33,49 @@ function matchExactKnockoutStage(name) {
   return null;
 }
 
-const KNOWN_BRACKET_PREFIX = /^(?:apertura|clausura|conference|promotion(?: play ?offs?)?|relegation(?: play ?outs?| play ?offs?)?|play ?offs?|play ?outs?|championship|finals?)$/i;
+const KNOWN_BRACKET_PREFIX = /^(?:apertura|clausura|(?:(?:eastern|western)\s+)?conference|promotion(?: play ?offs?)?|relegation(?: play ?outs?| play ?offs?)?|play ?offs?|play ?outs?|championship|finals?)$/i;
+
+function parsePrefixedKnockout(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const full = normalizeText(raw).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+  // Ordinary hyphenated round names like "Semi-final" or "Quarter-final" are unprefixed stages.
+  const exact = matchExactKnockoutStage(full);
+  if (exact) return { stage: exact, prefix: "" };
+  // Spaced separator or colon ("Apertura - Quarter-finals", "Promotion Play-offs - Semi-final", "Play-offs: Final").
+  const sep = /^(.+?)(?:\s+[-–—]\s+|\s*:\s*)(.+)$/.exec(raw);
+  if (sep) {
+    const normPrefix = normalizeText(sep[1]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+    const suffix = normalizeText(sep[2]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+    const stage = KNOWN_BRACKET_PREFIX.test(normPrefix) ? matchExactKnockoutStage(suffix) : null;
+    if (stage) return { stage, prefix: sep[1].trim() };
+  }
+  // Space-separated known prefix + stage ("Apertura Final", "Apertura Semi-final", "Promotion Play-offs Final").
+  const spaced = /^(.+?)\s+(1\/32|1\/16|1\/8|1\/4|1\/2|round of (?:64|32|16)|quarter[- ]?finals?|semi[- ]?finals?|grand[- ]?final|final|finale)$/i.exec(raw);
+  if (spaced) {
+    const normPrefix = normalizeText(spaced[1]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+    const suffix = normalizeText(spaced[2]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+    const stage = KNOWN_BRACKET_PREFIX.test(normPrefix) ? matchExactKnockoutStage(suffix) : null;
+    if (stage) return { stage, prefix: spaced[1].trim() };
+  }
+  // Unspaced dash separator only when the left side is a known bracket prefix (rejects "1/4-final", "Qualifying-Final").
+  const compactSep = /^([a-zA-Z ]+?)[-–—](.+)$/.exec(raw);
+  if (compactSep) {
+    const normPrefix = normalizeText(compactSep[1]).replace(/\s+/g, " ").trim();
+    const suffix = normalizeText(compactSep[2]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+    const stage = KNOWN_BRACKET_PREFIX.test(normPrefix) ? matchExactKnockoutStage(suffix) : null;
+    if (stage) return { stage, prefix: compactSep[1].trim() };
+  }
+  return null;
+}
 
 /** Extract a sub-tournament prefix before a knockout stage (e.g. "Apertura - Quarter-finals" -> "Apertura"). */
 export function knockoutBracketPrefix(value) {
-  const raw = String(value ?? "").trim();
-  if (!raw) return "";
-  const sep = /^(.+?)\s*(?:[-–—]|:)\s*(.+)$/.exec(raw);
-  if (sep) {
-    const suffix = normalizeText(sep[2]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
-    if (matchExactKnockoutStage(suffix)) return sep[1].trim();
-  }
-  return "";
+  return parsePrefixedKnockout(value)?.prefix || "";
 }
 
 export function knockoutStage(value) {
-  const raw = String(value ?? "").trim();
-  if (!raw) return null;
-  const name = normalizeText(raw).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
-  const exact = matchExactKnockoutStage(name);
-  if (exact) return exact;
-  const sep = /^(.+?)\s*(?:[-–—]|:)\s*(.+)$/.exec(raw);
-  if (sep) {
-    const suffix = normalizeText(sep[2]).replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
-    const fromSuffix = matchExactKnockoutStage(suffix);
-    if (fromSuffix) return fromSuffix;
-  }
-  const spaced = /^([a-z0-9 ]+?)\s+(1\/32|1\/16|1\/8|1\/4|1\/2|round of (?:64|32|16)|quarter ?finals?|semi ?finals?|grand final|final|finale)$/.exec(name);
-  if (spaced && KNOWN_BRACKET_PREFIX.test(spaced[1].trim())) {
-    return matchExactKnockoutStage(spaced[2]);
-  }
-  return null;
+  return parsePrefixedKnockout(value)?.stage || null;
 }
 
 const teamName = (value) => normalizeText(value).trim().replace(/\s+/g, " ");
@@ -214,16 +226,32 @@ export function buildKnockoutBracket(matches) {
   if (firstNamed > 0 && unnamed.length === groups.get(STAGES[firstNamed].key).length * 2) groups.set(STAGES[firstNamed - 1].key, unnamed);
   let rounds = STAGES.filter((stage) => groups.has(stage.key)).map((stage) => ({ ...stage, matches: [...groups.get(stage.key)].sort(dateOrder) }));
   let preliminary = null;
-  if (
+  const isUefaPlayoff =
     rounds.length > 1 &&
-    (
-      // UEFA League Phase play-off round (8 ties -> 8 R16 ties)
-      (rounds[0].key === "round32" && rounds[1].key === "round16" && rounds[0].matches.length === rounds[1].matches.length && rounds[0].matches.some((match) => match.legs?.length)) ||
-      // Domestic play-in / Wild Card rounds where top seeds receive a bye into the next round
-      // (e.g. A-League & Serie B 2 QF -> 2 SF, Austrian BL 1 SF -> 1 Final, MLS 2 Wild Card -> 8 R16)
-      (rounds[0].matches.length <= rounds[1].matches.length && rounds[0].key !== "final")
-    )
-  ) {
+    rounds[0].key === "round32" &&
+    rounds[1].key === "round16" &&
+    rounds[0].matches.length === rounds[1].matches.length &&
+    rounds[0].matches.some((match) => match.legs?.length);
+  const isDomesticPlayIn = (() => {
+    if (rounds.length <= 1 || rounds[0].key === "final" || rounds[0].matches.length > rounds[1].matches.length) {
+      return false;
+    }
+    const r0Teams = new Set(rounds[0].matches.flatMap((m) => [teamName(m.home), teamName(m.away)]).filter(Boolean));
+    const r1RawNames = rounds[1].matches.flatMap((m) => [m.home, m.away]).filter(Boolean);
+    const r1Teams = new Set(r1RawNames.map((n) => teamName(n)).filter(Boolean));
+    let advancing = 0, realByes = 0;
+    for (const raw of r1RawNames) {
+      const tn = teamName(raw);
+      if (!tn) continue;
+      if (r0Teams.has(tn)) advancing++;
+      else if (!isPlaceholderName(raw)) realByes++;
+    }
+    const hasPlaceholder = r1RawNames.some((raw) => isPlaceholderName(raw));
+    // Domestic play-in / Wild Card rounds where top seeds receive a bye into rounds[1]
+    // (e.g. A-League & Serie B 2 QF -> 2 SF, Austrian BL 1 SF -> 1 Final, MLS 2 Wild Card -> 8 R16).
+    return (advancing > 0 && realByes > 0) || (hasPlaceholder && realByes > 0 && rounds[0].matches.length < rounds[1].matches.length);
+  })();
+  if (isUefaPlayoff || isDomesticPlayIn) {
     preliminary = { ...rounds[0], label: "Barrages" };
     rounds = rounds.slice(1);
   }
@@ -448,7 +476,7 @@ function buildDomesticTie(key, stage, roundName, rawGames, { isSeries = false } 
     }
     const decided = wins[0] >= 2 || wins[1] >= 2;
     const allFinished = legs.every((l) => l.status === "finished");
-    const complete = decided || (allFinished && wins[0] !== wins[1]);
+    const complete = decided || (games.length >= 3 && allFinished && wins[0] !== wins[1]);
     // Drop unplayed Game 3s once a Best-of-3 series is already decided (e.g. 2-0 sweep in MLS Round 1).
     const shownLegs = decided ? legs.filter((l) => l.status === "finished") : legs;
     return {
@@ -488,6 +516,9 @@ function buildDomesticTie(key, stage, roundName, rawGames, { isSeries = false } 
   };
 }
 
+// Domestic leagues whose specific knockout stage uses Best-of-3 series (even if all ties finish 2-0 with no Game 3).
+const BEST_OF_THREE_STAGES = { l_0eg6C9: new Set(["round16"]) };
+
 /**
  * Reconstruct a verified post-regular elimination tree when a league's playoffs carry no round_name
  * (e.g. USL Championship 8->4->2->1, Canadian Premier League 2x2->1, MLS 2026 Bo3 + QF + SF placeholders).
@@ -501,35 +532,47 @@ function reconstructUnlabelledPlayoffTies(cleanMatches, rounds, options = {}) {
   if (!dated.length) return [];
 
   let candidates = [];
+  let partialPreviewFallback = false;
   const regularDated = dated.filter((m) => REGULAR_ROUND_RE.test(roundOf(m, rounds)));
   if (regularDated.length > 0) {
     const lastRegDate = regularDated.at(-1).date;
     candidates = dated.filter((m) => !roundOf(m, rounds) && m.date > lastRegDate);
   } else {
     // Mode B: all matches unlabelled (e.g. MLS 2026). Use uniform SportScore regular-season played count
-    // or explicit knockout placeholders ('Winner QF 1', etc.) to separate post-season from regular season.
+    // (when full-season fixtures are loaded) or explicit knockout placeholders ('Winner QF 1', etc.).
     const st = options.standings;
     let regularCount = null;
+    let teamCount = 0;
     if (st?.source === "SportScore" && Array.isArray(st.tables) && st.tables.length) {
       const regTables = st.tables.filter((t) => !t.stage || t.stage === "regular");
       const allRows = (regTables.length ? regTables : st.tables).flatMap((t) => t.rows || []);
       const counts = new Set(allRows.map((r) => r.played).filter((p) => Number.isInteger(p) && p > 0));
-      if (allRows.length >= 4 && counts.size === 1) regularCount = [...counts][0];
+      if (allRows.length >= 4 && counts.size === 1) {
+        regularCount = [...counts][0];
+        teamCount = allRows.length;
+      }
     }
     if (regularCount != null) {
       const seen = new Map();
+      const postReg = [];
+      let reachedRegular = false;
       for (const m of dated) {
         const h = m.home_team || m.home, a = m.away_team || m.away;
         const hk = teamKey(h), ak = teamKey(a);
         const placeholder = isPlaceholderName(h.name) || isPlaceholderName(a.name);
-        if (placeholder || ((seen.get(hk) || 0) >= regularCount && (seen.get(ak) || 0) >= regularCount)) {
-          candidates.push(m);
+        if (!placeholder && (seen.get(hk) || 0) >= regularCount && (seen.get(ak) || 0) >= regularCount) {
+          reachedRegular = true;
+          postReg.push(m);
+        } else if (placeholder) {
+          postReg.push(m);
         } else if (m.status === "finished" || m.finished === true) {
           seen.set(hk, (seen.get(hk) || 0) + 1);
           seen.set(ak, (seen.get(ak) || 0) + 1);
         }
       }
-    } else {
+      if (reachedRegular) candidates = postReg;
+    }
+    if (!candidates.length) {
       const placeholders = dated.filter((m) => {
         const h = m.home_team || m.home, a = m.away_team || m.away;
         return isPlaceholderName(h.name) || isPlaceholderName(a.name);
@@ -537,6 +580,25 @@ function reconstructUnlabelledPlayoffTies(cleanMatches, rounds, options = {}) {
       if (placeholders.length >= 2) {
         const cutoff = noon(placeholders[0].date) - 21 * DAY;
         candidates = dated.filter((m) => noon(m.date) >= cutoff);
+      } else if (
+        regularCount != null &&
+        regularCount >= 24 &&
+        teamCount >= 4 &&
+        dated.length < (teamCount * regularCount) / 2 &&
+        dated.every((m) => m.status === "finished" || m.finished === true)
+      ) {
+        // Partial fixture preview of a completed unlabelled-playoff league (e.g. finished MLS Cup after Dec 18
+        // when no placeholders remain): isolate trailing block after any >= 10-day post-regular break;
+        // gated below on a strictly narrowing >= 3-round connected elimination bracket ending in 1 final.
+        let splitIdx = 0;
+        for (let i = 1; i < dated.length; i++) {
+          if (dayDiff(dated[i - 1].date, dated[i].date) >= 10) splitIdx = i;
+        }
+        const tail = dated.slice(splitIdx);
+        if (tail.length >= 7) {
+          candidates = tail;
+          partialPreviewFallback = true;
+        }
       }
     }
   }
@@ -619,19 +681,36 @@ function reconstructUnlabelledPlayoffTies(cleanMatches, rounds, options = {}) {
     realTies.filter((t) => depth.get(t) === maxDepth - idx),
   );
 
-  // Place placeholder ties cleanly: same window (<= 3d) as depth-0 -> join last wave; strictly later -> append as next wave.
+  // Place placeholder ties cleanly: same window (<= 3d) as depth-0 -> join last wave; strictly later -> split into
+  // consecutive waves whenever adjacent placeholder dates are > 4 days apart (e.g. MLS SF + Final placeholders).
   if (phTies.length) {
     const lastRealWave = byDepth.at(-1);
     const lastRealDate = lastRealWave.reduce((mx, t) => (t.lastDate > mx ? t.lastDate : mx), "");
     const sameWindow = phTies.filter((t) => dayDiff(lastRealDate, t.firstDate) <= 3);
-    const laterPh = phTies.filter((t) => dayDiff(lastRealDate, t.firstDate) > 3);
+    const laterPh = phTies
+      .filter((t) => dayDiff(lastRealDate, t.firstDate) > 3)
+      .sort((x, y) => x.firstDate.localeCompare(y.firstDate) || x.pairKey.localeCompare(y.pairKey));
     if (sameWindow.length) lastRealWave.push(...sameWindow);
-    if (laterPh.length) byDepth.push(laterPh);
+    if (laterPh.length) {
+      const phWaves = [[laterPh[0]]];
+      for (let i = 1; i < laterPh.length; i++) {
+        const prevWave = phWaves.at(-1);
+        if (dayDiff(prevWave.at(-1).firstDate, laterPh[i].firstDate) > 4) {
+          phWaves.push([laterPh[i]]);
+        } else {
+          prevWave.push(laterPh[i]);
+        }
+      }
+      byDepth.push(...phWaves);
+    }
   }
 
   const waves = byDepth.filter((w) => w.length > 0);
   if (!waves.length) return [];
-  if (waves.length === 1 && waves[0].length > 1) return [];
+  // Reject a stray single 1-leg unlabelled postponed match after J34; require >= 2 legs or a placeholder tie for 1-wave brackets.
+  if (waves.length === 1) {
+    if (waves[0].length !== 1 || (waves[0][0].games.length < 2 && !waves[0][0].placeholder)) return [];
+  }
 
   // Allow an initial play-in / Wild Card wave (e.g. MLS 2 Wild Card ties feeding into 8 Round-1 ties).
   let playInWave = null;
@@ -646,9 +725,10 @@ function reconstructUnlabelledPlayoffTies(cleanMatches, rounds, options = {}) {
   }
 
   // Main waves must strictly narrow down to <= 2 ties (final or 2 semi-finals).
+  if (partialPreviewFallback && (mainWaves.length < 3 || mainWaves.at(-1).length !== 1)) return [];
   if (mainWaves.at(-1).length > 2) return [];
   for (let i = 1; i < mainWaves.length; i++) {
-    if (mainWaves[i].length >= mainWaves[i - 1].length && !(mainWaves[i - 1].length === 1 && mainWaves[i].length === 1)) {
+    if (mainWaves[i].length >= mainWaves[i - 1].length) {
       return [];
     }
   }
@@ -668,106 +748,142 @@ function reconstructUnlabelledPlayoffTies(cleanMatches, rounds, options = {}) {
       if (built) result.push(built);
     }
   }
+  const bo3Stages = BEST_OF_THREE_STAGES[options.competitionId];
   mainWaves.forEach((wave, wi) => {
     const stage = STAGE_ORDER[startIdx + wi];
-    const isSeries = wave.some((t) => t.games.length === 3);
+    const isSeries = Boolean(bo3Stages?.has(stage)) || wave.some((t) => t.games.length === 3);
     for (const tie of wave) {
       const built = buildDomesticTie(`dom:${stage}:${tie.pairKey}`, stage, STAGE_ROUND_NAME[stage], tie.games, { isSeries });
       if (built) result.push(built);
     }
   });
+  if (partialPreviewFallback && !buildKnockoutBracket(result).connected) return [];
   return result;
 }
 
-/** Attach post-regular unlabelled matches (e.g. Championship 2nd SF, Liga MX 2nd SF & return legs) to named knockout stages. */
+/** Attach unlabelled playoff matches (e.g. Championship 2nd SF, Liga MX 2nd SF & return legs)
+ *  locally within each named knockout run (scoped by prefix and chronological window). */
 function attachUnlabelledPlayoffMatches(namedItems, cleanMatches, rounds) {
-  const regularDated = cleanMatches
-    .filter((m) => m.date && REGULAR_ROUND_RE.test(roundOf(m, rounds)))
-    .sort((a, b) => dateOrder({ date: a.date, key: a.id }, { date: b.date, key: b.id }));
-  const namedDates = namedItems.map((it) => it.match.date).filter(Boolean).sort();
-  const cutoffDate = regularDated.length ? regularDated.at(-1).date : namedDates[0] || "";
-  if (!cutoffDate) return namedItems;
+  if (!namedItems.length) return namedItems;
 
-  // Track known teams, prefixes, and stage windows across named knockout matches.
-  const namedIds = new Set(namedItems.map((it) => it.match.id));
-  const stageByTeam = new Map(); // teamKey -> Set<stage>
-  const prefixByTeam = new Map(); // teamKey -> prefix
-  const stageWindows = new Map(); // `${prefix}|${stage}` -> { min, max, prefix, stage }
+  // Group named items into independent runs by (prefix, < 45-day gap) so Apertura & Clausura never interfere.
+  const byPrefix = new Map();
   for (const it of namedItems) {
-    const a = teamKey(it.home), b = teamKey(it.away);
-    for (const tk of [a, b]) {
-      if (!stageByTeam.has(tk)) stageByTeam.set(tk, new Set());
-      stageByTeam.get(tk).add(it.stage);
-      if (it.prefix && !prefixByTeam.has(tk)) prefixByTeam.set(tk, it.prefix);
+    const pk = it.prefix || "";
+    if (!byPrefix.has(pk)) byPrefix.set(pk, []);
+    byPrefix.get(pk).push(it);
+  }
+  const runs = [];
+  for (const [prefix, items] of byPrefix.entries()) {
+    const sorted = [...items].sort((x, y) =>
+      dateOrder({ date: x.match.date, key: x.match.id }, { date: y.match.date, key: y.match.id }),
+    );
+    let cur = [];
+    for (const it of sorted) {
+      const prev = cur.at(-1);
+      if (prev && prev.match.date && it.match.date && dayDiff(prev.match.date, it.match.date) >= 45) {
+        runs.push({ prefix, items: cur });
+        cur = [it];
+      } else {
+        cur.push(it);
+      }
     }
-    const wk = `${it.prefix}|${it.stage}`;
-    const d = it.match.date || "";
-    if (d) {
-      const w = stageWindows.get(wk) || { min: d, max: d, prefix: it.prefix, stage: it.stage };
-      if (d < w.min) w.min = d;
-      if (d > w.max) w.max = d;
-      stageWindows.set(wk, w);
-    }
+    if (cur.length) runs.push({ prefix, items: cur });
   }
 
-  const extra = [];
-  const unlabelled = cleanMatches
-    .filter((m) => !namedIds.has(m.id) && !roundOf(m, rounds) && m.date && m.date > cutoffDate)
-    .sort((a, b) => dateOrder({ date: a.date, key: a.id }, { date: b.date, key: b.id }));
+  const namedIds = new Set(namedItems.map((it) => it.match.id));
+  const usedExtraIds = new Set();
+  const allExtra = [];
 
-  for (const m of unlabelled) {
-    const home = m.home_team || m.home, away = m.away_team || m.away;
-    const a = teamKey(home), b = teamKey(away);
-    const stagesA = stageByTeam.get(a), stagesB = stageByTeam.get(b);
-    if (!stagesA && !stagesB) continue;
-    const prefix = prefixByTeam.get(a) || prefixByTeam.get(b) || "";
+  for (const { prefix, items } of runs) {
+    const dated = items.map((it) => it.match.date).filter(Boolean).sort();
+    if (!dated.length) continue;
+    const minNoon = noon(dated[0]) - 5 * DAY;
+    const maxNoon = noon(dated.at(-1)) + 21 * DAY;
 
-    // 1) If this exact pair already exists in a named stage within <= 14 days, attach as its return leg.
-    const samePair = namedItems.find((it) => {
-      const ia = teamKey(it.home), ib = teamKey(it.away);
-      return ((ia === a && ib === b) || (ia === b && ib === a)) && dayDiff(it.match.date, m.date) <= 14;
-    });
-    if (samePair) {
-      extra.push({ match: m, home, away, stage: samePair.stage, prefix: samePair.prefix, roundName: samePair.roundName });
-      continue;
+    const stageByTeam = new Map();
+    const stageWindows = new Map();
+    for (const it of items) {
+      const a = teamKey(it.home), b = teamKey(it.away);
+      for (const tk of [a, b]) {
+        if (!stageByTeam.has(tk)) stageByTeam.set(tk, new Set());
+        stageByTeam.get(tk).add(it.stage);
+      }
+      const d = it.match.date || "";
+      if (d) {
+        const w = stageWindows.get(it.stage) || { min: d, max: d };
+        if (d < w.min) w.min = d;
+        if (d > w.max) w.max = d;
+        stageWindows.set(it.stage, w);
+      }
     }
 
-    // 2) If both teams already played in the same earlier stage (e.g. both won QF -> SF), place in next stage!
-    const sharedStages = stagesA && stagesB ? [...stagesA].filter((s) => stagesB.has(s)) : [];
-    const maxSharedIdx = sharedStages.reduce((best, s) => Math.max(best, STAGE_ORDER.indexOf(s)), -1);
-    if (maxSharedIdx >= 0 && maxSharedIdx + 1 < STAGE_ORDER.length) {
-      const nextStage = STAGE_ORDER[maxSharedIdx + 1];
-      const latestShared = Math.max(
-        ...namedItems
-          .filter((it) => it.stage === STAGE_ORDER[maxSharedIdx] && ([teamKey(it.home), teamKey(it.away)].includes(a) || [teamKey(it.home), teamKey(it.away)].includes(b)))
-          .map((it) => noon(it.match.date)),
-      );
-      if (Number.isFinite(latestShared) && noon(m.date) > latestShared && noon(m.date) - latestShared <= 21 * DAY) {
-        extra.push({ match: m, home, away, stage: nextStage, prefix, roundName: STAGE_ROUND_NAME[nextStage] });
-        stageByTeam.get(a)?.add(nextStage);
-        stageByTeam.get(b)?.add(nextStage);
+    const unlabelled = cleanMatches
+      .filter((m) => {
+        if (namedIds.has(m.id) || usedExtraIds.has(m.id) || roundOf(m, rounds) || !m.date) return false;
+        const t = noon(m.date);
+        return Number.isFinite(t) && t >= minNoon && t <= maxNoon;
+      })
+      .sort((a, b) => dateOrder({ date: a.date, key: a.id }, { date: b.date, key: b.id }));
+
+    const runExtra = [];
+    for (const m of unlabelled) {
+      const home = m.home_team || m.home, away = m.away_team || m.away;
+      const a = teamKey(home), b = teamKey(away);
+      const stagesA = stageByTeam.get(a), stagesB = stageByTeam.get(b);
+      if (!stagesA && !stagesB) continue;
+
+      // 1) If this exact pair already exists in a named OR previously inferred stage of this run within <= 14 days, attach as its return leg.
+      const samePair = [...items, ...runExtra].find((it) => {
+        const ia = teamKey(it.home), ib = teamKey(it.away);
+        return ((ia === a && ib === b) || (ia === b && ib === a)) && dayDiff(it.match.date, m.date) <= 14;
+      });
+      if (samePair) {
+        runExtra.push({ match: m, home, away, stage: samePair.stage, prefix: samePair.prefix, roundName: samePair.roundName });
+        usedExtraIds.add(m.id);
         continue;
       }
-    }
 
-    // 3) If one team plays in a later stage (e.g. Middlesbrough in Championship final) and this match sits
-    //    within 7 days of an existing preceding stage window (e.g. 1/2), attach it to that stage!
-    const laterStageIdx = Math.min(
-      ...[...(stagesA || []), ...(stagesB || [])].map((s) => STAGE_ORDER.indexOf(s)).filter((i) => i > 0),
-    );
-    if (Number.isFinite(laterStageIdx) && laterStageIdx > 0) {
-      const prevStage = STAGE_ORDER[laterStageIdx - 1];
-      const win = stageWindows.get(`${prefix}|${prevStage}`);
-      if (win && noon(m.date) >= noon(win.min) - 5 * DAY && noon(m.date) <= noon(win.max) + 5 * DAY) {
-        extra.push({ match: m, home, away, stage: prevStage, prefix, roundName: STAGE_ROUND_NAME[prevStage] });
-        if (!stageByTeam.has(a)) stageByTeam.set(a, new Set());
-        if (!stageByTeam.has(b)) stageByTeam.set(b, new Set());
-        stageByTeam.get(a).add(prevStage);
-        stageByTeam.get(b).add(prevStage);
+      // 2) If both teams already played in the same earlier stage of this run (e.g. both won QF -> SF), place in next stage!
+      const sharedStages = stagesA && stagesB ? [...stagesA].filter((s) => stagesB.has(s)) : [];
+      const maxSharedIdx = sharedStages.reduce((best, s) => Math.max(best, STAGE_ORDER.indexOf(s)), -1);
+      if (maxSharedIdx >= 0 && maxSharedIdx + 1 < STAGE_ORDER.length) {
+        const nextStage = STAGE_ORDER[maxSharedIdx + 1];
+        const latestShared = Math.max(
+          ...[...items, ...runExtra]
+            .filter((it) => it.stage === STAGE_ORDER[maxSharedIdx] && ([teamKey(it.home), teamKey(it.away)].includes(a) || [teamKey(it.home), teamKey(it.away)].includes(b)))
+            .map((it) => noon(it.match.date)),
+        );
+        if (Number.isFinite(latestShared) && noon(m.date) > latestShared && noon(m.date) - latestShared <= 21 * DAY) {
+          runExtra.push({ match: m, home, away, stage: nextStage, prefix, roundName: STAGE_ROUND_NAME[nextStage] });
+          usedExtraIds.add(m.id);
+          stageByTeam.get(a)?.add(nextStage);
+          stageByTeam.get(b)?.add(nextStage);
+          continue;
+        }
+      }
+
+      // 3) If one team plays in a later stage of this run (e.g. Championship final) and this match sits
+      //    within 5 days of an existing preceding stage window (e.g. 1/2), attach it to that stage!
+      const laterStageIdx = Math.min(
+        ...[...(stagesA || []), ...(stagesB || [])].map((s) => STAGE_ORDER.indexOf(s)).filter((i) => i > 0),
+      );
+      if (Number.isFinite(laterStageIdx) && laterStageIdx > 0) {
+        const prevStage = STAGE_ORDER[laterStageIdx - 1];
+        const win = stageWindows.get(prevStage);
+        if (win && noon(m.date) >= noon(win.min) - 5 * DAY && noon(m.date) <= noon(win.max) + 5 * DAY) {
+          runExtra.push({ match: m, home, away, stage: prevStage, prefix, roundName: STAGE_ROUND_NAME[prevStage] });
+          usedExtraIds.add(m.id);
+          if (!stageByTeam.has(a)) stageByTeam.set(a, new Set());
+          if (!stageByTeam.has(b)) stageByTeam.set(b, new Set());
+          stageByTeam.get(a).add(prevStage);
+          stageByTeam.get(b).add(prevStage);
+        }
       }
     }
+    allExtra.push(...runExtra);
   }
-  return [...namedItems, ...extra];
+  return [...namedItems, ...allExtra];
 }
 
 /** Split an unprefixed set of knockout items into chronological runs (gap >= 45 days with overlapping stages)
@@ -806,9 +922,11 @@ function splitUnprefixedTies(items) {
     }
     if (!ties.length) return;
 
-    // 2) Connected components split ONLY when there are multiple finals (e.g. Serie B promotion + play-out)
+    // 2) Connected components split for disjoint brackets (e.g. Serie B promotion Play-offs + relegation Play-out,
+    //    both once finished and while Promotion is still in 1/4+1/2 before its own final is scheduled).
     const finals = ties.filter((t) => t._stage === "final");
-    if (finals.length > 1) {
+    const hasNonFinal = ties.some((t) => t._stage !== "final");
+    if (finals.length > 0 && (finals.length > 1 || hasNonFinal)) {
       const visited = new Set();
       const components = [];
       for (const tie of ties) {
@@ -829,16 +947,41 @@ function splitUnprefixedTies(items) {
         components.push(comp);
       }
       if (components.length > 1) {
-        components.sort((a, b) => b.length - a.length || dateOrder(a[0], b[0]));
-        components.forEach((comp, ci) => {
-          const label = ci === 0 ? "Play-offs" : "Barrage";
-          out.push({
-            id: `run-${rIdx}-comp-${ci}`,
-            label,
-            matches: comp.map(({ _stage, _teams, ...rest }) => rest),
+        const isRealFinalOnly = (comp) =>
+          comp.every((t) => t._stage === "final" && !isPlaceholderName(t.home) && !isPlaceholderName(t.away));
+        const multiStageWithFinal = components.filter(
+          (c) => c.some((t) => t._stage === "final") && c.some((t) => t._stage !== "final"),
+        );
+        const standaloneFinals = components.filter(isRealFinalOnly);
+        const hasOtherStages = components.some((c) => c.some((t) => t._stage !== "final"));
+        if (multiStageWithFinal.length > 1) {
+          const groups = [...components].sort((a, b) => b.length - a.length || dateOrder(a[0], b[0]));
+          groups.forEach((comp, ci) => {
+            out.push({
+              id: `run-${rIdx}-comp-${ci}`,
+              label: ci === 0 ? "Play-offs" : "Barrage",
+              matches: comp.map(({ _stage, _teams, ...rest }) => rest),
+            });
           });
-        });
-        return;
+          return;
+        }
+        if (standaloneFinals.length > 0 && hasOtherStages) {
+          const standaloneSet = new Set(standaloneFinals);
+          const mainTies = components.filter((c) => !standaloneSet.has(c)).flat();
+          out.push({
+            id: `run-${rIdx}-comp-0`,
+            label: "Play-offs",
+            matches: mainTies.map(({ _stage, _teams, ...rest }) => rest),
+          });
+          standaloneFinals.forEach((comp, si) => {
+            out.push({
+              id: `run-${rIdx}-comp-${si + 1}`,
+              label: "Barrage",
+              matches: comp.map(({ _stage, _teams, ...rest }) => rest),
+            });
+          });
+          return;
+        }
       }
     }
 
@@ -891,6 +1034,17 @@ export function domesticPlayoffBrackets(matches, rounds = {}, options = {}) {
         if (ties.length) brackets.push({ id: normalizeText(prefix) || "playoffs", label: prefix, matches: ties });
       } else {
         brackets.push(...splitUnprefixedTies(items));
+      }
+    }
+    // When one half of a two-tournament season is unprefixed ("Play-offs") and the other is prefixed
+    // ("Clausura" or "Apertura", e.g. Argentina 2026), infer the complementary label cleanly.
+    if (brackets.length === 2) {
+      const labels = brackets.map((b) => String(b.label || "").toLowerCase());
+      const poIdx = labels.indexOf("play-offs");
+      if (poIdx !== -1) {
+        const other = labels[1 - poIdx];
+        if (other === "clausura") brackets[poIdx] = { ...brackets[poIdx], id: "apertura", label: "Apertura" };
+        else if (other === "apertura") brackets[poIdx] = { ...brackets[poIdx], id: "clausura", label: "Clausura" };
       }
     }
     return brackets;

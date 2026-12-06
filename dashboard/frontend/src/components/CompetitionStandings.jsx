@@ -463,6 +463,7 @@ export default function CompetitionStandings({
   fixturesError,
   onRetry,
   onNeedFixtures,
+  onStandings,
   highlightTeams = [],
   // Read the table the API serves for this season, whichever it is (the official one,
   // else the one the base computes from the results), before any fixture is loaded.
@@ -521,6 +522,9 @@ export default function CompetitionStandings({
   useEffect(() => {
     if (!enabled || (!external.loading && !readable)) onNeedFixtures?.();
   }, [enabled, external.loading, readable, onNeedFixtures]);
+  useEffect(() => {
+    if (external.value) onStandings?.(external.value);
+  }, [external.value, onStandings]);
   if (enabled && external.loading)
     return (
       <Skeleton data-page-loading="" label={t("competitions.loadingStandings")} kind="table" lines={8} />

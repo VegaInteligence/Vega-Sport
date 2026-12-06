@@ -64,12 +64,14 @@ export async function standingsBody(read, competition, season) {
      SELECT r.* FROM api.standing_rows r WHERE r.competition_season_id=(SELECT competition_season_id FROM edition)
      ORDER BY CASE r.stage WHEN 'playoffs' THEN 0 WHEN 'clausura' THEN 1 WHEN 'regular' THEN 2 WHEN 'apertura' THEN 3 ELSE 4 END,
        r.stage NULLS FIRST,
-       CASE
-         WHEN r.group_name ~* '(?:title|championship|champions)' THEN 0
-         WHEN r.group_name ~* '(?:europe|conference|uefa|qualification)' THEN 1
-         WHEN r.group_name ~* '(?:relegation|play-?out)' THEN 2
-         ELSE 0
-       END,
+       CASE WHEN r.stage = 'playoffs' THEN
+         CASE
+           WHEN r.group_name ~* '(?:title|championship|champions)' THEN 0
+           WHEN r.group_name ~* '(?:europe|conference|uefa|qualification)' THEN 1
+           WHEN r.group_name ~* '(?:relegation|play-?out)' THEN 2
+           ELSE 3
+         END
+       ELSE 0 END,
        r.group_name NULLS FIRST,r.position,r.name`,
     [competition, season ?? null],
   );

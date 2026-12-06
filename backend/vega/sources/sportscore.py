@@ -164,6 +164,12 @@ KICKED_OFF = """SELECT x.team_id, count(*) FROM core.matches m LEFT JOIN core.ro
   WHERE m.competition_season_id = %s AND m.kickoff_at <= %s AND m.status <> 'canceled' AND x.team_id IS NOT NULL
     AND coalesce(r.stage, 'regular') IN ('regular', 'group')
   GROUP BY x.team_id"""
+# Same check including split/playoff rounds for multi-phase editions carrying stage='playoffs' rows (GH #440 P1 #4).
+KICKED_OFF_WITH_PLAYOFFS = """SELECT x.team_id, count(*) FROM core.matches m LEFT JOIN core.rounds r ON r.id = m.round_id
+  CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) AS x(team_id)
+  WHERE m.competition_season_id = %s AND m.kickoff_at <= %s AND m.status <> 'canceled' AND x.team_id IS NOT NULL
+    AND coalesce(r.stage, 'regular') IN ('regular', 'group', 'playoff')
+  GROUP BY x.team_id"""
 # A row stored before 138 has no basis: it is behind once a counted match finished after it.
 # api.standings applies the same rule to such rows.
 FINISHED_SINCE = """SELECT EXISTS (
@@ -249,21 +255,35 @@ def _split_slot(slot):
     return slot if isinstance(slot, tuple) else (None, slot)
 
 
-def _first_n_results(conn, edition, limits):
-    """For each team_id in `limits` ({team_id: n}), compute (w, d, l, gf, ga, pts) of its first `n`
-    chronologically ordered finished matches in `edition`."""
-    counts = {tid: [0, 0, 0, 0, 0, 0, 0] for tid in limits}  # p, w, d, l, gf, ga, pts
-    for h, a, sh, sa in conn.execute(
-        """SELECT m.home_team_id, m.away_team_id, m.home_score, m.away_score
+def _edition_finished_matches(conn, edition):
+    """Chronological finished scored matches of `edition`: [(ts, home_id, away_id, home_score, away_score)]."""
+    return conn.execute(
+        """SELECT coalesce(m.kickoff_at, m.match_date::timestamptz) AS ts,
+                  m.home_team_id, m.away_team_id, m.home_score, m.away_score
            FROM core.matches m
            WHERE m.competition_season_id = %s AND m.status = 'finished'
              AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
            ORDER BY coalesce(m.kickoff_at, m.match_date::timestamptz), m.id""",
         (edition,),
-    ):
+    ).fetchall()
+
+
+def _tally_matches(matches, limits, *, min_ts=None, skip_first=None):
+    """Compute {team_id: (p, w, d, l, gf, ga, pts)} for each club's first `limits[tid]` matches
+    (optionally filtering `ts >= min_ts` or skipping each club's first `skip_first[tid]` matches)."""
+    counts = {tid: [0, 0, 0, 0, 0, 0, 0] for tid in limits}
+    seen = defaultdict(int)
+    for ts, h, a, sh, sa in matches:
         for tid, gf, ga in ((h, sh, sa), (a, sa, sh)):
-            st = counts.get(tid)
-            if st is None or st[0] >= limits[tid]:
+            if tid not in counts:
+                continue
+            seen[tid] += 1
+            if skip_first is not None and seen[tid] <= skip_first.get(tid, 0):
+                continue
+            if min_ts is not None and ts < min_ts:
+                continue
+            st = counts[tid]
+            if st[0] >= limits[tid]:
                 continue
             st[0] += 1
             st[4] += gf
@@ -277,6 +297,63 @@ def _first_n_results(conn, edition, limits):
             else:
                 st[3] += 1
     return {tid: tuple(st) for tid, st in counts.items()}
+
+
+def _row_matches_stats(row, stats):
+    p, w, d, l, gf, ga, pts = stats
+    if p != row["played"] or pts != row["points"]:
+        return False
+    pairs = (("won", w), ("drawn", d), ("lost", l), ("goals_for", gf), ("goals_against", ga))
+    return all(row[f] is None or row[f] == val for f, val in pairs)
+
+
+def _verify_clausura_rows(matches, teams, ap_rows, cl_rows):
+    """Positively verify Clausura rows against post-Apertura finished matches in `core.matches`
+    (GH #440 P0 #3 & P1 #6): prevents any arbitrary second unnamed full table from being stored as clausura."""
+    nonzero = [r for r in cl_rows if r["played"] > 0]
+    if not nonzero:
+        # Pre-MD1 empty Clausura table: all clubs must be clean zero rows.
+        return all(
+            all(r[f] in (None, 0) for f in ("played", "won", "drawn", "lost", "goals_for", "goals_against", "points"))
+            for r in cl_rows
+        )
+
+    # 1) Total finished matches per club must support both Apertura + Clausura played counts (>= 75% of nonzero clubs).
+    total_played = Counter()
+    per_team_ts = defaultdict(list)
+    for ts, h, a, _, _ in matches:
+        total_played[h] += 1
+        total_played[a] += 1
+        per_team_ts[h].append(ts)
+        per_team_ts[a].append(ts)
+
+    ap_limits = {teams[r["name"]]: r["played"] for r in ap_rows}
+    cl_limits = {teams[r["name"]]: r["played"] for r in cl_rows}
+    enough_total = sum(1 for r in nonzero if total_played[teams[r["name"]]] >= ap_limits[teams[r["name"]]] + r["played"])
+    min_cl_hits = max(2, (len(nonzero) * 3 + 3) // 4)
+    if enough_total < min_cl_hits:
+        return False
+
+    # 2) Locate Clausura kickoff boundary using bottom-half Apertura clubs (which played zero Apertura playoff matches),
+    #    falling back to per-club skip_first if all clubs qualified.
+    sorted_ap = sorted(ap_rows, key=lambda r: r["position"])
+    bottom_half = sorted_ap[len(sorted_ap) // 2:]
+    cl_starts = []
+    for r in bottom_half:
+        tid = teams[r["name"]]
+        ap_p = ap_limits[tid]
+        if len(per_team_ts[tid]) > ap_p:
+            cl_starts.append(per_team_ts[tid][ap_p])
+    candidates = []
+    if cl_starts:
+        candidates.append(_tally_matches(matches, cl_limits, min_ts=min(cl_starts)))
+    candidates.append(_tally_matches(matches, cl_limits, skip_first=ap_limits))
+
+    best = max(
+        sum(1 for r in nonzero if _row_matches_stats(r, comp[teams[r["name"]]]))
+        for comp in candidates
+    )
+    return best >= min_cl_hits
 
 
 def resolve_phases(tables, *, conn=None, edition=None, teams=None):
@@ -352,25 +429,18 @@ def resolve_phases(tables, *, conn=None, edition=None, teams=None):
                 len(roster0) == len(u0_rows)
                 and roster0 == roster1
                 and named_ok
-                and all(r["played"] > 0 for r in u0_rows)
-                and all(r["played"] > 0 for r in u1_rows)
+                and (all(r["played"] > 0 for r in u0_rows) or all(r["played"] > 0 for r in u1_rows))
             ):
+                matches = _edition_finished_matches(conn, edition)
                 limits0 = {teams[r["name"]]: r["played"] for r in u0_rows}
                 limits1 = {teams[r["name"]]: r["played"] for r in u1_rows}
-                h1_0 = _first_n_results(conn, edition, limits0)
-                h1_1 = _first_n_results(conn, edition, limits1) if limits1 != limits0 else h1_0
+                h1_0 = _tally_matches(matches, limits0)
+                h1_1 = _tally_matches(matches, limits1) if limits1 != limits0 else h1_0
 
                 def h1_score(rows, computed):
-                    hits = 0
-                    for row in rows:
-                        tid = teams[row["name"]]
-                        p, w, d, l, gf, ga, pts = computed[tid]
-                        if p != row["played"] or pts != row["points"]:
-                            continue
-                        pairs = (("won", w), ("drawn", d), ("lost", l), ("goals_for", gf), ("goals_against", ga))
-                        if all(row[f] is None or row[f] == val for f, val in pairs):
-                            hits += 1
-                    return hits
+                    if not all(row["played"] > 0 for row in rows):
+                        return 0
+                    return sum(1 for row in rows if _row_matches_stats(row, computed[teams[row["name"]]]))
 
                 s0, s1 = h1_score(u0_rows, h1_0), h1_score(u1_rows, h1_1)
                 n_clubs = len(u0_rows)
@@ -378,11 +448,12 @@ def resolve_phases(tables, *, conn=None, edition=None, teams=None):
                 min_margin = max(2, n_clubs // 4)
                 if max(s0, s1) >= min_hits and abs(s0 - s1) >= min_margin:
                     apertura_rows, clausura_rows = (u0_rows, u1_rows) if s0 > s1 else (u1_rows, u0_rows)
-                    return [
-                        ("apertura", None, apertura_rows),
-                        ("clausura", None, clausura_rows),
-                        *[("playoffs", g, n_rows) for _, _, g, n_rows in named],
-                    ]
+                    if _verify_clausura_rows(matches, teams, apertura_rows, clausura_rows):
+                        return [
+                            ("apertura", None, apertura_rows),
+                            ("clausura", None, clausura_rows),
+                            *[("playoffs", g, n_rows) for _, _, g, n_rows in named],
+                        ]
 
     return norm
 
@@ -813,11 +884,13 @@ def _prove_allsvenskan(conn, get, edition, year, fresh, now, *, require_fresh=Fa
 
 def qualify(conn, edition, fresh, counted, now, verify):
     """The edition's own results against the response (§2.1, rules 11-12); SourceError otherwise.
-    fresh is {(group, team): row}, counted {team: core.table_results' results}."""
+    fresh is {(slot, team): row}, counted {team: core.table_results' results}."""
     played = {}
+    has_playoffs = any(_split_slot(slot)[0] == "playoffs" for slot, _ in fresh)
     for (_, team), row in fresh.items():
         played[team] = max(played.get(team, 0), row["played"])
-    kicked = dict(conn.execute(KICKED_OFF, (edition, now)).fetchall())
+    kicked_sql = KICKED_OFF_WITH_PLAYOFFS if has_playoffs else KICKED_OFF
+    kicked = dict(conn.execute(kicked_sql, (edition, now)).fetchall())
     ahead = {team: p for team, p in played.items() if p > kicked.get(team, 0) + SLACK}
     fetched_proof = False
     if len(ahead) == len(played):
@@ -882,9 +955,13 @@ def _first_observation(conn, key, edition, season, native_label, kind, name, cou
     qualifying_only = phases["qualifying"] - set().union(*(clubs for stage, clubs in phases.items() if stage != "qualifying"))
     expected = members - qualifying_only - set(placeholders)
     if multi_phase:
-        domestic_league = _is_league(kind, name, country) and not phases["group"]
         base_tables = [roster for (st, g), roster in proposed.items() if st in ("regular", "apertura", "clausura") and g == ""]
         playoff_tables = [roster for (st, _), roster in proposed.items() if st == "playoffs"]
+        # Split/Cuadrangulares rounds may carry core.rounds.stage = 'group' (GH #440 P1 #5): allow when
+        # playoff_tables are present and every group-stage club belongs to the league roster.
+        domestic_league = _is_league(kind, name, country) and (
+            not phases["group"] or (bool(playoff_tables) and phases["group"].issubset(expected))
+        )
         if not (domestic_league and base_tables and all(roster == expected for roster in base_tables)):
             raise SourceError("UNVERIFIED_TABLE", f"edition {edition}: the multi-phase table does not cover the league roster")
         if any(not roster.issubset(expected) for roster in playoff_tables):
@@ -946,6 +1023,23 @@ def _public_ids(conn, teams):
     return {team: found.get(team, f"t_v{team:07d}") for team in teams}
 
 
+def _stored_has_rank_conflict(stored):
+    """True when legacy stored rows already violate check()'s rank invariant (e.g. pre-159 mixed
+    Veikkausliiga rows under stage IS NULL), allowing a valid multi-phase observation to self-heal them."""
+    by_slot = defaultdict(list)
+    for (slot, _), row in stored.items():
+        by_slot[slot].append(row)
+    for slot, rows in by_slot.items():
+        ranks = defaultdict(set)
+        for row in rows:
+            ranks[row["position"]].add(row["points"])
+        if any(len(pts) > 1 for pts in ranks.values()):
+            return True
+        if len(by_slot) == 1 and _split_slot(slot)[1] is None and max(ranks) > len(rows):
+            return True
+    return False
+
+
 def compare(conn, edition, retired, fresh, stored, members, names, counted):
     """The accepted table's knowledge the response keeps (§2.1, rules 13-15); SourceError otherwise.
     retired is the edition's (LEAGUES key, season label); fresh and stored are {(group, team): row}
@@ -969,6 +1063,42 @@ def compare(conn, edition, retired, fresh, stored, members, names, counted):
                and not all(may_leave(table, team) for table, clubs in accepted.items() if team in clubs)}
     if dropped:
         raise SourceError("INCOMPLETE_TABLE", f"edition {edition}: clubs of the accepted table missing: {listed(dropped)}")
+
+    # Legacy rank-conflicted rows (e.g. pre-159 Veikkausliiga mixed rows under stage IS NULL) must be allowed
+    # to self-heal once a coherent multi-phase observation arrives (GH #440 P1 #7).
+    conflicted_stored = bool(stored) and _stored_has_rank_conflict(stored)
+
+    # Single-phase (stage IS NULL) -> multi-phase transition checked BEFORE generic rename (GH #440 P1 #7)
+    # so played-count continuity is enforced against the prior single-phase rows.
+    if set(accepted) == {None} and ("regular", None) in now:
+        clubs = accepted[None]
+        playoff_slots = [slot for slot in now if slot != ("regular", None)]
+        if (
+            now[("regular", None)] == clubs
+            and playoff_slots
+            and all(_split_slot(slot)[0] == "playoffs" and now[slot].issubset(clubs) for slot in playoff_slots)
+            and sum(len(now[slot]) for slot in playoff_slots) == len(set().union(*(now[slot] for slot in playoff_slots)))
+        ):
+            if conflicted_stored:
+                return
+            return _compare_rows(edition, fresh, stored, names, counted, remap={("regular", None): None})
+    if set(accepted) == {None} and ("apertura", None) in now and ("clausura", None) in now:
+        clubs = accepted[None]
+        playoff_slots = [slot for slot in now if slot not in (("apertura", None), ("clausura", None))]
+        if (
+            now[("apertura", None)] == clubs
+            and now[("clausura", None)] == clubs
+            and all(_split_slot(slot)[0] == "playoffs" and now[slot].issubset(clubs) for slot in playoff_slots)
+            and (not playoff_slots or sum(len(now[slot]) for slot in playoff_slots) == len(set().union(*(now[slot] for slot in playoff_slots))))
+        ):
+            if conflicted_stored:
+                return
+            ap_ok = all(fresh[(("apertura", None), team)]["played"] >= stored[(None, team)]["played"] for team in clubs)
+            cl_ok = all(fresh[(("clausura", None), team)]["played"] >= stored[(None, team)]["played"] for team in clubs)
+            if ap_ok or cl_ok:
+                target_slot = ("apertura", None) if ap_ok else ("clausura", None)
+                return _compare_rows(edition, fresh, stored, names, counted, remap={target_slot: None})
+
     # Rule 13b: every accepted table stays, under its name or as the one new table with its clubs.
     kept = {}
     for table, clubs in accepted.items():
@@ -978,18 +1108,6 @@ def compare(conn, edition, retired, fresh, stored, members, names, counted):
             same = [t for t, c in now.items() if t not in accepted and c == clubs]
             if len(same) == 1:
                 kept[table] = same[0]
-    # A single table may transition cleanly into multi-phase regular + playoff groups (e.g. mid-season split).
-    if not kept and set(accepted) == {None} and ("regular", None) in now:
-        clubs = accepted[None]
-        playoff_slots = [slot for slot in now if slot != ("regular", None)]
-        if (
-            now[("regular", None)] == clubs
-            and playoff_slots
-            and all(_split_slot(slot)[0] == "playoffs" and now[slot].issubset(clubs) for slot in playoff_slots)
-            and sum(len(now[slot]) for slot in playoff_slots) == len(set().union(*(now[slot] for slot in playoff_slots)))
-            and all(fresh[(("regular", None), team)]["played"] >= stored[(None, team)]["played"] for team in clubs)
-        ):
-            return _compare_rows(edition, fresh, stored, names, counted)
     # A single table may split without losing a club or changing its sporting history. Disjoint
     # names or changed memberships alone cannot retire existing groups or a cross-group table.
     if not kept and set(accepted) == {None} and len(now) > 1:
@@ -1020,28 +1138,31 @@ def compare(conn, edition, retired, fresh, stored, members, names, counted):
             raise SourceError("INCOMPLETE_TABLE", f"edition {edition}: table {table or 'the table'} "
                               f"({'cross' if cross else 'partition'}, {len(clubs)} rows accepted, {len(now[target])} now): "
                               f"{listed(left, table)} left, {len(joined)} joined")
-    _compare_rows(edition, fresh, stored, names, counted)
+    remap = {target: old for old, target in kept.items() if target != old}
+    _compare_rows(edition, fresh, stored, names, counted, remap=remap)
 
 
-def _compare_rows(edition, fresh, stored, names, counted):
+def _compare_rows(edition, fresh, stored, names, counted, *, remap=None):
     """Rules 14-15: each club's row keeps what was known of it, and its played count, unless attested."""
     by_team = {}
     for (group, team), row in stored.items():
         by_team.setdefault(team, row)
     for (group, team), row in fresh.items():
-        before = stored.get((group, team)) or by_team.get(team)
+        old_slot = remap.get(group, group) if remap else group
+        direct = stored.get((old_slot, team))
+        before = direct or by_team.get(team)
         if before is None:
             continue
         lost = [FIELDS[f] for f in FIELDS if before[f] is not None and row[f] is None]
         if lost:
             raise SourceError("MISSING_FIELD", f"edition {edition}: {names[team]}: {', '.join(lost)} no longer given")
-        if (group, team) in stored and row["played"] < before["played"]:
+        if direct is not None and row["played"] < direct["played"]:
             # A lower count stands when the edition's results attest it: the club's counted matches
             # now (a correction), or at most those since the observation (a phase counted from it).
             counted_now = counted.get(team, NO_RESULT)[0]
-            since = counted_now - before["basis"][0] if before["basis"] is not None else None
+            since = counted_now - direct["basis"][0] if direct["basis"] is not None else None
             if row["played"] != counted_now and (since is None or row["played"] > since):
-                raise SourceError("PLAYED_DECREASED", f"edition {edition}: {names[team]}: played {before['played']} -> {row['played']}, "
+                raise SourceError("PLAYED_DECREASED", f"edition {edition}: {names[team]}: played {direct['played']} -> {row['played']}, "
                                   f"{counted_now} counted" + (f", {since} since the observation" if since is not None else ""))
 
 

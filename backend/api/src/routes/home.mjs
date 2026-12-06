@@ -1048,11 +1048,10 @@ SELECT publication.*,
  (SELECT jsonb_build_object('leagueId',min(t.league_id),'name',min(t.league_name),'rows',jsonb_agg(jsonb_build_object('id',t.id,'name',t.name,
    'imageUrl',t.image_url,'position',t.position,'played',t.played,'wins',t.wins,'draws',t.draws,'losses',t.losses,
    'goalsFor',t.goals_for,'goalsAgainst',t.goals_against,'difference',t.difference,'points',t.points) ORDER BY t.position,t.name))
-  FROM (SELECT r.* FROM api.standing_rows r WHERE r.competition_season_id=${b(tableEdition)}::int AND r.group_name IS NULL
-   AND r.stage IS NOT DISTINCT FROM (
-     SELECT s.stage FROM api.standing_rows s WHERE s.competition_season_id=${b(tableEdition)}::int AND s.group_name IS NULL
-     ORDER BY CASE WHEN s.stage IS NULL THEN 0 WHEN s.stage='clausura' THEN 1 WHEN s.stage='regular' THEN 2 WHEN s.stage='apertura' THEN 3 ELSE 4 END LIMIT 1
-   )
+  FROM (SELECT r.* FROM (
+    SELECT r.*, dense_rank() OVER (ORDER BY CASE WHEN r.stage IS NULL THEN 0 WHEN r.stage='clausura' THEN 1 WHEN r.stage='regular' THEN 2 WHEN r.stage='apertura' THEN 3 ELSE 4 END) AS stage_rk
+    FROM api.standing_rows r WHERE r.competition_season_id=${b(tableEdition)}::int AND r.group_name IS NULL
+   ) r WHERE r.stage_rk=1
    ORDER BY r.position,r.name LIMIT (SELECT local_table_rows FROM rules2)) t HAVING count(*)>0) "table"
 FROM publication`;
   return { sql, values };
@@ -1114,7 +1113,7 @@ export function createHomeLocalRoute(read, clock = Date.now) {
                 (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log fl WHERE fl.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
                 ${
                   tableEdition != null
-                    ? `(SELECT json_build_array(count(*),coalesce(sum(r.points),0),coalesce(max(r.played),0)) FROM api.standing_rows r WHERE r.competition_season_id=${Number(tableEdition)} AND r.group_name IS NULL AND r.stage IS NOT DISTINCT FROM (SELECT s.stage FROM api.standing_rows s WHERE s.competition_season_id=${Number(tableEdition)} AND s.group_name IS NULL ORDER BY CASE WHEN s.stage IS NULL THEN 0 WHEN s.stage='clausura' THEN 1 WHEN s.stage='regular' THEN 2 WHEN s.stage='apertura' THEN 3 ELSE 4 END LIMIT 1))`
+                    ? `(SELECT json_build_array(count(*),coalesce(sum(r.points),0),coalesce(max(r.played),0)) FROM (SELECT r.points,r.played,dense_rank() OVER (ORDER BY CASE WHEN r.stage IS NULL THEN 0 WHEN r.stage='clausura' THEN 1 WHEN r.stage='regular' THEN 2 WHEN r.stage='apertura' THEN 3 ELSE 4 END) AS stage_rk FROM api.standing_rows r WHERE r.competition_season_id=${Number(tableEdition)} AND r.group_name IS NULL) r WHERE r.stage_rk=1)`
                     : "NULL"
                 }
               )`,

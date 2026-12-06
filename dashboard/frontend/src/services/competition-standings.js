@@ -200,6 +200,30 @@ export function localizeStandingsStage(stage, t) {
   return translated === key ? String(stage || "") : translated;
 }
 
+const OVERALL_STAGE_PRIORITY = { clausura: 0, regular: 1, apertura: 2 };
+
+/**
+ * Order standings tables so overall / single-phase league tables come before split playoff pools.
+ * Prevents a club ranked #1 in a Relegation Play-offs mini-table from displaying as "#1" overall
+ * in match previews, Home Match of the Week, or club profile fallbacks.
+ */
+export function preferredOverallTables(tables) {
+  const list = Array.isArray(tables) ? tables : [];
+  if (list.length <= 1) return list;
+  const overall = [];
+  const playoff = [];
+  for (const table of list) {
+    if (table?.stage === "playoffs") playoff.push(table);
+    else overall.push(table);
+  }
+  overall.sort((a, b) => {
+    const pa = a?.stage != null ? (OVERALL_STAGE_PRIORITY[a.stage] ?? 1) : 1;
+    const pb = b?.stage != null ? (OVERALL_STAGE_PRIORITY[b.stage] ?? 1) : 1;
+    return pa - pb;
+  });
+  return [...overall, ...playoff];
+}
+
 /** Localize canonical SportScore split group labels ('Title Play-offs', 'Relegation Play-offs', 'Europe Play-offs', 'Group N'). */
 export function localizeStandingsGroup(name, t) {
   const raw = String(name || "").trim();

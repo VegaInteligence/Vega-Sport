@@ -110,7 +110,7 @@ export default function CompetitionEdition({
       ? "matches"
       : asked === "standings" ||
           asked === "matches" ||
-          asked === "bracket" ||
+          (asked === "bracket" && !archived) ||
           (asked === "players" && !hasKnockout) ||
           asked === "projection"
         ? asked
@@ -254,24 +254,31 @@ export default function CompetitionEdition({
   useEffect(() => {
     if (noRace) setViewState("standings");
   }, [noRace]);
+  const [standingsSnapshot, setStandingsSnapshot] = useState(null);
+  useEffect(() => {
+    setStandingsSnapshot(null);
+  }, [competition?.id, season]);
   const overviewFixtures = resource.value || preview.value;
   const domesticPlayoffs = useMemo(
     () =>
       !hasKnockout &&
       !archived &&
-      hasDomesticPlayoffs(overviewFixtures?.matches, overviewFixtures?.rounds),
-    [hasKnockout, archived, overviewFixtures?.matches, overviewFixtures?.rounds],
+      hasDomesticPlayoffs(overviewFixtures?.matches, overviewFixtures?.rounds, {
+        standings: standingsSnapshot,
+        competitionId: competition?.id,
+      }),
+    [hasKnockout, archived, overviewFixtures?.matches, overviewFixtures?.rounds, standingsSnapshot, competition?.id],
   );
   const hasBracket = hasKnockout || domesticPlayoffs;
   const noBracket =
-    !archived &&
     view === "bracket" &&
-    !hasBracket &&
-    !resource.loading &&
-    !preview.loading &&
-    Boolean(overviewFixtures);
+    (archived ||
+      (!hasBracket &&
+        !resource.loading &&
+        !preview.loading &&
+        Boolean(overviewFixtures)));
   useEffect(() => {
-    if (noBracket) setViewState("standings");
+    if (noBracket) setView("standings");
   }, [noBracket]);
   const views = archived
     ? [
@@ -367,6 +374,7 @@ export default function CompetitionEdition({
               fixturesError={resource.error}
               onRetry={resource.retry}
               onNeedFixtures={needFixtures}
+              onStandings={setStandingsSnapshot}
               highlightTeams={highlightTeams}
               served
             />

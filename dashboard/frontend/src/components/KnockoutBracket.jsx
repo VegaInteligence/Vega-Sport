@@ -42,7 +42,7 @@ function MatchCard({ match, view }) {
   return (
     <Tag
       className={"knockout-match" + (href ? " knockout-match-link" : "") + (followed ? " knockout-followed" : "") + (dimmed ? " knockout-dimmed" : "")}
-      title={[match.date ? formatShortDate(match.date, locale) : "", canceled ? t("calendar.canceled") : match.penalties ? td("cup.noteShootout") : tag ? td("cup.noteExtraTime") : "", ...(match.notes?.includes("match rejoué") ? [td("cup.noteReplay")] : [])].filter(Boolean).join(" · ") || undefined}
+      title={[match.date ? formatShortDate(match.date, locale) : "", canceled ? t("calendar.canceled") : match.penalties ? td("cup.noteShootout") : match.notes?.includes("après prolongation") ? td("cup.noteExtraTime") : "", ...(match.notes?.includes("match rejoué") ? [td("cup.noteReplay")] : [])].filter(Boolean).join(" · ") || undefined}
       {...(href ? { href, prefetch: false } : {})}
     >
       {tag && <span className="knockout-tag">{tag}</span>}
@@ -77,9 +77,10 @@ function MatchCard({ match, view }) {
         <div className="knockout-legs" aria-label={td("cup.legsAria")}>
           {match.legs.map((leg, index) => {
             const legLabel = match.seriesFormat === "bo3"
-              ? `M${index + 1}`
+              ? t("competitions.seriesGame", { num: index + 1 })
               : index === 0 ? td("cup.firstLeg") : td("cup.secondLeg");
-            const text = legLabel + (leg.score ? " " + leg.score.join("–") : " " + td("match.upcomingLower"));
+            const penText = leg.penalties ? " (" + leg.penalties.join("–") + ")" : "";
+            const text = legLabel + (leg.score ? " " + leg.score.join("–") + penText : " " + td("match.upcomingLower"));
             const legHref = leg.id && hrefForMatch ? hrefForMatch(leg.id, leg.status) : null;
             return legHref ? <Link key={leg.id} href={legHref} prefetch={false}>{text}</Link> : <span key={index}>{text}</span>;
           })}

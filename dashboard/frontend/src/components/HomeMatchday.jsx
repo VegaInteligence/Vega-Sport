@@ -19,6 +19,7 @@ import {
   internationalLabel,
   leagueOf,
   matchDay,
+  preferredOverallTables,
   shortCompetition,
   shotMapPoints,
   xgTimeline,
@@ -833,7 +834,7 @@ export function MatchOfTheWeek({
   const rankOf = (t) => {
     const own = served(t);
     if (own) return own;
-    for (const table of competitionTable.value?.tables || []) {
+    for (const table of preferredOverallTables(competitionTable.value?.tables)) {
       const row = table.rows?.find((item) => item.id === t.id);
       if (row && Number.isFinite(row.position)) return { rank: row.position, form: [] };
     }

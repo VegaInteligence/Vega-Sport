@@ -2,6 +2,7 @@ import { fixtureWeek, parisDay, shiftDay, validDay } from "./fixtures.js";
 import { FEATURED_CLUB_IDS } from "./home.js";
 import { knockoutStage } from "./knockout-bracket.js";
 import { SIMPLE_LEAGUES } from "./competition-standings.js";
+export { preferredOverallTables } from "./competition-standings.js";
 import { rankSeasonPlayers } from "./player-leaderboard.js";
 import { GRADE_SEASON_MINUTES, gradeOf } from "./grades.js";
 import { HOME_PRIORITY, isLocal } from "./home-priority.js";
