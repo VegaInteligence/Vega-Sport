@@ -346,6 +346,23 @@ OPTA_SUB_POSITION_ID = {
 }
 
 
+def parse_formation(formation: str | None) -> list[int]:
+    """Parse dashed ('4-2-3-1') or compact ('4231', '41212', '343') formations into positive line counts summing to 10."""
+    raw = (formation or "").strip()
+    if not raw:
+        return []
+    if "-" in raw:
+        parts = raw.split("-")
+        if 3 <= len(parts) <= 5 and all(len(p) == 1 and "1" <= p <= "9" for p in parts):
+            lines = [int(p) for p in parts]
+            return lines if sum(lines) == 10 else []
+        return []
+    if 3 <= len(raw) <= 5 and all("1" <= ch <= "9" for ch in raw):
+        lines = [int(ch) for ch in raw]
+        return lines if sum(lines) == 10 else []
+    return []
+
+
 def opta_position_id(
     position: str | None,
     position_side: str | None = None,
@@ -354,7 +371,7 @@ def opta_position_id(
 ) -> int | None:
     """Decode Opta (position, position_side, sub_position, formation) into a canonical Vega position_id.
 
-    Mirrors SQL core.opta_position_id() (Migration 203, GH #401 PC-2) so power.role_of(),
+    Mirrors SQL core.opta_position_id() (Migration 203 / 211) so power.role_of(),
     level._winger_slot(), level.centre_back_slot() and core.position_group() classify Opta-only
     lineups identically to PitchAPI tactical slots.
     """
@@ -365,11 +382,7 @@ def opta_position_id(
     sp = (sub_position or "").strip().lower()
     if p == "substitute":
         return OPTA_SUB_POSITION_ID.get(sp)
-    lines: list[int] = []
-    if formation:
-        parts = formation.strip().split("-")
-        if len(parts) >= 2 and all(part.isdigit() for part in parts):
-            lines = [int(part) for part in parts]
+    lines = parse_formation(formation)
     back_three = bool(lines) and lines[0] == 3
     wide_mid = bool(lines) and (lines[1] >= 4 or (len(lines) >= 3 and lines[1] == 1 and lines[2] >= 4))
     two_front = bool(lines) and lines[-1] == 2
@@ -377,16 +390,16 @@ def opta_position_id(
     if p == "goalkeeper":
         return 11
     if p == "defender":
+        if s in ("left/centre", "centre/left"):
+            return 34
+        if s in ("centre/right", "right/centre"):
+            return 36
         if back_three:
             return 34 if s == "left" else 36 if s == "right" else 35
         if s == "left":
             return 32
         if s == "right":
             return 38
-        if s == "left/centre":
-            return 34
-        if s == "centre/right":
-            return 36
         return 35
     if p == "wing back":
         return 59 if s == "right" else 51

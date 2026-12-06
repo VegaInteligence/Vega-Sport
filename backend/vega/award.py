@@ -25,14 +25,17 @@ whose editions changed after their race; stale() the years whose race is missing
 
 from collections import defaultdict
 from datetime import date
-from math import exp, log
+from math import exp, log, sqrt
 
 from . import level, power
 
-AWARD_VERSION = "vega-award-v2"  # a race of another version is computed again (stale)
+AWARD_VERSION = "vega-award-v2.1"  # a race of another version is computed again (stale)
 WEIGHTS = {"individual": 0.6, "collective": 0.3, "fair_play": 0.1}
 Z_CAP = 4.0  # standard deviations, for z_F
-REPLACEMENT_RATE = -12.0  # fixed global replacement level in Elo points per 90 minutes (below ordinary 1500-Elo starter)
+REPLACEMENT_RATE = -6.0  # fixed global replacement level in Elo points per 90 minutes (reduced from -12 to remove minutes subsidy)
+GK_VOR_SCALE_DEFAULT = 35.0  # fallback Elo-per-dampened-GP multiplier matched to outfield match-VOR SD
+GK_VOR_SCALE_BOUNDS = (15.0, 60.0)  # bounds on empirically matched goalkeeper match-VOR scale K_gk
+MIN_BLOCK_WEIGHT_SHARE = 0.50  # minimum fraction of position price weight required to rescale partial match blocks
 COLLECTIVE_SCALE_C = 0.85  # concave saturation scale: C* = 1 - exp(-H / c) in [0, 1)
 INDIVIDUAL_CENTER_Z = 1.5  # tail-calibrated logistic center so +3..+5 SD candidates stay clearly separated
 INDIVIDUAL_SCALE_Z = 1.8
@@ -90,6 +93,9 @@ def settings():
         "collective_scale_c": COLLECTIVE_SCALE_C,
         "individual_mode": "cumulative_vor",
         "replacement_rate": REPLACEMENT_RATE,
+        "gk_vor_scale_default": GK_VOR_SCALE_DEFAULT,
+        "gk_vor_scale_bounds": list(GK_VOR_SCALE_BOUNDS),
+        "min_block_weight_share": MIN_BLOCK_WEIGHT_SHARE,
         "individual_center_z": INDIVIDUAL_CENTER_Z,
         "individual_scale_z": INDIVIDUAL_SCALE_Z,
         "fair_play_scale_z": FAIR_PLAY_SCALE_Z,
@@ -202,10 +208,30 @@ def zscore(x, mean, sd, cap=None):
     return z if cap is None else max(-cap, min(cap, z))
 
 
-def match_vor_value(*, position, minutes, block_elo, goals_prevented, env_elo, stakes=1.0):
+def _gk_dampened_residual(goals_prevented, minutes, shots_faced=None, q0=None):
+    """Shot-volume dampened goalkeeper residual u = r * sqrt((q0 * t) / max(q, q0 * t)).
+    Keeps single-match variance proportional to minutes played (matching outfield blocks)
+    without ever amplifying low-shot or short-cameo appearances."""
+    if goals_prevented is None or not minutes or minutes <= 0.0:
+        return None
+    if shots_faced is None:
+        return float(goals_prevented)
+    q = float(shots_faced)
+    if q <= 0.0:
+        return 0.0
+    t = float(minutes) / 90.0
+    q_ref = float(level.KEEPER_DEFAULT_Q0 if q0 is None else q0)
+    q_exp = max(q_ref * t, 1e-6)
+    return float(goals_prevented) * sqrt(q_exp / max(q, q_exp))
+
+
+def match_vor_value(*, position, minutes, block_elo, goals_prevented, env_elo, stakes=1.0,
+                    shots_faced=None, q0=None, gk_scale=None):
     """Realized single-match Value Over Replacement (VOR) in common-scale Elo points, with
     ZERO predictive shrinkage and stakes multiplying the ENTIRE centered difference:
       w_m * (V_pm - (M_pm / 90) * r_rep)
+    Goalkeepers use bias-centered, shot-volume-dampened residuals scaled by K_gk (matched
+    to outfield match-VOR SD) rather than raw level.GOAL = 163.0.
     Unobserved matches (block_elo is None for outfield, or goals_prevented is None for GK)
     return 0.0 so missing data never earns free replacement credit."""
     if not minutes or minutes <= 0.0:
@@ -215,9 +241,11 @@ def match_vor_value(*, position, minutes, block_elo, goals_prevented, env_elo, s
     env_bonus = (minutes / 90.0) * psi * (env - level.R_REF) / 400.0
     rep_cost = (minutes / 90.0) * REPLACEMENT_RATE
     if position == level.GOALKEEPER:
-        if goals_prevented is None:
+        u = _gk_dampened_residual(goals_prevented, minutes, shots_faced=shots_faced, q0=q0)
+        if u is None:
             return 0.0
-        v_pm = level.GOAL * float(goals_prevented) + env_bonus
+        scale_gk = GK_VOR_SCALE_DEFAULT if gk_scale is None else float(gk_scale)
+        v_pm = scale_gk * u + env_bonus
     else:
         if block_elo is None:
             return 0.0
@@ -289,10 +317,75 @@ def individual(cells, refs, people, award_matches=None):
         pos_mins = defaultdict(lambda: defaultdict(float))
         team_mins = defaultdict(lambda: defaultdict(float))
         gk_mins = defaultdict(lambda: [0.0, 0.0])
+        parsed = []
+        ref_out_by_pos, all_out_by_pos = defaultdict(list), defaultdict(list)
+        ref_out, all_out = [], []
+        ref_gk, all_gk = [], []
         for m in award_matches:
             p = m["player_id"]
             if p not in people:
                 continue
+            pos = m["position"]
+            mins = float(m["minutes"])
+            is_men = people[p].get("universe", "men") == "men"
+            is_ref = is_men and bool(people[p].get("reference"))
+            if pos == level.GOALKEEPER:
+                gp = m.get("goals_prevented")
+                u = _gk_dampened_residual(gp, mins, shots_faced=m.get("shots_faced"), q0=m.get("q0"))
+                parsed.append((m, None, gp))
+                if is_men and u is not None and mins >= level.FULL_MATCH:
+                    norm_u = u / sqrt(mins / 90.0)
+                    all_gk.append(norm_u)
+                    if is_ref:
+                        ref_gk.append(norm_u)
+            else:
+                scores = m.get("scores")
+                block_elo = None
+                if scores is not None:
+                    prices = refs["prices"].get(pos, [level.E * w for w in level.announced(pos)])
+                    # Realized match Elo contribution across measured blocks (no predictive shrinkage)
+                    raw_elo = 0.0
+                    weight_seen = 0.0
+                    weight_total = sum(prices)
+                    for b, x in enumerate(scores):
+                        if x is None:
+                            continue
+                        sd = refs["sd"].get((pos, b), level.DEFAULT_SD) or level.DEFAULT_SD
+                        # x is per-match scaled residual (~ minutes/90 * rate); convert to realized Elo points
+                        raw_elo += prices[b] * (x / sd)
+                        weight_seen += prices[b]
+                    if weight_total > 0.0 and weight_seen >= MIN_BLOCK_WEIGHT_SHARE * weight_total:
+                        if weight_seen < weight_total:
+                            raw_elo *= weight_total / weight_seen
+                        block_elo = raw_elo
+                        if is_men and mins >= level.FULL_MATCH:
+                            norm_b = block_elo / sqrt(mins / 90.0)
+                            all_out.append(norm_b)
+                            all_out_by_pos[pos].append(norm_b)
+                            if is_ref:
+                                ref_out.append(norm_b)
+                                ref_out_by_pos[pos].append(norm_b)
+                parsed.append((m, block_elo, None))
+        k_gk = GK_VOR_SCALE_DEFAULT
+        if len(ref_out) >= 20 and len(ref_gk) >= 20:
+            cal_out_by_pos, cal_out, cal_gk = ref_out_by_pos, ref_out, ref_gk
+        elif len(all_out) >= 20 and len(all_gk) >= 20:
+            cal_out_by_pos, cal_out, cal_gk = all_out_by_pos, all_out, all_gk
+        else:
+            cal_out_by_pos = cal_out = cal_gk = None
+        if cal_gk is not None:
+            pos_sds = sorted(
+                sd_v for vals in cal_out_by_pos.values()
+                if len(vals) >= 10
+                for sd_v in (_spread(vals)[1],) if sd_v > 1e-6
+            )
+            sd_out = pos_sds[len(pos_sds) // 2] if pos_sds else _spread(cal_out)[1]
+            sd_gk = _spread(cal_gk)[1]
+            if sd_out > 1e-6 and sd_gk > 1e-6:
+                lo, hi = GK_VOR_SCALE_BOUNDS
+                k_gk = max(lo, min(hi, sd_out / sd_gk))
+        for m, block_elo, gp in parsed:
+            p = m["player_id"]
             pos = m["position"]
             mins = float(m["minutes"])
             stakes = float(m.get("stakes", 1.0))
@@ -302,32 +395,15 @@ def individual(cells, refs, people, award_matches=None):
             team_mins[p][m["team_id"]] += mins
             if pos == level.GOALKEEPER:
                 gk_mins[p][0] += mins
-                gp = m.get("goals_prevented")
                 if gp is not None:
                     gk_mins[p][1] += mins
                 vor_by_player[p] += match_vor_value(
-                    position=pos, minutes=mins, block_elo=None, goals_prevented=gp, env_elo=env_elo, stakes=stakes,
+                    position=pos, minutes=mins, block_elo=None, goals_prevented=gp, env_elo=env_elo,
+                    stakes=stakes, shots_faced=m.get("shots_faced"), q0=m.get("q0"), gk_scale=k_gk,
                 )
             else:
-                scores = m.get("scores")
-                if scores is None:
+                if block_elo is None:
                     continue
-                prices = refs["prices"].get(pos, [level.E * w for w in level.announced(pos)])
-                # Realized match Elo contribution across measured blocks (no predictive shrinkage)
-                block_elo = 0.0
-                weight_seen = 0.0
-                weight_total = sum(prices)
-                for b, x in enumerate(scores):
-                    if x is None:
-                        continue
-                    sd = refs["sd"].get((pos, b), level.DEFAULT_SD) or level.DEFAULT_SD
-                    # x is per-match scaled residual (~ minutes/90 * rate); convert to realized Elo points
-                    block_elo += prices[b] * (x / sd)
-                    weight_seen += prices[b]
-                if weight_seen <= 0.0:
-                    continue
-                if weight_total > 0.0 and weight_seen < weight_total:
-                    block_elo *= weight_total / weight_seen
                 vor_by_player[p] += match_vor_value(
                     position=pos, minutes=mins, block_elo=block_elo, goals_prevented=None, env_elo=env_elo, stakes=stakes,
                 )
@@ -408,7 +484,12 @@ def _spread(values):
 
 
 def _reference(people):
-    return ([p for p, r in people.items() if r.get("reference")] or [p for p, r in people.items() if r.get("eligible")] or list(people))
+    return (
+        [p for p, r in people.items() if r.get("reference") and r.get("measured", True)]
+        or [p for p, r in people.items() if r.get("reference")]
+        or [p for p, r in people.items() if r.get("eligible")]
+        or list(people)
+    )
 
 
 def own_spreads(people):
@@ -1109,7 +1190,8 @@ def people_of(individual_rows, level_rows, scored):
         v8 = scored.get(p, {})
         eligible, linked = bool(v8.get("eligible")), bool(v8.get("linked"))
         out[p] = {"individual": r["level"], "position": mine["position"], "team": mine.get("team"), "universe": "men", "reference": eligible and linked,
-                  "eligible": eligible, "linked": linked, "top_division": bool(v8.get("top_division")), "measured": bool(mine.get("measured", True))}
+                  "eligible": eligible, "linked": linked, "top_division": bool(v8.get("top_division")),
+                  "measured": bool(r.get("measured", mine.get("measured", True)))}
     return out
 
 
@@ -1173,9 +1255,10 @@ def refresh(conn, season):
 
 def reread(conn, season):
     """The race again with the year's honours and cards read again (results, rounds, tables,
-    events), the individual parts as stored: the ranking and the level are not run again."""
+    events), the individual parts as stored: the ranking and the level are not run again.
+    Refuses runs of another AWARD_VERSION so stale() triggers a full recomputation."""
     run, people, _ = _stored(conn, season)
-    if run is None:
+    if run is None or run[4] != AWARD_VERSION:
         return 0
     _, level_run, reference_season, _, _ = run
     started = conn.execute("SELECT clock_timestamp()").fetchone()[0]
@@ -1194,14 +1277,14 @@ def due(conn):
     return [s for (s,) in conn.execute(
         """SELECT r.season_id FROM agg.award_runs r
            CROSS JOIN LATERAL (SELECT make_date(r.season_id, 8, 1) AS start, make_date(r.season_id + 1, 8, 1) AS stop) y
-           WHERE r.status = 'published' AND r.players > 0
+           WHERE r.status = 'published' AND r.version = %s AND r.players > 0
              AND (EXISTS (SELECT 1 FROM core.matches m WHERE m.season_id IN (r.season_id, r.season_id + 1)
                             AND m.match_date >= y.start AND m.match_date < y.stop AND m.updated_at > r.started_at)
                   OR EXISTS (SELECT 1 FROM core.match_events e
                              JOIN core.matches m ON m.season_id = e.season_id AND m.id = e.match_id
                                AND m.match_date >= y.start AND m.match_date < y.stop
                              WHERE e.season_id IN (r.season_id, r.season_id + 1) AND e.updated_at > r.started_at))
-           ORDER BY 1""").fetchall()]
+           ORDER BY 1""", (AWARD_VERSION,)).fetchall()]
 
 
 def stale(conn):

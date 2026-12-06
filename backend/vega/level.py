@@ -37,7 +37,7 @@ from statistics import NormalDist
 
 from . import power
 
-LEVEL_VERSION = "score-vega-v10"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = "score-vega-v10.1"  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -63,25 +63,19 @@ R_REF = 1500.0  # fixed inter-season Elo reference (no moving seasonal mean)
 SCORE_ANCHOR = 0.0  # fixed inter-season /100 score anchor (no moving seasonal median)
 E = 9.1  # Elo points for one standard deviation of a position's composition (study: 13.8 ± 1.7 per composition sd)
 E_STARTS = 13.4  # legacy v9.1 reference constant kept for diagnostics
-START_SHARE_SIGMA = 4.2  # Elo points per probit SD Φ⁻¹(start_share), gated by league strength on positive side
+START_SHARE_SIGMA = 2.0  # Elo points per probit SD Φ⁻¹(start_share) centered on position's minute-weighted mean
+START_SHARE_CAP = 3.0  # maximum ± Elo contribution from start share
 START_SHARE_CLIP = (0.05, 0.95)
-GOAL = 163.0  # Elo points for one goal prevented per 90 minutes
+GOAL = 163.0  # Elo points for one goal prevented per 90 minutes (before spread matching)
 KEEPER_LAMBDA = 13291.0
 KEEPER_MEASURED_SHARE = 0.5
+KEEPER_BIAS_PRIOR_SHOTS = 75.0  # empirical-Bayes prior shots (sigma^2/tau^2) for per-competition-season xGOT bias centering
+KEEPER_DEFAULT_Q0 = 3.5  # default average on-target shots faced per 90 when saves/goals_conceded absent
+KEEPER_SCALE_BOUNDS = (0.35, 1.5)  # bounds on reference spread-matching multiplier σ_out / σ_gk
 POSITION_OFFSETS = {"men": {FULL_BACK: -1.05}}
-PSI = 10.0  # nominal mean Elo points per 400 club Elo (position-specific weights in PSI_BY_POSITION)
-DOM_CLUB_WEIGHT = 0.35  # weight of domestic dominance (club_elo - league_elo) relative to league strength
-PSI_BY_POSITION = {
-    CENTRE_FORWARD: 8.0,
-    WINGER: 8.5,
-    ATTACKING_MIDFIELDER: 9.0,
-    WIDE_MIDFIELDER: 9.0,
-    CENTRAL_MIDFIELDER: 11.0,
-    FULL_BACK: 11.5,
-    DEFENSIVE_MIDFIELDER: 13.0,
-    GOALKEEPER: 13.0,
-    CENTRE_BACK: 13.5,
-}
+PSI = 10.0  # uniform Elo points per 400 Elo context across all 9 positions (no defensive additive bias)
+DOM_CLUB_WEIGHT = 0.85  # weight of domestic dominance (club_elo - league_elo) relative to league strength
+PSI_BY_POSITION = {pos: PSI for pos in POSITIONS}
 PREVIOUS_WEIGHT = 0.5  # the season before, against the season
 ACQUIRED_MINUTES = 450  # over the two seasons, for a position other than the main one to be judged
 DEFENCE_BOUND = 2.0  # standard deviations (user's choice of 23 Nov 2026, § 12.3)
@@ -103,9 +97,9 @@ EXECUTION_ALPHA_XG = 12.0  # prior npxG volume for finishing execution shrinkage
 # from finishing execution (np_goals - npxg 0.20, shrunk by npxg exposure).
 V10_OUTFIELD_BLOCKS = {
     "finishing": [
-        ("npxg", "volume", 1, None, 0.70),
+        ("npxg", "volume", 1, None, 0.65),
         ("shots_on_target", "volume", 1, None, 0.10),
-        ("finishing_execution", "execution", 1, "npxg", 0.20),
+        ("finishing_execution", "execution", 1, "npxg", 0.25),
     ],
     "creation": [
         ("assists", "volume", 1, None, 0.20),
@@ -214,16 +208,22 @@ def club_prior(position, league_c, dom_c=0.0):
     return psi * (league_c + DOM_CLUB_WEIGHT * dom_c)
 
 
-def start_share_prior(share, league_c=0.0):
-    """Revealed-preference start-share prior: σ_w · Φ⁻¹(clip(share)) gated on positive side by league quality
-    so starting 100% in a weak league cannot outscore a rotation player at an elite club, while bench penalties
-    always apply at full weight."""
+def _start_z(share):
     clipped = max(START_SHARE_CLIP[0], min(START_SHARE_CLIP[1], float(share)))
-    z = _NORMAL.inv_cdf(clipped)
-    if z > 0.0:
-        gate = max(0.0, min(1.0, (league_c + 0.75) / 1.5))
-        return START_SHARE_SIGMA * z * gate
-    return START_SHARE_SIGMA * z
+    return _NORMAL.inv_cdf(clipped)
+
+
+def start_share_prior(share, league_c=0.0, *, pos_mean_z=None):
+    """Per-position centered revealed-preference start-share prior:
+    clamp(σ_s · (Φ⁻¹(clip(share)) − m_pos), ±START_SHARE_CAP).
+    Centered on each position's minute-weighted reference mean so 95%-starting CBs/GKs never
+    receive a structural bonus over 72%-starting rotated attackers. Neutral 0.0 when unknown."""
+    if share is None:
+        return 0.0
+    z = _start_z(share)
+    ref_z = 0.0 if pos_mean_z is None else float(pos_mean_z)
+    raw = START_SHARE_SIGMA * (z - ref_z)
+    return max(-START_SHARE_CAP, min(START_SHARE_CAP, raw))
 
 
 def score_from_level(level_val, anchor=SCORE_ANCHOR):
@@ -468,7 +468,7 @@ def _rate(cell, position, b, refs):
             refs["lam"].get((position, b), DEFAULT_LAMBDA) / minutes)
 
 
-def _mixed_components(now_components, before_components, players=None):
+def _mixed_components(now_components, before_components, players=None, active_players=None):
     """Pool two-season per-component sufficient statistics [s0, s1, s2, minutes] with
     the previous season weighted at PREVIOUS_WEIGHT."""
     if not now_components and not before_components:
@@ -486,10 +486,13 @@ def _mixed_components(now_components, before_components, players=None):
             slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
             for i in range(4):
                 slot[i] += float(vals[i])
+    allowed = active_players if active_players is not None else out
     for (player, position, _), comp_map in (before_components or {}).items():
-        if player not in out or not comp_map:
+        if player not in allowed or not comp_map:
             continue
-        by_pos = out[player].setdefault(position, {})
+        if players is not None and player not in players:
+            continue
+        by_pos = out.setdefault(player, {}).setdefault(position, {})
         for name, vals in comp_map.items():
             if not vals or len(vals) < 4:
                 continue
@@ -526,9 +529,14 @@ def _conjugate_component_raw(spec, slot):
 
 
 def _component_scales(mixed_comp):
-    """Empirical SD per (group_key, block_idx, component_name) across players with >= 90 min,
-    so standardized conjugate component scores live on the dimensionless talent-SD scale."""
-    buckets = defaultdict(list)
+    """Per-position (mean, sd) for each (position, block_idx, component_name) over regular players
+    (>= 450 weighted minutes, broadening to >= 90 min / ATTACK_GROUP only when sparse < 15), so
+    attacking positions (CF vs W vs AM vs WM) are centered against their own role peers BEFORE
+    shrinkage and ±DEFENCE_BOUND / ±BLOCK_BOUND clipping."""
+    reg_by_pos = defaultdict(list)
+    all_by_pos = defaultdict(list)
+    reg_by_grp = defaultdict(list)
+    all_by_grp = defaultdict(list)
     for by_pos in mixed_comp.values():
         for pos, comp_map in by_pos.items():
             if pos == GOALKEEPER:
@@ -540,26 +548,61 @@ def _component_scales(mixed_comp):
                     if not slot or slot[3] < 90.0:
                         continue
                     raw, _ = _conjugate_component_raw(spec, slot)
-                    if raw is not None:
-                        buckets[(gkey, b, spec[0])].append(raw)
-    scales = {}
-    for key, vals in buckets.items():
-        if len(vals) >= 3:
-            mean = sum(vals) / len(vals)
-            var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
-            sd = sqrt(var)
-            if sd > 1e-6:
-                scales[key] = sd
-    return scales
+                    if raw is None:
+                        continue
+                    pk = (pos, b, spec[0])
+                    gk = (gkey, b, spec[0])
+                    all_by_pos[pk].append(raw)
+                    all_by_grp[gk].append(raw)
+                    if slot[3] >= ACQUIRED_MINUTES:
+                        reg_by_pos[pk].append(raw)
+                        reg_by_grp[gk].append(raw)
+
+    def _mean(vals):
+        return sum(vals) / len(vals)
+
+    def _sd(vals):
+        if len(vals) < 2:
+            return None
+        m = _mean(vals)
+        var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
+        sd = sqrt(var)
+        return sd if sd > 1e-6 else None
+
+    stats = {}
+    for pos in OUTFIELD:
+        gkey = ATTACK_GROUP if pos in ATTACK else pos
+        for b, block in enumerate(BLOCKS):
+            for spec in V10_OUTFIELD_BLOCKS[block]:
+                pk = (pos, b, spec[0])
+                gk = (gkey, b, spec[0])
+                # Preserve exact-role mean whenever >= 3 role peers exist; only borrow dispersion
+                # (SD) from the broader group when the exact role's SD is degenerate (<= 1e-6).
+                mean_c = None
+                for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 3), (reg_by_grp.get(gk), 15), (all_by_grp.get(gk), 3)):
+                    if candidate and len(candidate) >= min_n:
+                        mean_c = _mean(candidate)
+                        break
+                if mean_c is None:
+                    continue
+                sd_c = None
+                for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 15), (reg_by_grp.get(gk), 15), (all_by_grp.get(gk), 15), (all_by_pos.get(pk), 3), (all_by_grp.get(gk), 3)):
+                    if candidate and len(candidate) >= min_n:
+                        sd_c = _sd(candidate)
+                        if sd_c is not None:
+                            break
+                if sd_c is None:
+                    sd_c = _CONJUGATE_DEFAULT_SD.get(spec[1], 0.35)
+                stats[pk] = (mean_c, sd_c)
+    return stats
 
 
 def _conjugate_block_obs(comp_map, position, b, scales):
-    """Return equivalent (y, d) for `shrunk()` from per-component conjugate scores so a single
-    position preserves exact per-component shrinkage (no double-shrinkage) while multi-position
-    players borrow cross-position strength through rho."""
+    """Return equivalent (y, d) for `shrunk()` from per-position centered conjugate component scores
+    so a single position preserves exact per-component shrinkage (no double-shrinkage) while
+    multi-position players borrow cross-position strength through rho."""
     if not comp_map:
         return None
-    gkey = ATTACK_GROUP if position in ATTACK else position
     block = BLOCKS[b]
     w_sum = w_tot = prior_num = mins_num = 0.0
     for spec in V10_OUTFIELD_BLOCKS[block]:
@@ -570,8 +613,13 @@ def _conjugate_block_obs(comp_map, position, b, scales):
         raw, prior_m = _conjugate_component_raw(spec, slot)
         if raw is None:
             continue
-        sd = scales.get((gkey, b, name), _CONJUGATE_DEFAULT_SD.get(kind, 0.35))
-        z_c = raw / sd
+        stat = scales.get((position, b, name))
+        if stat is not None:
+            mean_c, sd_c = stat
+            z_c = (raw - mean_c) / sd_c
+        else:
+            sd_c = _CONJUGATE_DEFAULT_SD.get(kind, 0.35)
+            z_c = raw / sd_c
         w_sum += weight * z_c
         w_tot += weight
         prior_num += weight * prior_m
@@ -613,7 +661,15 @@ def _value(mine, refs, comp_mine=None, comp_scales=None):
     left = {r: x[1] for r, x in mine.items() if r not in acquired}
     if base == GOALKEEPER:
         c = mine[base][2]
-        value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
+        kexp = comp_mine.get(base, {}).get("keeper_exposure") if comp_mine else None
+        if kexp and len(kexp) >= 4 and kexp[3] > 0.0:
+            r_gp_sum, q_sum, q_ref_sum, k_mins = kexp[:4]
+            q0 = (q_ref_sum / (k_mins / 90.0)) if q_ref_sum > 0.0 else KEEPER_DEFAULT_Q0
+            prior_q = q0 * (KEEPER_LAMBDA / 90.0)
+            theta = q0 * r_gp_sum / (q_sum + prior_q) if (q_sum + prior_q) > 0.0 else 0.0
+            value = GOAL * theta
+        else:
+            value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
         return base, {base: [value, 1.0, mine[base][0], mine[base][1], [None] * NB]}, left
     z = _talents(mine, base, acquired, refs, comp_mine=comp_mine, comp_scales=comp_scales)
     i = 0 if sum(mine[r][0] for r in acquired) > 0 else 1  # no minute of the season at a judged position: the two seasons'
@@ -638,16 +694,18 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
     talents use two-season per-component conjugate shrinkage (`conjugate_*` helpers and
     `COMPONENT_PRIOR_MINUTES` / `EXECUTION_ALPHA_XG`). Each universe is centred and ranked apart."""
     mixed = _mixed(now, before, people)
-    mixed_comp = _mixed_components(now_components, before_components, people)
-    # If a player has previous-season cell minutes at a position without stored component stats
+    mixed_comp = _mixed_components(now_components, before_components, people, active_players=mixed)
+    # If an outfield player has previous-season cell minutes at a position without stored component stats
     # (e.g., transitioning from a legacy pre-v10 cell), fall back to two-season cell-level shrinkage
-    # for that position so previous-season minutes are never silently dropped.
+    # for that position so previous-season minutes are never silently dropped. Never drop GOALKEEPER
+    # exposure components when the prior season lacked keeper_exposure (e.g. unmeasured prior year).
     if mixed_comp and before:
         before_comp_keys = {(p, pos) for (p, pos, _) in (before_components or {})}
         for (p, pos, _), c in before.items():
+            if pos == GOALKEEPER:
+                continue
             if c[MINUTES] > 0 and (p, pos) not in before_comp_keys and p in mixed_comp:
                 mixed_comp[p].pop(pos, None)
-    comp_scales = _component_scales(mixed_comp) if mixed_comp else {}
     teams = defaultdict(lambda: defaultdict(float))
     in_goal = defaultdict(lambda: [0.0, 0.0])  # the season's minutes in goal, and those with goals prevented
     for (player, position, team), c in now.items():
@@ -656,49 +714,110 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
             if position == GOALKEEPER:
                 in_goal[player][0] += c[MINUTES]
                 in_goal[player][1] += c[KEEPER_MINUTES]
-    valued = {p: _value(mine, refs, comp_mine=mixed_comp.get(p), comp_scales=comp_scales) for p, mine in mixed.items()}
     out = {}
-    for universe in sorted({people[p].get("universe", "men") for p in valued}):
-        members = [p for p in valued if people[p].get("universe", "men") == universe]
+    for universe in sorted({people[p].get("universe", "men") for p in mixed}):
+        members = [p for p in mixed if people[p].get("universe", "men") == universe]
+        univ_comp = {p: mixed_comp[p] for p in members if p in mixed_comp} if mixed_comp else {}
+        comp_scales = _component_scales(univ_comp) if univ_comp else {}
+        valued = {p: _value(mixed[p], refs, comp_mine=univ_comp.get(p), comp_scales=comp_scales) for p in members}
         reference = ([p for p in members if people[p].get("reference")] or [p for p in members if people[p].get("eligible")] or members)
 
         def centres(group):
-            value, share = defaultdict(lambda: [0.0, 0.0]), defaultdict(lambda: [0.0, 0])
+            value, share_z = defaultdict(lambda: [0.0, 0.0]), defaultdict(lambda: [0.0, 0.0])
             for p in group:
                 base, positions, _ = valued[p]
-                for r, x in positions.items():
-                    value[r][0] += x[1] * x[0]
-                    value[r][1] += x[1]
-                share[base][0] += people[p].get("share", 0.0)
-                share[base][1] += 1
-            return {r: a / b for r, (a, b) in value.items() if b > 0}, {r: a / n for r, (a, n) in share.items()}
+                if base != GOALKEEPER or keeper_measured(*in_goal[p]):
+                    for r, x in positions.items():
+                        value[r][0] += x[1] * x[0]
+                        value[r][1] += x[1]
+                person = people[p]
+                if person.get("share_known", True) and person.get("share") is not None:
+                    w_m = max(sum(x[2] for x in positions.values()), 1.0)
+                    share_z[base][0] += w_m * _start_z(person["share"])
+                    share_z[base][1] += w_m
+            return (
+                {r: a / b for r, (a, b) in value.items() if b > 0},
+                {r: a / b for r, (a, b) in share_z.items() if b > 0},
+            )
 
-        mean, start = centres(reference)
-        if any(r not in mean for p in members for r in valued[p][1]) or any(valued[p][0] not in start for p in members):
+        mean, start_z = centres(reference)
+        if any(r not in mean for p in members for r in valued[p][1]) or any(valued[p][0] not in start_z for p in members):
             # A position no reference player holds: its players are centred among all.
-            wide_mean, wide_start = centres(members)
-            mean, start = {**wide_mean, **mean}, {**wide_start, **start}
+            wide_mean, wide_start_z = centres(members)
+            mean, start_z = {**wide_mean, **mean}, {**wide_start_z, **start_z}
+        # Fallback if ALL keepers in universe are unmeasured: center GK at 0.0.
+        mean.setdefault(GOALKEEPER, 0.0)
         frozen = (refs.get("centres") or {}).get(universe) if isinstance(refs, dict) else None
         if frozen:
             mean = {**mean, **{r: float(v) for r, v in frozen.items()}}
         offsets = POSITION_OFFSETS.get(universe, {})
         mean = {r: m - offsets.get(r, 0.0) for r, m in mean.items()}
+
+        # Explicit per-universe spread matching: align measured reference goalkeeper blocks SD to the
+        # median reference outfield position blocks SD within this universe.
+        keeper_scale = None
+        stored_ks = refs.get("keeper_scale") if isinstance(refs, dict) else None
+        if isinstance(stored_ks, dict) and stored_ks.get(universe) is not None:
+            keeper_scale = float(stored_ks[universe])
+        elif isinstance(stored_ks, (int, float)) and universe == "men":
+            keeper_scale = float(stored_ks)
+        else:
+            out_by_pos = defaultdict(list)
+            gk_vals = []
+            for p in reference:
+                base, positions, _ = valued[p]
+                blk = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
+                if base == GOALKEEPER:
+                    if keeper_measured(*in_goal[p]):
+                        gk_vals.append(blk)
+                else:
+                    out_by_pos[base].append(blk)
+            out_sds = []
+            for vals in out_by_pos.values():
+                if len(vals) >= 10:
+                    m_v = sum(vals) / len(vals)
+                    sd_v = sqrt(sum((v - m_v) ** 2 for v in vals) / (len(vals) - 1))
+                    if sd_v > 1e-6:
+                        out_sds.append(sd_v)
+            if len(gk_vals) >= 5 and out_sds:
+                m_g = sum(gk_vals) / len(gk_vals)
+                sd_g = sqrt(sum((v - m_g) ** 2 for v in gk_vals) / (len(gk_vals) - 1))
+                out_sds.sort()
+                target_sd = out_sds[len(out_sds) // 2]
+                if sd_g > 1e-6 and target_sd > 1e-6:
+                    lo, hi = KEEPER_SCALE_BOUNDS
+                    keeper_scale = max(lo, min(hi, target_sd / sd_g))
+        if keeper_scale is None:
+            keeper_scale = 1.0
+        if isinstance(refs, dict):
+            if not isinstance(refs.get("keeper_scale"), dict):
+                prev = refs.get("keeper_scale")
+                refs["keeper_scale"] = {"men": float(prev)} if isinstance(prev, (int, float)) else {}
+            refs["keeper_scale"].setdefault(universe, keeper_scale)
+
         for p in members:
             base, positions, left = valued[p]
             person = people[p]
-            blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
+            is_measured = base != GOALKEEPER or keeper_measured(*in_goal[p])
+            raw_blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
+            if base == GOALKEEPER and not is_measured:
+                blocks = 0.0
+            else:
+                blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
             league_c = float(person.get("league_level", person.get("club", 0.0)))
             dom_c = float(person.get("dominance", 0.0))
-            starts = start_share_prior(person.get("share", 0.5), league_c)
+            share_val = person.get("share") if person.get("share_known", True) else None
+            starts = start_share_prior(share_val, league_c, pos_mean_z=start_z.get(base))
             club = club_prior(base, league_c, dom_c)
             by_team = teams[p]
             out[p] = {"position": base, "universe": universe, "team": max(sorted(by_team, key=str), key=lambda t: by_team[t]) if by_team else None,
                       "minutes": sum(x[2] for x in positions.values()) + sum(mixed[p][r][0] for r in left),
                       "positions": {r: {"value": x[0], "share": x[1], "minutes": x[2], "minutes_two_seasons": x[3], "talents": x[4],
-                                        "level": x[0] - mean[r] + starts + club} for r, x in positions.items()},
+                                        "level": (0.0 if (r == GOALKEEPER and not is_measured) else (x[0] - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)) + starts + club}
+                                    for r, x in positions.items()},
                       "unjudged": left, "unjudged_minutes": {r: mixed[p][r][0] for r in left}, "blocks": blocks, "starts": starts, "own": blocks + starts,
                       "club": club, "league_level": league_c, "dominance": dom_c, "level": blocks + starts + club,
-                      "measured": base != GOALKEEPER or keeper_measured(*in_goal[p])}
+                      "measured": is_measured}
         seen = defaultdict(int)
         for rank, p in enumerate(sorted(members, key=lambda p: (-out[p]["level"], p)), 1):
             r = out[p]
@@ -765,7 +884,7 @@ def situations(rows, judged, team_passes=None):
             situation += (1 if three == 3 and centre_back_slot(pos) and pos % 10 == 5 else 0,)
         r["situation"] = shared.setdefault(situation, situation)
         if "prematch_ctx" not in r:
-            r["prematch_ctx"] = (situation[0], 0.0, 0.0)
+            r["prematch_ctx"] = (situation[0], 0.0)
 
 
 def _volume(obs, nf, ctx_key="situation"):
@@ -871,7 +990,7 @@ def expectations(judged):
                     continue
                 if kind == "volume":
                     ctx_key = "situation" if block == "defence" else "prematch_ctx"
-                    nf = nf_def if block == "defence" else 3
+                    nf = nf_def if block == "defence" else 2
                     fit = _volume(
                         [(component_value(r, name), r["minutes_played"] / 90, r[ctx_key], r.get("competition_season_id"))
                          for r in items if component_value(r, name) is not None and component_value(r, name) >= 0.0],
@@ -973,13 +1092,13 @@ def start_shares(rows):
     """{player: minutes-weighted start share across his clubs}: over club matches whose
     line-up lists eleven starters, for a club with five such matches or more. Uses
     minutes-weighted average across clubs (never max())."""
-    lineups = defaultdict(list)
+    lineups = defaultdict(set)
     player_club_mins = defaultdict(lambda: defaultdict(float))
     for r in rows:
         if not r.get("national"):
             player_club_mins[r["player_id"]][r["team_id"]] += r.get("minutes_played", 0.0)
             if r.get("is_starter"):
-                lineups[(r["match_id"], r["team_id"])].append(r["player_id"])
+                lineups[(r["match_id"], r["team_id"])].add(r["player_id"])
     listed, started = defaultdict(int), defaultdict(lambda: defaultdict(int))
     for (_, team), players in lineups.items():
         if len(players) == 11:
@@ -1035,9 +1154,11 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
     `dominance` = (own_elo - league_elo) / 400, fits pre-match context expectations across
     all 5 blocks, records per-component sufficient statistics in `components`, and (when
     `stakes` is passed) records unshrunk match-level inputs for Award v2 cumulative VOR."""
+    rows = sorted(rows, key=lambda r: (r.get("match_id") or 0, r.get("team_id") or 0, r.get("player_id") or 0))
     judged = judge(rows, main_roles(rows), faced)
     situations(rows, judged, team_passes)
-    # Build strictly pre-match 3-feature context (elo_gap, team_dominance, league_c) on every judged row.
+    # Build strictly pre-match 2-feature context (elo_gap, league_c) on every judged row
+    # (no dom_c double-conditioning on non-defence volume expectations).
     # For club cup matches (whose competition_id is absent from league_elos), inherit the club's domestic
     # league Elo so cup appearances preserve true domestic dominance instead of collapsing dominance to 0.
     league_elos = league_elos or {}
@@ -1068,9 +1189,44 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
         )
         r["prematch_ctx"] = (
             round(max(-3.0, min(3.0, r["delta"])) * 20) / 20,
-            round(max(-2.0, min(2.0, dom_c)) * 20) / 20,
             round(max(-2.0, min(2.0, lg_c)) * 20) / 20,
         )
+    # Goalkeeper shot exposure & shared empirical-Bayes domestic-league xGOT bias centering
+    # (restricted to domestic leagues so genuinely elite UCL/international keeper pools are never
+    # stripped of skill; requires >= 8 exposed keepers & >= 200 shots to prevent small-pool self-cancellation).
+    club_q_sum = club_q_mins = 0.0
+    gk_raw_q = {}
+    for idx, r in enumerate(judged):
+        if r["position"] != GOALKEEPER or r.get("goals_prevented") is None or r["minutes_played"] <= 0:
+            continue
+        saves, gc = r.get("saves"), r.get("goals_conceded")
+        if saves is not None and gc is not None:
+            q_obs = max(0.0, float(saves) + float(gc))
+            # Contradictory 0-shot row with non-zero goals_prevented falls back to expected workload q0*t
+            # consistently across both Level and Award; genuine q=0, GP=0 stays 0.0.
+            if q_obs > 0.0 or abs(float(r["goals_prevented"])) <= 1e-6:
+                gk_raw_q[idx] = q_obs
+                if not r.get("national"):
+                    club_q_sum += q_obs
+                    club_q_mins += float(r["minutes_played"])
+    q0 = max(1.5, min(6.0, club_q_sum / (club_q_mins / 90.0))) if club_q_mins > 0.0 else KEEPER_DEFAULT_Q0
+    cs_gp, cs_q, cs_keepers = defaultdict(float), defaultdict(float), defaultdict(set)
+    gk_q = {}
+    for idx, r in enumerate(judged):
+        if r["position"] != GOALKEEPER or r.get("goals_prevented") is None or r["minutes_played"] <= 0:
+            continue
+        q = gk_raw_q[idx] if idx in gk_raw_q else (float(r["minutes_played"]) / 90.0) * q0
+        gk_q[idx] = q
+        is_domestic_league = (not r.get("national")) and (not league_elos or r.get("competition_id") in league_elos)
+        if is_domestic_league and q > 0.0:
+            cs = r.get("competition_season_id")
+            cs_gp[cs] += float(r["goals_prevented"])
+            cs_q[cs] += q
+            cs_keepers[cs].add(r["player_id"])
+    cs_bias = {
+        cs: (cs_gp[cs] / (cs_q[cs] + KEEPER_BIAS_PRIOR_SHOTS) if len(keepers) >= 8 and cs_q[cs] >= 200.0 else 0.0)
+        for cs, keepers in cs_keepers.items()
+    }
     outfield = [r for r in judged if r["position"] != GOALKEEPER]
     refs = power.group_references(outfield, "group")
     fits = expectations(outfield)
@@ -1098,7 +1254,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
             de[1] += m
     award_cells = {} if stakes is not None else None
     award_matches = [] if stakes is not None else None
-    for r in judged:
+    for idx, r in enumerate(judged):
         national = bool(r.get("national"))
         if national and award_cells is None:
             continue
@@ -1107,14 +1263,27 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
         weight = stakes.get(r["match_id"], 1.0) if award_cells is not None else 1.0
         if position == GOALKEEPER:
             prevented = r.get("goals_prevented")
+            r_gp = None
+            q = gk_q.get(idx)
+            if prevented is not None:
+                cs = r.get("competition_season_id")
+                b_cs = cs_bias.get(cs, 0.0)
+                q_val = q if q is not None else (float(minutes) / 90.0) * q0
+                r_gp = float(prevented) - b_cs * q_val
+                if not national:
+                    kslot = components.setdefault(key, {}).setdefault("keeper_exposure", [0.0, 0.0, 0.0, 0.0])
+                    kslot[0] += r_gp
+                    kslot[1] += q_val
+                    kslot[2] += q0 * (float(minutes) / 90.0)
+                    kslot[3] += float(minutes)
             for target, w in (((cells, 1.0),) if not national else ()) + (((award_cells, weight),) if award_cells is not None else ()):
                 c = target.get(key)
                 if c is None:
                     c = target[key] = empty_cell()
                 c[MINUTES] += minutes
-                if prevented is not None:
+                if r_gp is not None:
                     c[KEEPER_MINUTES] += minutes
-                    c[KEEPER_GOALS] += prevented if w == 1.0 else w * prevented
+                    c[KEEPER_GOALS] += r_gp if w == 1.0 else w * r_gp
             if award_matches is not None:
                 award_matches.append({
                     "player_id": player,
@@ -1122,7 +1291,9 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
                     "team_id": r["team_id"],
                     "minutes": minutes,
                     "scores": None,
-                    "goals_prevented": prevented,
+                    "goals_prevented": r_gp,
+                    "shots_faced": q,
+                    "q0": q0,
                     "env_elo": r["env_elo"],
                     "stakes": weight,
                 })
@@ -1264,23 +1435,39 @@ def measure(reading, before, people):
 
 def pack(refs):
     """The references as they are kept (agg.level_runs.measured)."""
-    return {"lam": {p: [refs["lam"][(p, b)] for b in range(NB)] for p in OUTFIELD}, "sd": {p: [refs["sd"][(p, b)] for b in range(NB)] for p in OUTFIELD},
-            "prices": {p: list(refs["prices"][p]) for p in OUTFIELD},
-            "rho": {name: [refs["rho"][(near, b)] for b in range(NB)] for name, near in (("adjacent", True), ("other", False))},
-            "delta": {name: [refs["delta"][(near, b)] for b in range(NB)] for name, near in (("adjacent", True), ("other", False))},
-            "full_matches": refs.get("full_matches", {}), "blocks": list(BLOCKS)}
+    out = {"lam": {p: [refs["lam"][(p, b)] for b in range(NB)] for p in OUTFIELD}, "sd": {p: [refs["sd"][(p, b)] for b in range(NB)] for p in OUTFIELD},
+           "prices": {p: list(refs["prices"][p]) for p in OUTFIELD},
+           "rho": {name: [refs["rho"][(near, b)] for b in range(NB)] for name, near in (("adjacent", True), ("other", False))},
+           "delta": {name: [refs["delta"][(near, b)] for b in range(NB)] for name, near in (("adjacent", True), ("other", False))},
+           "full_matches": refs.get("full_matches", {}), "blocks": list(BLOCKS)}
+    if refs.get("keeper_scale") is not None:
+        ks = refs["keeper_scale"]
+        out["keeper_scale"] = (
+            {str(u): float(v) for u, v in ks.items()}
+            if isinstance(ks, dict)
+            else {"men": float(ks)}
+        )
+    return out
 
 
 def unpack(kept):
     """The kept references as levels() reads them; None when they are another method's."""
     if not kept or kept.get("blocks") != list(BLOCKS) or set(kept.get("lam", ())) != set(OUTFIELD):
         return None
-    return {"lam": {(p, b): float(v) for p, values in kept["lam"].items() for b, v in enumerate(values)},
-            "sd": {(p, b): float(v) for p, values in kept["sd"].items() for b, v in enumerate(values)},
-            "prices": {p: [float(v) for v in values] for p, values in kept["prices"].items()},
-            "rho": {(near, b): float(v) for name, near in (("adjacent", True), ("other", False)) for b, v in enumerate(kept["rho"][name])},
-            "delta": {(near, b): float(v) for name, near in (("adjacent", True), ("other", False)) for b, v in enumerate(kept["delta"][name])},
-            "full_matches": kept.get("full_matches", {})}
+    out = {"lam": {(p, b): float(v) for p, values in kept["lam"].items() for b, v in enumerate(values)},
+           "sd": {(p, b): float(v) for p, values in kept["sd"].items() for b, v in enumerate(values)},
+           "prices": {p: [float(v) for v in values] for p, values in kept["prices"].items()},
+           "rho": {(near, b): float(v) for name, near in (("adjacent", True), ("other", False)) for b, v in enumerate(kept["rho"][name])},
+           "delta": {(near, b): float(v) for name, near in (("adjacent", True), ("other", False)) for b, v in enumerate(kept["delta"][name])},
+           "full_matches": kept.get("full_matches", {})}
+    if kept.get("keeper_scale") is not None:
+        ks = kept["keeper_scale"]
+        out["keeper_scale"] = (
+            {str(u): float(v) for u, v in ks.items()}
+            if isinstance(ks, dict)
+            else {"men": float(ks)}
+        )
+    return out
 
 
 def people_of(reading, scored):
@@ -1289,7 +1476,8 @@ def people_of(reading, scored):
     players = {p for p, _, _ in reading["cells"]}
     league_levels = reading.get("league_level") or {}
     dominances = reading.get("dominance") or {}
-    return {p: {"share": reading["shares"].get(p, 0.5), "club": reading["club"].get(p, 0.0),
+    shares = reading["shares"]
+    return {p: {"share": shares.get(p, 0.5), "share_known": p in shares, "club": reading["club"].get(p, 0.0),
                 "league_level": league_levels.get(p, reading["club"].get(p, 0.0)),
                 "dominance": dominances.get(p, 0.0), "universe": r["universe"],
                 "reference": bool(r["eligible"] and r["linked"]), "eligible": bool(r["eligible"]), "linked": bool(r["linked"])}
@@ -1329,9 +1517,13 @@ SETTINGS = {
     "dom_club_weight": DOM_CLUB_WEIGHT,
     "e": E,
     "start_share_sigma": START_SHARE_SIGMA,
+    "start_share_cap": START_SHARE_CAP,
     "goal": GOAL,
     "keeper_lambda": KEEPER_LAMBDA,
     "keeper_measured_share": KEEPER_MEASURED_SHARE,
+    "keeper_bias_prior_shots": KEEPER_BIAS_PRIOR_SHOTS,
+    "keeper_default_q0": KEEPER_DEFAULT_Q0,
+    "keeper_scale_bounds": list(KEEPER_SCALE_BOUNDS),
     "position_offsets": {universe: dict(offsets) for universe, offsets in POSITION_OFFSETS.items()},
     "defence_bound": DEFENCE_BOUND,
     "block_bound": BLOCK_BOUND,
@@ -1398,7 +1590,8 @@ def write(conn, season_id, started, out, cells, refs, reference_season, componen
     with conn.cursor().copy(f"COPY agg.player_level_cells(season_id, player_id, position, team_id, {', '.join(_CELL_COLUMNS)}, run_id, components) FROM STDIN") as copy:
         for (player, position, team), c in cells.items():
             comp = components.get((player, position, team))
-            copy.write_row((season_id, player, position, team, *c, run, json.dumps(comp) if comp else None))
+            comp_clean = {k: [round(float(v), 9) for v in vals] for k, vals in sorted(comp.items())} if comp else None
+            copy.write_row((season_id, player, position, team, *c, run, json.dumps(comp_clean) if comp_clean else None))
     with conn.cursor().copy(
         """COPY agg.player_level(season_id, player_id, position, team_id, universe, eligible, linked, minutes, level, own, blocks, starts, club,
              start_share, club_level, score, rank, position_rank, run_id, measured, league_level, dominance) FROM STDIN"""

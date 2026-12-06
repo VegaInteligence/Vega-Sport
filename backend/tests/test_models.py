@@ -255,7 +255,7 @@ class ModelsTest(unittest.TestCase):
 
         x = self.db.execute
         run, version, reference, players, settings, measured = self.level_run()
-        self.assertEqual((version, players), ("score-vega-v10", 88))
+        self.assertEqual((version, players), ("score-vega-v10.1", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
         self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
                          {"psi": 10.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0,
@@ -286,14 +286,14 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*), bool_and(measured) FROM agg.player_level WHERE season_id = 2025"), (88, True))
         self.assertEqual(self.one("SELECT count(*), bool_and(measured) FROM api.player_levels WHERE season_id = 2025"), (88, True))
         self.assertTrue({r[1] for r in rows} <= set(level.POSITIONS))
-        # The parts add up; everybody started every match, so starts matches start_share_prior(1.0, league_level).
+        # The parts add up; everybody started every match, so position-centered starts is 0.0.
         extra = {p: (lg, dom) for p, lg, dom in x("SELECT player_id, league_level, dominance FROM agg.player_level WHERE season_id = 2025").fetchall()}
         for r in rows:
             lg_c, dom_c = extra[r[0]]
             self.assertAlmostEqual(r[8], r[9] + r[10], places=3)
             self.assertAlmostEqual(r[7], r[8] + r[11], places=3)
             self.assertEqual(r[12], 1.0)
-            self.assertAlmostEqual(r[10], level.start_share_prior(1.0, lg_c), places=3)
+            self.assertAlmostEqual(r[10], level.start_share_prior(1.0, lg_c, pos_mean_z=level._start_z(1.0)), places=3)
             self.assertAlmostEqual(r[11], level.club_prior(r[1], lg_c, dom_c), places=3)
         # The score: one curve around fixed inter-season anchor SCORE_ANCHOR = 0.0; the rank is the level's, the position's rank too.
         for r in rows:
@@ -307,10 +307,10 @@ class ModelsTest(unittest.TestCase):
         # mean by the minutes, its value their sum at the position's prices; the blocks are the value above
         # the position's mean.
         blocks = level.BLOCKS
-        cells = {(p, position): (minutes, block_minutes, sums, keeper_minutes, prevented) for p, position, minutes, *rest in x(
+        cells = {(p, position): (minutes, block_minutes, sums, keeper_minutes, prevented, comp) for p, position, minutes, *rest in x(
             f"""SELECT player_id, position, minutes, {', '.join(b + '_minutes' for b in blocks)}, {', '.join(b + '_sum' for b in blocks)},
-                       keeper_minutes, goals_prevented FROM agg.player_level_cells WHERE season_id = 2025""").fetchall()
-            for block_minutes, sums, keeper_minutes, prevented in [(rest[:5], rest[5:10], rest[10], rest[11])]}
+                       keeper_minutes, goals_prevented, components FROM agg.player_level_cells WHERE season_id = 2025""").fetchall()
+            for block_minutes, sums, keeper_minutes, prevented, comp in [(rest[:5], rest[5:10], rest[10], rest[11], rest[12])]}
         self.assertEqual(len(cells), 88)
         positions = x(f"""SELECT player_id, position, acquired, minutes, minutes_two_seasons, share, value, level, {', '.join(blocks)}
                           FROM agg.player_level_positions WHERE season_id = 2025""").fetchall()
@@ -322,9 +322,13 @@ class ModelsTest(unittest.TestCase):
             cell = cells[(player, position)]
             self.assertEqual(cell[0], 1260)
             if position == "goalkeeper":
-                prevented = float(self.one("SELECT sum(goals_prevented) FROM core.player_match_stats WHERE season_id = 2025 AND player_id = %s", player)[0])
-                self.assertAlmostEqual(cell[4], prevented, places=3)
-                self.assertAlmostEqual(value, level.GOAL * 90 * prevented / (1260 + level.KEEPER_LAMBDA), places=3)
+                kexp = (cell[5] or {}).get("keeper_exposure")
+                self.assertIsNotNone(kexp)
+                r_gp_sum, q_sum, q_ref_sum, k_mins = kexp
+                self.assertAlmostEqual(cell[4], r_gp_sum, places=3)
+                q0 = q_ref_sum / (k_mins / 90.0)
+                prior_q = q0 * (level.KEEPER_LAMBDA / 90.0)
+                self.assertAlmostEqual(value, level.GOAL * q0 * r_gp_sum / (q_sum + prior_q), places=3)
                 self.assertEqual(talents, [None] * 5)
                 continue
             expected = 0.0
@@ -342,8 +346,11 @@ class ModelsTest(unittest.TestCase):
         # 54h: the men's full-backs are centred 1.05 under their mean, the other positions on theirs.
         offset = {"full_back": -1.05}
         self.assertEqual(sum(position == "full_back" for _, position, *_ in positions), 8)  # one per club (slot 32)
+        ks = measured.get("keeper_scale")
+        k_scale = float(ks.get("men", 1.0)) if isinstance(ks, dict) else float(ks if ks is not None else 1.0)
         for player, position, _, _, _, _, value, own_level, *_ in positions:
-            self.assertAlmostEqual(of[player][9], value - mean[position] + offset.get(position, 0.0), places=3)
+            scale = k_scale if position == "goalkeeper" else 1.0
+            self.assertAlmostEqual(of[player][9], (value - mean[position] + offset.get(position, 0.0)) * scale, places=3)
             self.assertAlmostEqual(own_level, of[player][7], places=3)  # one position: its level is the player's
         for position in by_position:
             held = [of[player][9] for player, at, *_ in positions if at == position]
@@ -482,8 +489,8 @@ class ModelsTest(unittest.TestCase):
                  VALUES (2024, %s, %s, 1, 900, 900, 900, 900, 900, 900, 0, 0, 0, 10, 0, 0, 0, %s)""", (player, position, previous))
             self.assertEqual(power.refresh_players(self.db, 2025), 88)
             self.assertEqual(power.stale_rankings(self.db), [])  # 2024 has no published ranking: nothing asks for its level
-            self.assertEqual(self.level_run()[1], "score-vega-v10")
-            self.assertEqual(level.LEVEL_VERSION, "score-vega-v10")
+            self.assertEqual(self.level_run()[1], "score-vega-v10.1")
+            self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
             self.assertEqual(self.one("SELECT minutes_two_seasons FROM agg.player_level_positions WHERE season_id = 2025 AND player_id = %s", player)[0], 1260)
             self.assertEqual(x(levels).fetchall(), kept)
         finally:

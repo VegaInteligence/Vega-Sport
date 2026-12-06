@@ -345,8 +345,8 @@ class LevelsTest(unittest.TestCase):
         self.assertAlmostEqual(out[4]["positions"][GK]["value"], 0.0)
         self.assertAlmostEqual(out[3]["positions"][GK]["value"], level.GOAL * 90 * 2.0 / (1499 + 13291.0))
         self.assertAlmostEqual(out[5]["positions"][GK]["value"], level.GOAL * 90 * (2.0 + 0.5 * 4.0) / (1499 + 0.5 * 3000 + 13291.0))
-        # The keepers' centre is the mean of all six, measured or not: their blocks add up to nothing.
-        self.assertAlmostEqual(sum(out[p]["blocks"] for p in keepers), 0.0)
+        # Measured keepers (1, 2) define the keepers' centre (unmeasured keepers never pull it down).
+        self.assertAlmostEqual(sum(out[p]["blocks"] for p in (1, 2)), 0.0)
         self.assertEqual(sorted(out[p]["position_rank"] for p in keepers), list(range(1, 7)))
         self.assertTrue(all(0 <= out[p]["score"] <= 100 and out[p]["rank"] >= 1 for p in out))
 
@@ -407,11 +407,13 @@ class LevelsTest(unittest.TestCase):
         self.assertGreater(out[2]["score"], out[3]["score"])
 
     def test_54g_the_version_and_the_settings_of_the_v9_1(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
         self.assertEqual((level.SETTINGS["keeper_lambda"], level.SETTINGS["keeper_measured_share"]), (13291.0, 0.5))
         self.assertEqual(level.SETTINGS["position_offsets"], {"men": {"full_back": -1.05}})
         self.assertEqual(level.SETTINGS["score_anchor"], 0.0)
-        self.assertEqual(level.SETTINGS["dom_club_weight"], 0.35)
+        self.assertEqual(level.SETTINGS["dom_club_weight"], 0.85)
+        self.assertEqual(level.SETTINGS["start_share_cap"], 3.0)
+        self.assertEqual(level.SETTINGS["keeper_bias_prior_shots"], 75.0)
         self.assertEqual(level.SETTINGS["block_bound"], 3.5)
         # As the base keeps and compares them (agg.level_runs.settings, stale).
         self.assertEqual(json.loads(json.dumps(level.SETTINGS)), level.SETTINGS)

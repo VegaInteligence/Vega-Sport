@@ -1320,7 +1320,7 @@ def refresh_elo(conn):
 # publication stopped on 23505 (FAILURE_MODES §38); refresh_players records it ungraded.
 PLAYER_MATCHES = """
 SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_played,
-  CASE WHEN lp.pitch_x IS NULL AND od.position IS NOT NULL
+  CASE WHEN (lp.pitch_x IS NULL OR (lp.pitch_x = 0 AND lp.pitch_y = 0)) AND od.position IS NOT NULL
        THEN coalesce(core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation), lp.position_id, s.position_id)
        ELSE coalesce(lp.position_id, s.position_id) END AS position_id,
   lp.is_starter,
@@ -1329,7 +1329,8 @@ SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_pla
   own.elo_before AS own_elo, opp.elo_before AS opponent_elo,
   CASE WHEN mc.events = 'ok' THEN s.goals - (SELECT count(*) FROM core.match_events e
     WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
-      AND e.event_type = 'goal' AND e.is_penalty AND e.is_own_goal IS NOT TRUE) END AS np_goals,
+      AND e.event_type = 'goal' AND e.is_penalty AND e.is_own_goal IS NOT TRUE
+      AND e.period IS DISTINCT FROM 'penalties') END AS np_goals,
   s.npxg, s.shots_on_target, s.big_chances_missed, s.assists, s.xa, s.chances_created, s.big_chances_created,
   coalesce(s.passes_into_final_third, ox.successful_final_third_entries) AS passes_into_final_third,
   a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
@@ -1419,6 +1420,23 @@ def _num(v):
     return None if v is None else float(v)
 
 
+def parse_formation(formation):
+    """Parse dashed ('4-2-3-1') or compact ('4231', '41212', '343') formations into positive line counts summing to 10."""
+    raw = (formation or "").strip()
+    if not raw:
+        return []
+    if "-" in raw:
+        parts = raw.split("-")
+        if 3 <= len(parts) <= 5 and all(len(p) == 1 and "1" <= p <= "9" for p in parts):
+            lines = [int(p) for p in parts]
+            return lines if sum(lines) == 10 else []
+        return []
+    if 3 <= len(raw) <= 5 and all("1" <= ch <= "9" for ch in raw):
+        lines = [int(ch) for ch in raw]
+        return lines if sum(lines) == 10 else []
+    return []
+
+
 def role_of(formation, pos, top):
     """The role of a starter's slot, read with his team's formation and its highest slot.
 
@@ -1432,10 +1450,7 @@ def role_of(formation, pos, top):
         return None
     if pos == 11:
         return "goalkeeper"
-    try:
-        lines = [int(x) for x in (formation or "").split("-")]
-    except ValueError:
-        lines = []
+    lines = parse_formation(formation)
     back_three = bool(lines) and lines[0] == 3
     row, place = pos // 10, pos % 10
     wide = place in (1, 2, 8, 9)

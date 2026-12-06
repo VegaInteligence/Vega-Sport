@@ -30,6 +30,18 @@ const servesCupWorkerIndex = (manifest) =>
   manifest?.capabilities?.cupWorkerIndex === true;
 const breakoutEntries = (body) =>
   (body?.rows || []).map((row) => ({ ...row, score: row.percentile }));
+const normalizeLevelBody = (body) =>
+  body
+    ? {
+        ...body,
+        role: body.position ?? body.role ?? null,
+        rows: (body.rows || []).map((r) => ({
+          ...r,
+          role: r.positionKey ?? r.role ?? null,
+          roleRank: r.positionRank ?? r.roleRank ?? null,
+        })),
+      }
+    : null;
 
 const origin = process.env.NEXT_PUBLIC_API_ORIGIN || API_ORIGIN;
 const BOOTSTRAP_BUDGET_MS = 2000;
@@ -105,14 +117,12 @@ export async function prepareDirectoryBootstrap(
       const [playersBody, clubsBody] = await Promise.all([
         quiet(
           fetchJson(
-            "/api/rankings/power?" +
+            "/api/rankings/level?" +
               new URLSearchParams({
-                kind: "players",
                 season,
-                scope: "all",
+                universe: "men",
                 limit: "50",
                 page: "1",
-                universe: "men",
               }),
             { revalidate: 300, signal },
           ),
@@ -126,19 +136,29 @@ export async function prepareDirectoryBootstrap(
         ),
       ]);
       if (playersBody) {
-        resources[`power-ranking:all:${season}:men:all:1`] = playersBody;
+        resources[`power-ranking:all:${season}:men:all:1`] = normalizeLevelBody(playersBody);
       }
       if (clubsBody?.rows) {
         resources[`power-ranking:clubs:${season}`] = clubsBody.rows;
       }
     } else if (kind === "classement-joueurs") {
-      const [rankingBody, breakoutsBody] = await Promise.all([
+      const [awardBody, breakoutsBody] = await Promise.all([
         quiet(
           fetchJson(
-            "/api/rankings/power?" +
-              new URLSearchParams({ kind: "players", season, limit: "30" }),
+            "/api/rankings/award?" +
+              new URLSearchParams({ season, limit: "30" }),
             { revalidate: 300, signal },
           ),
+        ).then((body) =>
+          body?.rows
+            ? body
+            : quiet(
+                fetchJson(
+                  "/api/rankings/level?" +
+                    new URLSearchParams({ season, universe: "men", limit: "30" }),
+                  { revalidate: 300, signal },
+                ),
+              ),
         ),
         quiet(
           fetchJson(
@@ -147,8 +167,8 @@ export async function prepareDirectoryBootstrap(
           ),
         ),
       ]);
-      if (rankingBody?.rows) {
-        resources[`power-ranking:players:${season}`] = rankingBody.rows;
+      if (awardBody?.rows) {
+        resources[`power-ranking:players:${season}`] = awardBody.rows;
       }
       if (breakoutsBody) {
         resources[`power-ranking:breakouts:${season}`] = breakoutEntries(breakoutsBody);

@@ -754,6 +754,7 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 "sub_off_minute": safe_smallint(cols["sub_off_minute"][i]) if "sub_off_minute" in cols else None,
                 "captain": bool(cols["captain"][i]) if "captain" in cols and cols["captain"][i] is not None else False,
                 "team_average_age": safe_real(cols["team_average_age"][i]) if "team_average_age" in cols else None,
+                "team_formation": safe_str(cols["team_formation"][i]) if "team_formation" in cols else None,
                 "team_official_json": safe_str(cols["team_official_json"][i]) if "team_official_json" in cols else None,
             })
         if not obs:
@@ -797,8 +798,8 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 touched.add((r["vega_match_id"], r["season_id"]))
                 if key not in lineups_rows:
                     coach_id = _resolve_coach(conn, r["team_official_json"], attempt_coaches)
-                    lineups_rows[key] = (r["season_id"], r["vega_match_id"], r["vega_team_id"], r["side"], True, coach_id)
-                pos_id = opta_position_id(r["position"], r["position_side"], r["sub_position"], formation=None)
+                    lineups_rows[key] = (r["season_id"], r["vega_match_id"], r["vega_team_id"], r["side"], True, coach_id, r.get("team_formation"))
+                pos_id = opta_position_id(r["position"], r["position_side"], r["sub_position"], formation=r.get("team_formation"))
                 lp_rows.append((
                     r["season_id"], r["vega_match_id"], r["vega_team_id"], vpid,
                     r["is_starter"], r["shirt_number"], pos_id, r["captain"], r["formation_place"],
@@ -814,7 +815,7 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
             _mark_family_opta(conn, touched, ("lineups",))
             _copy_upsert(
                 conn, "lineups",
-                ["season_id", "match_id", "team_id", "side", "confirmed", "coach_id"],
+                ["season_id", "match_id", "team_id", "side", "confirmed", "coach_id", "formation"],
                 list(lineups_rows.values()),
                 ["season_id", "match_id", "team_id"],
                 coalesce_update=True,
