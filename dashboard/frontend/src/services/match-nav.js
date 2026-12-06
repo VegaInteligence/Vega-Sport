@@ -296,8 +296,8 @@ export function inferRounds(groups) {
       // Allow skipping an absent historical round `n` only when too few unnamed fixtures remain to build
       // round `n` AND a later partial named round `k > n` is chronologically plausible (at least 2 days / 48 h per
       // round step after the preceding named round, supporting compressed schedules while ruling out out-of-order
-      // advance fixtures like round 5 on Aug 5 after round 1 on Aug 1) AND `rest[0]` falls inside round `k`'s
-      // ±MAX_ROUND_SPAN_MS matchday window.
+      // advance fixtures like round 5 on Aug 5 after round 1 on Aug 1) AND `rest[0]` is no earlier than round
+      // `k`'s matchday window (preserving postponed counterparts played after round `k`).
       let prevNum = null;
       let prevTime = -Infinity;
       for (const [k, g] of byNumber) {
@@ -315,7 +315,7 @@ export function inferRounds(groups) {
           g.matches.length < size &&
           Number.isFinite(g.firstTime) &&
           (prevNum == null || g.firstTime - prevTime >= (k - prevNum) * MIN_ROUND_GAP_MS) &&
-          Math.abs(headTime - g.firstTime) <= MAX_ROUND_SPAN_MS
+          headTime >= g.firstTime - MAX_ROUND_SPAN_MS
         ) {
           canSkipToLaterPartial = true;
           break;

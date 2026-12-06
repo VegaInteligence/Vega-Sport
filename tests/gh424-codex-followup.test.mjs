@@ -76,4 +76,16 @@ test("PR #424 Codex P2-2: inferRounds refuses to skip rounds 2..4 to assign an u
   );
   const r3 = compressed.find((g) => g.name === "3");
   assert.equal(r3?.matches.length, 2, "compressed schedule round 3 on Aug 6 must still receive its Aug 6 counterpart");
+
+  // Postponed counterpart (PR #437 Codex P2-2): round 1 on Aug 1, absent round 2, round 3 on Aug 8 + postponed leg on Aug 20
+  const postponed = navRounds(
+    toNav([
+      mkRow("p1a", "c1", "c2", "1", "2026-08-01T15:00:00Z"),
+      mkRow("p1b", "c3", "c4", "1", "2026-08-01T17:00:00Z"),
+      mkRow("p3a", "c1", "c3", "3", "2026-08-08T15:00:00Z"),
+      mkRow("p3b_post", "c2", "c4", null, "2026-08-20T18:00:00Z"),
+    ]),
+  );
+  const r3Post = postponed.find((g) => g.name === "3");
+  assert.equal(r3Post?.matches.length, 2, "round 3 on Aug 8 must still complete with its postponed Aug 20 counterpart");
 });
