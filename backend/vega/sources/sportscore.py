@@ -34,7 +34,7 @@ from functools import partial
 from urllib.parse import urlencode
 
 from ..models import _is_league
-from . import SourceError, lock_scope, normalize
+from . import SourceError, _TRANSLITERATE, lock_scope, normalize
 
 URL = "https://sportscore.com/api/widget/standings/"
 PERIOD = timedelta(hours=2)
@@ -148,6 +148,9 @@ _allsvenskan_proof = None
 # Captured native schedules of the 2026/27 league phases. Other editions need their own evidence.
 UEFA_LEAGUE_PHASES = {"l_0bfbkO": 8, "l_38d9HA": 8, "l_2WZ2tt": 6}
 UEFA_LEAGUE_SEASON = "2026/2027"
+# Domestic leagues organised into named conferences whose native fixtures carry no m.group_name.
+# First-observation admission requires exact disjoint coverage of the league's roster (>= 4 clubs/conference).
+CONFERENCE_LEAGUES = {"l_0eg6C9": 2, "l_3yVUAO": 2}
 CONTENT_REFUSALS = frozenset({
     "UNEXPECTED_RESPONSE", "INVALID_ROW", "EMPTY_TABLE", "DUPLICATE_GROUP", "DUPLICATE_POSITION",
     "DUPLICATE_ROW", "WRONG_EDITION", "UNMATCHED_TEAMS", "UNVERIFIED_EDITION", "INCOMPLETE_TABLE",
@@ -263,6 +266,17 @@ REVIEWED_SPELLINGS = {
     ("t_4YXkkv", "celtafortuna"): ("Celta Vigo B",),
     # https://liga1.pe/bienvenidos-alianza-udh-y-juan-pablo-ii/
     ("t_1XzLP9", "juanpabloiicollege"): ("Juan Pablo II",),
+    # Verified SportScore spellings (GH #432 / VI-223 audit): Brasileirão Serie B, Qatar Stars League, Eerste Divisie.
+    ("t_2DbKZ4", "athleticclubmg"): ("Athletic Club",),
+    ("t_3rDvcL", "crb"): ("CRB AL",),
+    ("t_4AU94D", "alahli"): ("Al-Ahli Sports Club(Qatar)",),
+    ("t_1F6pOH", "qatarsc"): ("Qatar Sports Club",),
+    ("t_0y7ALv", "ajaxii"): ("Ajax Amsterdam U21",),
+    ("t_4KzYeQ", "azii"): ("AZ Alkmaar Youth",),
+    ("t_3aIN36", "psvii"): ("Jong PSV Eindhoven Youth",),
+    ("t_0euF44", "utrechtii"): ("FC Utrecht Youth",),
+    ("t_0bRDMy", "toposs"): ("FC Oss",),
+    ("t_4Q3nr6", "mvv"): ("MVV Maastricht",),
 }
 BRANDED_RESERVES = {"celtafortuna": "reserve-b"}
 AGE_GROUP = re.compile(r"\b(?:u(?:nder)?|sub)[ -]*(\d{1,2})s?\b")
@@ -276,8 +290,80 @@ SEX_MARKERS = re.compile(f"(?P<women>{WOMEN_MARKER})|(?P<men>{MEN_MARKER})")
 AMBIGUOUS_WFC = re.compile(r"\bw\.?f\.?c\b", re.IGNORECASE)
 
 
+_PLACEHOLDER_PREFIX = re.compile(r"^(?:winner|loser|tbd|tbc|bye)\b", re.IGNORECASE)
+
+
+def _is_bracket_placeholder(name, peer_names=None):
+    """Knockout bracket placeholders inserted into core.team_seasons by PitchAPI
+    (e.g. 'Winner QF 1', 'Seattle Sounders FC/Real Salt Lake', 'LAFC/TBD',
+    'Italy/Northern Ireland/Wales/Bosnia'), never real clubs like 'FK Bodø/Glimt',
+    'FC Biel/Bienne', or 'B/93'.
+
+    When `peer_names` (normalized names of other non-slash teams in the same edition)
+    is supplied, a slash-separated name is classified as a placeholder only if any part
+    starts with a placeholder token or matches a real club in the same edition.
+    """
+    text = (name or "").strip()
+    if not text:
+        return False
+    if _PLACEHOLDER_PREFIX.match(text):
+        return True
+    if "/" not in text:
+        return False
+    parts = [part.strip() for part in text.split("/")]
+    if len(parts) < 2 or any(not part for part in parts):
+        return False
+    if any(_PLACEHOLDER_PREFIX.match(part) for part in parts):
+        return True
+    norm_parts = [normalize(part) for part in parts]
+    if any(len(part) < 2 for part in norm_parts):
+        return False
+    if peer_names is not None:
+        return any(
+            part in peer_names
+            or (len(part) >= 5 and any(peer.startswith(part) or part.startswith(peer) for peer in peer_names))
+            for part in norm_parts
+        )
+    # Without edition peer context, require every slash-separated side to be a multi-word club name
+    # (excludes single-word city/club slashes like 'FK Bodø/Glimt', 'Bodo/Glimt', 'FC Biel/Bienne', 'B/93').
+    return all(len(re.findall(r"[a-zA-Z0-9]+", _ascii(part))) >= 2 for part in parts)
+
+
+def _placeholder_teams(conn, edition):
+    """Team ids of bracket placeholders in `edition` that have zero finished matches."""
+    all_rows = conn.execute(
+        """WITH candidates AS (
+             SELECT ts.team_id FROM core.team_seasons ts WHERE ts.competition_season_id = %s
+             UNION
+             SELECT x.team_id FROM core.matches m
+             CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) AS x(team_id)
+             WHERE m.competition_season_id = %s AND x.team_id IS NOT NULL
+           )
+           SELECT t.id, t.name,
+             EXISTS (
+               SELECT 1 FROM core.matches m
+               WHERE m.competition_season_id = %s AND m.status = 'finished'
+                 AND (m.home_team_id = t.id OR m.away_team_id = t.id)
+             ) AS has_finished
+           FROM candidates c
+           JOIN core.teams t ON t.id = c.team_id""",
+        (edition, edition, edition),
+    ).fetchall()
+    peer_names = {
+        normalize(team_name)
+        for _, team_name, _ in all_rows
+        if team_name and "/" not in team_name and not _PLACEHOLDER_PREFIX.match(team_name.strip())
+    }
+    peer_names.discard("")
+    return {
+        team_id
+        for team_id, team_name, has_finished in all_rows
+        if not has_finished and _is_bracket_placeholder(team_name, peer_names=peer_names)
+    }
+
+
 def _ascii(name):
-    return unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    return unicodedata.normalize("NFKD", (name or "").translate(_TRANSLITERATE)).encode("ascii", "ignore").decode().lower()
 
 
 def _gender_text(name):
@@ -338,6 +424,13 @@ def _spellings(conn, query, args, gender):
 
 
 def _edition_teams(conn, edition, gender="men"):
+    placeholders = _placeholder_teams(conn, edition)
+    if placeholders:
+        return _spellings(conn, """SELECT t.id, t.name, t.short_name, n.name, p.provider_key
+               FROM core.team_seasons ts JOIN core.teams t ON t.id = ts.team_id
+               LEFT JOIN core.entity_names n ON n.entity_type = 'team' AND n.entity_id = t.id
+               LEFT JOIN core.provider_ids p ON p.entity_type='team' AND p.provider='pitchapi' AND p.entity_id=t.id AND p.is_current
+               WHERE ts.competition_season_id = %s AND NOT (t.id = ANY(%s))""", (edition, sorted(placeholders)), gender)
     return _spellings(conn, """SELECT t.id, t.name, t.short_name, n.name, p.provider_key
            FROM core.team_seasons ts JOIN core.teams t ON t.id = ts.team_id
            LEFT JOIN core.entity_names n ON n.entity_type = 'team' AND n.entity_id = t.id
@@ -569,7 +662,7 @@ def _group_key(name):
     return normalize(re.sub(r"^(?:group|groupe)\s+", "", (name or "").strip(), flags=re.IGNORECASE))
 
 
-def _first_observation(conn, key, edition, season, native_label, kind, name, country, tables, linked, members):
+def _first_observation(conn, key, edition, season, native_label, kind, name, country, tables, linked, members, *, placeholders=frozenset()):
     """Admit only a full roster of a supported, independently evidenced first phase."""
     proposed = {_group_key(label): {linked[row["name"]] for row in rows} for label, rows in tables}
     present = set().union(*proposed.values())
@@ -585,6 +678,8 @@ def _first_observation(conn, key, edition, season, native_label, kind, name, cou
            CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) x(team_id)
            WHERE m.competition_season_id = %s AND m.status <> 'canceled' AND x.team_id IS NOT NULL""", (edition,)
     ):
+        if team in placeholders:
+            continue
         phases[stage].add(team)
         if stage in ("regular", "group"):
             scheduled[team] += 1
@@ -593,7 +688,7 @@ def _first_observation(conn, key, edition, season, native_label, kind, name, cou
 
     # A registered club is exempt only when independent phase data places it solely in qualifying.
     qualifying_only = phases["qualifying"] - set().union(*(clubs for stage, clubs in phases.items() if stage != "qualifying"))
-    expected = members - qualifying_only
+    expected = members - qualifying_only - set(placeholders)
     if groups:
         known = set().union(*groups.values())
         if sum(map(len, groups.values())) != len(known) or known != expected or known != set(scheduled):
@@ -615,7 +710,14 @@ def _first_observation(conn, key, edition, season, native_label, kind, name, cou
         and len(scheduled) == 36 and set(scheduled.values()) == {UEFA_LEAGUE_PHASES[key]} and not phases["group"]
     )
     domestic_league = _is_league(kind, name, country) and not phases["group"]
-    if len(proposed) != 1 or not (domestic_league or uefa_phase):
+    conference_phase = (
+        domestic_league
+        and key in CONFERENCE_LEAGUES
+        and len(proposed) == CONFERENCE_LEAGUES[key]
+        and all(bool(label) and len(roster) >= 4 for label, roster in proposed.items())
+        and sum(map(len, proposed.values())) == len(present)
+    )
+    if not ((len(proposed) == 1 and (domestic_league or uefa_phase)) or conference_phase):
         raise SourceError("UNVERIFIED_TABLE", f"edition {edition}: the table's phase or format is unverified")
     absent = expected - present
     if absent:
@@ -851,9 +953,10 @@ def run(conn, get, scope, now):
     teams, fresh, counted, _ = _qualified(conn, edition, tables, gender, now, offline)
     verify = offline and offline(fresh)
     stored, observed = _stored_rows(conn, edition, now)
-    members = {team for (team,) in conn.execute("SELECT team_id FROM core.team_seasons WHERE competition_season_id = %s", (edition,))}
+    placeholders = _placeholder_teams(conn, edition)
+    members = {team for (team,) in conn.execute("SELECT team_id FROM core.team_seasons WHERE competition_season_id = %s", (edition,))} - placeholders
     if not stored:
-        _first_observation(conn, key, edition, season, native_label, kind, name, country, tables, teams, members)
+        _first_observation(conn, key, edition, season, native_label, kind, name, country, tables, teams, members, placeholders=placeholders)
     compare(conn, edition, (key, season), fresh, stored, members, {team: row["name"] for (_, team), row in fresh.items()}, counted)
     if {k: {f: r[f] for f in FIELDS} for k, r in fresh.items()} == {k: {f: r[f] for f in FIELDS} for k, r in stored.items()}:
         repeat(conn, edition, stored, observed, counted, now, verify, fetched_proof)

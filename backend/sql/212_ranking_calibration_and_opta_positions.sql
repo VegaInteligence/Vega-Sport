@@ -6,7 +6,7 @@
 --    (no overload ambiguity), parses compact formations via core.normalize_formation() once, and
 --    normalizes compound defender sides (Centre/Left, Right/Centre) before back-three branching.
 -- 3. agg.level_cells_digest(): includes c.components so shot-exposure/component corrections invalidate prev_digest.
--- 4. ops.position_repair_211 (collector writes revoked) + ops.repair_opta_defender_positions(p_season_id):
+-- 4. ops.position_repair_212 (collector writes revoked) + ops.repair_opta_defender_positions(p_season_id):
 --    season-prunable, audited, idempotent repair of legacy corrupted position_id=32 centre-backs:
 --    - Pass A: duplicate-32/38 defensive lines where ALL defender starters carry real distinct pitch_y
 --      coordinates, matching formation's defensive line count when known, and carrying Opta provenance
@@ -165,7 +165,7 @@ AS $$
   WHERE c.season_id = p_season_id;
 $$;
 
-CREATE TABLE IF NOT EXISTS ops.position_repair_211 (
+CREATE TABLE IF NOT EXISTS ops.position_repair_212 (
   season_id smallint NOT NULL,
   match_id integer NOT NULL,
   team_id integer NOT NULL,
@@ -179,7 +179,7 @@ CREATE TABLE IF NOT EXISTS ops.position_repair_211 (
 );
 
 -- Keep audit writes owner-controlled so collector cannot alter retry/audit state.
-REVOKE INSERT, UPDATE, DELETE ON ops.position_repair_211 FROM vega_collect;
+REVOKE INSERT, UPDATE, DELETE ON ops.position_repair_212 FROM vega_collect;
 
 CREATE OR REPLACE FUNCTION ops.repair_opta_defender_positions(
   p_season_id smallint DEFAULT NULL
@@ -253,7 +253,7 @@ BEGIN
       END)::smallint AS new_position_id
     FROM ranked r
     WHERE NOT EXISTS (
-      SELECT 1 FROM ops.position_repair_211 pr
+      SELECT 1 FROM ops.position_repair_212 pr
       WHERE pr.season_id = r.season_id AND pr.match_id = r.match_id AND pr.player_id = r.player_id
     )
   ), upd_lp_a AS (
@@ -267,7 +267,7 @@ BEGIN
       AND pa.new_position_id <> pa.old_position_id
     RETURNING lp.season_id, lp.match_id, lp.team_id, lp.player_id, pa.old_position_id, pa.new_position_id
   ), logged_a AS (
-    INSERT INTO ops.position_repair_211(season_id, match_id, team_id, player_id, old_position_id, new_position_id, method)
+    INSERT INTO ops.position_repair_212(season_id, match_id, team_id, player_id, old_position_id, new_position_id, method)
     SELECT season_id, match_id, team_id, player_id, old_position_id, new_position_id, 'y_rank_line'
     FROM upd_lp_a
     ON CONFLICT (season_id, match_id, player_id) DO NOTHING
@@ -304,7 +304,7 @@ BEGIN
       AND (lp.pitch_x IS NULL OR lp.pitch_y IS NULL OR (lp.pitch_x = 0 AND lp.pitch_y = 0))
       AND (m.source = 'opta' OR lp.position_id IS NULL OR (lp.pitch_x = 0 AND lp.pitch_y = 0) OR lp.position_id IN (32, 38))
       AND NOT EXISTS (
-        SELECT 1 FROM ops.position_repair_211 pr
+        SELECT 1 FROM ops.position_repair_212 pr
         WHERE pr.season_id = lp.season_id AND pr.match_id = lp.match_id AND pr.player_id = lp.player_id
       )
   ), proposed_b AS (
@@ -323,7 +323,7 @@ BEGIN
       AND lp.position_id = pb.old_position_id
     RETURNING lp.season_id, lp.match_id, lp.team_id, lp.player_id, pb.old_position_id, pb.new_position_id
   ), logged_b AS (
-    INSERT INTO ops.position_repair_211(season_id, match_id, team_id, player_id, old_position_id, new_position_id, method)
+    INSERT INTO ops.position_repair_212(season_id, match_id, team_id, player_id, old_position_id, new_position_id, method)
     SELECT season_id, match_id, team_id, player_id, old_position_id, new_position_id, 'opta_decode'
     FROM upd_lp_b
     ON CONFLICT (season_id, match_id, player_id) DO NOTHING

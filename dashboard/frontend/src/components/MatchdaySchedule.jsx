@@ -15,6 +15,7 @@ import {
   matchdayGroups,
   nearestUntried,
   withNextMatchday,
+  withWeeklyMatchdays,
 } from "../services/competition-matchdays.js";
 import { inferRounds } from "../services/match-nav.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -129,7 +130,7 @@ export default function MatchdaySchedule({
     [initialRounds, resource.value, extra],
   );
   const groups = useMemo(
-    () => withNextMatchday(inferRounds(matchdayGroups(matches, rounds))),
+    () => withWeeklyMatchdays(withNextMatchday(inferRounds(matchdayGroups(matches, rounds)))),
     [matches, rounds],
   );
   const nextHeading = useId();

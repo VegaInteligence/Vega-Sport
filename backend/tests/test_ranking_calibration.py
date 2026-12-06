@@ -379,11 +379,11 @@ class RankingCalibrationDbTest(unittest.TestCase):
         # Midfielder row untouched by Pass B (scoped to defenders only)
         self.assertEqual(x("SELECT position_id FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_clean, pid_mid)).fetchone()[0], 74)
         # Guard lines untouched (PitchAPI with valid 34 AND incomplete 3+sentinel back-4)
-        self.assertEqual(x("SELECT count(*) FROM ops.position_repair_211 WHERE match_id=%s", (m_guard,)).fetchone()[0], 0)
+        self.assertEqual(x("SELECT count(*) FROM ops.position_repair_212 WHERE match_id=%s", (m_guard,)).fetchone()[0], 0)
         # Clean PitchAPI untouched (0 audit rows for m_clean/t_clean)
-        self.assertEqual(x("SELECT count(*) FROM ops.position_repair_211 WHERE match_id=%s AND team_id=%s", (m_clean, t_clean)).fetchone()[0], 0)
-        # Collector has NO write privileges on ops.position_repair_211 (Astra P2 #5)
-        self.assertFalse(x("SELECT has_table_privilege('vega_collect', 'ops.position_repair_211', 'INSERT')").fetchone()[0])
+        self.assertEqual(x("SELECT count(*) FROM ops.position_repair_212 WHERE match_id=%s AND team_id=%s", (m_clean, t_clean)).fetchone()[0], 0)
+        # Collector has NO write privileges on ops.position_repair_212 (Astra P2 #5)
+        self.assertFalse(x("SELECT has_table_privilege('vega_collect', 'ops.position_repair_212', 'INSERT')").fetchone()[0])
         # Idempotent second run changes 0 rows
         self.assertEqual(x("SELECT ops.repair_opta_defender_positions(2025::smallint)").fetchone()[0], 0)
 

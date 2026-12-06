@@ -999,7 +999,7 @@ SELECT e.league_id id,e.league_name name,e.country,e.kind,e.competition_season_i
   (SELECT k.season_id FROM api.season_keys k WHERE k.season=$1) season_id,e.is_current,l.level
 FROM api.editions e LEFT JOIN api.league_levels l ON l.competition_id=e.league_id
 WHERE e.season=$1 AND e.country=$2
-ORDER BY l.level DESC NULLS LAST,${normalizedSql("e.league_name")},e.league_id,e.is_current DESC,e.competition_season_id DESC`;
+ORDER BY l.level DESC NULLS LAST,${normalizedSql("e.league_name")},e.league_id,coalesce(e.is_current,false) DESC,e.competition_season_id DESC`;
 
 /** The competitions once each, and the edition of the table: the highest league with a level (its current edition). */
 export function localCompetitions(rows) {
