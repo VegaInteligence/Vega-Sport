@@ -98,10 +98,18 @@ function useDismiss(open, close, path, ref) {
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
-function MenuLink({ item, path, href, onPick, icon = true, searchParams = null }) {
+function MenuLink({
+  item,
+  path,
+  href,
+  onPick,
+  icon = true,
+  searchParams = null,
+}) {
   const { t } = useI18n();
   return (
-    <Link prefetch={false}
+    <Link
+      prefetch={false}
       className="nav-menu-item"
       href={itemHref(href, item)}
       aria-current={isCurrent(path, item, searchParams) ? "page" : undefined}
@@ -124,16 +132,24 @@ function LeagueTiles({ href, onPick }) {
   return (
     <div className="nav-league-grid">
       {SHORTCUTS.map((league) => {
-        const label = league.id === "l_0bfbkO" ? t("nav.championsLeague") : league.label;
+        const label =
+          league.id === "l_0bfbkO" ? t("nav.championsLeague") : league.label;
         return (
-          <Link prefetch={false}
+          <Link
+            prefetch={false}
             key={league.id}
             className="nav-menu-item nav-league"
             data-league={league.id}
             href={competitionHref(href, league.id)}
             onClick={onPick}
           >
-            <Media url={league.logo} name={label} kind="club" size={28} className="crest nav-league-logo" />
+            <Media
+              url={league.logo}
+              name={label}
+              kind="club"
+              size={28}
+              className="crest nav-league-logo"
+            />
             <span>{label}</span>
           </Link>
         );
@@ -145,7 +161,9 @@ function LeagueTiles({ href, onPick }) {
 /** A section's pages: for competitions the pages in pills beside the leagues in tiles, for the
  * others large tiles (piste 1 of the menus' mock-up, § 76). */
 const liveSearchParams = () =>
-  typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  typeof window !== "undefined"
+    ? new URLSearchParams(window.location.search)
+    : null;
 
 function MenuPanel({ section, path, href, onPick }) {
   const { t } = useI18n();
@@ -156,7 +174,10 @@ function MenuPanel({ section, path, href, onPick }) {
         <div className="nav-menu-list">
           <p className="nav-menu-cap">{t("nav.pagesCap")}</p>
           {section.items.map((item) => (
-            <MenuLink key={item.key} {...{ item, path, href, onPick, searchParams }} />
+            <MenuLink
+              key={item.key}
+              {...{ item, path, href, onPick, searchParams }}
+            />
           ))}
         </div>
         <div>
@@ -166,13 +187,19 @@ function MenuPanel({ section, path, href, onPick }) {
       </div>
     );
   return (
-    <div className="nav-menu-panel is-tiles" style={{ "--tiles": section.items.length }}>
+    <div
+      className="nav-menu-panel is-tiles"
+      style={{ "--tiles": section.items.length }}
+    >
       {section.items.map((item) => (
-        <Link prefetch={false}
+        <Link
+          prefetch={false}
           key={item.key}
           className="nav-menu-item nav-tile"
           href={itemHref(href, item)}
-          aria-current={isCurrent(path, item, searchParams) ? "page" : undefined}
+          aria-current={
+            isCurrent(path, item, searchParams) ? "page" : undefined
+          }
           onClick={onPick}
         >
           <NavIcon name={item.icon || SECTION_ICON[item.key]} size={20} />
@@ -233,10 +260,17 @@ export function HeaderMenus({ path, href }) {
   const triggerGeometry = (key) => {
     const cached = rectCache.current.get(key);
     if (cached) return cached;
-    const node = triggers.current[key], nav = ref.current;
+    const node = triggers.current[key],
+      nav = ref.current;
     if (!node || !nav) return null;
-    const box = node.getBoundingClientRect(), navBox = nav.getBoundingClientRect();
-    const entry = { left: box.left - navBox.left, width: box.width, absLeft: box.left, navLeft: navBox.left };
+    const box = node.getBoundingClientRect(),
+      navBox = nav.getBoundingClientRect();
+    const entry = {
+      left: box.left - navBox.left,
+      width: box.width,
+      absLeft: box.left,
+      navLeft: navBox.left,
+    };
     rectCache.current.set(key, entry);
     return entry;
   };
@@ -248,7 +282,11 @@ export function HeaderMenus({ path, href }) {
     const node = triggers.current[key];
     const geom = triggerGeometry(key);
     if (!node || !geom) return;
-    setGlide({ left: geom.left, width: geom.width, on: node.getAttribute("aria-current") == null });
+    setGlide({
+      left: geom.left,
+      width: geom.width,
+      on: node.getAttribute("aria-current") == null,
+    });
   };
 
   // The panel: its content measured, then placed under the open section, within the window.
@@ -264,18 +302,28 @@ export function HeaderMenus({ path, href }) {
     const inner = innerRef.current;
     const geom = triggerGeometry(open);
     if (!inner || !geom) return;
-    const width = inner.offsetWidth, height = inner.offsetHeight;
+    const width = inner.offsetWidth,
+      height = inner.offsetHeight;
     const middle = geom.absLeft + geom.width / 2;
-    const left = Math.max(12, Math.min(middle - width / 2, window.innerWidth - width - 12)) - geom.navLeft;
+    const left =
+      Math.max(
+        12,
+        Math.min(middle - width / 2, window.innerWidth - width - 12),
+      ) - geom.navLeft;
     setFrame({ left, width, height, slide: wasOpen.current });
     wasOpen.current = true;
   }, [open]);
 
   // The panel sits after the track, so the Tab key is led from a section into its open menu and
   // from the menu's last link on to the next section, as when the menu followed its button.
-  const links = () => [...(panelRef.current?.querySelectorAll("a[href]") || [])];
+  const links = () => [
+    ...(panelRef.current?.querySelectorAll("a[href]") || []),
+  ];
   const onTriggerKey = (key) => (event) => {
-    if (event.key === "ArrowDown" || (event.key === "Tab" && !event.shiftKey && open === key)) {
+    if (
+      event.key === "ArrowDown" ||
+      (event.key === "Tab" && !event.shiftKey && open === key)
+    ) {
       event.preventDefault();
       if (open !== key) setOpen(key);
       requestAnimationFrame(() => links()[0]?.focus());
@@ -283,7 +331,8 @@ export function HeaderMenus({ path, href }) {
   };
   const onPanelKey = (event) => {
     if (event.key !== "Tab" || !open) return;
-    const all = links(), keys = SECTIONS.map((item) => item.key);
+    const all = links(),
+      keys = SECTIONS.map((item) => item.key);
     if (event.shiftKey && event.target === all[0]) {
       event.preventDefault();
       triggers.current[open]?.focus();
@@ -300,18 +349,31 @@ export function HeaderMenus({ path, href }) {
   // The last menu opened stays drawn while the panel fades out.
   const shown = useRef("");
   if (open) shown.current = open;
-  const section = SECTIONS.find((item) => item.key === shown.current && item.items);
+  const section = SECTIONS.find(
+    (item) => item.key === shown.current && item.items,
+  );
   return (
     <nav
       className={`main-nav${glide?.on ? " is-gliding" : ""}`}
       aria-label={t("nav.mainNavAria")}
       ref={ref}
-      onPointerLeave={(event) => event.pointerType === "mouse" && setGlide((g) => g && { ...g, on: false })}
+      onPointerLeave={(event) =>
+        event.pointerType === "mouse" &&
+        setGlide((g) => g && { ...g, on: false })
+      }
     >
       <span
         className="nav-glide"
         aria-hidden="true"
-        style={glide ? { width: glide.width, transform: `translateX(${glide.left}px)`, opacity: glide.on ? 1 : 0 } : undefined}
+        style={
+          glide
+            ? {
+                width: glide.width,
+                transform: `translateX(${glide.left}px)`,
+                opacity: glide.on ? 1 : 0,
+              }
+            : undefined
+        }
       />
       {SECTIONS.map((section) =>
         section.items ? (
@@ -335,12 +397,20 @@ export function HeaderMenus({ path, href }) {
               aria-controls="nav-panel"
             >
               <NavIcon name={section.icon} size={17} />
-              <span className="nav-label">{translateNavSection(section, t)}</span>
-              <ChevronDown className="nav-caret" size={13} strokeWidth={2} aria-hidden="true" />
+              <span className="nav-label">
+                {translateNavSection(section, t)}
+              </span>
+              <ChevronDown
+                className="nav-caret"
+                size={13}
+                strokeWidth={2}
+                aria-hidden="true"
+              />
             </button>
           </div>
         ) : (
-          <Link prefetch={false}
+          <Link
+            prefetch={false}
             key={section.key}
             ref={(node) => (triggers.current[section.key] = node)}
             className="nav-button"
@@ -359,7 +429,9 @@ export function HeaderMenus({ path, href }) {
               {section.short ? (
                 // One of the two is shown (styles.css), and only that one is read out.
                 <>
-                  <span className="nav-long">{translateNavSection(section, t)}</span>
+                  <span className="nav-long">
+                    {translateNavSection(section, t)}
+                  </span>
                   <span className="nav-short">{t("nav.homeShort")}</span>
                 </>
               ) : (
@@ -374,13 +446,24 @@ export function HeaderMenus({ path, href }) {
         id="nav-panel"
         onKeyDown={onPanelKey}
         className={`nav-panel${open && frame ? " is-open" : ""}${frame?.slide ? " is-sliding" : ""}`}
-        style={frame ? { left: frame.left, width: frame.width, height: frame.height } : undefined}
-        onPointerEnter={(event) => event.pointerType === "mouse" && clearTimeout(timer.current)}
+        style={
+          frame
+            ? { left: frame.left, width: frame.width, height: frame.height }
+            : undefined
+        }
+        onPointerEnter={(event) =>
+          event.pointerType === "mouse" && clearTimeout(timer.current)
+        }
         onPointerLeave={hoverOut}
       >
         {section && (
           <div className="nav-panel-inner" ref={innerRef} key={section.key}>
-            <MenuPanel section={section} path={path} href={href} onPick={() => setOpen("")} />
+            <MenuPanel
+              section={section}
+              path={path}
+              href={href}
+              onPick={() => setOpen("")}
+            />
           </div>
         )}
       </div>
@@ -399,7 +482,11 @@ const SEGMENT_LABEL_KEYS = {
  * (while desktop ≥ 641px gives Power Ranking its own top-level menu in SECTIONS, GH #445). */
 const PHONE_SEGMENTS = {
   competitions: [
-    { key: "competitions", path: "/competitions/", label: "Toutes les compétitions" },
+    {
+      key: "competitions",
+      path: "/competitions/",
+      label: "Toutes les compétitions",
+    },
     { key: "archives", path: "/archives/", label: "Archives" },
   ],
   teams: [
@@ -409,7 +496,11 @@ const PHONE_SEGMENTS = {
   players: [
     { key: "players", path: "/joueurs/", label: "Tous les joueurs" },
     { key: "power-ranking", path: "/power-ranking/", label: "Power Ranking" },
-    { key: "player-ranking", path: "/classement-joueurs/", label: "Classement Ballon d’Or" },
+    {
+      key: "player-ranking",
+      path: "/classement-joueurs/",
+      label: "Classement Ballon d’Or",
+    },
   ],
 };
 
@@ -425,7 +516,10 @@ export function SectionSegments({ path, href }) {
   const section = SECTIONS.find((item) => item.key === phoneSection);
   if (!items || !section || !root) return watcher;
   return (
-    <nav className="section-segments" aria-label={translateNavSection(section, t)}>
+    <nav
+      className="section-segments"
+      aria-label={translateNavSection(section, t)}
+    >
       {watcher}
       {items.map((item) => (
         <Link
@@ -434,7 +528,9 @@ export function SectionSegments({ path, href }) {
           href={href(item.path)}
           aria-current={isCurrent(path, item) ? "page" : undefined}
         >
-          {SEGMENT_LABEL_KEYS[item.key] ? t(SEGMENT_LABEL_KEYS[item.key]) : translateNavItem(item, t)}
+          {SEGMENT_LABEL_KEYS[item.key]
+            ? t(SEGMENT_LABEL_KEYS[item.key])
+            : translateNavItem(item, t)}
         </Link>
       ))}
     </nav>

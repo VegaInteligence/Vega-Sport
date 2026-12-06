@@ -16,7 +16,13 @@ export default function TopBarDetailActions({ bookmark, compare, report }) {
       {bookmark && <BookmarkButton {...bookmark} compact />}
       {compare && <ComparePlayerButton {...compare} compact />}
       {report && (
-        <Link prefetch={false} className="icon-button topbar-report" href={report.href} aria-label={report.label} title={report.label}>
+        <Link
+          prefetch={false}
+          className="icon-button topbar-report"
+          href={report.href}
+          aria-label={report.label}
+          title={report.label}
+        >
           <Icon name="report" />
         </Link>
       )}

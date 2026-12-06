@@ -1658,7 +1658,11 @@ p.similarIntro {
   height: 4px;
   margin-left: 8px;
   vertical-align: middle;
-  background: linear-gradient(90deg, var(--tone) var(--w), var(--border) var(--w));
+  background: linear-gradient(
+    90deg,
+    var(--tone) var(--w),
+    var(--border) var(--w)
+  );
 }
 
 /* ------------------------------------------------ the head and the tiles (§ 87, piste B: no identity column) */

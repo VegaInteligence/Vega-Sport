@@ -173,15 +173,16 @@ Build Next.js 16.4.6 : OK (build rebasée, densité comprise).
 
 | Mesure | Valeur | Budget |
 | --- | --- | --- |
-| total CSS gz | 136 494 o | 163 840 o |
-| CSS max gz | 21 820 o | 32 768 o |
-| chunk JS max gz | 101 509 o | 112 640 o |
-| total JS gz | 1 282 713 o | 1 310 720 o |
+| total CSS gz | 136 999 o | 163 840 o |
+| CSS max gz | 21 972 o | 32 768 o |
+| chunk JS max gz | 102 320 o | 112 640 o |
+| total JS gz | 1 298 340 o | 1 310 720 o |
 
 ### Correctifs revue Codex rev 2 (PR #435)
 
 - **M7c (Codex P2 `4817234867`, `tab-memory.js` / `usePhoneTab.js`)** : clé de propriété des fiches par entrée d'historique (`window.navigation.currentEntry.key`, repli `history.state.__vegaTabKey` via `History.prototype.replaceState`) afin qu'ouvrir la même fiche joueur depuis `Accueil` puis depuis `Joueurs` restaure `Accueil` après deux Retours navigateur et `Joueurs` après deux Avances. Rouge avant code : **19/20** (seul `M7c` échoue : `backTwiceTab: ["Joueurs"]`) → Vert après code : **20/20 PASS** (`backTwiceTab: ["Accueil"]`, `fwdTwiceTab: ["Joueurs"]`).
 - **D6b (Codex P2 `4817234876`, `PlayerDirectory.jsx` / `phone-density.css`)** : marquage explicite `data-phone-col="player" | "metric"` sur la colonne du joueur et la métrique activement triée (`sort.key`), en l'incluant dans les colonnes rendues si absente des colonnes par défaut. Rouge avant code : **25/26** (seul `D6b` échoue : `afterReverse.label: "Score Vega"`, `ariaSort: "none"`) → Vert après code : **26/26 PASS** (`beforeReverse: Buts/descending`, `afterReverse: Buts/ascending`, 2 colonnes).
+- **M9d (Codex rev 3 P2 `4817348530`, `tab-memory.js` / `back-navigation.js` / `ClubsPage.jsx`)** : reconnaissance des fiches club issues du classement sans ID canonique (`/clubs/?clubLeague=…&clubSeason=…&clubTeam=…`) comme pages de détail dans `isRootPage` et `ITEM_PARAMS`, afin d'afficher le bouton retour `TopBarBack`, masquer le logo et les segments, et permettre le retour vers `/clubs/` par tap sur l'onglet actif `Équipes`. `ClubsPage.jsx` lit désormais les paramètres d'URL via `useStaticQuery(useSearchParams())` afin d'éviter la désynchronisation d'hydratation React `#418` et la pollution du cache ISR de `/clubs/` sur ces URLs. Rouge avant code : **20/21** (`M9d` FAIL) → Vert après code : **21/21 PASS** (`X1: []`), **26/26 PASS** sur `mobile-density.e2e.mjs`.
 
 ## 4. Limites connues (non vérifiées ou hors périmètre)
 

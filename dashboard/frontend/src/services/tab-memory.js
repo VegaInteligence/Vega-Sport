@@ -39,12 +39,21 @@ const bare = (value = "") => value.replace(/\/+$/, "") || "/";
 
 /** Whether the page shown is a section's list page (its tab's root, or a segment of it). */
 export function isRootPage(publicPath, search) {
+  const path = bare(publicPath);
   const params = new URLSearchParams(search || "");
+  const standingsClub =
+    path === "/clubs" &&
+    Boolean(
+      params.get("clubLeague") &&
+      params.get("clubSeason") &&
+      params.get("clubTeam"),
+    );
   return (
-    ROOT_PATHS.has(bare(publicPath)) &&
+    ROOT_PATHS.has(path) &&
     !params.get("id") &&
     !params.get("m") &&
-    !params.get("cdm")
+    !params.get("cdm") &&
+    !standingsClub
   );
 }
 
@@ -76,13 +85,25 @@ function write(state) {
  * `entryKey` uniquely identifies the current browser history slot so visiting the same detail URL
  * from two different tabs preserves each history entry's originating tab across Back/Forward.
  */
-export function visit({ lang, url, section, root, traversed, external = false, entryKey = "" }) {
+export function visit({
+  lang,
+  url,
+  section,
+  root,
+  traversed,
+  external = false,
+  entryKey = "",
+}) {
   const state = read(lang);
   const ownerKey = entryKey || url;
   const owned =
     (entryKey && state.owners.find((entry) => entry[0] === entryKey)?.[1]) ||
-    (!entryKey ? state.owners.find((entry) => entry[0] === url)?.[1] : undefined) ||
-    (traversed ? state.owners.find((entry) => entry[0] === url)?.[1] : undefined);
+    (!entryKey
+      ? state.owners.find((entry) => entry[0] === url)?.[1]
+      : undefined) ||
+    (traversed
+      ? state.owners.find((entry) => entry[0] === url)?.[1]
+      : undefined);
   let active;
   if (root && section) active = section;
   else if (traversed && owned) active = owned;

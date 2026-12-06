@@ -35,7 +35,12 @@ function historyEntryKey(url, isTraversed) {
       window.history.state && typeof window.history.state === "object"
         ? { ...window.history.state, __vegaTabKey: key }
         : { __vegaTabKey: key };
-    History.prototype.replaceState.call(window.history, nextState, "", window.location.href);
+    History.prototype.replaceState.call(
+      window.history,
+      nextState,
+      "",
+      window.location.href,
+    );
   } catch {
     // Blocked replaceState: keep the in-memory key for this render.
   }
@@ -45,7 +50,9 @@ function historyEntryKey(url, isTraversed) {
  * navigations within this document, so stale sessionStorage `state.active` never hijacks a deep link.
  * Keyed by pageIdentity so mount-time query normalization (?season=&focus=) stays part of initial entry. */
 let initialDocumentPage =
-  typeof window !== "undefined" ? pageIdentity(`${window.location.pathname}${window.location.search}`) : null;
+  typeof window !== "undefined"
+    ? pageIdentity(`${window.location.pathname}${window.location.search}`)
+    : null;
 const initialNavType = (() => {
   if (typeof performance === "undefined") return "navigate";
   return performance.getEntriesByType?.("navigation")?.[0]?.type || "navigate";
@@ -66,7 +73,8 @@ if (typeof window !== "undefined") {
 }
 
 /** Maps a desktop navigation section to its 5-tab phone owner (Power Ranking lives under Joueurs on phones). */
-const toPhoneSection = (section) => (section === "power-ranking" ? "players" : section || "");
+const toPhoneSection = (section) =>
+  section === "power-ranking" ? "players" : section || "";
 
 /* Reports the address's query, as the browser shows it, each time the router changes it. In its own
    Suspense boundary: the server renders the bars whole without it, the browser reads it after. */
@@ -95,9 +103,11 @@ export function usePhoneTab() {
   useEffect(() => {
     if (search === null) return;
     const url = `${window.location.pathname}${window.location.search}`;
-    const isInitialLoad = initialDocumentPage !== null && pageIdentity(url) === initialDocumentPage;
+    const isInitialLoad =
+      initialDocumentPage !== null && pageIdentity(url) === initialDocumentPage;
     if (!isInitialLoad) initialDocumentPage = null;
-    const back = traversed || (isInitialLoad && initialNavType === "back_forward");
+    const back =
+      traversed || (isInitialLoad && initialNavType === "back_forward");
     const external =
       isInitialLoad &&
       !back &&
@@ -108,7 +118,9 @@ export function usePhoneTab() {
       traversed = false;
     });
     const entryKey = historyEntryKey(url, back);
-    setActive(visit({ lang, url, section, root, traversed: back, external, entryKey }));
+    setActive(
+      visit({ lang, url, section, root, traversed: back, external, entryKey }),
+    );
     setVisits((count) => count + 1);
   }, [lang, internal, search, section, root]);
   const watcher = (

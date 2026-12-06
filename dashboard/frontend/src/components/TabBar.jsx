@@ -1,5 +1,11 @@
 "use client";
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { SECTIONS } from "./navigation.js";
@@ -9,8 +15,8 @@ import { usePhoneTab } from "../hooks/usePhoneTab.js";
 import { TAB_ROOTS, chooseTab, lastPage } from "../services/tab-memory.js";
 
 /* The tabs, in the bar's order. */
-const TABS = ["overview", "calendar", "competitions", "teams", "players"].map((key) =>
-  SECTIONS.find((section) => section.key === key),
+const TABS = ["overview", "calendar", "competitions", "teams", "players"].map(
+  (key) => SECTIONS.find((section) => section.key === key),
 );
 const PHONE = "(max-width: 640px)";
 /* Scrolled down past MINI_AFTER by more than STEP, the bar shrinks; up by STEP, or near the top, it comes back. */
@@ -22,13 +28,17 @@ const DRAG_AFTER = 5;
 
 const bare = (value = "") => value.replace(/\/+$/, "") || "/";
 const reducedMotion = () =>
-  typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  typeof window !== "undefined" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** Chromium draws an SVG filter behind an element: the bar's edges then bend what lies under them. */
 function canRefract() {
-  if (typeof navigator === "undefined" || !navigator.userAgentData?.brands) return false;
+  if (typeof navigator === "undefined" || !navigator.userAgentData?.brands)
+    return false;
   if (navigator.deviceMemory && navigator.deviceMemory < 4) return false;
-  return navigator.userAgentData.brands.some((brand) => /Chromium/.test(brand.brand));
+  return navigator.userAgentData.brands.some((brand) =>
+    /Chromium/.test(brand.brand),
+  );
 }
 /** The displacement map of a capsule W × H: pixels near the edge move outwards, more so the closer. */
 function refractionMap(width, height) {
@@ -91,11 +101,16 @@ export default function TabBar({ href }) {
     const home = href(TAB_ROOTS[key]);
     return key === active ? home : memory[key] || home;
   };
-  const toTop = () => window.scrollTo({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
+  const toTop = () =>
+    window.scrollTo({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
 
   // The pages each tab reopens, once this page is recorded.
   useEffect(() => {
-    setMemory(Object.fromEntries(TABS.map((item) => [item.key, lastPage(lang, item.key)])));
+    setMemory(
+      Object.fromEntries(
+        TABS.map((item) => [item.key, lastPage(lang, item.key)]),
+      ),
+    );
   }, [lang, visits]);
 
   const placeLens = useCallback((squish) => {
@@ -130,7 +145,8 @@ export default function TabBar({ href }) {
     setExpanding(true);
     const nav = bar.current;
     let done = false;
-    const onEnd = (event) => event.target === nav && event.propertyName === "right" && settle();
+    const onEnd = (event) =>
+      event.target === nav && event.propertyName === "right" && settle();
     const settle = () => {
       if (done) return;
       done = true;
@@ -174,12 +190,18 @@ export default function TabBar({ href }) {
     const nav = bar.current;
     if (!nav || typeof ResizeObserver === "undefined") return undefined;
     const refracting =
-      canRefract() && !window.matchMedia("(prefers-reduced-transparency: reduce)").matches;
+      canRefract() &&
+      !window.matchMedia("(prefers-reduced-transparency: reduce)").matches;
     let frame = 0;
     let built = "";
     const update = () => {
       placeLens(false);
-      if (!refracting || nav.classList.contains("is-mini") || !window.matchMedia(PHONE).matches) return;
+      if (
+        !refracting ||
+        nav.classList.contains("is-mini") ||
+        !window.matchMedia(PHONE).matches
+      )
+        return;
       const width = Math.round(nav.offsetWidth);
       const height = Math.round(nav.offsetHeight);
       const size = `${width}x${height}`;
@@ -225,11 +247,15 @@ export default function TabBar({ href }) {
     );
     glass.style.width = `${width}px`;
     glass.style.transform = `translateX(${left}px)`;
-    nav.querySelectorAll(".tabbar-item").forEach((item) => item.classList.toggle("is-under", item === under));
+    nav
+      .querySelectorAll(".tabbar-item")
+      .forEach((item) => item.classList.toggle("is-under", item === under));
   };
   const release = () => {
     lens.current?.classList.remove("is-lifted", "is-dragging");
-    bar.current?.querySelectorAll(".is-under").forEach((item) => item.classList.remove("is-under"));
+    bar.current
+      ?.querySelectorAll(".is-under")
+      .forEach((item) => item.classList.remove("is-under"));
   };
   const swallowClick = () => {
     swallow.current = true;
@@ -354,7 +380,13 @@ export default function TabBar({ href }) {
           </Link>
         );
       })}
-      <svg className="tabbar-filters" width="0" height="0" aria-hidden="true" focusable="false">
+      <svg
+        className="tabbar-filters"
+        width="0"
+        height="0"
+        aria-hidden="true"
+        focusable="false"
+      >
         <filter
           id="tabbar-refract"
           x="0"
@@ -363,7 +395,15 @@ export default function TabBar({ href }) {
           height="100%"
           colorInterpolationFilters="sRGB"
         >
-          <feImage ref={map} x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="map" />
+          <feImage
+            ref={map}
+            x="0"
+            y="0"
+            width="1"
+            height="1"
+            preserveAspectRatio="none"
+            result="map"
+          />
           <feDisplacementMap
             in="SourceGraphic"
             in2="map"

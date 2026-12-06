@@ -374,7 +374,8 @@ html[data-theme="light"] {
     display: flex;
     padding: 0 2px;
   }
-  .topbar.is-detail:has(.topbar-page-actions:not(:empty)) :is(.topbar-search, .account-entry) {
+  .topbar.is-detail:has(.topbar-page-actions:not(:empty))
+    :is(.topbar-search, .account-entry) {
     display: none;
   }
   .topbar .topbar-page-actions > :is(a, button) {
@@ -412,7 +413,9 @@ html[data-theme="light"] {
     opacity: 0.45;
   }
   /* The page's own copies of those actions. */
-  :root main.workspace :is(.team-hero-actions, .match-head-actions, .player-actions) {
+  :root
+    main.workspace
+    :is(.team-hero-actions, .match-head-actions, .player-actions) {
     display: none;
   }
 

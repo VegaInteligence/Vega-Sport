@@ -13,7 +13,7 @@
 import { useEffect } from "react";
 import { pages } from "../../../shared/pages.js";
 
-const ITEM_PARAMS = ["id", "m", "cdm"];
+const ITEM_PARAMS = ["id", "m", "cdm", "clubLeague", "clubSeason", "clubTeam"];
 const STORE = "vega:back-labels";
 const KEEP = 60;
 

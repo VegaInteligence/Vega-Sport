@@ -359,7 +359,8 @@ html[data-theme="light"] {
   height: 15px;
 }
 .home-settings-search input[type="search"],
-.home-settings-search.home-settings-search input[type="search"]:is(:hover, :focus, :focus-visible) {
+.home-settings-search.home-settings-search
+  input[type="search"]:is(:hover, :focus, :focus-visible) {
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -518,7 +519,6 @@ html[data-theme="light"]
     opacity: 0;
   }
 }
-
 
 /* ----------------------------------------------------------------- the account's country menu (§ 77, regression of § 76)
    HomeCountryMenu draws the bar's old `.nav-menu-panel`, whose box went with f2d62a6: a floating menu again. */

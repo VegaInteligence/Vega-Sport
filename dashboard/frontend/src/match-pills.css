@@ -190,7 +190,11 @@ html[data-theme="light"] {
   background: var(--pill-quiet-hover);
 }
 /* The season between the arrows: a pill as tall as they are, as wide as its words, filled while its menu is open. */
-:root .match-detail .edition-stepper > .settings-picker > .home-settings-segment {
+:root
+  .match-detail
+  .edition-stepper
+  > .settings-picker
+  > .home-settings-segment {
   height: var(--pill-h);
   padding: 0 12px;
 }

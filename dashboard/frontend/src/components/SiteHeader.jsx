@@ -11,7 +11,11 @@ import { SECTIONS } from "./navigation.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { usePhoneTab } from "../hooks/usePhoneTab.js";
 import { TAB_ROOTS } from "../services/tab-memory.js";
-import { goBack, pageIdentity, previousPage } from "../services/back-navigation.js";
+import {
+  goBack,
+  pageIdentity,
+  previousPage,
+} from "../services/back-navigation.js";
 
 const PHONE = "(max-width: 640px)";
 /* The distinct pages of the site this document has shown, in order (for browsers without the Navigation API).
@@ -27,7 +31,7 @@ function stepTrail(url) {
 /* Page names as back-navigation.js keeps them (the French titles of shared/pages.json). */
 const TITLE_KEYS = {
   "Vue d’ensemble": "nav.home",
-  "Compétitions": "nav.competitions",
+  Compétitions: "nav.competitions",
   Archives: "nav.archives",
   Clubs: "nav.clubs",
   Nations: "nav.nations",
@@ -73,7 +77,15 @@ function TopBarBack({ fallback, fallbackLabel, path }) {
       href={fallback}
       aria-label={t("nav.backTo", { label })}
       onClick={(event) => {
-        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        )
+          return;
         if (previous) {
           event.preventDefault();
           goBack(previous.steps);
@@ -132,22 +144,22 @@ function PhoneSearch() {
       {/* On the page's top layer (body): above the tab bar, outside the header's own stacking. */}
       {searching &&
         createPortal(
-        <div
-          className="search-sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t("nav.search")}
-          onPointerDown={(event) => {
-            if (event.target === event.currentTarget) close();
-          }}
-        >
-          <GlobalSearch
-            sheet
-            onClose={close}
-            placeholder={t("nav.searchPlaceholder")}
-            ariaLabel={t("nav.searchAria")}
-          />
-        </div>,
+          <div
+            className="search-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("nav.search")}
+            onPointerDown={(event) => {
+              if (event.target === event.currentTarget) close();
+            }}
+          >
+            <GlobalSearch
+              sheet
+              onClose={close}
+              placeholder={t("nav.searchPlaceholder")}
+              ariaLabel={t("nav.searchAria")}
+            />
+          </div>,
           document.body,
         )}
     </>
@@ -163,16 +175,25 @@ function useCondensed(header, path) {
     const measure = () => {
       frame = 0;
       if (!phone.matches) {
-        setState((current) => (current.scrolled || current.title ? { scrolled: false, title: "" } : current));
+        setState((current) =>
+          current.scrolled || current.title
+            ? { scrolled: false, title: "" }
+            : current,
+        );
         return;
       }
       const heading = document.querySelector("#main h1");
       const bottom = header.current?.getBoundingClientRect().bottom || 0;
-      const under = Boolean(heading) && heading.getBoundingClientRect().bottom <= bottom;
-      const title = under ? heading.textContent.replace(/\s+/g, " ").trim() : "";
+      const under =
+        Boolean(heading) && heading.getBoundingClientRect().bottom <= bottom;
+      const title = under
+        ? heading.textContent.replace(/\s+/g, " ").trim()
+        : "";
       const scrolled = window.scrollY > 4;
       setState((current) =>
-        current.scrolled === scrolled && current.title === title ? current : { scrolled, title },
+        current.scrolled === scrolled && current.title === title
+          ? current
+          : { scrolled, title },
       );
     };
     const schedule = () => {
@@ -194,36 +215,65 @@ function useCondensed(header, path) {
 /** The search opened beside the track (§ 76.1): the field takes 380 px from its icon leftwards; where that would
  *  cover the track, the track slides left (down to 16 px after the logo), then the field narrows (to 220 px), then
  *  the track shows its sections' symbols alone. Nothing is hidden. Returns the header's class and style. */
-const FIELD = 380, FIELD_MIN = 220, GAP = 12;
+const FIELD = 380,
+  FIELD_MIN = 220,
+  GAP = 12;
 function useSearchRoom(header) {
   const [room, setRoom] = useState(null);
   const compact = Boolean(room?.compact);
   const measure = useRef(() => {});
   measure.current = () => {
     const top = header.current;
-    const search = top?.querySelector(".global-search"), nav = top?.querySelector(".main-nav"), brand = top?.querySelector(".brand");
+    const search = top?.querySelector(".global-search"),
+      nav = top?.querySelector(".main-nav"),
+      brand = top?.querySelector(".brand");
     if (!search || !nav || !brand) return;
-    const engaged = search.classList.contains("is-engaged") || search.contains(document.activeElement);
+    const engaged =
+      search.classList.contains("is-engaged") ||
+      search.contains(document.activeElement);
     if (!engaged || !window.matchMedia("(min-width: 641px)").matches) {
       setRoom((current) => (current ? null : current));
       return;
     }
     // The track's own place, without its slide (read while it moves: the box and the transform of the same moment).
     const box = nav.getBoundingClientRect();
-    const moved = new DOMMatrixReadOnly(getComputedStyle(nav).transform === "none" ? undefined : getComputedStyle(nav).transform).m41;
-    const left = box.left - moved, right = box.right - moved;
+    const moved = new DOMMatrixReadOnly(
+      getComputedStyle(nav).transform === "none"
+        ? undefined
+        : getComputedStyle(nav).transform,
+    ).m41;
+    const left = box.left - moved,
+      right = box.right - moved;
     const end = search.getBoundingClientRect().right;
     const most = Math.max(0, left - (brand.getBoundingClientRect().right + 16));
     const need = right + GAP + FIELD - end;
     let next;
-    if (need <= most) next = { shift: Math.max(0, need), width: FIELD, compact };
+    if (need <= most)
+      next = { shift: Math.max(0, need), width: FIELD, compact };
     else {
       const width = Math.round(end - (right - most) - GAP);
-      if (width < FIELD_MIN && !compact) next = { shift: 0, width: FIELD, compact: true };
-      else next = { shift: most, width: Math.max(width, Math.min(FIELD_MIN, end - (brand.getBoundingClientRect().right + 16))), compact };
+      if (width < FIELD_MIN && !compact)
+        next = { shift: 0, width: FIELD, compact: true };
+      else
+        next = {
+          shift: most,
+          width: Math.max(
+            width,
+            Math.min(
+              FIELD_MIN,
+              end - (brand.getBoundingClientRect().right + 16),
+            ),
+          ),
+          compact,
+        };
     }
     setRoom((current) =>
-      current && current.shift === next.shift && current.width === next.width && current.compact === next.compact ? current : next,
+      current &&
+      current.shift === next.shift &&
+      current.width === next.width &&
+      current.compact === next.compact
+        ? current
+        : next,
     );
   };
   useEffect(() => {
@@ -247,7 +297,12 @@ function useSearchRoom(header) {
   useLayoutEffect(() => measure.current(), [compact]);
   return {
     className: `topbar${room ? " is-searching" : ""}${compact ? " is-track-compact" : ""}`,
-    style: room ? { "--track-shift": `${-room.shift}px`, "--search-open": `${room.width}px` } : undefined,
+    style: room
+      ? {
+          "--track-shift": `${-room.shift}px`,
+          "--search-open": `${room.width}px`,
+        }
+      : undefined,
   };
 }
 
@@ -258,7 +313,10 @@ export default function SiteHeader({ path, href }) {
   const room = useSearchRoom(header);
   const phone = usePhoneTab();
   const condensed = useCondensed(header, `${phone.path}|${phone.visits}`);
-  useEffect(() => stepTrail(`${window.location.pathname}${window.location.search}`), [phone.path, phone.visits]);
+  useEffect(
+    () => stepTrail(`${window.location.pathname}${window.location.search}`),
+    [phone.path, phone.visits],
+  );
   const tabSection = SECTIONS.find((section) => section.key === phone.active);
   const className = [
     room.className,
@@ -271,11 +329,20 @@ export default function SiteHeader({ path, href }) {
 
   function spinBrand(event) {
     if (
-      event.defaultPrevented || event.button !== 0 || event.metaKey ||
-      event.ctrlKey || event.shiftKey || event.altKey
-    ) return;
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    )
+      return;
     const mark = event.currentTarget.querySelector(".brand-mark");
-    if (!mark?.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (
+      !mark?.animate ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    )
+      return;
     mark.animate(
       [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
       { duration: 360, easing: "cubic-bezier(.24,.06,.35,1)" },

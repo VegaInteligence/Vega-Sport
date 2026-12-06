@@ -41,6 +41,9 @@
 //      absent, opening a player detail directly and switching its analysis tab (history.replaceState) does
 //      not create a fake back entry; tapping TopBarBack opens the fallback (/joueurs/) instead of leaving
 //      the site or doing nothing.
+//  M9d Standings-only club profile detail detection (PR #435 Codex rev 3 P2): /clubs/?clubLeague=...&clubSeason=...&clubTeam=...
+//      is classified as a detail page (not root): TopBarBack is shown (>=44 px), logo and segments are hidden,
+//      and tapping the active Équipes tab returns to /clubs/.
 //  M10 Segments: /clubs/ shows the section's pages Clubs · Nations as segments, Clubs current, each label
 //      whole and at the phone's pill height (30 px, the density validated on 6 Dec 2026, mobile-density.e2e.mjs
 //      D3); a tap on Nations opens /nations/ (Nations current) and Équipes stays the current tab.
@@ -578,6 +581,48 @@ try {
       afterTabUrl !== playerUrl && /^\/joueurs\/?(\?|$)/.test(afterBackPath) && !/[?&]id=/.test(afterBackPath),
     );
     await noNav.context().close();
+  }
+
+  // M9d: standings-only club profile (/clubs/?clubLeague=...&clubSeason=...&clubTeam=...) is a detail page (PR #435 Codex rev 3 P2).
+  {
+    const stPage = await phonePage("standings-club");
+    const standingsClubUrl = "/clubs/?clubLeague=l_0ErfuF&clubLeagueName=Premier%20League&clubSeason=2026%2F2027&clubTeam=Arsenal";
+    await open(stPage, standingsClubUrl);
+    const stTop = await stPage.evaluate(() => {
+      const header = document.querySelector("header.topbar");
+      const vis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" && cs.opacity !== "0";
+      };
+      const backEl = header?.querySelector(".topbar-back");
+      const r = backEl?.getBoundingClientRect();
+      return {
+        isDetail: Boolean(header?.classList.contains("is-detail")),
+        brand: vis(header?.querySelector(".brand")),
+        back: backEl ? { shown: vis(backEl), w: Math.round(r.width), h: Math.round(r.height) } : null,
+        segments: vis(document.querySelector("nav.section-segments")),
+      };
+    });
+    await tab(stPage, "Équipes").tap();
+    await stPage.waitForURL((u) => /^\/clubs\/?$/.test(new URL(u).pathname) && !new URL(u).searchParams.get("clubTeam"), { timeout: 15000 }).catch(() => {});
+    await settle(stPage, 600);
+    const afterEquipesTap = pathOf(stPage);
+    check(
+      "M9d",
+      "standings-only club profile is a detail page: TopBarBack shown (>=44 px), no logo/segments, tapping active Équipes tab opens /clubs/",
+      { stTop, afterEquipesTap },
+      stTop.isDetail &&
+        !stTop.brand &&
+        stTop.back?.shown &&
+        stTop.back.w >= 44 &&
+        stTop.back.h >= 44 &&
+        !stTop.segments &&
+        /^\/clubs\/?(\?|$)/.test(afterEquipesTap) &&
+        !/[?&]clubTeam=/.test(afterEquipesTap),
+    );
+    await stPage.context().close();
   }
 
   // ---------- M10: segments ----------

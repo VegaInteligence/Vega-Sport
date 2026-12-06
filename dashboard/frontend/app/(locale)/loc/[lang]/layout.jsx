@@ -70,7 +70,14 @@ export async function generateMetadata({ params }) {
       siteName: BRAND_NAME,
       title,
       description,
-      images: [{ url: BRAND_SHARE_IMAGE, width: 1200, height: 630, alt: BRAND_PRODUCT_NAME }],
+      images: [
+        {
+          url: BRAND_SHARE_IMAGE,
+          width: 1200,
+          height: 630,
+          alt: BRAND_PRODUCT_NAME,
+        },
+      ],
     },
     twitter: {
       card: "summary_large_image",
@@ -103,9 +110,14 @@ export default async function LocaleRootLayout({ params, children }) {
   return (
     <html lang={lang} data-theme="dark" suppressHydrationWarning>
       <head>
-        <script id="vega-home-scope" dangerouslySetInnerHTML={{ __html: homeBootstrapGuardScript }} />
+        <script
+          id="vega-home-scope"
+          dangerouslySetInnerHTML={{ __html: homeBootstrapGuardScript }}
+        />
         {/* The reads go to the API's distribution: open both CORS (fetch) and no-CORS (images) connections. */}
-        {apiOrigin && <link rel="preconnect" href={apiOrigin} crossOrigin="anonymous" />}
+        {apiOrigin && (
+          <link rel="preconnect" href={apiOrigin} crossOrigin="anonymous" />
+        )}
         {apiOrigin && <link rel="preconnect" href={apiOrigin} />}
         <link
           rel="preload"
@@ -137,7 +149,10 @@ export default async function LocaleRootLayout({ params, children }) {
           />
           <meta name="theme-color" content={themeColors.dark} />
         </noscript>
-        <script id="vega-theme" dangerouslySetInnerHTML={{ __html: themeScript }} />
+        <script
+          id="vega-theme"
+          dangerouslySetInnerHTML={{ __html: themeScript }}
+        />
       </head>
       <body>
         <I18nProvider

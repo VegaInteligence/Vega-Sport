@@ -336,9 +336,15 @@ try {
       });
     const beforeReverse = await readVisibleMetricHead();
     await page.locator(".player-directory-table thead th").filter({ hasText: /Buts/i }).locator("button").first().click();
-    await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
-    await page.locator(".player-directory-table thead th").nth(1).waitFor({ state: "visible", timeout: 15000 });
-    await page.waitForTimeout(400);
+    await page.waitForFunction(
+      () =>
+        !/[?&]ranking=goals\b/.test(location.search) &&
+        !document.querySelector("[data-page-loading]") &&
+        document.querySelectorAll(".player-directory-table tbody tr").length > 0,
+      null,
+      { timeout: 20000 },
+    );
+    await page.waitForTimeout(200);
     const afterReverse = await readVisibleMetricHead();
     check(
       "D6b",
