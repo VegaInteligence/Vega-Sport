@@ -291,12 +291,6 @@ function SeasonKpis({ profile, season, scope }) {
         : null,
     ],
     [
-      "Note / match",
-      td("player.overview.matchGradeAvg"),
-      subject.grade == null ? "—" : formatLocalizedNumber(matchGrade10(subject.grade), 1, locale),
-      subject.grade == null ? null : td("player.tile.outOf10"),
-    ],
-    [
       "Min. par but ou PD",
       td("player.overview.minPerContrib"),
       rate ? `${formatLocalizedNumber(rate.minutes, 0, locale)}′` : "—",

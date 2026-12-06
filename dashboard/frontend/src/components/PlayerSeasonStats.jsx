@@ -27,7 +27,6 @@ import { playerCompetitionHref } from "../services/player-competition-navigation
 import { supportsCompactRead } from "../services/compact-reads.js";
 import { UEFA_NATIONS_ID } from "../services/uefa-nations-snapshot.js";
 import { number } from "../services/format.js";
-import { matchGrade10 } from "../services/grades.js";
 import { nationalTeamName } from "../services/national-flags.js";
 import { isNationalTeamCompetition } from "../services/player-team-seasons.js";
 import { AsyncState, Media, Skeleton } from "./UI.jsx";
@@ -105,14 +104,6 @@ function ProfileCells({
           </td>
         );
       })}
-      <td>
-        <ObservedValue
-          value={matchGrade10(profile.grade)}
-          count={profile.gradeCount}
-          total={total}
-          decimals={1}
-        />
-      </td>
       {discipline &&
         DISCIPLINE_COLUMNS.map(([key]) => (
           <td key={key}>
@@ -139,7 +130,6 @@ function hasCoverageGaps(
   return (
     profile.matches === 0 ||
     profile.unknownMinutes > 0 ||
-    profile.gradeCount < profile.matches ||
     (discipline && cardMatchIds.some((matchId) => !discipline.has(matchId))) ||
     METRICS.some(([metric]) => {
       const { count } = seasonMetric(profile, metric);
@@ -169,7 +159,6 @@ function SeasonTable({
     ["goals", t("home.goals")],
     ["assists", t("home.assistsShort")],
     ["xg", "xG"],
-    ["grade", td("club.squadTable.vegaGrade")],
   ];
   return (
     <>

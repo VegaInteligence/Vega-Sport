@@ -83,7 +83,7 @@ export default function PlayersPage() {
     fData = useFootballData(),
     fFilters = useFootballFilters(),
     [manualSort, setManualSort] = useState({
-      key: "grade",
+      key: "score",
       direction: "desc",
     }),
     [directoryPage, setDirectoryPage] = useState({ key: "", page: 1 }),
@@ -339,33 +339,38 @@ export default function PlayersPage() {
     () => filterPlayerAverages(averages, filters),
     [averages, filters.minutes, filters.advanced],
   );
-  const directoryRows = useMemo(
-    () =>
-      f.compactMode && directoryRead
-        ? (directory.value?.data.players || []).map((row) => ({
-            ...row,
-            score: row.power?.score ?? null,
-          }))
-        : ranking
-          ? rankSeasonPlayers(
-              searchPlayerAverages(eligible, filters.query),
-              ranking,
-            )
-          : sortPlayerAverages(
-              searchPlayerAverages(eligible, filters.query),
-              sort,
-            ),
-    [
-      eligible,
-      filters.query,
-      sort,
-      ranking,
-      f.compactMode,
-      id,
-      directoryView,
-      directory.value,
-    ],
-  );
+  const directoryRows = useMemo(() => {
+    if (f.compactMode && directoryRead) {
+      const mapped = (directory.value?.data.players || []).map((row) => ({
+        ...row,
+        score: row.power?.score ?? null,
+      }));
+      const minScore = filters.advanced?.minScore;
+      if (minScore != null && f.manifest?.capabilities?.playerScoreMin !== true) {
+        return mapped.filter((row) => row.score != null && row.score >= minScore);
+      }
+      return mapped;
+    }
+    return ranking
+      ? rankSeasonPlayers(
+          searchPlayerAverages(eligible, filters.query),
+          ranking,
+        )
+      : sortPlayerAverages(
+          searchPlayerAverages(eligible, filters.query),
+          sort,
+        );
+  }, [
+    eligible,
+    filters.query,
+    filters.advanced?.minScore,
+    sort,
+    ranking,
+    f.compactMode,
+    f.manifest?.capabilities?.playerScoreMin,
+    directoryRead,
+    directory.value,
+  ]);
   const playerRows = useMemo(() => {
     if (!id) return [];
     return contextRows.filter((row) => row.playerId === id);

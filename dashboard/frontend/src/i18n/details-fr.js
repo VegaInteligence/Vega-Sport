@@ -351,7 +351,7 @@ const detailsFr = {
   "match.preview.expectedShort": "{value} attendus",
   "match.preview.formLast10": "Forme · 10 derniers matchs",
   "match.preview.noMatchCollected": "Aucun match collecté",
-  "match.preview.bestSeasonGrades": "Meilleures notes de la saison",
+  "match.preview.bestSeasonGrades": "Meilleurs joueurs de la saison",
   "match.preview.absentBadge": "Absent",
   "match.preview.stakesTitle": "L’enjeu au classement",
   "match.preview.projectedPtsEnd": "{pts} pts en fin de saison",

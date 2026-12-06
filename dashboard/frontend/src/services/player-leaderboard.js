@@ -1,4 +1,3 @@
-import { MIN_GRADED_MATCHES } from "../../../shared/player-profile.js";
 import { compareText } from "../model.js";
 
 /**
@@ -31,19 +30,6 @@ export const PLAYER_RANKINGS = {
     compare: (a, b) =>
       b.score - a.score ||
       (b.matches || 0) - (a.matches || 0) ||
-      compareText(a.name, b.name) ||
-      compareText(a.playerId, b.playerId),
-  },
-  grade: {
-    label: "Meilleures notes",
-    sort: { key: "grade", direction: "desc" },
-    columns: ["grade", "matches"],
-    eligible: (_totals, row) =>
-      Number.isFinite(row.grade) &&
-      row.profile?.gradeCount >= MIN_GRADED_MATCHES,
-    compare: (a, b) =>
-      b.grade - a.grade ||
-      b.profile.gradeCount - a.profile.gradeCount ||
       compareText(a.name, b.name) ||
       compareText(a.playerId, b.playerId),
   },
@@ -86,15 +72,8 @@ export function playerDirectoryRanking(
   compact = true,
 ) {
   if (filters.ranking) return filters.ranking === "all" ? "" : filters.ranking;
-  return defaults &&
-    !filters.query?.trim() &&
-    filters.match === "all" &&
-    filters.league === "all" &&
-    !filters.leagues?.length
-    ? compact
-      ? "score"
-      : "grade"
-    : "";
+  // Keep Score Vega as the default directory ranking across minutes, competition and search filters (GH #441).
+  return defaults && filters.match === "all" && compact ? "score" : "";
 }
 
 // Explorer and Indices were replaced by Remplaçant (VI-39); « En forme » became the « Forme »

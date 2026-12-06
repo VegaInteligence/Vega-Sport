@@ -146,18 +146,26 @@ export function AdvancedPanel({ id }) {
         />
       </div>
       <div className="advanced-field">
-        <label className="advanced-label" htmlFor={`${base}-grade`}>
-          {t("filters.minGrade")}
+        <label className="advanced-label" htmlFor={`${base}-score`}>
+          {t("filters.minScore")}
         </label>
         <NumberField
-          id={`${base}-grade`}
+          id={`${base}-score`}
           className="advanced-input"
           min="0"
           max="100"
           step="1"
-          placeholder={t("filters.minGradePlaceholder")}
-          value={advanced.grade}
-          onChange={(grade) => update(() => ({ grade }))}
+          placeholder={t("filters.minScorePlaceholder")}
+          value={advanced.minScore}
+          onChange={(minScore) =>
+            update(() => ({
+              minScore:
+                minScore != null && minScore >= 0 && minScore <= 100
+                  ? minScore
+                  : null,
+              grade: null,
+            }))
+          }
         />
       </div>
       <div className="advanced-field">

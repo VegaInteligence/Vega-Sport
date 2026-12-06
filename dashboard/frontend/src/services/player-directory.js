@@ -34,6 +34,7 @@ export function playerDirectoryScope(rows, season, filters, matches) {
     ...filters.advanced,
     positions: [],
     grade: null,
+    minScore: null,
     conditions: [],
   };
   const sample = filterAppearances(rows, {
@@ -104,6 +105,8 @@ export function filterPlayerAverages(rows, filters) {
         (isNumber(row.minutes) && row.minutes >= filters.minutes)) &&
       (!isNumber(filters.advanced.grade) ||
         (isNumber(row.grade) && row.grade >= filters.advanced.grade)) &&
+      (!isNumber(filters.advanced.minScore) ||
+        (isNumber(row.score) && row.score >= filters.advanced.minScore)) &&
       filters.advanced.conditions.every(
         ({ key, min }) => isNumber(row[key]) && row[key] >= min,
       ) &&

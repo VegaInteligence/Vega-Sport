@@ -31,6 +31,7 @@ import {
   supportsCompactRead,
 } from "../services/compact-reads.js";
 import { isNumber, number } from "../services/format.js";
+import { usePlayerPower } from "../services/ballon-dor.js";
 import { EUROPE_FOCUS_IDS } from "../../../shared/competition-scope.js";
 import { AsyncState, Empty, Media, Modal } from "./UI.jsx";
 import { MetricInfo, MetricPicker, ReportButton } from "./ResearchUI.jsx";
@@ -191,6 +192,8 @@ function PlayerCard({
 }) {
   const { t, td, locale } = useI18n();
   const profile = sample?.profile;
+  const power = usePlayerPower(entry.season, entry.id);
+  const vegaScore = power?.score != null && Number.isFinite(power.score) ? Math.round(power.score) : null;
   return (
     <article
       className={c.card}
@@ -257,10 +260,10 @@ function PlayerCard({
           <dd>{profile ? formatLocalizedNumber(profileValue(profile, "minutes"), 0, locale) : "—"}</dd>
         </div>
         <div>
-          <dt>{td("player.cmp.gradeShort")}</dt>
+          <dt>{t("players.colVegaScore")}</dt>
           <dd>
-            {profile && isNumber(profileValue(profile, "grade"))
-              ? formatLocalizedNumber(profileValue(profile, "grade"), 0, locale)
+            {vegaScore != null
+              ? formatLocalizedNumber(vegaScore, 0, locale)
               : "—"}
           </dd>
         </div>

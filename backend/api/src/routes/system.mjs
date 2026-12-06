@@ -60,6 +60,7 @@ export const CAPABILITIES = {
   navSeasonFixtures: true, // /api/fixtures/season: detail=nav (GH #394)
   europePoolSummary: true, // /api/clubs/europe/summary (GH #394)
   playerCohortFilters: true, // /api/read/players: minTotalMinutes, teams (GH #394)
+  playerScoreMin: true, // /api/read/players: smin (GH #441)
   liveForecastRates: true, // manifest.inplayModel + fixture/home rates for client-side live win probabilities (GH #399)
   // Off: the site addresses a provider image's copy itself (resolved-media.js), and
   // with this on it adds media=1 to every compact read, a query each (media.mjs).

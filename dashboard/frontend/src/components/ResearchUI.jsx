@@ -221,9 +221,9 @@ export function MetricPicker({
   const all = [
     ...(includeMeta
       ? [
+          ["score", { label: t("players.colVegaScore") }],
           ["matches", { label: t("ranking.matches") }],
           ["minutes", { label: t("research.avgMinutes") }],
-          ["grade", { label: t("common.vegaGrade") }],
         ]
       : []),
     ...Object.entries(SCOUT_METRICS).map(([key, def]) => [

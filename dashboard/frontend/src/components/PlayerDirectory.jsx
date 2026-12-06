@@ -12,7 +12,6 @@ import { FORM_FILTERS, formFilter } from "../services/player-form.js";
 const PlayerFormTrends = lazy(() => import("./PlayerFormTrends.jsx"));
 import PerformanceContext from "./PerformanceContext.jsx";
 import { PLAYER_RANKINGS } from "../services/player-leaderboard.js";
-import { MIN_GRADED_MATCHES } from "../../../shared/player-profile.js";
 import {
   BookmarkButton,
   MetricInfo,
@@ -137,11 +136,6 @@ export default function PlayerDirectory({
               ))}
             </div>
           </div>
-          {ranking === "grade" && (
-            <span className="player-directory-note">
-              {t("players.minGradedNote", { count: MIN_GRADED_MATCHES })}
-            </span>
-          )}
           <div className="card-actions player-directory-actions">
             <SavedViews />
             <MetricPicker
