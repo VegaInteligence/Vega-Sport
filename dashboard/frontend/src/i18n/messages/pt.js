@@ -386,7 +386,7 @@ export default Object.freeze({
   "ballonDor.leadingRace": "Líder da corrida",
   "ballonDor.seasonWinner": "Vencedor · {season}",
   "ballonDor.criterionIndividual": "Desempenho individual",
-  "ballonDor.criterionCollective": "Títulos coletivos",
+  "ballonDor.criterionCollective": "Coletivo e títulos",
   "ballonDor.criterionFairPlay": "Classe e fair play",
   "ballonDor.fairPlayNeutral": "Não medido (neutro)",
   "ballonDor.criteriaAria":

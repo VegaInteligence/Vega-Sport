@@ -239,7 +239,7 @@ class LevelsTest(unittest.TestCase):
         refs = references()
         prevented = 0.2 * 3000 / 90
         now = {(1, GK, 1): cell(3000.0, keeper=prevented), (2, GK, 2): cell(3000.0, keeper=0.0)}
-        out = level.levels(now, {}, refs, {1: person(team=1), 2: person(team=2)})
+        out = level.levels(now, {}, refs, {1: person(club=0.70, team=1), 2: person(club=0.70, team=2)})
         self.assertEqual(out[1]["position"], GK)
         self.assertEqual(level.KEEPER_LAMBDA, 13291.0)
         self.assertAlmostEqual(out[1]["positions"][GK]["value"], level.GOAL * 0.2 * 3000 / (3000 + 13291.0))
@@ -292,7 +292,7 @@ class LevelsTest(unittest.TestCase):
         sums = [0.0] * NB
         sums[1] = 2.0 * 1800 / 90  # + 2 sd of creation
         now = {(1, FB, 1): cell(1800.0, sums), (2, FB, 1): cell(1800.0)}
-        out = level.levels(now, {}, refs, {1: person(), 2: person()})
+        out = level.levels(now, {}, refs, {1: person(club=0.70), 2: person(club=0.70)})
         value = level.E * power.WEIGHTS["full_back"]["creation"] * 2.0
         self.assertAlmostEqual(out[1]["positions"][FB]["value"], value)
         self.assertAlmostEqual(out[1]["blocks"], value / 2 - 1.05)  # centred on the two full-backs, and their offset (54c)
@@ -337,7 +337,7 @@ class LevelsTest(unittest.TestCase):
                (6, GK, 6): keeper_cell(1000.0, 1000.0, 1.0), (6, GK, 7): keeper_cell(2000.0, 499.0, 1.0),  # two clubs: 1 499 of 3 000
                (7, CB, 1): cell(3000.0)}
         before = {(5, GK, 5): keeper_cell(3000.0, 3000.0, 4.0)}  # the year before, whole: it does not decide
-        people = {p: person(team=p) for p in range(1, 8)}
+        people = {p: person(club=0.70, team=p) for p in range(1, 8)}
         out = level.levels(now, before, references(), people)
         self.assertEqual(level.KEEPER_MEASURED_SHARE, 0.5)
         self.assertEqual([out[p]["measured"] for p in range(1, 8)], [True, True, False, False, False, False, True])
@@ -358,7 +358,7 @@ class LevelsTest(unittest.TestCase):
         sums = [0.0] * NB
         sums[1] = 2.0 * 1800 / 90  # + 2 sd of creation
         now = {(1, FB, 1): cell(1800.0, sums), (2, FB, 1): cell(1800.0), (3, CB, 1): cell(1800.0, sums), (4, CB, 1): cell(1800.0)}
-        out = level.levels(now, {}, refs, {p: person() for p in (1, 2, 3, 4)})
+        out = level.levels(now, {}, refs, {p: person(club=0.70) for p in (1, 2, 3, 4)})
         wide = level.E * power.WEIGHTS["full_back"]["creation"] * 2.0
         central = level.E * power.WEIGHTS["centre_back"]["creation"] * 2.0
         self.assertAlmostEqual(out[1]["positions"][FB]["value"], wide)  # the value itself is unchanged
@@ -407,14 +407,14 @@ class LevelsTest(unittest.TestCase):
         self.assertGreater(out[2]["score"], out[3]["score"])
 
     def test_54g_the_version_and_the_settings_of_the_v9_1(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         self.assertEqual((level.SETTINGS["keeper_lambda"], level.SETTINGS["keeper_measured_share"]), (13291.0, 0.5))
         self.assertEqual(level.SETTINGS["position_offsets"], {"men": {"full_back": -1.05}})
         self.assertEqual(level.SETTINGS["score_anchor"], 0.0)
         self.assertEqual(level.SETTINGS["dom_club_weight"], 0.85)
         self.assertEqual(level.SETTINGS["start_share_cap"], 3.0)
         self.assertEqual(level.SETTINGS["keeper_bias_prior_shots"], 75.0)
-        self.assertEqual(level.SETTINGS["block_bound"], 3.5)
+        self.assertEqual(level.SETTINGS["block_bound"], 3.0)
         # As the base keeps and compares them (agg.level_runs.settings, stale).
         self.assertEqual(json.loads(json.dumps(level.SETTINGS)), level.SETTINGS)
 

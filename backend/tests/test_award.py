@@ -122,7 +122,7 @@ class StakesTest(unittest.TestCase):
         # Award v2 computes cumulative VOR strictly on the award year alone (decoupled from level.levels shrinkage and prior year).
         self.assertEqual(set(individual), set(people))
         self.assertGreater(individual[1]["level"], 0.0)
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         self.assertNotIn("stakes", level.SETTINGS)
 
     def test_60c_national_matches_enter_the_award_cells_alone_with_their_stakes(self):
@@ -722,14 +722,15 @@ class SettingsTest(unittest.TestCase):
 
     def test_60p_60u_the_version_and_the_settings(self):
         a = award()
-        self.assertEqual(a.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(a.AWARD_VERSION, "vega-award-v3")
         self.assertEqual(a.SETTINGS["weights"], {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
         self.assertEqual(a.SETTINGS["collective_scale"], "concave_bounded")
         self.assertEqual(a.SETTINGS["collective_scale_c"], 1.00)
         self.assertEqual(a.SETTINGS["league_scale"], 240.0)
         self.assertEqual(a.SETTINGS["cup_value"], 0.10)
         self.assertEqual(a.SETTINGS["national_proxy_share"], 0.0)
-        self.assertEqual(a.SETTINGS["replacement_rate"], -6.0)
+        self.assertEqual(a.SETTINGS["replacement_rate"], 0.0)
+        self.assertEqual(a.SETTINGS["back_to_back_bonus"], 0.15)
         self.assertEqual(a.SETTINGS["gk_vor_scale_default"], 35.0)
         self.assertEqual(a.SETTINGS["level_version"], level.LEVEL_VERSION)
         self.assertEqual(json.loads(json.dumps(a.SETTINGS)), a.SETTINGS)  # as agg.award_runs.settings keeps it

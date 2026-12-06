@@ -2115,12 +2115,13 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         # The race's own reads: the year's honours and cards, and the spreads of the year its level is placed on. In a
         # savepoint: a failure of the race never blocks the ranking or the level (§60, 60z).
         award_reference = None if partial or not (finished or level_inputs["kept"] is not None) else reference_season
-        award_inputs = award_spreads = award_failed = None
+        award_inputs = award_spreads = award_weights = award_failed = None
         if not partial:
             try:
                 with conn.transaction():
                     award_inputs = award.read_inputs(conn, season)
                     award_spreads = award.reference_spreads(conn, season, award_reference)
+                    award_weights = award.award_match_stakes(conn, [season, season + 1])
             except MemoryError:
                 raise
             except Exception as error:
@@ -2143,8 +2144,13 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     linked, top, women, clubs = team_leagues(rows, leagues)
     centre = level_centres(rows)
     # The level reads the year's rows before the loop below lets them go.
-    reading = None if partial else levels.read(rows, centre=centre[False], faced=level_inputs["faced"], team_passes=level_inputs["team_passes"],
-                                               samples=level_inputs["kept"] is None, stakes=weights, league_elos=level_inputs.get("league_elos"))
+    # Ballon d'Or v3 receives its dedicated decoupled decisive-match stakes (`award_weights`);
+    # Score Vega (`cells`/`components`) and v8 grades (`weights`) remain 100 % decoupled.
+    reading = None if partial else levels.read(
+        rows, centre=centre[False], faced=level_inputs["faced"], team_passes=level_inputs["team_passes"],
+        samples=level_inputs["kept"] is None, stakes=(award_weights if award_weights is not None else weights),
+        league_elos=level_inputs.get("league_elos"),
+    )
     matches = []
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades
     editions = []  # the edition's season of each player-match: where its grade is kept

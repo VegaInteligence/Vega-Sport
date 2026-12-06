@@ -255,11 +255,11 @@ class ModelsTest(unittest.TestCase):
 
         x = self.db.execute
         run, version, reference, players, settings, measured = self.level_run()
-        self.assertEqual((version, players), ("score-vega-v10.1", 88))
+        self.assertEqual((version, players), ("score-vega-v11", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
         self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
                          {"psi": 10.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0,
-                          "block_bound": 3.5, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
+                          "block_bound": 3.0, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
         self.assertEqual((settings["keeper_measured_share"], settings["position_offsets"]), (0.5, {"men": {"full_back": -1.05}}))
         self.assertEqual(settings, level.SETTINGS)
         self.assertEqual(set(measured["lam"]), set(level.OUTFIELD))
@@ -315,6 +315,11 @@ class ModelsTest(unittest.TestCase):
         positions = x(f"""SELECT player_id, position, acquired, minutes, minutes_two_seasons, share, value, level, {', '.join(blocks)}
                           FROM agg.player_level_positions WHERE season_id = 2025""").fetchall()
         self.assertEqual(len(positions), 88)
+        univ_comp = {}
+        for (p, pos), c in cells.items():
+            if c[5]:
+                univ_comp.setdefault(p, {})[pos] = c[5]
+        comp_scales = level._component_scales(univ_comp) if univ_comp else {}
         by_position = defaultdict(list)
         for player, position, acquired, minutes, both, share, value, own_level, *talents in positions:
             by_position[position].append(value)
@@ -322,13 +327,22 @@ class ModelsTest(unittest.TestCase):
             cell = cells[(player, position)]
             self.assertEqual(cell[0], 1260)
             if position == "goalkeeper":
-                kexp = (cell[5] or {}).get("keeper_exposure")
+                gk_comp = cell[5] or {}
+                kexp = gk_comp.get("keeper_exposure")
                 self.assertIsNotNone(kexp)
                 r_gp_sum, q_sum, q_ref_sum, k_mins = kexp
                 self.assertAlmostEqual(cell[4], r_gp_sum, places=3)
                 q0 = q_ref_sum / (k_mins / 90.0)
                 prior_q = q0 * (level.KEEPER_LAMBDA / 90.0)
-                self.assertAlmostEqual(value, level.GOAL * q0 * r_gp_sum / (q_sum + prior_q), places=3)
+                v_shot = level.GOAL * q0 * r_gp_sum / (q_sum + prior_q)
+                sec = level._keeper_secondary_blocks(gk_comp, comp_scales)
+                if sec:
+                    w_num = level.KEEPER_WEIGHTS["shot_stopping"] * v_shot + sum(level.KEEPER_WEIGHTS[b] * v for b, v in sec.items())
+                    w_den = level.KEEPER_WEIGHTS["shot_stopping"] + sum(level.KEEPER_WEIGHTS[b] for b in sec)
+                    expected_gk = w_num / w_den
+                else:
+                    expected_gk = v_shot
+                self.assertAlmostEqual(value, expected_gk, places=3)
                 self.assertEqual(talents, [None] * 5)
                 continue
             expected = 0.0
@@ -350,11 +364,15 @@ class ModelsTest(unittest.TestCase):
         k_scale = float(ks.get("men", 1.0)) if isinstance(ks, dict) else float(ks if ks is not None else 1.0)
         for player, position, _, _, _, _, value, own_level, *_ in positions:
             scale = k_scale if position == "goalkeeper" else 1.0
-            self.assertAlmostEqual(of[player][9], (value - mean[position] + offset.get(position, 0.0)) * scale, places=3)
+            perf = (value - mean[position]) * scale
+            tau = level.league_translation(extra[player][0])
+            expected_blocks = (perf * tau if perf > 0.0 else perf) + offset.get(position, 0.0)
+            self.assertAlmostEqual(of[player][9], expected_blocks, places=3)
             self.assertAlmostEqual(own_level, of[player][7], places=3)  # one position: its level is the player's
         for position in by_position:
+            # Asymmetric league translation scales positive blocks by tau <= 1 while preserving negatives -> mean <= offset.
             held = [of[player][9] for player, at, *_ in positions if at == position]
-            self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0), places=3)
+            self.assertLessEqual(sum(held) / len(held), offset.get(position, 0.0) + 1e-3)
         # An attacking position's blocks are centred on the year: their sums over its players are nil.
         for position in set(level.ATTACK) & set(by_position):
             for b in range(5):
@@ -489,8 +507,8 @@ class ModelsTest(unittest.TestCase):
                  VALUES (2024, %s, %s, 1, 900, 900, 900, 900, 900, 900, 0, 0, 0, 10, 0, 0, 0, %s)""", (player, position, previous))
             self.assertEqual(power.refresh_players(self.db, 2025), 88)
             self.assertEqual(power.stale_rankings(self.db), [])  # 2024 has no published ranking: nothing asks for its level
-            self.assertEqual(self.level_run()[1], "score-vega-v10.1")
-            self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+            self.assertEqual(self.level_run()[1], "score-vega-v11")
+            self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
             self.assertEqual(self.one("SELECT minutes_two_seasons FROM agg.player_level_positions WHERE season_id = 2025 AND player_id = %s", player)[0], 1260)
             self.assertEqual(x(levels).fetchall(), kept)
         finally:
@@ -1086,7 +1104,9 @@ class ModelsTest(unittest.TestCase):
         level = dict(self.db.execute("SELECT player_id, level FROM agg.player_level WHERE season_id = 2025").fetchall())
         rows = self.award_rows()
         self.assertEqual(set(rows), set(level))
-        self.assertTrue(all(r["individual"] > 0 for r in rows.values()))  # 14 full matches above replacement
+        # Award v3 has zero minutes subsidy (REPLACEMENT_RATE = 0.0): top performers sit positive while below-average sit negative.
+        self.assertTrue(any(r["individual"] > 0 for r in rows.values()))
+        self.assertTrue(any(r["individual"] < 0 for r in rows.values()))
         self.assertTrue(any(abs(r["individual"] - level[p]) > 10.0 for p, r in rows.items()))
 
     def test_60d_league_honours_by_the_final_table(self):

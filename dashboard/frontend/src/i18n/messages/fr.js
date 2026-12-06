@@ -386,7 +386,7 @@ export default Object.freeze({
   "ballonDor.leadingRace": "En tête de la course",
   "ballonDor.seasonWinner": "Vainqueur · {season}",
   "ballonDor.criterionIndividual": "Performances individuelles",
-  "ballonDor.criterionCollective": "Palmarès collectif",
+  "ballonDor.criterionCollective": "Collectif & palmarès",
   "ballonDor.criterionFairPlay": "Classe & Fair-play",
   "ballonDor.fairPlayNeutral": "Non mesuré (neutre)",
   "ballonDor.criteriaAria": "Détail des trois critères Ballon d’Or pour {name}",

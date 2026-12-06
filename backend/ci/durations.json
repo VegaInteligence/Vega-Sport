@@ -455,6 +455,7 @@
 "test_roles": 0.7,
 "test_rounds": 0.4,
 "test_schema": 0.6,
+"test_score_v11_and_award_v3": 4.0,
 "test_scope_purge": 1.8,
 "test_site_speed_optimisations": 0.2,
 "test_snapshot_roles": 5.8,
