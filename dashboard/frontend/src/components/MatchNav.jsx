@@ -807,6 +807,7 @@ export default function MatchHead({
               type="button"
               className={s.center}
               data-match-picker=""
+              data-league={league || undefined}
               onClick={() => setOpen(true)}
               aria-haspopup="dialog"
               aria-expanded={open}
@@ -814,7 +815,12 @@ export default function MatchHead({
               {label}
             </button>
           ) : (
-            <span className={`${s.center} ${s.centerStatic}`}>{label}</span>
+            <span
+              className={`${s.center} ${s.centerStatic}`}
+              data-league={league || undefined}
+            >
+              {label}
+            </span>
           )}
         </div>
         <div className={`${s.actions} match-head-actions`}>{actions}</div>

@@ -1,0 +1,330 @@
+{
+ "test": "tests/e2e/mobile-detail-pages.e2e.mjs",
+ "issue": "GH #457 / VI-233",
+ "ranAt": "2026-12-06T16:04:48.458Z",
+ "base": "http://127.0.0.1:3399",
+ "rerun": "node tests/e2e/mobile-detail-pages.e2e.mjs http://127.0.0.1:3399 /tmp/gh457-final-detail",
+ "summary": "9/9 passed",
+ "results": [
+  {
+   "id": "P3-M1",
+   "expected": "Match 375 px: .thread hidden, round picker shown, compact KPIs <= 96 px, tabs y <= 400 px, no Domicile/Extérieur noise",
+   "actual": {
+    "threadShown": false,
+    "pickerShown": true,
+    "kpisH": 55,
+    "tabsTop": 279,
+    "teamSpans": [
+     "442",
+     "433"
+    ]
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-M2",
+   "expected": "Match scrolled: .match-view-tabs sticky & opaque (alpha >= 0.95) under topbar; topbar title shows score",
+   "actual": {
+    "bar": {
+     "top": 0,
+     "bottom": 52,
+     "left": 0,
+     "right": 375,
+     "width": 375,
+     "height": 52
+    },
+    "tabs": {
+     "top": 52,
+     "bottom": 88,
+     "left": 0,
+     "right": 375,
+     "width": 375,
+     "height": 36
+    },
+    "tabsPos": "sticky",
+    "tabsBg": "rgb(14, 15, 18)",
+    "tabsAlpha": 1,
+    "title": "Deportivo 1–5 Barcelona",
+    "titleOpacity": 1
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-C1",
+   "expected": "Club 375 px: full-bleed .team-hero (width >= 373, radius 0, keeps radial-gradient tint, height <= 330 px), square form marks (<= 4 px), sticky opaque .research-tabs",
+   "actual": {
+    "hero": {
+     "top": 0,
+     "bottom": 315,
+     "left": 0,
+     "right": 375,
+     "width": 375,
+     "height": 315
+    },
+    "radius": 0,
+    "hasTint": true,
+    "marks": [
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "N",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     }
+    ],
+    "scrolled": {
+     "bar": {
+      "top": 0,
+      "bottom": 52,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 52
+     },
+     "tabs": {
+      "top": 52,
+      "bottom": 88,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 36
+     },
+     "tabsPos": "sticky",
+     "tabsBg": "rgb(14, 15, 18)",
+     "tabsAlpha": 1,
+     "title": "Paris Saint-Germain FC"
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-P1",
+   "expected": "Player 375 px: identity above filters, no clipped filters, 64x64 portrait, sticky opaque tabs, floating bar hidden, full topbar title",
+   "actual": {
+    "nameTop": 66,
+    "filtersTop": 245,
+    "portrait": {
+     "w": 64,
+     "h": 64
+    },
+    "clippedPills": [],
+    "scrolled": {
+     "bar": {
+      "top": 0,
+      "bottom": 52,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 52
+     },
+     "tabs": {
+      "top": 52,
+      "bottom": 88,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 36
+     },
+     "tabsPos": "sticky",
+     "tabsBg": "rgb(14, 15, 18)",
+     "tabsAlpha": 1,
+     "floatingShown": false,
+     "title": "Lamine Yamal",
+     "titleClipped": false
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-K1",
+   "expected": "Competition 375 px: season 2026/2027 not truncated; views render as sticky opaque underlined tabs (radius 0, no pill fill)",
+   "actual": {
+    "season": {
+     "text": "2026/2027",
+     "sw": 72,
+     "cw": 72
+    },
+    "scrolled": {
+     "bar": {
+      "top": 0,
+      "bottom": 52,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 52
+     },
+     "stickyRect": {
+      "top": 52,
+      "bottom": 88,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 36
+     },
+     "stickyPos": "sticky",
+     "stickyAlpha": 1,
+     "segRadius": 0,
+     "activeBgAlpha": 0,
+     "activeShadow": "rgb(143, 188, 255) 0px -2px 0px 0px inset"
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-N1",
+   "expected": "Nation 375 px light: full-bleed .team-hero (width >= 373, radius 0, keeps radial-gradient tint, height <= 340 px), square form marks, sticky opaque .research-tabs",
+   "actual": {
+    "hero": {
+     "top": 0,
+     "bottom": 319,
+     "left": 0,
+     "right": 375,
+     "width": 375,
+     "height": 319
+    },
+    "radius": 0,
+    "hasTint": true,
+    "marks": [
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "V",
+      "r": 3
+     },
+     {
+      "text": "D",
+      "r": 3
+     }
+    ],
+    "scrolled": {
+     "bar": {
+      "top": 0,
+      "bottom": 52,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 52
+     },
+     "tabs": {
+      "top": 52,
+      "bottom": 88,
+      "left": 0,
+      "right": 375,
+      "width": 375,
+      "height": 36
+     },
+     "tabsPos": "sticky",
+     "tabsBg": "rgb(246, 248, 251)",
+     "tabsAlpha": 1
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-S1",
+   "expected": "All 5 detail pages have 0 px horizontal overflow at 375 px and 320 px, and hero media stays on AGENTS.md scale",
+   "actual": {
+    "overflows": {
+     "match-375": 375,
+     "club-375": 375,
+     "player-375": 375,
+     "comp-375": 375,
+     "nation-375": 375,
+     "match-320": 320,
+     "club-320": 320,
+     "player-320": 320,
+     "comp-320": 320,
+     "nation-320": 320
+    },
+    "mediaAudit": {
+     "match": [
+      {
+       "w": 40,
+       "h": 40
+      },
+      {
+       "w": 40,
+       "h": 40
+      }
+     ],
+     "club": [
+      {
+       "w": 48,
+       "h": 48
+      }
+     ],
+     "player": [
+      {
+       "w": 64,
+       "h": 64
+      }
+     ],
+     "competition": [
+      {
+       "w": 40,
+       "h": 40
+      }
+     ],
+     "nation": [
+      {
+       "w": 48,
+       "h": 48
+      }
+     ]
+    },
+    "badMedia": [],
+    "badOverflows": []
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-D1",
+   "expected": "Desktop 1280x900 unchanged: Match thread visible, Club rounded card + pill tabs, Competition pill tabs, Player topbar above hero",
+   "actual": {
+    "matchThreadShown": true,
+    "club": {
+     "heroRadius": 22,
+     "tabsPos": "static",
+     "tabsRadius": 999
+    },
+    "compSegRadius": 999,
+    "playerOrderOk": true
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-X1",
+   "expected": "zero uncaught page errors across the run",
+   "actual": [],
+   "pass": true
+  }
+ ],
+ "pageErrors": []
+}

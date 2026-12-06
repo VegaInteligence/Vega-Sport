@@ -1523,11 +1523,19 @@
   margin-bottom: 12px;
 }
 /* « Le club en bref » and « Compétitions et rang européen » (UI.jsx cards) at the same inset as the others. */
-:global(.team-page) .shell :global(.club-overview-info) > :global(.card) > :is(:global(.card-header), :global(.card-body)) {
+:global(.team-page)
+  .shell
+  :global(.club-overview-info)
+  > :global(.card)
+  > :is(:global(.card-header), :global(.card-body)) {
   padding-inline: 22px;
 }
 @media (max-width: 640px) {
-  :global(.team-page) .shell :global(.club-overview-info) > :global(.card) > :is(:global(.card-header), :global(.card-body)) {
+  :global(.team-page)
+    .shell
+    :global(.club-overview-info)
+    > :global(.card)
+    > :is(:global(.card-header), :global(.card-body)) {
     padding-inline: 14px;
   }
 }
@@ -1597,6 +1605,17 @@
 :global(.team-page) .facts > div {
   border-radius: 16px;
   background: var(--veil-2);
+}
+@media (max-width: 640px) {
+  :global(.team-page) .form {
+    gap: 2px;
+  }
+  :global(.team-page) .form span {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    font-size: 10px;
+  }
 }
 @media (max-width: 640px) {
   :global(.team-page) .card {

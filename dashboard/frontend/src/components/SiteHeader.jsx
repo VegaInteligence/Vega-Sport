@@ -211,9 +211,12 @@ function useCondensed(header, path) {
         return;
       }
       const heading = document.querySelector("#main h1");
+      const anchorSelector = heading?.dataset.phoneAnchor;
+      const anchor =
+        (anchorSelector && document.querySelector(anchorSelector)) || heading;
       const bottom = header.current?.getBoundingClientRect().bottom || 0;
       const under =
-        Boolean(heading) && heading.getBoundingClientRect().bottom <= bottom;
+        Boolean(anchor) && anchor.getBoundingClientRect().bottom <= bottom;
       // A page may name itself differently on a phone (data-phone-title: the calendar is « Matchs » there).
       const title = under
         ? (heading.dataset.phoneTitle || heading.textContent)

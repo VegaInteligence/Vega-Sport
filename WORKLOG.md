@@ -1,3 +1,20 @@
+# WORKLOG — GH #457 / VI-233 : Refonte mobile des pages de détail (Phase 3/3)
+
+- **Goal**: sur téléphone (`≤ 640 px`), unifier les 5 pages de détail (Match, Club, Joueur, Compétition, Nation) avec des en-têtes plein cadre (en conservant l'ombre radiale à la couleur de l'équipe validée par le propriétaire le 2026-12-06) et des onglets soulignés collants opaques (`top: var(--header-h)`). Bureau (`≥ 641 px`) strictement inchangé.
+- **Issue**: `GH #457` / `VI-233` (`In Progress`), branche `feat/gh457-mobile-detail-pages` (worktree `Vega-Sport-gh457`).
+- **Design approuvé**: maquette interactive `docs/maquettes/mobile-phase3-fiches.html` & `docs/maquettes/mobile-phase3-avant-apres.png`, validée le 2026-12-06 avec la demande explicite de garder l'ombre radiale à la couleur de l'équipe (`--team-tint` sur Club/Nation, teinte `--home`/`--away` sur Match).
+- **Key decisions**:
+  - Barre du haut (`.topbar.is-detail`): fond solide scellé jusqu'à `var(--header-h)` (`::before`) pour empêcher tout débordement visuel derrière les onglets collants ; bornes asymétriques de `.topbar-title` (1–2 actions centrées, 3 actions alignées à gauche sur Joueur pour afficher « Lamine Yamal » sans troncature) ; `data-phone-anchor` dans `SiteHeader.jsx` pour n'afficher le score condensé sur Match (`Deportivo 1–5 Barcelona`) qu'une fois `.scoreboard-main` passé sous la barre.
+  - Onglets collants opaques unifiés (`position: sticky; top: var(--header-h); background: var(--bg); z-index: 25; height: 36 px`) sur `.match-view-tabs`, `.team-page .research-tabs`, `.players-page .player-main > .research-tabs`, et `.competitions-page .edition-head--page .edition-tools` (`.edition-head--page { display: contents; }` sur téléphone ; `.players-tabs-row .research-tabs` de l'index `/joueurs/` reste inline).
+  - Match : `.thread`/`.threadLoading` masqués, sélecteur de journée centré conservé + inversion sombre des logos Ligue 1 / PL / UCL, `.scoreboard-venue` masqué sur téléphone sans point médian orphelin, `.match-kpis` sur une ligne (`55 px`), teinte `--home`/`--away` conservée.
+  - Club & Nation : `.team-hero` plein cadre remontant derrière la barre du haut avec teinte radiale `--team-tint`, grille 3×2 en filets hairline (`315 px` Club, `319 px` Nation), pastilles `V/N/D` carrées (`3 px`).
+  - Joueur : `.player-page-stack` (`display: contents` sur bureau, flex `order` sur téléphone pour placer l'identité avant les filtres), `.player-head` plein cadre (`64×64`), `.player-bar` en wrap propre (`height: auto`, préfixe « Période » masqué), `.peers` et `.floating` masqués, 5e tuile KPI pleine largeur.
+  - Compétition : `.edition-bar > .settings-picker { flex: none; }` (`2026/2027` et `Champions League` entiers) et `.edition-tools` pleine largeur `375 px`.
+- **Progress**: rebasé sur `origin/main@49ac9826` (PR #454, #462, #435 et #453 fusionnées). Red-first `mobile-detail-pages.e2e.mjs` (2/9) → vert **9/9 PASS** (`P3-X1: []`), régressions mobiles **75/75 PASS** (`mobile-app-shell` 23/23, `mobile-density` 26/26, `mobile-matches-day` 17/17), gardes mécaniques/LOT1C **32/32 PASS**, budgets **4/4 PASS** (CSS `138 969 / 163 840 o`, max CSS `22 577 / 32 768 o`, max JS `102 771 / 112 640 o`, JS total `1 299 951 / 1 310 720 o`), Prettier 100 % conforme.
+- **Next action**: pousser `feat/gh457-mobile-detail-pages`, ouvrir la PR (`Fixes #457`), valider CI + Codex, fusionner et nettoyer.
+
+---
+
 # WORKLOG — GH #436 / VI-224 : onglet Matchs par jour (phase 2/3)
 
 - **Goal**: sur téléphone (≤ 640 px), l'onglet Matchs (`/matchs/`, `CalendarPage.jsx`) devient la liste du jour d'une app. Bureau inchangé.

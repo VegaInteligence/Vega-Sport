@@ -16,21 +16,88 @@
     letter-spacing: -0.01em;
   }
   :root main.workspace .team-hero-figs .team-fig dd {
-    font-size: 20px;
+    font-size: 19px;
     line-height: 1.2;
   }
   :root main.workspace .team-hero-figs {
-    row-gap: 10px;
-    margin-top: 14px;
-    padding-top: 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+    margin: 8px calc(-1 * var(--page-gutter)) 0;
+    padding: 0;
+    border-top: 1px solid var(--veil-line);
+  }
+  :root main.workspace .team-hero-figs .team-fig {
+    gap: 1px;
+    padding: 6px 8px;
+    border-left: 1px solid var(--veil-line);
+    border-bottom: 1px solid var(--veil-line);
+  }
+  :root main.workspace .team-hero-figs .team-fig:nth-child(3n + 1) {
+    padding-left: var(--page-gutter);
+    border-left: 0;
+  }
+  :root main.workspace .team-hero-figs .team-fig:nth-child(3n) {
+    padding-right: var(--page-gutter);
+  }
+  :root main.workspace .team-hero-figs .team-fig:nth-child(n + 4) {
+    border-bottom: 0;
+  }
+  :root main.workspace .team-hero-figs .team-fig dt {
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root main.workspace .team-hero-figs .team-fig small {
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root main.workspace .team-hero-figs .team-fig-form dd {
+    padding-top: 4px;
   }
 
-  /* ---------- Cards ---------- */
-  :root main.workspace :is(.card, .team-hero) {
+  /* ---------- Cards & full-bleed grand team hero (GH #457: keeps team-color radial tint) ---------- */
+  :root main.workspace .card {
     border-radius: 14px;
   }
-  :root main.workspace .team-hero {
-    padding: 14px;
+  :root main.workspace.team-page .team-hero {
+    margin: calc(-1 * (var(--header-h) + 22px)) calc(-1 * var(--page-gutter)) 0;
+    padding: calc(var(--header-h) + 2px) var(--page-gutter) 0;
+    border-radius: 0;
+    background:
+      radial-gradient(
+        95% 130% at 0% 0%,
+        color-mix(in srgb, var(--team-tint) 28%, transparent),
+        transparent 64%
+      ),
+      var(--bg);
+  }
+  :root[data-theme="light"] main.workspace.team-page .team-hero {
+    background:
+      radial-gradient(
+        95% 130% at 0% 0%,
+        color-mix(in srgb, var(--team-tint) 15%, transparent),
+        transparent 64%
+      ),
+      var(--bg);
+  }
+  :root main.workspace.team-page .team-hero-top {
+    gap: 8px 12px;
+  }
+  :root main.workspace.team-page .team-hero-who {
+    gap: 12px;
+  }
+  :root main.workspace.team-page .team-hero-sub {
+    margin-top: 2px;
+    font-size: 12px;
+  }
+  :root main.workspace.players-page .player-head {
+    margin: -22px calc(-1 * var(--page-gutter)) 0;
+    padding: 14px var(--page-gutter) 12px;
+    border-radius: 0;
+    border-bottom: 1px solid var(--border);
   }
 
   /* ---------- Pills that set their own height ---------- */
@@ -39,7 +106,7 @@
     min-height: 0;
   }
 
-  /* ---------- Page tabs: underlined, as in the prototype ---------- */
+  /* ---------- Page tabs: underlined on all pages, sticky opaque full-bleed strip on detail pages (GH #457) ---------- */
   :root main.workspace .research-tabs.research-tabs,
   :root main.workspace .match-view-tabs.match-view-tabs {
     display: flex;
@@ -47,13 +114,30 @@
     width: auto;
     margin: 12px 0;
     padding: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
     border: 0;
     border-radius: 0;
     background: none;
     box-shadow: inset 0 -1px 0 var(--border);
   }
+  :root main.workspace.team-page .research-tabs.research-tabs,
+  :root main.workspace.players-page .player-main > .research-tabs.research-tabs,
+  :root main.workspace .match-view-tabs.match-view-tabs {
+    position: sticky;
+    top: var(--header-h);
+    z-index: 25;
+    max-width: none;
+    margin: 0 calc(-1 * var(--page-gutter)) 12px;
+    padding: 0 var(--page-gutter);
+    background: var(--bg);
+    box-shadow:
+      inset 0 1px 0 var(--border),
+      inset 0 -1px 0 var(--border);
+  }
   :root main.workspace .research-tabs.research-tabs button,
   :root main.workspace .match-view-tabs.match-view-tabs button {
+    flex: none;
     height: 36px;
     min-height: 0;
     padding: 0 8px;
@@ -239,7 +323,38 @@
     display: none;
   }
 
-  /* ---------- The match's scoreboard: names on two lines at most ---------- */
+  /* ---------- The match's scoreboard: full-bleed grand header with subtle team tint + 1-row KPIs (GH #457) ---------- */
+  :root main.workspace .match-scoreboard {
+    margin: 0 calc(-1 * var(--page-gutter));
+    border-radius: 0;
+    background:
+      radial-gradient(
+        62% 95% at 0% 0%,
+        color-mix(in srgb, var(--home) 18%, transparent),
+        transparent 68%
+      ),
+      radial-gradient(
+        62% 95% at 100% 0%,
+        color-mix(in srgb, var(--away) 18%, transparent),
+        transparent 68%
+      );
+  }
+  :root[data-theme="light"] main.workspace .match-scoreboard {
+    background:
+      radial-gradient(
+        62% 95% at 0% 0%,
+        color-mix(in srgb, var(--home) 11%, transparent),
+        transparent 68%
+      ),
+      radial-gradient(
+        62% 95% at 100% 0%,
+        color-mix(in srgb, var(--away) 11%, transparent),
+        transparent 68%
+      );
+  }
+  :root main.workspace .scoreboard-main {
+    padding: 10px 10px 12px;
+  }
   :root main.workspace .scoreboard-team strong {
     display: -webkit-box;
     overflow: hidden;
@@ -254,6 +369,44 @@
     height: var(--media-40);
   }
   :root main.workspace .scoreboard-team span:not(.crest):not(.image-fallback) {
+    font-size: 11px;
+  }
+  :root main.workspace .scoreboard-venue,
+  :root main.workspace .scoreboard-venue-sep {
+    display: none;
+  }
+  :root main.workspace .match-kpis {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-top: 1px solid var(--border);
+  }
+  :root main.workspace .match-kpis::-webkit-scrollbar {
+    display: none;
+  }
+  :root main.workspace .match-kpis > div {
+    flex: 1 0 auto;
+    min-width: 72px;
+    grid-column: auto;
+    padding: 7px 6px;
+    border-right: 1px solid var(--border);
+    border-bottom: 0;
+  }
+  :root main.workspace .match-kpis > div:last-child {
+    border-right: 0;
+  }
+  :root main.workspace .match-kpis > div > span {
+    margin-bottom: 2px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  :root main.workspace .match-kpis strong {
+    gap: 3px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  :root main.workspace .match-kpis i {
     font-size: 11px;
   }
 }
