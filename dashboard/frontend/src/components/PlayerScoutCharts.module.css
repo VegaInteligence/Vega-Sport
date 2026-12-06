@@ -51,6 +51,104 @@
   height: auto;
   overflow: visible;
 }
+/* « Postes occupés »: a 105 × 68 pitch in its true proportions beside a ranked breakdown.
+   The pitch takes up to 152 px (≈ 98 px tall), so the tile stays as short as its three
+   neighbours; on a narrow tile it gives way first, down to 88 px, before the list does. */
+.positions {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(88px, 152px) minmax(64px, 224px);
+  align-items: center;
+  column-gap: 14px;
+  min-width: 0;
+}
+.positionsPitch {
+  min-width: 0;
+}
+.positionsPitch svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.positionMark {
+  outline: none;
+  cursor: default;
+}
+/* A ring marks the bubble pointed at, focused or named by its row: the keyboard's focus
+   indicator too. */
+.positionRing {
+  fill: none;
+  stroke: var(--ink-strong);
+  stroke-width: 0.8;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.positionMark[data-active] .positionRing,
+.positionMark:focus-visible .positionRing {
+  opacity: 1;
+}
+.positionsList {
+  display: grid;
+  align-content: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+.positionsList li {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  transition: opacity 120ms;
+}
+.positionsList:has(li[data-active]) li:not([data-active]) {
+  opacity: 0.45;
+}
+.positionsRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.positionsRow b {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.positionsRow span {
+  color: var(--ink-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.positionsList li[data-active] .positionsRow b {
+  color: var(--ink-strong);
+}
+.positionsBar {
+  position: relative;
+  display: block;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: var(--border);
+}
+.positionsBar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .positionRing,
+  .positionsList li {
+    transition: none;
+  }
+}
 /* A badge above a line chart's line (a club's crest at the date of a transfer). Its size
    is set on the element: the chart places it for that size on the screen. */
 .lineBadge {

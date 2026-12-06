@@ -363,102 +363,110 @@ export function PlayerScoutTiles({ data, vega, season, profile, onTab }) {
   const { td, lang, locale } = useI18n();
   const { valuation, market, positions = [], injuries, absent } = data || {};
   return (
-    <div className={`player-tiles ${s.tiles}`}>
-      <section className={s.tile}>
+    <div className={`player-tiles ${s.scoutTiles}`}>
+      <section className={s.scoutTile}>
         <p className={s.railTitle}>
           <i className={s.railName}><Term label="Valeur marchande">{td("player.tile.marketValue")}</Term></i>
         </p>
-        <div className={s.value}>{valuation?.amount ?? "—"}</div>
-        {valuation ? (
-          valuation.updated && (
+        <div className={s.scoutTileBody}>
+          <div className={s.value}>{valuation?.amount ?? "—"}</div>
+          {valuation ? (
+            valuation.updated && (
+              <p className={s.valueMeta}>
+                {td("player.tile.estimatedAsOf", { date: valuation.updated })}
+              </p>
+            )
+          ) : (
             <p className={s.valueMeta}>
-              {td("player.tile.estimatedAsOf", { date: valuation.updated })}
+              {market?.loading ? (
+                <Skeleton kind="inline" label={td("player.tile.loadingMarket")} />
+              ) : market?.error ? (
+                td("player.tile.dataUnavailable")
+              ) : (
+                td("player.tile.noEstimate")
+              )}
             </p>
-          )
-        ) : (
-          <p className={s.valueMeta}>
-            {market?.loading ? (
-              <Skeleton kind="inline" label={td("player.tile.loadingMarket")} />
-            ) : market?.error ? (
-              td("player.tile.dataUnavailable")
-            ) : (
-              td("player.tile.noEstimate")
-            )}
-          </p>
-        )}
+          )}
+        </div>
       </section>
-      <section className={s.tile}>
+      <section className={s.scoutTile}>
         <p className={s.railTitle}>
           <i className={s.railName}><Term label="Score Vega">{td("player.tile.vegaIndex")}</Term></i>{" "}
           <span>{td("player.tile.outOf100")}</span>
         </p>
-        <div className={s.indexRow}>
-          <div>
-            <strong>{vega?.value ?? "—"}</strong>
-            <span><Term label="Niveau actuel">{td("player.tile.currentLevel")}</Term></span>
+        <div className={s.scoutTileBody}>
+          <div className={`${s.indexRow} ${s.indexRowPair}`}>
+            <div>
+              <strong>{vega?.value ?? "—"}</strong>
+              <span><Term label="Niveau actuel">{td("player.tile.currentLevel")}</Term></span>
+            </div>
+            <div>
+              <strong>{vega?.rank ? formatOrdinal(vega.rank, lang) : "—"}</strong>
+              <span>
+                {vega?.of
+                  ? td("player.tile.ofPosition", { count: formatLocalizedNumber(vega.of, 0, locale) })
+                  : td("player.tile.atPosition")}
+                {vega?.women ? td("player.tile.amongWomen") : ""}
+              </span>
+            </div>
           </div>
-          <div>
-            <strong>{vega?.rank ? formatOrdinal(vega.rank, lang) : "—"}</strong>
-            <span>
-              {vega?.of
-                ? td("player.tile.ofPosition", { count: formatLocalizedNumber(vega.of, 0, locale) })
-                : td("player.tile.atPosition")}
-              {vega?.women ? td("player.tile.amongWomen") : ""}
-            </span>
-          </div>
+          {vega?.parts && <p className={s.valueMeta}>{vega.parts}</p>}
+          {vega?.provisional && <p className={s.valueMeta}>{vega.provisional}</p>}
+          {vega?.signal && <p className={s.valueMeta}>{vega.signal}</p>}
         </div>
-        {vega?.parts && <p className={s.valueMeta}>{vega.parts}</p>}
-        {vega?.provisional && <p className={s.valueMeta}>{vega.provisional}</p>}
-        {vega?.signal && <p className={s.valueMeta}>{vega.signal}</p>}
       </section>
-      <section className={s.tile}>
+      <section className={s.scoutTile}>
         <p className={s.railTitle}>
           <i className={s.railName}><Term label="Postes occupés">{td("player.tile.positionsHeld")}</Term></i>{" "}
           <span>{season}</span>
         </p>
-        {positions.length > 0 ? (
-          <PositionsPitch positions={positions} total={profile?.minutes} />
-        ) : (
-          <p className={s.valueMeta}>{td("player.tile.noPosition")}</p>
-        )}
+        <div className={s.scoutTileBody}>
+          {positions.length > 0 ? (
+            <PositionsPitch positions={positions} total={profile?.minutes} />
+          ) : (
+            <p className={s.valueMeta}>{td("player.tile.noPosition")}</p>
+          )}
+        </div>
       </section>
-      <section className={s.tile}>
+      <section className={s.scoutTile}>
         <p className={s.railTitle}>
           <i className={s.railName}><Term label="Disponibilité">{td("player.tile.availability")}</Term></i>{" "}
           <span>{td("player.tile.last12Months")}</span>
         </p>
-        {injuries?.loading ? (
-          <Skeleton label={td("player.tile.loadingAvail")} lines={1} />
-        ) : (
-          <div className={s.indexRow}>
-            <div>
-              <strong>{absent ? formatLocalizedNumber(absent.count, 0, locale) : "—"}</strong>
-              <span>{td(pluralKey("player.tile.absence", absent?.count ?? 0))}</span>
+        <div className={s.scoutTileBody}>
+          {injuries?.loading ? (
+            <Skeleton label={td("player.tile.loadingAvail")} lines={1} />
+          ) : (
+            <div className={s.indexRow}>
+              <div>
+                <strong>{absent ? formatLocalizedNumber(absent.count, 0, locale) : "—"}</strong>
+                <span>{td(pluralKey("player.tile.absence", absent?.count ?? 0))}</span>
+              </div>
+              <div>
+                <strong>
+                  {absent
+                    ? td("player.tile.weeksShort", { count: formatLocalizedNumber(absent.weeks, 0, locale) })
+                    : "—"}
+                </strong>
+                <span>{td("player.tile.cumulOut")}</span>
+              </div>
+              <div>
+                <strong>
+                  {absent?.current != null
+                    ? td("player.tile.daysShort", { count: formatLocalizedNumber(absent.current, 0, locale) })
+                    : "—"}
+                </strong>
+                <span>
+                  {!absent
+                    ? td("player.tile.notRecordedYet")
+                    : absent.current != null
+                      ? td("player.tile.ongoingAbsence")
+                      : td("player.tile.available")}
+                </span>
+              </div>
             </div>
-            <div>
-              <strong>
-                {absent
-                  ? td("player.tile.weeksShort", { count: formatLocalizedNumber(absent.weeks, 0, locale) })
-                  : "—"}
-              </strong>
-              <span>{td("player.tile.cumulOut")}</span>
-            </div>
-            <div>
-              <strong>
-                {absent?.current != null
-                  ? td("player.tile.daysShort", { count: formatLocalizedNumber(absent.current, 0, locale) })
-                  : "—"}
-              </strong>
-              <span>
-                {!absent
-                  ? td("player.tile.notRecordedYet")
-                  : absent.current != null
-                    ? td("player.tile.ongoingAbsence")
-                    : td("player.tile.available")}
-              </span>
-            </div>
-          </div>
-        )}
+          )}
+        </div>
         {onTab && (
           <button type="button" className={s.railLink} onClick={() => onTab("evolution")}>
             {td("player.tile.injuryHistoryLink")}

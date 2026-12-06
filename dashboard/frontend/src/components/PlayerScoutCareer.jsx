@@ -153,7 +153,7 @@ export default function PlayerScoutCareer({
           ))}
         </div>
       </div>
-      <div className={`${s.block} ${s.grid2}`}>
+      <div className={`${s.block} ${s.careerCharts}`}>
         <VegaIndexHistory id={id} />
         <PlayerMarketValueCard
           key={id}

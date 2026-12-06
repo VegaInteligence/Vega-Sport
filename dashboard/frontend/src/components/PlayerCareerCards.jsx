@@ -38,50 +38,69 @@ export function VegaIndexHistory({ id }) {
   const { td, lang, locale } = useI18n();
   const history = usePowerHistory(id);
   const rows = history.value || [];
+  const latest = rows.at(-1) || null;
   const low = Math.max(0, Math.floor(Math.min(50, ...rows.map((r) => r.score)) / 10) * 10);
   return (
-    <FoldCard
-      title={td("player.vegaHist.title")}
-      term="Évolution de l’indice Vega"
-      text={td("player.vegaHist.sub")}
-    >
-      {history.loading ? (
-        <Skeleton label={td("player.vegaHist.loading")} lines={4} />
-      ) : rows.length < 2 ? (
-        <p className={s.note}>
-          {rows.length
-            ? td("player.vegaHist.oneSeason", {
-                score: formatLocalizedNumber(rows[0].score, 0, locale),
-                season: rows[0].season,
-              })
-            : td("player.vegaHist.none")}
-        </p>
-      ) : (
-        <LineChart
-          width={520}
-          points={rows.map((row) => ({ x: row.season.replace(/^20(\d\d)\/20(\d\d)$/, "$1/$2"), y: row.score, row }))}
-          domain={[low, 100]}
-          ticks={Array.from({ length: (100 - low) / 10 + 1 }, (_, i) => low + i * 10)}
-          ariaLabel={td("player.vegaHist.aria")}
-          tip={(point) => (
-            <TipBody
-              title={point.row.season}
-              rows={[
-                [td("player.vegaHist.indexLabel"), formatLocalizedNumber(point.y, 0, locale)],
-                [
-                  td("player.chart.rank"),
-                  point.row.rank
-                    ? `${formatOrdinal(point.row.rank, lang)}${point.row.provisional ? td("player.vegaHist.provisional") : ""}`
-                    : "—",
-                ],
-                [td("club.leagueTable.club"), point.row.team || "—"],
-                [td("player.halves.minutesPlayed"), formatLocalizedNumber(point.row.minutes, 0, locale)],
-              ]}
-            />
-          )}
-        />
-      )}
-    </FoldCard>
+    <section className={s.evolutionCard}>
+      <header className={s.evolutionHead}>
+        <div className={s.evolutionTitleGroup}>
+          <h2>
+            <Term label="Évolution de l’indice Vega">{td("player.vegaHist.title")}</Term>
+          </h2>
+          <p className={s.note}>{td("player.vegaHist.sub")}</p>
+        </div>
+        {latest && (
+          <div className={s.evolutionLatest}>
+            <strong>{formatLocalizedNumber(latest.score, 0, locale)}</strong>
+            <span className={s.note}>{latest.season}</span>
+          </div>
+        )}
+      </header>
+      <div className={s.evolutionPlot}>
+        {history.loading ? (
+          <div className={s.evolutionEmpty}>
+            <Skeleton label={td("player.vegaHist.loading")} lines={4} />
+          </div>
+        ) : rows.length < 2 ? (
+          <div className={s.evolutionEmpty}>
+            <p className={s.note}>
+              {rows.length
+                ? td("player.vegaHist.oneSeason", {
+                    score: formatLocalizedNumber(rows[0].score, 0, locale),
+                    season: rows[0].season,
+                  })
+                : td("player.vegaHist.none")}
+            </p>
+          </div>
+        ) : (
+          <LineChart
+            width={600}
+            height={220}
+            leftMargin={40}
+            points={rows.map((row) => ({ x: row.season.replace(/^20(\d\d)\/20(\d\d)$/, "$1/$2"), y: row.score, row }))}
+            domain={[low, 100]}
+            ticks={Array.from({ length: (100 - low) / 10 + 1 }, (_, i) => low + i * 10)}
+            ariaLabel={td("player.vegaHist.aria")}
+            tip={(point) => (
+              <TipBody
+                title={point.row.season}
+                rows={[
+                  [td("player.vegaHist.indexLabel"), formatLocalizedNumber(point.y, 0, locale)],
+                  [
+                    td("player.chart.rank"),
+                    point.row.rank
+                      ? `${formatOrdinal(point.row.rank, lang)}${point.row.provisional ? td("player.vegaHist.provisional") : ""}`
+                      : "—",
+                  ],
+                  [td("club.leagueTable.club"), point.row.team || "—"],
+                  [td("player.halves.minutesPlayed"), formatLocalizedNumber(point.row.minutes, 0, locale)],
+                ]}
+              />
+            )}
+          />
+        )}
+      </div>
+    </section>
   );
 }
 

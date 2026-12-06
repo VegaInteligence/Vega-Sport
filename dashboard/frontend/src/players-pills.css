@@ -1177,16 +1177,24 @@
   display: contents;
 }
 :root .players-page .player-honours-band {
-  margin: 16px 0 0;
-  padding: 16px 18px;
+  margin: 24px 0 0;
+  padding: 20px 24px;
   border-radius: 22px;
   background: var(--veil);
+}
+/* A player without any honour renders nothing inside: no empty grey band. */
+:root .players-page .player-honours-band:empty {
+  display: none;
 }
 @media (max-width: 640px) {
   /* Phase 3 (GH #457): identity card sits above the season/scope controls on phones. */
   :root .players-page .player-page-stack {
     display: flex;
     flex-direction: column;
+  }
+  :root .players-page .player-honours-band {
+    margin-top: 16px;
+    padding: 16px;
   }
   :root .players-page .player-rail-wrap {
     order: 1;

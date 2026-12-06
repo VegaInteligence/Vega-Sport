@@ -566,16 +566,18 @@ export function DistributionStrip({ metric, showLabels = true }) {
 
 /* ---------------------------------------------------------------- pitch */
 
-function PitchLines() {
+/** A 105 × 68 pitch, always drawn in its true proportions. `stroke` thickens the lines
+ *  for a small drawing; `radius` softens the corners of one shown inside a card. */
+function PitchLines({ stroke = 0.35, radius = 0 }) {
   const line = {
     fill: "none",
     stroke: "var(--mq-pitch-line)",
-    strokeWidth: 0.35,
+    strokeWidth: stroke,
   };
   return (
     <g>
-      <rect x="0" y="0" width="105" height="68" fill="var(--mq-pitch)" />
-      <rect x="0.5" y="0.5" width="104" height="67" {...line} />
+      <rect x="0" y="0" width="105" height="68" rx={radius || undefined} fill="var(--mq-pitch)" />
+      <rect x="0.5" y="0.5" width="104" height="67" rx={radius ? radius - 0.5 : undefined} {...line} />
       <line x1="52.5" y1="0.5" x2="52.5" y2="67.5" {...line} />
       <circle cx="52.5" cy="34" r="9.15" {...line} />
       <rect x="0.5" y="13.85" width="16" height="40.3" {...line} />
@@ -588,73 +590,113 @@ function PitchLines() {
   );
 }
 
+// Bubble radius on the 105 × 68 pitch: the outfield lines sit 19–23 m apart on the halfway
+// row, so two bubbles (9 m at most) never touch; only a goalkeeper's, pulled in off the
+// touchline, could graze a large DÉF one — a split no real season shows.
+const POSITION_R_MIN = 3.4;
+const POSITION_R_MAX = 9;
+// Rows of the breakdown beside the pitch: every position lies on the drawing, its tooltip
+// tells the rest; four rows keep the tile as short as its three neighbours.
+const POSITION_ROWS = 4;
+
+/** « Postes occupés »: a true-proportion 105 × 68 mini-pitch (attack to the right) beside a
+ *  ranked breakdown of the minutes' shares. A bubble and its row light up together on hover
+ *  or keyboard focus; each bubble's tooltip gives the label, minutes and share. */
 export function PositionsPitch({ positions, total }) {
   const tip = useTip();
   const { t, td, locale } = useI18n();
-  const max = Math.max(...positions.map((p) => p.minutes));
+  const [active, setActive] = useState(null);
+  const max = Math.max(0, ...positions.map((p) => p.minutes || 0));
+  const denom =
+    total > 0
+      ? total
+      : positions.reduce((sum, p) => sum + (p.minutes || 0), 0);
+  const shareOf = (minutes) =>
+    denom > 0 ? Math.round(((minutes || 0) / denom) * 100) : 0;
+  const pct = (share) => formatLocalizedNumber(share, 0, locale, { unit: "%" });
+  const ranked = [...positions].sort((a, b) => b.minutes - a.minutes);
+  const listed = ranked.filter((p) => shareOf(p.minutes) > 0);
+  const rows = (listed.length ? listed : ranked.slice(0, 1)).slice(0, POSITION_ROWS);
   return (
-    <div className={s.chart} ref={tip.ref} style={cap(600)}>
-      <svg
-        viewBox="0 0 105 68"
-        role="img"
-        aria-label={td("player.chart.positionsPitchAria")}
-      >
-        <PitchLines />
-        <text
-          x="52.5"
-          y="65.5"
-          textAnchor="middle"
-          fontSize="2.6"
-          fill="var(--muted-light)"
+    <div className={s.positions} ref={tip.ref}>
+      <div className={s.positionsPitch}>
+        <svg
+          viewBox="0 0 105 68"
+          role="img"
+          aria-label={td("player.chart.positionsPitchAria")}
         >
-          {td("player.chart.direction")}
-        </text>
-        {positions.map((p) => {
-          const x = (p.x / 100) * 105,
-            y = (p.y / 100) * 68;
-          const radius = 2.6 + 3.4 * Math.sqrt(p.minutes / max);
-          const share = Math.round((p.minutes / total) * 100);
-          const content = (
-            <TipBody
-              title={p.label}
-              rows={[
-                [t("report.minutes"), formatLocalizedNumber(p.minutes, 0, locale)],
-                [
-                  td("player.chart.timeShare"),
-                  formatLocalizedNumber(share, 0, locale, { unit: "%" }),
-                ],
-              ]}
+          <PitchLines stroke={0.6} radius={3} />
+          <g aria-hidden="true">
+            <title>{td("player.chart.direction")}</title>
+            <path
+              d="M45.5 61.5H59.5M56 58.5L59.5 61.5L56 64.5"
+              fill="none"
+              stroke="var(--muted-light)"
+              strokeWidth="0.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
             />
-          );
-          return (
-            <g
-              key={p.code}
-              {...tipHandlers(tip, content)}
-              style={{ outline: "none" }}
-            >
-              <circle
-                cx={x}
-                cy={y}
-                r={radius}
-                fill="var(--accent)"
-                fillOpacity={0.25 + 0.75 * (p.minutes / max)}
-                stroke="var(--mq-pitch)"
-                strokeWidth="0.6"
+          </g>
+          {/* Largest first: the smallest bubble is drawn last, never hidden by a neighbour. */}
+          {ranked.map((p) => {
+            const ratio = max > 0 ? p.minutes / max : 0;
+            const r = POSITION_R_MIN + (POSITION_R_MAX - POSITION_R_MIN) * Math.sqrt(ratio);
+            // The goalkeeper's spot (x = 6 %) is pulled in so his bubble stays on the pitch.
+            const x = Math.max(r + 1, Math.min(105 - r - 1, (p.x / 100) * 105));
+            const y = (p.y / 100) * 68;
+            const content = (
+              <TipBody
+                title={p.label}
+                rows={[
+                  [t("report.minutes"), formatLocalizedNumber(p.minutes, 0, locale)],
+                  [td("player.chart.timeShare"), pct(shareOf(p.minutes))],
+                ]}
               />
-              <text
-                x={x}
-                y={y + 1}
-                textAnchor="middle"
-                fontSize="2.8"
-                fontWeight="700"
-                fill="var(--mq-on-strong)"
+            );
+            const on = active === p.code;
+            return (
+              <g
+                key={p.code}
+                className={`${s.positionMark}${active && !on ? ` ${s.dimmed}` : ""}`}
+                data-active={on || undefined}
+                {...tipHandlers(tip, content, (state) => setActive(state ? p.code : null))}
               >
-                {p.code}
-              </text>
-            </g>
+                <circle className={s.positionRing} cx={x} cy={y} r={r + 1.6} />
+                <circle
+                  cx={x}
+                  cy={y}
+                  r={r}
+                  fill="var(--accent)"
+                  fillOpacity={0.4 + 0.6 * ratio}
+                  stroke="var(--mq-pitch)"
+                  strokeWidth="0.8"
+                />
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+      <ol className={s.positionsList}>
+        {rows.map((p) => {
+          const share = shareOf(p.minutes);
+          return (
+            <li
+              key={p.code}
+              data-active={active === p.code || undefined}
+              onPointerEnter={() => setActive(p.code)}
+              onPointerLeave={() => setActive(null)}
+            >
+              <span className={s.positionsRow}>
+                <b title={p.label}>{p.code}</b>
+                <span>{pct(share)}</span>
+              </span>
+              <span className={s.positionsBar} aria-hidden="true">
+                <i style={{ width: `${Math.max(2, Math.min(100, share))}%` }} />
+              </span>
+            </li>
           );
         })}
-      </svg>
+      </ol>
       <Tip tip={tip.tip} />
     </div>
   );
@@ -1269,7 +1311,7 @@ export function LineChart({
       <svg viewBox={`0 0 ${width} ${full}`} role="img" aria-label={ariaLabel}>
         <defs>
           <linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0" stopColor={color} stopOpacity="0.22" />
+            <stop offset="0" stopColor={color} stopOpacity="0.14" />
             <stop offset="1" stopColor={color} stopOpacity="0" />
           </linearGradient>
         </defs>
@@ -1396,7 +1438,13 @@ export function LineChart({
                   key={`l${i}`}
                   x={x(i)}
                   y={full - 6}
-                  textAnchor="middle"
+                  textAnchor={
+                    points.length > 1 && i === 0
+                      ? "start"
+                      : i > 0 && i === points.length - 1
+                        ? "end"
+                        : "middle"
+                  }
                   className={s.axisText}
                 >
                   {p.x}

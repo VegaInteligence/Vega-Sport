@@ -1,19 +1,19 @@
 "use client";
-import React, { useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import {
   loadMarketClubCrests,
   marketClubCrest,
 } from "../services/player-market-clubs.js";
-import { careerMoves } from "../services/career-moves.js";
+import { careerMoves, clubChanges } from "../services/career-moves.js";
 import { useResource } from "../services/resources.js";
 import { LineChart, TipBody } from "./PlayerScoutCharts.jsx";
 import { Media, Skeleton } from "./UI.jsx";
+import { Term } from "./Hint.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import {
   formatLocalizedDate,
   formatMarketAmount,
   formatShortIsoDate,
-  localizeTransferNote,
   localizeTransferTip,
 } from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
@@ -63,13 +63,12 @@ export default function PlayerMarketValueCard({
   lookupSeason,
 }) {
   const { td, locale } = useI18n();
-  const [active, setActive] = useState(null);
   const latest = values.at(-1);
-  const moves = useMemo(
+  const changes = useMemo(
     () =>
-      transfersPending
-        ? { curve: [], list: [] }
-        : careerMoves(values, transfers),
+      transfersPending || !values.length
+        ? []
+        : clubChanges(careerMoves(values, transfers).curve, values[0].date),
     [values, transfers, transfersPending],
   );
   const fmtValue = (v) => formatMarketAmount(v, locale, td);
@@ -83,7 +82,7 @@ export default function PlayerMarketValueCard({
   const known = (club) => club.image_url || marketClubCrest(club.name, teams);
   const missing = [
     ...new Set(
-      [...moves.curve, ...moves.list]
+      changes
         .filter((move) => !known(move.club))
         .map((move) => move.club.name),
     ),
@@ -100,7 +99,7 @@ export default function PlayerMarketValueCard({
       className={s.marketClubCrest}
     />
   );
-  const badges = moves.curve.map((move) => {
+  const badges = changes.map((move) => {
     const tip = localizeTransferTip(move, td, locale);
     return {
       key: move.key,
@@ -108,83 +107,66 @@ export default function PlayerMarketValueCard({
       name: [tip.title, ...tip.rows.map((row) => row.join(" "))].join(", "),
       icon: crest(move.club),
       tip: <TipBody title={tip.title} rows={tip.rows} />,
-      onActive: (on) => setActive(on ? move.key : null),
     };
   });
 
   return (
-    <section className={s.card}>
-      <div className={s.marketHeading}>
-        <div>
-          <h2>{td("player.tile.marketValue")}</h2>
+    <section className={s.evolutionCard}>
+      <header className={s.evolutionHead}>
+        <div className={s.evolutionTitleGroup}>
+          <h2>
+            <Term label="Valeur marchande">{td("player.tile.marketValue")}</Term>
+          </h2>
           <p className={s.note}>{td("player.market.sub")}</p>
         </div>
         {latest && (
-          <div className={s.marketLatest}>
+          <div className={s.evolutionLatest}>
             <strong>{fmtValue(latest.valueEur)}</strong>
-            <p className={s.note}>
+            <span className={s.note}>
               {td("player.market.asOf", { date: formatShortIsoDate(latest.date, locale) })}
+            </span>
+          </div>
+        )}
+      </header>
+      <div className={s.evolutionPlot}>
+        {latest ? (
+          <LineChart
+            {...valueScale(points)}
+            width={600}
+            height={badges.length ? 200 : 220}
+            leftMargin={58}
+            points={points}
+            xValue={(point) => point.time}
+            xTicks={timeTicks(
+              points,
+              Math.max(points.at(-1).time, ...badges.map((badge) => badge.x)),
+              locale,
+            )}
+            badges={badges}
+            format={fmtValue}
+            tip={(point) => (
+              <TipBody
+                title={point.x}
+                rows={[
+                  [td("player.chart.value"), fmtValue(point.y)],
+                  ...(point.club ? [[td("club.leagueTable.club"), point.club]] : []),
+                ]}
+              />
+            )}
+            ariaLabel={td("player.market.aria")}
+          />
+        ) : (
+          <div className={s.evolutionEmpty}>
+            <p className={s.note}>
+              {loading
+                ? <Skeleton kind="inline" label={td("player.market.loading")} />
+                : error
+                  ? td("player.injuries.unavailable")
+                  : td("player.market.empty")}
             </p>
           </div>
         )}
       </div>
-      {latest ? (
-        <>
-          <div className={s.marketPlot}>
-            <LineChart
-              {...valueScale(points)}
-              width={560}
-              height={226}
-              leftMargin={64}
-              points={points}
-              xValue={(point) => point.time}
-              xTicks={timeTicks(
-                points,
-                Math.max(points.at(-1).time, ...badges.map((badge) => badge.x)),
-                locale,
-              )}
-              badges={badges}
-              format={fmtValue}
-              tip={(point) => (
-                <TipBody
-                  title={point.x}
-                  rows={[
-                    [td("player.chart.value"), fmtValue(point.y)],
-                    ...(point.club ? [[td("club.leagueTable.club"), point.club]] : []),
-                  ]}
-                />
-              )}
-              ariaLabel={td("player.market.aria")}
-            />
-          </div>
-          {moves.list.length > 0 && (
-            <ol className={s.marketClubs}>
-              {moves.list.map((move) => (
-                <li
-                  key={move.key}
-                  className={
-                    move.key === active ? s.marketClubActive : undefined
-                  }
-                >
-                  {crest(move.club)}
-                  <div>
-                    <strong>{move.club.name}</strong>
-                    <small>{localizeTransferNote(move, td, locale)}</small>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          )}
-        </>
-      ) : (
-        <p className={s.note}>
-          {loading
-            ? <Skeleton kind="inline" label={td("player.market.loading")} />
-            : error
-              ? td("player.injuries.unavailable")
-              : td("player.market.empty")}
-        </p>
-      )}
     </section>
   );
 }

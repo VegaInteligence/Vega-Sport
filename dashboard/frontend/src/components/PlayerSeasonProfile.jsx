@@ -69,7 +69,6 @@ import PlayerNeighbours from "./PlayerNeighbours.jsx";
 import PlayerHalves from "./PlayerHalves.jsx";
 import PlayerReturn from "./PlayerReturn.jsx";
 import PlayerActionValues from "./PlayerActionValues.jsx";
-import { TeamContextCard } from "./PlayerStyleCards.jsx";
 import PlayerFaced from "./PlayerFaced.jsx";
 import { chartTokens } from "./PlayerScoutCharts.jsx";
 import scout from "./PlayerScout.module.css";
@@ -912,7 +911,6 @@ export default function PlayerSeasonProfile({
                     ready={comparisonsReady}
                   />
                   <PlayerActionValues id={id} />
-                  <TeamContextCard id={id} season={f.season} team={team} />
                 </>
               )}
               {view === "stats" && (

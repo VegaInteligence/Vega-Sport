@@ -832,70 +832,113 @@
   font-size: var(--text-xs);
   line-height: 1.5;
 }
-.marketHeading {
+/* Peer historical evolution cards in « Carrière et marché »: equal 50/50 split, one --veil
+   surface, and two shared rows (heading · plot) through a subgrid, so the two headings'
+   rules and the two plots line up even when one subtitle wraps and the other does not. */
+.careerCharts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto auto;
+  column-gap: 16px;
+  row-gap: 0;
+}
+.evolutionCard {
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  align-content: start;
+  min-width: 0;
+  padding: 20px 24px;
+  border-radius: 22px;
+  background: var(--veil);
+  --mq-gap: var(--veil);
+}
+.evolutionHead {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  margin-bottom: 10px;
+  gap: 12px 16px;
+  min-width: 0;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
 }
-.marketHeading h2 {
+.evolutionTitleGroup {
+  min-width: 0;
+}
+.evolutionTitleGroup h2 {
   margin: 0 0 3px;
   color: var(--ink-strong);
   font-size: 16px;
-  font-weight: 650;
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.25;
 }
-.marketLatest {
-  margin-left: auto;
+.evolutionLatest {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+  flex: none;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.marketLatest strong {
-  color: var(--accent);
+.evolutionLatest strong {
+  color: var(--ink-strong);
   font-size: 22px;
   font-weight: 650;
-  line-height: 1.15;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
 }
-@media (max-width: 560px) {
-  .marketPlot {
-    --mq-axis-size: 15px;
+.evolutionPlot {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-width: 0;
+  container-type: inline-size;
+}
+/* Loading, one season or no valuation: the message sits in a frame of the chart's own
+   shape (600 × 220), so the peer card beside it keeps its height and nothing jumps when
+   the curve arrives. */
+.evolutionEmpty {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 600 / 220;
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: 14px;
+  text-align: center;
+}
+.evolutionEmpty > * {
+  width: 100%;
+  max-width: 34ch;
+}
+/* Both charts are drawn 600 units wide: on a narrow card their axis text would shrink
+   below a readable size with the drawing, so it is enlarged in the drawing's units. */
+@container (max-width: 560px) {
+  .evolutionPlot svg {
+    --mq-axis-size: 14px;
   }
 }
-.marketClubs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 12px 0 0;
-  padding: 10px 0 0;
-  border-top: 1px solid var(--border);
-  list-style: none;
+@container (max-width: 420px) {
+  .evolutionPlot svg {
+    --mq-axis-size: 16px;
+  }
 }
-.marketClubs li {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  line-height: 1.3;
+@media (max-width: 1050px) {
+  .careerCharts {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    row-gap: 16px;
+  }
+  .evolutionCard {
+    grid-row: auto;
+    grid-template-rows: none;
+  }
 }
-/* The move whose badge is pointed at on the curve. */
-.marketClubs li.marketClubActive {
-  border-color: var(--accent);
-}
-.marketClubs strong,
-.marketClubs small {
-  display: block;
-  overflow-wrap: anywhere;
-}
-.marketClubs small {
-  margin-top: 1px;
-  color: var(--muted);
-  font-size: var(--text-2xs);
-  font-variant-numeric: tabular-nums;
+@media (max-width: 640px) {
+  .evolutionCard {
+    padding: 16px;
+  }
 }
 .marketClubCrest {
   flex: 0 0 var(--media-20);
@@ -1235,18 +1278,6 @@ p.similarIntro {
   background: var(--surface-hover);
 }
 
-/* « Contexte d'équipe » on the whole width: its four axes two by two. */
-.teamSpectrum > :first-child {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 32px;
-}
-@media (max-width: 760px) {
-  .teamSpectrum > :first-child {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 /* « Profil de jeu » beside « Forme récente »: its lines spread over the card's height. */
 @media (min-width: 900px) {
   .styleCard {
@@ -1313,7 +1344,7 @@ p.similarIntro {
 }
 .indexRow {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   text-align: center;
 }
@@ -1770,26 +1801,47 @@ p.similarIntro {
   border-radius: 14px;
   background: var(--pill-track);
 }
-.tiles {
+.scoutTiles {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: stretch;
   gap: 12px;
 }
-.tile {
-  display: grid;
-  align-content: start;
+.scoutTile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   min-width: 0;
   padding: 14px 16px;
   border-radius: 22px;
   background: var(--veil);
   --mq-gap: var(--veil);
 }
-.tile .indexRow {
+.scoutTile .railTitle {
   margin: 0;
 }
+.scoutTileBody {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+}
+.scoutTile .indexRow {
+  margin: 0;
+}
+.scoutTile .indexRow strong {
+  white-space: nowrap;
+}
+.indexRowPair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.scoutTile .railLink {
+  align-self: center;
+  margin-top: 0;
+}
 @media (max-width: 1100px) {
-  .tiles {
+  .scoutTiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -1842,7 +1894,7 @@ p.similarIntro {
   .kpi:last-child:nth-child(odd) {
     grid-column: 1 / -1;
   }
-  .tiles {
+  .scoutTiles {
     grid-template-columns: minmax(0, 1fr);
   }
 }

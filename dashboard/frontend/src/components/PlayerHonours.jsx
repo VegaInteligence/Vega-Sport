@@ -8,7 +8,6 @@ import Icon from "./Icon.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
 import { localizeHonourGroup } from "../i18n/details-client.js";
-import scout from "./PlayerScout.module.css";
 import st from "./PlayerHonours.module.css";
 
 export function usePlayerHonours(id, name) {
@@ -17,9 +16,9 @@ export function usePlayerHonours(id, name) {
   return enabled ? result : { ...result, loading: false };
 }
 
-/** The palmarès in the identity rail: one row per trophy (art, title, club and
- * seasons, number of titles), the first six then the rest on demand, and the
- * individual awards without art folded underneath. */
+/** Full-width editorial palmarès: ruled trophy specimen grid (studio art, title,
+ *  team/seasons, tabular count), on-demand expansion past `limit`, and a quiet
+ *  disclosure ledger for unillustrated individual awards. */
 export default function PlayerHonours({ name, result, limit = 6 }) {
   const { td } = useI18n();
   const [all, setAll] = useState(false);
@@ -44,49 +43,58 @@ export default function PlayerHonours({ name, result, limit = 6 }) {
   }
   const titles = trophies.reduce((sum, item) => sum + (item.count || 1), 0);
   const shown = all ? trophies : trophies.slice(0, limit);
+  const cols =
+    shown.length === 1 ? "1" : shown.length === 2 || shown.length === 4 ? "2" : "3";
   return (
     <section
       className="player-trophy-shelf"
       aria-label={name ? td("player.honours.ariaOf", { name }) : td("player.honours.title")}
     >
-      <p className={scout.railTitle}>
-        <i className={scout.railName}>{td("player.honours.title")}</i>
-        {titles > 0 && (
-          <span>{td(pluralKey("player.honours.titles", titles), { count: titles })}</span>
+      <header className={st.head}>
+        <div className={st.heading}>
+          <h2 className={st.title}>{td("player.honours.title")}</h2>
+          {titles > 0 && (
+            <span className={st.count}>
+              {td(pluralKey("player.honours.titles", titles), { count: titles })}
+            </span>
+          )}
+        </div>
+        {trophies.length > limit && (
+          <button
+            type="button"
+            className={st.more}
+            aria-expanded={all}
+            onClick={() => setAll((open) => !open)}
+          >
+            {all ? td("player.honours.collapse") : td("player.honours.expand", { count: trophies.length })}
+          </button>
         )}
-      </p>
+      </header>
       {shown.length > 0 && (
-        <ul className={st.list}>
-          {shown.map((item) => (
-            <li key={item.key}>
-              <span className={st.art} aria-hidden="true">
-                {item.image ? (
-                  <img src={item.image} alt="" loading="lazy" decoding="async" />
-                ) : (
-                  <Icon name="trophy" />
-                )}
-              </span>
-              <span className={st.what}>
-                <b>{item.title}</b>
-                <small>
-                  {localizeHonourGroup(item.group, td)}
-                  {item.years ? ` · ${item.years}` : ""}
-                </small>
-              </span>
-              <em>{item.count > 1 ? `×${item.count}` : ""}</em>
-            </li>
-          ))}
+        <ul className={st.list} data-cols={cols}>
+          {shown.map((item) => {
+            const meta = `${localizeHonourGroup(item.group, td)}${item.years ? ` · ${item.years}` : ""}`;
+            return (
+              <li key={item.key}>
+                <span
+                  className={item.image ? st.art : `${st.art} ${st.artFallback}`}
+                  aria-hidden="true"
+                >
+                  {item.image ? (
+                    <img src={item.image} alt="" loading="lazy" decoding="async" />
+                  ) : (
+                    <Icon name="trophy" />
+                  )}
+                </span>
+                <span className={st.what} title={meta}>
+                  <b>{item.title}</b>
+                  <small>{meta}</small>
+                </span>
+                <em>{item.count > 1 ? `×${item.count}` : ""}</em>
+              </li>
+            );
+          })}
         </ul>
-      )}
-      {trophies.length > limit && (
-        <button
-          type="button"
-          className={st.more}
-          aria-expanded={all}
-          onClick={() => setAll((open) => !open)}
-        >
-          {all ? td("player.honours.collapse") : td("player.honours.expand", { count: trophies.length })}
-        </button>
       )}
       {otherAwards.length > 0 && (
         <details className={st.others} open={!trophies.length}>
