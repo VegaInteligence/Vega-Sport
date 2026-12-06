@@ -64,4 +64,16 @@ test("PR #424 Codex P2-2: inferRounds refuses to skip rounds 2..4 to assign an u
   );
   const r5 = groups.find((g) => g.name === "5");
   assert.equal(r5?.matches.length, 1, "advance round 5 on Aug 5 must NOT steal unnamed round-2 fixture from Aug 8");
+
+  // Compressed schedule (PR #437 Codex P2): round 1 on Aug 1, absent round 2, round 3 on Aug 6 (5 days = 2.5d/round >= 2d/round)
+  const compressed = navRounds(
+    toNav([
+      mkRow("c1a", "c1", "c2", "1", "2026-08-01T15:00:00Z"),
+      mkRow("c1b", "c3", "c4", "1", "2026-08-01T17:00:00Z"),
+      mkRow("c3a", "c1", "c3", "3", "2026-08-06T15:00:00Z"),
+      mkRow("c3b", "c2", "c4", null, "2026-08-06T17:00:00Z"),
+    ]),
+  );
+  const r3 = compressed.find((g) => g.name === "3");
+  assert.equal(r3?.matches.length, 2, "compressed schedule round 3 on Aug 6 must still receive its Aug 6 counterpart");
 });
