@@ -1154,6 +1154,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
     `dominance` = (own_elo - league_elo) / 400, fits pre-match context expectations across
     all 5 blocks, records per-component sufficient statistics in `components`, and (when
     `stakes` is passed) records unshrunk match-level inputs for Award v2 cumulative VOR."""
+    rows = sorted(rows, key=lambda r: (r.get("match_id") or 0, r.get("team_id") or 0, r.get("player_id") or 0))
     judged = judge(rows, main_roles(rows), faced)
     situations(rows, judged, team_passes)
     # Build strictly pre-match 2-feature context (elo_gap, league_c) on every judged row
@@ -1589,7 +1590,8 @@ def write(conn, season_id, started, out, cells, refs, reference_season, componen
     with conn.cursor().copy(f"COPY agg.player_level_cells(season_id, player_id, position, team_id, {', '.join(_CELL_COLUMNS)}, run_id, components) FROM STDIN") as copy:
         for (player, position, team), c in cells.items():
             comp = components.get((player, position, team))
-            copy.write_row((season_id, player, position, team, *c, run, json.dumps(comp) if comp else None))
+            comp_clean = {k: [round(float(v), 9) for v in vals] for k, vals in sorted(comp.items())} if comp else None
+            copy.write_row((season_id, player, position, team, *c, run, json.dumps(comp_clean) if comp_clean else None))
     with conn.cursor().copy(
         """COPY agg.player_level(season_id, player_id, position, team_id, universe, eligible, linked, minutes, level, own, blocks, starts, club,
              start_share, club_level, score, rank, position_rank, run_id, measured, league_level, dominance) FROM STDIN"""
