@@ -36,9 +36,13 @@ import {
   METRICS,
   PERFORMANCE_KEYS,
   PHASES,
+  competitionSelf,
+  expectedCompetitions,
   opponentEloStrength,
   opponentStrength,
+  rebase,
   useEuropeLevels,
+  useLeagueCohort,
   usePreviousSeasonRows,
 } from "../services/club-scout.js";
 import {
@@ -377,34 +381,111 @@ function readings(dossier) {
   };
 }
 
+function dossierCompetitionId(target) {
+  if (!target) return null;
+  if (target.referential) {
+    return (
+      target.referential.leagueId ||
+      target.self?.rows?.[0]?.match?.leagueId ||
+      null
+    );
+  }
+  return target.league?.id || target.self?.rows?.[0]?.match?.leagueId || null;
+}
+
 /**
  * Points, goals and the expected table of one competition. A mixed
  * referential (several leagues) passes the club's own league instead: a
  * table across leagues with different calendars would not mean anything.
+ * When the club is engaged in several competitions this season, the card
+ * lets the visitor switch between them directly.
  */
-export function ExpectedCard({ dossier }) {
+export function ExpectedCard({ dossier, base = dossier }) {
   const { t, td, locale } = useI18n();
-  const self = dossier.self;
+  const competitions = useMemo(
+    () => expectedCompetitions(base, dossier),
+    [base, dossier],
+  );
+  const defaultCompId =
+    dossierCompetitionId(dossier) || competitions[0]?.id || null;
+  const scopeKey = `${base?.id || dossier?.id || ""}|${base?.season || dossier?.season || ""}|${defaultCompId || ""}`;
+  const [picked, setPicked] = useState({ scopeKey: null, id: null });
+  const activeCompId =
+    picked.scopeKey === scopeKey &&
+    competitions.some((comp) => comp.id === picked.id)
+      ? picked.id
+      : defaultCompId;
+  const selectedComp =
+    competitions.find((comp) => comp.id === activeCompId) || null;
+  const matchesDossier =
+    !activeCompId || activeCompId === dossierCompetitionId(dossier);
+  const matchesBase =
+    !matchesDossier &&
+    Boolean(base) &&
+    activeCompId === dossierCompetitionId(base);
+  const needsCohort = Boolean(selectedComp && !matchesDossier && !matchesBase);
+  const cohortState = useLeagueCohort(needsCohort ? selectedComp : null);
+  const rebased = useMemo(() => {
+    if (!needsCohort || cohortState.status !== "ready" || !cohortState.value)
+      return null;
+    if (
+      cohortState.value.league?.id &&
+      cohortState.value.league.id !== selectedComp.id
+    )
+      return null;
+    if (!cohortState.value.clubs?.some((club) => club.id === base.id))
+      return null;
+    return rebase(base, [cohortState.value], selectedComp.name);
+  }, [needsCohort, cohortState.status, cohortState.value, base, selectedComp]);
+  const localSelf = useMemo(
+    () =>
+      needsCohort && selectedComp
+        ? competitionSelf(base, selectedComp.id)
+        : null,
+    [needsCohort, base, selectedComp],
+  );
+  const activeDossier = matchesDossier
+    ? dossier
+    : matchesBase
+      ? base
+      : rebased;
+  const self = activeDossier ? activeDossier.self : localSelf || dossier.self;
+  const leagueName =
+    localizeReferentialLabel(
+      selectedComp?.name || activeDossier?.league?.name || dossier.league?.name,
+      td,
+      t,
+    ) || td("club.expected.ownLeague");
   // Each pair on the same matches; a season total on its own (club-supported.js).
   const points = pairedPoints(self),
     goals = goalsBesideXg(self),
     keeper = seasonTotal(self, "keeper").value;
   const on = (matches) =>
-    partOf(matches, self.record.matches)
+    matches > 0 && partOf(matches, self.record.matches)
       ? td(pluralKey("club.hero.onMatches", matches), { count: matches })
       : "";
   const tone = (value, better = 1) =>
     Number.isFinite(value) ? (value * better >= 0 ? c.up : c.down) : undefined;
+  const hasXpts = (self.rows || []).some((row) => row.xpts != null);
   return (
     <Card
       fold
+      className={s.expectedCard}
       title={td("club.expected.title")}
       term="Résultats et attendus"
-      text={td("club.expected.text", {
-        league:
-          localizeReferentialLabel(dossier.league?.name, td, t) ||
-          td("club.expected.ownLeague"),
-      })}
+      text={td("club.expected.text", { league: leagueName })}
+      action={
+        competitions.length > 1 && (
+          <div onClick={(event) => event.stopPropagation()}>
+            <Segments
+              label={td("club.expected.competitionAria")}
+              value={activeCompId}
+              onChange={(id) => setPicked({ scopeKey, id })}
+              items={competitions.map((comp) => [comp.id, comp.name])}
+            />
+          </div>
+        )
+      }
     >
       <dl className={`${c.facts} ${s.factsLine}`}>
         <div>
@@ -466,10 +547,43 @@ export function ExpectedCard({ dossier }) {
       </dl>
       <div className={s.expectedGrid}>
         <div className={s.expectedSide}>
-          <PointsRaceLines rows={self.rows} />
-          <PointsPerMatch rows={self.rows} />
+          {hasXpts ? (
+            <>
+              <PointsRaceLines rows={self.rows} />
+              <PointsPerMatch rows={self.rows} />
+            </>
+          ) : (
+            <p className={c.muted}>{td("club.xg.notSpecified")}</p>
+          )}
         </div>
-        <LeagueTable dossier={dossier} sort="xpts" compact />
+        {activeDossier ? (
+          <LeagueTable dossier={activeDossier} sort="xpts" compact />
+        ) : cohortState.status === "error" ? (
+          <div className={s.expectedTableState} role="alert">
+            <p className={c.muted}>
+              {td("club.expected.tableUnavailable", { league: leagueName })}
+            </p>
+            {cohortState.retry && (
+              <button
+                type="button"
+                className={s.cardLink}
+                onClick={cohortState.retry}
+              >
+                {t("errors.retry")}
+              </button>
+            )}
+          </div>
+        ) : cohortState.status === "ready" ? (
+          <p className={c.muted}>
+            {td("club.expected.tableUnavailable", { league: leagueName })}
+          </p>
+        ) : (
+          <Skeleton
+            kind="table"
+            lines={8}
+            label={td("club.expected.loadingTable", { league: leagueName })}
+          />
+        )}
       </div>
     </Card>
   );
@@ -621,7 +735,10 @@ export function Overview({ dossier, onTab, base = dossier }) {
           </button>
         </div>
       </Card>
-      <ExpectedCard dossier={mixedReferential(dossier) ? base : dossier} />
+      <ExpectedCard
+        dossier={mixedReferential(dossier) ? base : dossier}
+        base={base}
+      />
       <div className={`${c.grid2} ${c.matchPair}`}>
         <Card
           title={td("club.lastMatches.title")}

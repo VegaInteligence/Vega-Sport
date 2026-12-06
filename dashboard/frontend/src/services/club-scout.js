@@ -272,39 +272,47 @@ async function loadDossier(
   return buildDossier({ id, season, data, competitions, league, cohort });
 }
 
+function cachedSnapshot(key) {
+  if (!key) return { key: null, status: "idle" };
+  const hit = cache.get(key);
+  return hit?.value
+    ? { key, status: "ready", value: hit.value }
+    : { key, status: "loading", progress: hit?.progress ?? null };
+}
+
 // A failed read is tried once more on its own before the error shows; the error
 // then offers `retry`. A failed entry has already left the cache (cachedLoad).
 function useCachedState(key, start) {
   const [attempt, setAttempt] = useState({ key, count: 0 });
   const tries = attempt.key === key ? attempt.count : 0;
-  const [state, setState] = useState(() =>
-    key && cache.get(key)?.value
-      ? { status: "ready", value: cache.get(key).value }
-      : { status: key ? "loading" : "idle", progress: null },
-  );
+  const [state, setState] = useState(() => cachedSnapshot(key));
   useEffect(() => {
     if (!key) {
-      setState({ status: "idle" });
+      setState({ key: null, status: "idle" });
       return;
     }
     const entry = start();
     if (!entry) return;
     if (entry.value) {
-      setState({ status: "ready", value: entry.value });
+      setState({ key, status: "ready", value: entry.value });
       return;
     }
     let live = true;
     const listener = (progress) =>
-      live && setState({ status: "loading", progress });
+      live && setState({ key, status: "loading", progress });
     entry.listeners.add(listener);
-    setState({ status: "loading", progress: entry.progress });
+    setState({ key, status: "loading", progress: entry.progress });
     entry.promise.then(
-      (value) => live && setState({ status: "ready", value }),
+      (value) => live && setState({ key, status: "ready", value }),
       (error) => {
         if (!live) return;
         if (tries === 0) setAttempt({ key, count: 1 });
         else
-          setState({ status: "error", error: error?.message || String(error) });
+          setState({
+            key,
+            status: "error",
+            error: error?.message || String(error),
+          });
       },
     );
     return () => {
@@ -314,9 +322,11 @@ function useCachedState(key, start) {
     // `start` is derived from `key`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, tries]);
-  return state.status === "error"
-    ? { ...state, retry: () => setAttempt({ key, count: tries + 1 }) }
-    : state;
+  const { key: _stateKey, ...current } =
+    state.key === key ? state : cachedSnapshot(key);
+  return current.status === "error"
+    ? { ...current, retry: () => setAttempt({ key, count: tries + 1 }) }
+    : current;
 }
 
 /** The publication a context names (its manifest and season): what reads are keyed by. */
@@ -1991,11 +2001,72 @@ export function rebase(dossier, cohorts, label, options = {}) {
     league: { id: `ref:${label}`, name: label },
     referential: {
       label,
+      leagueId: cohorts.length === 1 ? (cohorts[0]?.league?.id ?? null) : null,
       inserted: !own,
       perMatch: !single,
       multi: options.multi ?? cohorts.length > 1,
       ...options.meta,
     },
+  };
+}
+
+/**
+ * Competitions in which the club has played finished matches (`allRows`), for
+ * the « Résultats et attendus » selector: the club's primary league first, then
+ * every other engaged competition ordered by played matches descending.
+ */
+export function expectedCompetitions(base, dossier = base) {
+  const source = base || dossier;
+  if (!source) return [];
+  const byId = new Map();
+  for (const comp of source.competitions || []) {
+    if (comp?.id) byId.set(comp.id, comp);
+  }
+  const played = new Map();
+  for (const row of source.allRows || []) {
+    const id = row.match?.leagueId;
+    if (!id) continue;
+    const prev = played.get(id);
+    if (prev) {
+      prev.played++;
+    } else {
+      const meta = byId.get(id);
+      played.set(id, {
+        id,
+        name: meta?.name || row.match.league || id,
+        country: meta?.country,
+        imageUrl: meta?.imageUrl,
+        played: 1,
+      });
+    }
+  }
+  if (!played.size) return [];
+  const primaryId = source.league?.id;
+  return [...played.values()].sort((a, b) => {
+    if (a.id === primaryId) return -1;
+    if (b.id === primaryId) return 1;
+    return b.played - a.played || a.name.localeCompare(b.name, "fr");
+  });
+}
+
+/**
+ * The club's own rows, record, paired fields, values and coverage restricted to
+ * one competition from `dossier.allRows`, available synchronously before the
+ * competition's full cohort table has loaded.
+ */
+export function competitionSelf(dossier, leagueId) {
+  const rows = (dossier?.allRows || []).filter(
+    (row) => row.match?.leagueId === leagueId,
+  );
+  return {
+    id: dossier.id,
+    name: dossier.name,
+    imageUrl: dossier.imageUrl,
+    rows,
+    record: record(rows),
+    ...pairedFields(rows),
+    values: clubValues(rows),
+    coverage: clubCoverage(rows),
   };
 }
 

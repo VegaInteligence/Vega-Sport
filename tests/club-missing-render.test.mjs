@@ -224,6 +224,7 @@ const tabStubs = {
   "./PlayerScoutCharts.jsx": { PercentilePizza: () => null },
   // Today's service: an opponent of the reference without a measured centile still comes back.
   "../services/club-scout.js": { FAMILIES: {}, METRICS: {}, PERFORMANCE_KEYS: [], PHASES: [], formatMetric: () => "",
+    competitionSelf: () => null, expectedCompetitions: () => [], rebase: (d) => d, useLeagueCohort: () => ({ status: "idle" }),
     opponentStrength: (dossier, id) => { const c = dossier.clubs.find((x) => x.id === id); return c ? { club: c, centile: c.centile ?? null } : null; },
     // Club Elo of the season: one opponent outside the league is rated, the other is not.
     useEuropeLevels: () => ({ status: "ready", value: { levels: new Map([["t_e", 1990]]) } }),
