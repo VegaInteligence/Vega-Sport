@@ -1,18 +1,25 @@
 "use client";
 import "../players-pills.css";
-import React from "react";
+import React, { useRef } from "react";
 import Link from "next/link";
 import Layout from "../components/Layout.jsx";
 import Icon from "../components/Icon.jsx";
 import BallonDorIcon from "../components/BallonDorIcon.jsx";
 import { Media } from "../components/UI.jsx";
 import { Term } from "../components/Hint.jsx";
+import { useHoverBubble } from "../components/HoverCard.jsx";
 import SeasonSelect from "../components/SeasonSelect.jsx";
 import RankingSkeleton from "../components/RankingSkeleton.jsx";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import useFavourites from "../hooks/useFavourites.js";
 import { number } from "../services/format.js";
-import { useBallonDorRanking, useBreakouts } from "../services/ballon-dor.js";
+import {
+  awardCriteria,
+  isAwardSeasonSettled,
+  isPublishedAwardRanking,
+  useBallonDorRanking,
+  useBreakouts,
+} from "../services/ballon-dor.js";
 import { ROLE_LABEL } from "../services/power-ranking.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 
@@ -82,16 +89,98 @@ function Cell({ href, className, children, ...props }) {
   );
 }
 
-function PodiumPlace({ rank, medal, entry, second }) {
+function AwardCriteriaCard({ entry, criteria }) {
   const { t } = useI18n();
+  const rows = [
+    {
+      key: "individual",
+      label: t("ballonDor.criterionIndividual"),
+      weight: "60 %",
+      value: criteria.individual,
+      tone: "individual",
+    },
+    {
+      key: "collective",
+      label: t("ballonDor.criterionCollective"),
+      weight: "30 %",
+      value: criteria.collective,
+      tone: "collective",
+    },
+    {
+      key: "fairPlay",
+      label: t("ballonDor.criterionFairPlay"),
+      weight: "10 %",
+      value: criteria.fairPlay,
+      tone: "fairplay",
+      note: criteria.fairPlayCovered ? null : t("ballonDor.fairPlayNeutral"),
+    },
+  ];
+  return (
+    <div className="award-criteria-bubble">
+      <div className="award-criteria-head">
+        <div>
+          <span className="award-criteria-meta">
+            #{entry.rank}
+            {entry.team ? ` · ${entry.team}` : ""}
+          </span>
+          <strong>{entry.name}</strong>
+        </div>
+        <div className="award-criteria-total">
+          <span>{t("ballonDor.colSeasonScore")}</span>
+          <b>{number(entry.score, 1)}</b>
+        </div>
+      </div>
+      <div className="award-criteria-list">
+        {rows.map((row) => (
+          <div className="award-criteria-item" key={row.key}>
+            <div className="award-criteria-row">
+              <span className="award-criteria-label">
+                {row.label}
+                <em className="award-criteria-weight">{row.weight}</em>
+              </span>
+              <b className="award-criteria-val">
+                {number(row.value, 1)}
+                <small>/100</small>
+              </b>
+            </div>
+            <div className="award-criteria-track" aria-hidden="true">
+              <i
+                className={`award-criteria-fill is-${row.tone}`}
+                style={{ width: `${Math.max(4, Math.min(100, row.value))}%` }}
+              />
+            </div>
+            {row.note && <span className="award-criteria-note">{row.note}</span>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PodiumPlace({ rank, medal, entry, second, season, settled, publishedAward, hover }) {
+  const { t } = useI18n();
+  const scoreRef = useRef(null);
   const links = useEntryLinks(entry),
     // Effect 6: a favourite player keeps the standings' highlight of saved clubs.
-    followed = useFavourites().players.has(entry?.playerId);
+    followed = useFavourites().players.has(entry?.playerId),
+    criteria = awardCriteria(entry);
+  const openBubble = () => {
+    if (criteria && hover && scoreRef.current) {
+      hover.show(scoreRef.current, <AwardCriteriaCard entry={entry} criteria={criteria} />);
+    }
+  };
+  const pinBubble = () => {
+    if (criteria && hover && scoreRef.current) {
+      hover.pin(scoreRef.current, <AwardCriteriaCard entry={entry} criteria={criteria} />);
+    }
+  };
   return (
     <li
-      className={`card podium-place podium-${medal}`}
+      className={`card podium-place podium-${medal}${criteria ? " has-criteria" : ""}`}
       data-followed={followed || undefined}
       value={rank}
+      onMouseEnter={criteria ? openBubble : undefined}
+      onMouseLeave={criteria ? hover?.hide : undefined}
       aria-label={
         entry
           ? t("ballonDor.rankEntryAria", { rank, name: entry.name, team: entry.team })
@@ -115,7 +204,13 @@ function PodiumPlace({ rank, medal, entry, second }) {
         <Avatar entry={entry} className="podium-avatar" priority={rank === 1} />
       )}
       <div className="podium-identity">
-        {rank === 1 && <span className="podium-kicker">{t("ballonDor.leadingRace")}</span>}
+        {rank === 1 && (!settled || publishedAward) && (
+          <span className={`podium-kicker${settled ? " is-settled" : ""}`}>
+            {settled
+              ? t("ballonDor.seasonWinner", { season })
+              : t("ballonDor.leadingRace")}
+          </span>
+        )}
         {entry ? (
           <>
             <strong>
@@ -136,7 +231,21 @@ function PodiumPlace({ rank, medal, entry, second }) {
         <span>
           <Term hint={t("ballonDor.seasonScoreHint")}>{t("ballonDor.seasonScore")}</Term>
         </span>
-        <b>{entry ? number(entry.score, 1) : "—"}</b>
+        {criteria ? (
+          <button
+            ref={scoreRef}
+            type="button"
+            className="award-score-trigger"
+            aria-label={t("ballonDor.criteriaAria", { name: entry.name })}
+            onFocus={openBubble}
+            onBlur={hover?.hide}
+            onClick={pinBubble}
+          >
+            <b>{number(entry.score, 1)}</b>
+          </button>
+        ) : (
+          <b>{entry ? number(entry.score, 1) : "—"}</b>
+        )}
       </div>
       {rank === 1 && entry && second && entry.score != null && second.score != null && (
         <p className="podium-lead">
@@ -147,15 +256,29 @@ function PodiumPlace({ rank, medal, entry, second }) {
   );
 }
 
-function RankRow({ rank, entry, leader }) {
+function RankRow({ rank, entry, leader, hover }) {
   const { t } = useI18n();
+  const scoreRef = useRef(null);
   const links = useEntryLinks(entry),
-    followed = useFavourites().players.has(entry?.playerId);
+    followed = useFavourites().players.has(entry?.playerId),
+    criteria = hover ? awardCriteria(entry) : null;
+  const openBubble = () => {
+    if (criteria && hover && scoreRef.current) {
+      hover.show(scoreRef.current, <AwardCriteriaCard entry={entry} criteria={criteria} />);
+    }
+  };
+  const pinBubble = () => {
+    if (criteria && hover && scoreRef.current) {
+      hover.pin(scoreRef.current, <AwardCriteriaCard entry={entry} criteria={criteria} />);
+    }
+  };
   return (
     <li
-      className="rank-row"
+      className={`rank-row${criteria ? " has-criteria" : ""}`}
       data-followed={followed || undefined}
       value={rank}
+      onMouseEnter={criteria ? openBubble : undefined}
+      onMouseLeave={criteria ? hover?.hide : undefined}
       aria-label={
         entry
           ? t("ballonDor.rankEntryAria", { rank, name: entry.name, team: entry.team })
@@ -192,14 +315,28 @@ function RankRow({ rank, entry, leader }) {
           <i style={{ width: entry && leader ? `${Math.max(4, Math.min(100, 100 - (leader.score - entry.score) * leader.scale))}%` : 0 }} />
         </span>
       )}
-      <span className="rank-score" aria-hidden={!entry}>
-        {entry ? number(entry.score, 1) : <Bar w="70%" />}
-      </span>
+      {criteria ? (
+        <button
+          ref={scoreRef}
+          type="button"
+          className="rank-score award-score-trigger"
+          aria-label={t("ballonDor.criteriaAria", { name: entry.name })}
+          onFocus={openBubble}
+          onBlur={hover?.hide}
+          onClick={pinBubble}
+        >
+          {number(entry.score, 1)}
+        </button>
+      ) : (
+        <span className="rank-score" aria-hidden={!entry}>
+          {entry ? number(entry.score, 1) : <Bar w="70%" />}
+        </span>
+      )}
     </li>
   );
 }
 
-function RankColumn({ from, to, ranking }) {
+function RankColumn({ from, to, ranking, hover }) {
   const { t } = useI18n();
   // The gauge spans the race: full at the leader's score, a fifth at the 30th's.
   const first = ranking?.find((e) => e.rank === 1)?.score,
@@ -225,6 +362,7 @@ function RankColumn({ from, to, ranking }) {
               rank={rank}
               entry={ranking?.find((e) => e.rank === rank)}
               leader={leader}
+              hover={hover}
             />
           ),
         )}
@@ -276,7 +414,10 @@ export default function PlayerRankingPage() {
   const f = useFootballData(),
     { t } = useI18n(),
     seasons = f.manifest?.seasons || [],
-    ranking = useBallonDorRanking(f.season);
+    settled = isAwardSeasonSettled(f.season, seasons, f.manifest?.defaultSeason),
+    ranking = useBallonDorRanking(f.season),
+    publishedAward = isPublishedAwardRanking(ranking),
+    hover = useHoverBubble({ width: 310, interactive: true });
   return (
     <Layout
       path="/classement-joueurs/"
@@ -303,6 +444,10 @@ export default function PlayerRankingPage() {
             {...place}
             entry={ranking?.find((e) => e.rank === place.rank)}
             second={place.rank === 1 ? ranking?.find((e) => e.rank === 2) : undefined}
+            season={f.season}
+            settled={settled}
+            publishedAward={publishedAward}
+            hover={hover}
           />
         ))}
       </ol>
@@ -310,10 +455,11 @@ export default function PlayerRankingPage() {
       <section className="rank-board" aria-label={t("ballonDor.ranks4to30")}>
         <h2>{t("ballonDor.ranks4to30")}</h2>
         <div className="rank-columns">
-          <RankColumn from={4} to={17} ranking={ranking} />
-          <RankColumn from={18} to={30} ranking={ranking} />
+          <RankColumn from={4} to={17} ranking={ranking} hover={hover} />
+          <RankColumn from={18} to={30} ranking={ranking} hover={hover} />
         </div>
       </section>
+      {hover.bubble}
 
       <Breakouts season={f.season} />
 

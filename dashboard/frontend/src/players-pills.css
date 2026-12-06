@@ -270,6 +270,132 @@
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
+:root .ranking-page .award-score-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+:root .ranking-page .award-score-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+:root .ranking-page .rank-row.has-criteria:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+.award-criteria-bubble {
+  display: grid;
+  gap: 10px;
+}
+.award-criteria-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.award-criteria-head strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink-strong);
+  line-height: 1.25;
+}
+.award-criteria-meta {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.award-criteria-total {
+  text-align: right;
+  flex: none;
+}
+.award-criteria-total span {
+  display: block;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.award-criteria-total b {
+  font-size: 16px;
+  font-weight: 750;
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+}
+.award-criteria-list {
+  display: grid;
+  gap: 9px;
+}
+.award-criteria-item {
+  display: grid;
+  gap: 4px;
+}
+.award-criteria-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.award-criteria-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+  font-weight: 500;
+}
+.award-criteria-weight {
+  font-style: normal;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--veil);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.award-criteria-val {
+  font-weight: 700;
+  color: var(--ink-strong);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.award-criteria-val small {
+  margin-left: 2px;
+  font-weight: 400;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.award-criteria-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.award-criteria-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+.award-criteria-fill.is-individual {
+  background: var(--accent);
+}
+.award-criteria-fill.is-collective {
+  background: var(--gold);
+}
+.award-criteria-fill.is-fairplay {
+  background: var(--ink-soft, var(--muted));
+}
+.award-criteria-note {
+  font-size: 11px;
+  color: var(--muted);
+}
 :root .ranking-page .podium-gold .podium-identity strong {
   font-family: var(--font-display);
   font-size: 36px;

@@ -151,13 +151,17 @@ export async function prepareDirectoryBootstrap(
           ),
         ).then((body) =>
           body?.rows
-            ? body
+            ? { rows: body.rows.map((row) => ({ ...row, rankingSource: "award" })) }
             : quiet(
                 fetchJson(
                   "/api/rankings/level?" +
                     new URLSearchParams({ season, universe: "men", limit: "30" }),
                   { revalidate: 300, signal },
                 ),
+              ).then((fallback) =>
+                fallback?.rows
+                  ? { rows: fallback.rows.map((row) => ({ ...row, rankingSource: "level" })) }
+                  : null,
               ),
         ),
         quiet(

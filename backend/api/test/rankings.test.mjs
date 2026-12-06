@@ -111,7 +111,7 @@ test("60q: the Ballon d'Or race on the level (Score Vega v9.1 and the three crit
   assert.deepEqual([body.season, body.page, body.limit, body.total], ["2025/2026", 1, 30, 2]);
   assert.deepEqual(body.method, { version: "vega-award-v1", computedAt: "2025-09-06T03:06:00.000Z" });
   assert.deepEqual(Object.keys(body.rows[0]), ["rank", "playerId", "name", "imageUrl", "teamId", "team", "teamImageUrl", "position", "score",
-    "individual", "collective", "fairPlay", "level"]);
+    "individual", "collective", "fairPlay", "level", "individualScore", "collectiveScore", "fairPlayScore", "fairPlayCovered"]);
   assert.deepEqual(body.rows.map((r) => [r.rank, r.playerId, r.teamId, r.position, r.score, r.individual, r.collective, r.fairPlay, r.level]), [
     [1, "p_aaaab1", "t_aaaaa1", "Avant-centre", 82.5, 21.4, 0.5, -0.25, 25.5],
     [2, "p_aaaab4", "t_aaaaa2", "Milieu offensif", 52.5, 0, 0.2, -0.1, 1.5],

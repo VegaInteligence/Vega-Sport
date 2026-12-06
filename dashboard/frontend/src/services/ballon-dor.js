@@ -6,6 +6,56 @@
  * for a season without a published ranking.
  */
 import { useResource, json } from "./resources.js";
+import { archiveSeason } from "./home-insights.js";
+
+/**
+ * Bounded 0..100 sub-scores of the 3 Ballon d'Or criteria (60% individual, 30% collective,
+ * 10% fair play) from `/api/rankings/award`, or null on level-fallback / legacy payloads.
+ */
+export function awardCriteria(entry) {
+  if (!entry) return null;
+  const individual = Number(entry.individualScore);
+  const collective = Number(entry.collectiveScore);
+  const fairPlay = Number(entry.fairPlayScore);
+  if (
+    entry.individualScore == null ||
+    entry.collectiveScore == null ||
+    entry.fairPlayScore == null ||
+    !Number.isFinite(individual) ||
+    !Number.isFinite(collective) ||
+    !Number.isFinite(fairPlay)
+  ) {
+    return null;
+  }
+  return {
+    individual,
+    collective,
+    fairPlay,
+    fairPlayCovered: entry.fairPlayCovered !== false,
+  };
+}
+
+/** True when a Ballon d'Or season is finished and its winner is settled (never "Leading the race"). */
+export function isAwardSeasonSettled(season, seasons = [], defaultSeason = null, now = Date.now()) {
+  const latest = defaultSeason || seasons?.[0]?.id || null;
+  return archiveSeason(season, latest, now);
+}
+
+/** True only when the loaded ranking rows come from a published /api/rankings/award race (not /api/rankings/level fallback). */
+export function isPublishedAwardRanking(rows) {
+  if (!Array.isArray(rows) || !rows.length) return false;
+  const first = rows[0];
+  if (first?.rankingSource === "level") return false;
+  if (first?.rankingSource === "award") return true;
+  return (
+    first?.individual !== undefined ||
+    first?.collective !== undefined ||
+    first?.individualScore !== undefined
+  );
+}
+
+const tagRankingRows = (rows, rankingSource) =>
+  Array.isArray(rows) ? rows.map((row) => ({ ...row, rankingSource })) : null;
 
 const isNotFound = (error) => error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "");
 
@@ -26,12 +76,12 @@ export function useBallonDorRanking(season, enabled = true) {
     `power-ranking:players:${season || "none"}`,
     () =>
       json("/api/rankings/award?" + new URLSearchParams({ season, limit: "30" }))
-        .then((body) => body.rows || null)
+        .then((body) => tagRankingRows(body.rows, "award"))
         // Before the season's award race is published (HTTP 404), fall back to the top-30 level ranking.
         .catch((error) => {
           if (!isNotFound(error)) return Promise.reject(error);
           return json("/api/rankings/level?" + new URLSearchParams({ season, universe: "men", limit: "30" }))
-            .then((body) => body.rows || null)
+            .then((body) => tagRankingRows(body.rows, "level"))
             .catch((fallbackErr) => (isNotFound(fallbackErr) ? null : Promise.reject(fallbackErr)));
         }),
     Boolean(season) && enabled,
