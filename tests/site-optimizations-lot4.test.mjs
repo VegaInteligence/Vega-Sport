@@ -188,6 +188,23 @@ test("OPT-4E: club-profile and lineup/event rules are extracted out of global st
   const clubCss = read("src/club-profile.css");
   assert.match(clubCss, /\.club-identity\b/, "club-profile.css must contain .club-identity");
   assert.match(clubCss, /\.club-roster\b/, "club-profile.css must contain .club-roster");
+  assert.doesNotMatch(
+    clubCss,
+    /\.matchday-(?:toolbar|navigation|schedule)\b/,
+    "club-profile.css must not swallow competition matchday layout rules",
+  );
+
+  const compCss = read("src/competitions-pills.css");
+  assert.match(
+    compCss,
+    /\.matchday-toolbar\s*\{[^}]*display:\s*flex;/s,
+    "competitions-pills.css must keep .matchday-toolbar flex layout",
+  );
+  assert.match(
+    compCss,
+    /\.matchday-navigation\s*\{[^}]*display:\s*flex;/s,
+    "competitions-pills.css must keep .matchday-navigation flex layout",
+  );
 
   const matchCss = read("src/match-analysis.css");
   assert.match(matchCss, /\.lineup-grid\b/, "match-analysis.css must contain .lineup-grid");

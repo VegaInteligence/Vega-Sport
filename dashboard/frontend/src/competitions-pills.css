@@ -351,6 +351,73 @@ html[data-theme="dark"]
   border-color: var(--veil-line);
 }
 
+/* Base matchday schedule & round toolbar layout (used by MatchdaySchedule and LeagueHistory). */
+.matchday-schedule {
+  margin-top: 4px;
+}
+.matchday-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 14px;
+  margin: 4px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--surface-hover);
+}
+.matchday-heading {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-md);
+}
+.matchday-note {
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.matchday-navigation {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.matchday-navigation .settings-picker {
+  min-width: 0;
+}
+.matchday-arrow {
+  min-width: 38px;
+  padding-inline: 10px;
+}
+.matchday-more {
+  margin-top: 12px;
+}
+/* The matchday after the selected one, under its own heading (shown on a phone too). */
+.matchday-next {
+  margin-top: 20px;
+}
+.matchday-next-heading {
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  font-size: var(--text-md);
+}
+@media (max-width: 600px) {
+  .matchday-toolbar {
+    padding: 8px;
+  }
+  .matchday-heading {
+    display: none;
+  }
+  .matchday-navigation {
+    width: 100%;
+  }
+  .matchday-navigation .settings-picker {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+}
+
 /* The rounds: round arrows, the round in a pill, the score in a pill. */
 :root :is(.competitions-page, .match-table-view) .matchday-toolbar {
   margin: 4px 0;
@@ -361,6 +428,7 @@ html[data-theme="dark"]
 :root :is(.competitions-page, .match-table-view) .matchday-arrow.button {
   width: 32px;
   height: 32px;
+  min-width: 0;
   min-height: 0;
   padding: 0;
   border: 0;
