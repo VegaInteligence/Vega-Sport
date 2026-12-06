@@ -1293,7 +1293,7 @@ class DeployFlowTest(unittest.TestCase):
 
     def test_GH158_a_b_a_site_edit_rebuilds_only_when_the_image_copies_the_file(self):
         first = self.deployed()
-        self.repo.write("dashboard/frontend/src/components/MatchNav.jsx", (self.repo.path / "dashboard/frontend/src/components/MatchNav.jsx").read_text() + "\n// edit\n")
+        self.repo.write("dashboard/frontend/src/components/_ci_ignored_probe.jsx", "export default function Probe() { return null; }\n// edit\n")
         self.repo.commit("a component the image does not copy")
         same = self.deploy(first.state)
         self.assert_done(same)

@@ -17,7 +17,18 @@ import json
 import re
 import sys
 
-UNIT_BY_METHOD = ("test_deploy_flow", "test_account_deploy", "test_panna_deploy", "test_panna", "test_panna_s1")
+UNIT_BY_METHOD = (
+    "test_deploy_flow",
+    "test_account_deploy",
+    "test_panna_deploy",
+    "test_panna",
+    "test_panna_s1",
+    "test_panna_phase2_ownership_r2_e2e",
+    "test_panna_phase3_and_track3_e2e",
+    "test_pannadata_native_e2e",
+    "test_panna_phase2_reconcile_r2_e2e",
+    "test_panna_phase2c_e2e",
+)
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z ?")
 TEST_ID = re.compile(r"\((test_\w+\.\w+\.\w+)\)")
 RESULT = re.compile(r"(?:^| \.\.\. )(?:ok|FAIL|ERROR|skipped\b.*|expected failure|unexpected success)$")
