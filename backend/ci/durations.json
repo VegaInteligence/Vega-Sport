@@ -180,6 +180,7 @@
 "test_forecast_evaluation": 7.2,
 "test_gh305_replacement_perf": 2.1,
 "test_gh432_standings_authority": 2.0,
+"test_gh440_standings_phases": 2.5,
 "test_grades_on_arrival": 6.8,
 "test_home_importance": 0.5,
 "test_identity_corrections": 12.7,

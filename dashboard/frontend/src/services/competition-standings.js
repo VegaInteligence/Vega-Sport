@@ -161,3 +161,67 @@ export const plainLeagueTable = (competition, tables, season) =>
     tables[0].rows.every(
       (row) => row.played === 2 * (tables[0].rows.length - 1),
     ));
+
+const STAGE_KEY = {
+  regular: "competitions.phase.regular",
+  playoffs: "competitions.phase.playoffs",
+  apertura: "competitions.phase.apertura",
+  clausura: "competitions.phase.clausura",
+};
+
+/**
+ * Group `/api/standings` tables by their `stage` in API order (`playoffs` -> `clausura` -> `regular` -> `apertura`).
+ * Single-phase editions (no `stage` or only 1 distinct stage) return `hasPhases: false`.
+ */
+export function standingsPhaseGroups(tables) {
+  const list = Array.isArray(tables) ? tables : [];
+  const order = [];
+  for (const table of list) {
+    const stage = table?.stage ?? null;
+    if (stage != null && !order.includes(stage)) order.push(stage);
+  }
+  if (order.length < 2) {
+    return { hasPhases: false, phases: [{ stage: order[0] ?? null, tables: list }] };
+  }
+  return {
+    hasPhases: true,
+    phases: order.map((stage) => ({
+      stage,
+      tables: list.filter((table) => table?.stage === stage),
+    })),
+  };
+}
+
+/** Localize a canonical multi-phase standings stage token using the site's `t()` translator. */
+export function localizeStandingsStage(stage, t) {
+  const key = STAGE_KEY[String(stage || "").toLowerCase()];
+  if (!key || typeof t !== "function") return String(stage || "");
+  const translated = t(key);
+  return translated === key ? String(stage || "") : translated;
+}
+
+/** Localize canonical SportScore split group labels ('Title Play-offs', 'Relegation Play-offs', 'Europe Play-offs', 'Group N'). */
+export function localizeStandingsGroup(name, t) {
+  const raw = String(name || "").trim();
+  if (!raw || typeof t !== "function") return raw;
+  const low = raw.toLowerCase().replace(/[-–—]/g, " ").replace(/\s+/g, " ");
+  let key = null;
+  if (/^(?:title|championship|champions'?)\s+(?:play ?offs?|group|round)$/.test(low)) {
+    key = "competitions.splitGroup.titlePlayoffs";
+  } else if (/^(?:relegation|play ?out)\s*(?:play ?offs?|group|round)?$/.test(low)) {
+    key = "competitions.splitGroup.relegationPlayoffs";
+  } else if (/^(?:europe|conference(?: league)?|uefa|qualification)\s+(?:play ?offs?|group|round)$/.test(low)) {
+    key = "competitions.splitGroup.europePlayoffs";
+  }
+  if (key) {
+    const translated = t(key);
+    return translated === key ? raw : translated;
+  }
+  const grp = /^group\s+([a-z0-9]+)$/i.exec(raw);
+  if (grp) {
+    const k = "competitions.splitGroup.group";
+    const translated = t(k, { name: grp[1] });
+    return translated === k ? raw : translated;
+  }
+  return raw;
+}

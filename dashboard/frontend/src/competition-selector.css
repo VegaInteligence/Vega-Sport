@@ -153,6 +153,9 @@
   font-size: var(--text-sm);
   font-weight: 650;
 }
+.standings-phases {
+  margin-bottom: 14px;
+}
 .standings-group + .standings-group {
   margin-top: 24px;
 }

@@ -36,7 +36,7 @@ function MatchCard({ match, view }) {
   ];
   const label = (name) => bracketTeamLabel(nationalTeams ? localizeCountry(nationalTeamLabel(name), lang) : name);
   const canceled = match.status === "canceled";
-  const tag = canceled ? t("calendar.canceled") : match.penalties ? td("match.pensAbbr") : match.notes?.includes("après prolongation") ? td("match.aetAbbr") : null;
+  const tag = canceled ? t("calendar.canceled") : match.penalties ? td("match.pensAbbr") : match.notes?.includes("après prolongation") ? td("match.aetAbbr") : match.seriesFormat === "bo3" ? "Bo3" : null;
   const followed = teams.some((team) => follows(team.name));
   const dimmed = hover && !teams.some((team) => teamKey(team.name) === hover);
   return (
@@ -76,7 +76,10 @@ function MatchCard({ match, view }) {
       {match.legs?.length > 0 && (
         <div className="knockout-legs" aria-label={td("cup.legsAria")}>
           {match.legs.map((leg, index) => {
-            const text = (index === 0 ? td("cup.firstLeg") : td("cup.secondLeg")) + (leg.score ? " " + leg.score.join("–") : " " + td("match.upcomingLower"));
+            const legLabel = match.seriesFormat === "bo3"
+              ? `M${index + 1}`
+              : index === 0 ? td("cup.firstLeg") : td("cup.secondLeg");
+            const text = legLabel + (leg.score ? " " + leg.score.join("–") : " " + td("match.upcomingLower"));
             const legHref = leg.id && hrefForMatch ? hrefForMatch(leg.id, leg.status) : null;
             return legHref ? <Link key={leg.id} href={legHref} prefetch={false}>{text}</Link> : <span key={index}>{text}</span>;
           })}
