@@ -73,7 +73,10 @@ function useUrlState(key, fallback, allowed, fallbackFromParams) {
   const set = (next) => {
     setValue(next);
     const url = new URL(window.location.href);
-    if (next === fallback) url.searchParams.delete(key);
+    const effectiveFallback = fallbackFromParams
+      ? fallbackFromParams(url.searchParams)
+      : fallback;
+    if (next === fallback && effectiveFallback === fallback) url.searchParams.delete(key);
     else url.searchParams.set(key, next);
     window.history.replaceState(null, "", url.pathname + url.search);
   };

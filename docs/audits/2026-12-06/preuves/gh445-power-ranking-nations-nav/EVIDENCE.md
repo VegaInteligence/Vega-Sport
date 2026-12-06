@@ -62,10 +62,10 @@ PLAYWRIGHT_CORE="<path-to-playwright-core>" node tests/e2e/header.e2e.mjs http:/
 - **P1 (Navbar 1440 px)** : 6 entrées dans l'ordre exact `Vue d’ensemble · Compétitions · Équipes · Joueurs · Power Ranking · Calendrier`, piste centrée à `720 px`, hauteur `56 px`, débordement horizontal `0`.
 - **P2 (Panneaux de survol)** : `Power Ranking` affiche `[Clubs, Joueurs, Nations]` ; `Joueurs` affiche uniquement `[Tous les joueurs, Classement Ballon d’Or]` (doublon retiré) ; `Équipes` conserve `[Clubs, Nations]` ; même panneau unique glissant (`samePanel: true`).
 - **P3 (Navigation & synchronisation d'onglet)** : clic sur `Nations` → `/power-ranking?season=2026%2F2027&focus=europe&tab=nations` (`Power Ranking` actif dans la navbar, tuile `Nations` marquée `aria-current="page"`), puis bascule live via survol vers `Clubs` puis `Joueurs`.
-- **P4 (`/power-ranking/`)** : segments ordonnés `[Clubs, Joueurs, Nations]`, défaut `Clubs`, rétrocompatibilité `?role=` → `Joueurs`, Top 3 + tableau à partir du rang `4` sur les 3 onglets (197 clubs, 47 joueurs, 212 nations), 0 `.card-note`, tous les en-têtes et cellules numériques alignés à droite, badges `V/N/D` carrés (`border-radius: 0px`).
+- **P4 (`/power-ranking/`)** : segments ordonnés `[Clubs, Joueurs, Nations]`, défaut `Clubs`, rétrocompatibilité `?role=` → `Joueurs`, conservation explicite de `tab=clubs` lorsqu'un `?role=` reste dans l'URL (rechargement et menu navbar cohérents sur `Clubs`), Top 3 + tableau à partir du rang `4` sur les 3 onglets (197 clubs, 47 joueurs, 212 nations), 0 `.card-note`, tous les en-têtes et cellules numériques alignés à droite, badges `V/N/D` carrés (`border-radius: 0px`).
 - **P5 (`/nations/`)** : design identique à Power Ranking Club (`h1` `Nations` + champ recherche + sélecteur saison sur la ligne de titre, segments pilules `Classées cette saison · 215`, `Toutes les sélections · 226`, `Favoris · 0`, Top 3 Espagne / Angleterre / Argentine + tableau rang 4+ à partir de France `2 069`, recherche « France » masque le Top 3 et le rétablit à l'effacement, lien vers fiche `/nations/?id=...` opérationnel).
 - **P6 (Responsive 641 / 760 / 1024 px & thème clair)** : 6 entrées dégagées du logo et des actions (`gapLeft >= 8`, `gapRight >= 8`, `sideways: 0`), thème clair avec pilule active sombre `rgb(11, 13, 15)`.
-- **P7 (Mobile 390 px)** : Top 3 empilé en 1 colonne, `sideways: 0` sur `/nations` et `/power-ranking?tab=nations`, et colonnes `Rang · Sélection · Elo Vega` simultanément visibles sans vide horizontal grâce à `min-width: 0` sous 640 px.
+- **P7 (Mobile 390 px & 320 px)** : Top 3 empilé en 1 colonne, `sideways: 0` sur `/nations` et `/power-ranking?tab=nations`, colonnes `Rang · Sélection · Elo Vega` simultanément visibles sous 640 px (`min-width: 0`), et à `320 px` les 6 entrées du `.tabbar` (dont `Ranking` actif) tiennent intégralement dans `[12..308]` (`allInsideBar: true`, `sideways: 0`).
 - **X1 (Erreurs)** : 0 nouvelle erreur console/page/hydratation introduite (`newErrors: []`).
 
 ## 5. Captures locales inspectées
@@ -79,3 +79,4 @@ Situées dans `docs/audits/2026-12-06/preuves/gh445-power-ranking-nations-nav/gh
 - `06-nations-page-1440-light.png`
 - `07-mobile-nations-390.png`
 - `08-mobile-power-ranking-nations-390.png`
+- `09-mobile-power-ranking-320.png`

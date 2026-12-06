@@ -258,22 +258,31 @@ try {
     const nationsPrAudit = await readTableAudit(page);
     await ctx.close();
 
-    // Legacy ?role=goalkeeper opens Joueurs
+    // Legacy ?role=goalkeeper opens Joueurs; clicking Clubs keeps tab=clubs explicit so reload stays on Clubs
     const legacy = await open({ viewport: { width: 1440, height: 900 } }, "dark", "/power-ranking?role=goalkeeper");
     await legacy.page.waitForSelector(".power-tabs .segmented-control button[aria-pressed='true']", { timeout: 30000 });
     await legacy.page.waitForTimeout(400);
     const legacySeg = (await legacy.page.locator(".power-tabs .segmented-control button[aria-pressed='true']").innerText()).trim();
+    await legacy.page.locator(".power-tabs .segmented-control button", { hasText: "Clubs" }).click();
+    await legacy.page.waitForTimeout(250);
+    const clubsWithRoleUrl = legacy.page.url();
+    await legacy.page.reload({ waitUntil: "domcontentloaded" });
+    await legacy.page.waitForSelector(".power-tabs .segmented-control button[aria-pressed='true']", { timeout: 30000 });
+    await legacy.page.waitForTimeout(400);
+    const clubsAfterReload = (await legacy.page.locator(".power-tabs .segmented-control button[aria-pressed='true']").innerText()).trim();
     await legacy.ctx.close();
 
     const segLabels = clubsAudit.segments.map((s) => s.text);
     const defaultPressed = clubsAudit.segments.find((s) => s.pressed === "true")?.text;
     check(
       "P4",
-      "/power-ranking/ ordered [Clubs, Joueurs, Nations], default Clubs, legacy ?role= -> Joueurs, Top 3 + rank 4+, zero card-note, numeric columns right-aligned",
-      { segLabels, defaultPressed, legacySeg, clubsAudit, playersAudit, nationsPrAudit },
+      "/power-ranking/ ordered [Clubs, Joueurs, Nations], default Clubs, legacy ?role= -> Joueurs, explicit tab=clubs persists with ?role=, Top 3 + rank 4+, zero card-note, numeric columns right-aligned",
+      { segLabels, defaultPressed, legacySeg, clubsWithRoleUrl, clubsAfterReload, clubsAudit, playersAudit, nationsPrAudit },
       JSON.stringify(segLabels) === JSON.stringify(["Clubs", "Joueurs", "Nations"]) &&
         defaultPressed === "Clubs" &&
         legacySeg === "Joueurs" &&
+        clubsWithRoleUrl.includes("tab=clubs") &&
+        clubsAfterReload === "Clubs" &&
         clubsAudit.top3Count === 3 &&
         clubsAudit.firstTableRank === "4" &&
         clubsAudit.cardNotes === 0 &&
@@ -421,11 +430,40 @@ try {
     await mPr.page.screenshot({ path: path.join(out, "08-mobile-power-ranking-nations-390.png") });
     await mPr.ctx.close();
 
+    const m320 = await open({ ...devices["iPhone 13"], viewport: { width: 320, height: 568 } }, "dark", "/power-ranking?tab=nations");
+    await m320.page.waitForSelector(".tabbar .tabbar-item[aria-current='page']", { timeout: 30000 });
+    await m320.page.waitForTimeout(300);
+    const narrow = await m320.page.evaluate(() => {
+      const bar = document.querySelector(".tabbar").getBoundingClientRect();
+      const items = [...document.querySelectorAll(".tabbar .tabbar-item")].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), current: el.getAttribute("aria-current") };
+      });
+      return {
+        barLeft: Math.round(bar.left),
+        barRight: Math.round(bar.right),
+        count: items.length,
+        allInsideBar: items.every((i) => i.left >= Math.floor(bar.left) - 1 && i.right <= Math.ceil(bar.right) + 1 && i.right <= 320),
+        sideways: document.documentElement.scrollWidth - window.innerWidth,
+        items,
+      };
+    });
+    await m320.page.screenshot({ path: path.join(out, "09-mobile-power-ranking-320.png") });
+    await m320.ctx.close();
+
     check(
       "P7",
-      "Mobile 390 px: Top 3 stacked in 1 column, zero page-level horizontal overflow on /nations and /power-ranking?tab=nations",
-      { mn, mp },
-      mn.stacked && mn.sideways <= 0 && mp.stacked && mp.sideways <= 0,
+      "Mobile 390 px & 320 px: Top 3 stacked in 1 column, all 6 tabbar items fit within 320 px viewport with Ranking active, zero page-level horizontal overflow",
+      { mn, mp, narrow },
+      mn.stacked &&
+        mn.sideways <= 0 &&
+        mp.stacked &&
+        mp.sideways <= 0 &&
+        narrow.count === 6 &&
+        narrow.barLeft >= 0 &&
+        narrow.barRight <= 320 &&
+        narrow.allInsideBar &&
+        narrow.sideways <= 0,
     );
   }
 

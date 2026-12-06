@@ -537,12 +537,20 @@ html[data-theme="dark"]
     white-space: normal;
   }
 }
-@media (max-width: 359px) {
+@media (max-width: 389px) {
+  .tabbar {
+    padding-inline: 4px;
+  }
   .tabbar-item {
-    padding: 0 8px;
+    flex: 1 1 0;
+    min-width: 30px;
+    padding: 0 6px;
   }
   .tabbar-item[aria-current="page"] {
-    padding: 0 12px;
+    flex: 0 0 auto;
+    gap: 5px;
+    padding: 0 10px;
+    font-size: 12px;
   }
 }
 @keyframes nav-fade {
