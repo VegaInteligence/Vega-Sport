@@ -1,10 +1,10 @@
 {
  "test": "tests/e2e/mobile-detail-pages.e2e.mjs",
  "issue": "GH #457 / VI-233",
- "ranAt": "2026-12-06T16:04:48.458Z",
- "base": "http://127.0.0.1:3399",
- "rerun": "node tests/e2e/mobile-detail-pages.e2e.mjs http://127.0.0.1:3399 /tmp/gh457-final-detail",
- "summary": "9/9 passed",
+ "ranAt": "2026-12-06T16:13:43.428Z",
+ "base": "http://127.0.0.1:3398",
+ "rerun": "node tests/e2e/mobile-detail-pages.e2e.mjs http://127.0.0.1:3398 /tmp/gh457-m2b-green",
+ "summary": "10/10 passed",
  "results": [
   {
    "id": "P3-M1",
@@ -46,6 +46,16 @@
     "tabsAlpha": 1,
     "title": "Deportivo 1–5 Barcelona",
     "titleOpacity": 1
+   },
+   "pass": true
+  },
+  {
+   "id": "P3-M2b",
+   "expected": "Match scrolled: live data-phone-title update refreshes topbar title without scrolling",
+   "actual": {
+    "before": "Deportivo 1–5 Barcelona",
+    "expected": "Deportivo 2–5 Barcelona",
+    "actual": "Deportivo 2–5 Barcelona"
    },
    "pass": true
   },
@@ -115,7 +125,7 @@
    "expected": "Player 375 px: identity above filters, no clipped filters, 64x64 portrait, sticky opaque tabs, floating bar hidden, full topbar title",
    "actual": {
     "nameTop": 66,
-    "filtersTop": 245,
+    "filtersTop": 275,
     "portrait": {
      "w": 64,
      "h": 64

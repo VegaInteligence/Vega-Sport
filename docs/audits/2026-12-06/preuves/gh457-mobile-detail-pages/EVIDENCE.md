@@ -34,12 +34,13 @@ Exécuté contre la build Phase 1+2 avant toute modification Phase 3 : **2/9 PAS
 
 ## 3. Résultat vert (`evidence.json` — rebasé sur `origin/main@49ac9826`)
 
-### Suite Phase 3 (`tests/e2e/mobile-detail-pages.e2e.mjs`) — **9/9 PASS**
+### Suite Phase 3 (`tests/e2e/mobile-detail-pages.e2e.mjs`) — **10/10 PASS**
 
 | Contrôle | Résultat | Mesures clés |
 | --- | --- | --- |
 | `P3-M1` Match 375 px | PASS | `.thread` masqué, sélecteur de journée visible, `.match-kpis` `55 px`, onglets à `y = 279 px`, formations `["442", "433"]` (sans « Domicile »/« Extérieur ») |
 | `P3-M2` Match défilé | PASS | `.match-view-tabs` `sticky` à `top = 52 px`, `height = 36 px`, `alpha = 1` (`rgb(14, 15, 18)`), titre barre du haut `Deportivo 1–5 Barcelona` |
+| `P3-M2b` Score live défilé | PASS | mise à jour de `data-phone-title` sans défilement rafraîchit `.topbar-title` (`Deportivo 1–5 Barcelona` → `Deportivo 2–5 Barcelona`) via `MutationObserver` téléphone dans `SiteHeader.jsx` (PR #465 Codex P2 `4817606609`) |
 | `P3-C1` Club 375 px | PASS | `.team-hero` plein cadre `375×315 px`, `radius = 0`, teinte radiale `--team-tint` conservée (`hasTint: true`), pastilles `V/N/D` carrées (`3 px`), `.research-tabs` `sticky` opaque (`alpha = 1`) |
 | `P3-P1` Joueur 375 px | PASS | identité (`y = 66 px`) au-dessus des filtres (`y = 245 px`), portrait `64×64`, 0 pilule tronquée (`clippedPills: []`), `.floating` masqué, titre `Lamine Yamal` complet (`titleClipped: false`), `.research-tabs` `sticky` opaque (`alpha = 1`) |
 | `P3-K1` Compétition 375 px | PASS | `2026/2027` entier (`sw = 72, cw = 72`), `.edition-tools` `sticky` plein cadre `375×36 px` (`alpha = 1`), onglets soulignés (`radius = 0`, `activeBgAlpha = 0`) |
@@ -63,8 +64,8 @@ Exécuté contre la build Phase 1+2 avant toute modification Phase 3 : **2/9 PAS
 | --- | --- | --- | --- |
 | Total CSS gz | 138 969 o | 163 840 o | PASS |
 | Largest CSS gz | 22 577 o | 32 768 o | PASS |
-| Largest JS gz | 102 771 o | 112 640 o | PASS |
-| Total JS gz | 1 299 951 o | 1 310 720 o | PASS |
+| Largest JS gz | 102 868 o | 112 640 o | PASS |
+| Total JS gz | 1 300 048 o | 1 310 720 o | PASS |
 
 ## 4. Limites connues
 

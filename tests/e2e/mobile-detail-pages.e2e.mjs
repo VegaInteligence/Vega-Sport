@@ -185,6 +185,21 @@ try {
         scrolled.titleOpacity >= 0.9 &&
         /\d+\s*[–-]\s*\d+/.test(scrolled.title),
     );
+    // P3-M2b (PR #465 Codex P2): updating data-phone-title (e.g. a live goal) while scrolled below the scoreboard
+    // refreshes the condensed topbar title immediately without requiring another scroll event.
+    const nextLiveTitle = scrolled.title.replace(/(\d+)(\s*[–-]\s*\d+)/, (_, a, rest) => `${Number(a) + 1}${rest}`);
+    await page.evaluate((next) => {
+      const h1 = document.querySelector("#main h1");
+      if (h1) h1.dataset.phoneTitle = next;
+    }, nextLiveTitle);
+    await page.waitForTimeout(250);
+    const liveTitle = await page.evaluate(() => document.querySelector("header.topbar .topbar-title")?.textContent.trim() || "");
+    check(
+      "P3-M2b",
+      "Match scrolled: live data-phone-title update refreshes topbar title without scrolling",
+      { before: scrolled.title, expected: nextLiveTitle, actual: liveTitle },
+      Boolean(nextLiveTitle) && nextLiveTitle !== scrolled.title && liveTitle === nextLiveTitle,
+    );
     await page.context().close();
   }
 
