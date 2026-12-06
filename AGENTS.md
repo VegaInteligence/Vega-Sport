@@ -118,6 +118,12 @@ Every competition exposed on Vega-Sport **MUST** ship with its verified official
 - Keep commits focused and include bullet points describing the changes in each commit message. Follow any repository-specific commit naming rules above.
 - When a push is requested, verify that the remote branch contains the commit before reporting completion. State what was validated and any remaining limitations.
 
+## Pull request reviews (Codex)
+
+- Before merging a pull request (and after pushing follow-up commits), check all automated Codex review comments on the PR.
+- Independently verify every Codex finding against the codebase and tests; fix every relevant bug or concrete edge case on the PR branch before merging.
+- Reply on each review thread stating what was fixed (with commit SHA) or why a non-relevant finding was intentionally not changed, and resolve every addressed thread so no handled Codex review comment remains open.
+
 ## Branch cleanup
 
 When a branch was created for a piece of work, clean up once that work is finished and merged into `main`:
