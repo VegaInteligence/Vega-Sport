@@ -323,7 +323,7 @@
   padding: 0 0 12px;
   border: 0;
   border-bottom: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .control {
@@ -403,7 +403,7 @@
   min-width: 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .panelTitle {
@@ -557,7 +557,7 @@
   padding: 10px 12px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .pillarHead strong {
@@ -579,7 +579,7 @@
   padding: 10px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .tile > span {
@@ -708,7 +708,7 @@
   border: 0;
   /* Its top line only: the block after it brings the next one. */
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--border);
 }
 .kpi {
@@ -764,7 +764,7 @@
   padding: 16px 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   --mq-gap: var(--bg);
 }
@@ -1092,7 +1092,7 @@
   overflow: hidden;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .tableCard :global(.data-table) {
@@ -1147,7 +1147,7 @@ p.similarIntro {
   padding: 14px 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   --mq-gap: var(--bg);
 }
@@ -1241,7 +1241,7 @@ p.similarIntro {
   padding: 10px 12px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .slot strong {
@@ -1501,7 +1501,7 @@ p.similarIntro {
   border: 0;
   /* Its top line only: the block after it brings the next one. */
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--border);
 }
 .kpiStrip > div {

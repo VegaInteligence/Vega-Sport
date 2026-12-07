@@ -118,7 +118,7 @@
   padding: 18px 16px;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   --mq-gap: var(--bg);
 }
@@ -218,7 +218,7 @@
   border: 0;
   /* Its top line only: the block after it brings the next one. */
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--border);
 }
 /* Without a line of its own at its foot, the strip sits closer to the card after it. */

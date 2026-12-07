@@ -17,7 +17,6 @@ import { useMatchContext } from "./MatchContext.jsx";
 import { AbsenceGlyph, useUpcomingAbsences } from "./Absences.jsx";
 import { absenceKind, absenceReason } from "../services/team-absences.js";
 import MatchOdds from "./MatchOdds.jsx";
-import { MatchBroadcastCard } from "./MatchBroadcast.jsx";
 import MatchupTactique from "./MatchupTactique.jsx";
 import MatchKeyPlayers from "./MatchKeyPlayers.jsx";
 import { SimilarSidesCard, StyleAndFaceCard } from "./MatchStyleSection.jsx";
@@ -1031,8 +1030,6 @@ export default function MatchPreview({ match }) {
           absents={absents}
         />
       </Pair>
-
-      <MatchBroadcastCard match={match} />
 
       {ready ? (
         <>
