@@ -601,28 +601,47 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         # so neither a later CREATE, search_path tricks, nor quoted identifiers can bypass M2.
         created_tables: set[str] = set()
         created_indexes: dict[str, str] = {}
-        active_schema = "public"
+        # Effective user-schema search_path (excluding implicit/system pg_catalog & pg_temp).
+        user_search_path: list[str] = ["public"]
 
         def _qualify_table(raw_name: str) -> str:
             norm = _normalize_pg_name(raw_name)
-            return norm if "." in norm else f"{active_schema}.{norm}"
+            if "." in norm:
+                return norm
+            if user_search_path:
+                return f"{user_search_path[0]}.{norm}"
+            return f"<no_user_schema>.{norm}"
 
         for stmt in stmts:
+            if re.match(r"^\s*RESET\s+search_path\b", stmt, re.I):
+                user_search_path = ["public"]
+                continue
+
             sp_stmt_m = re.match(
                 r"^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?search_path\s*(?:=|\bTO\b)\s*(.+)$",
                 stmt,
                 re.I | re.S,
             )
             if sp_stmt_m:
-                first_sch = [
+                sp_rhs = sp_stmt_m.group(1).strip()
+                if len(sp_rhs) >= 2 and sp_rhs[0] == "'" and sp_rhs[-1] == "'" and sp_rhs.count("'") == 2:
+                    sp_rhs = sp_rhs[1:-1]
+                raw_parts = [
                     _normalize_pg_ident(p.strip().strip("'"))
-                    for p in sp_stmt_m.group(1).split(",")
+                    for p in _split_top_level_commas(sp_rhs)
                     if p.strip()
                 ]
-                if first_sch and first_sch[0].lower() not in ("", "default", "pg_catalog", "pg_temp"):
-                    active_schema = first_sch[0]
-                elif first_sch and first_sch[0].lower() == "default":
-                    active_schema = "public"
+                if len(raw_parts) == 1 and raw_parts[0].lower() == "default":
+                    user_search_path = ["public"]
+                else:
+                    user_search_path = [
+                        s for s in raw_parts if s and s.lower() not in ("pg_catalog", "pg_temp")
+                    ]
+                continue
+
+            # Creating/replacing a FUNCTION or PROCEDURE does not execute its body during migration
+            # (unlike DO $$ ... $$ anonymous blocks, which execute immediately and remain inspected).
+            if re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\b", stmt, re.I):
                 continue
 
             create_m = re.match(
@@ -1621,6 +1640,70 @@ def check_worker_files(root: Path = ROOT) -> list[Violation]:
 # ---------------------------------------------------------------------------
 
 
+def _extract_js_function_body(clean_js: str, fn_name: str) -> str | None:
+    """Extract the full brace-delimited body of `function <fn_name>(...) { ... }` from comment-stripped JS."""
+    m = re.search(rf"\bfunction\s+{re.escape(fn_name)}\s*\(", clean_js)
+    if not m:
+        return None
+    paren = _extract_paren_group(clean_js, m.end() - 1)
+    if paren is None:
+        return None
+    brace_start = clean_js.find("{", paren[1] + 1)
+    if brace_start == -1:
+        return None
+    depth = 0
+    i, n = brace_start, len(clean_js)
+    while i < n:
+        ch = clean_js[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            i += 1
+            tpl_depth = 0
+            while i < n:
+                c = clean_js[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if q == "`":
+                    if tpl_depth == 0 and c == "`":
+                        i += 1
+                        break
+                    if c == "$" and i + 1 < n and clean_js[i + 1] == "{":
+                        tpl_depth += 1
+                        i += 2
+                        continue
+                    if tpl_depth > 0:
+                        if c in ("'", '"'):
+                            iq = c
+                            i += 1
+                            while i < n:
+                                if clean_js[i] == "\\":
+                                    i += 2
+                                    continue
+                                if clean_js[i] == iq:
+                                    i += 1
+                                    break
+                                i += 1
+                            continue
+                        if c == "{":
+                            tpl_depth += 1
+                        elif c == "}":
+                            tpl_depth -= 1
+                elif c == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return clean_js[m.start() : i + 1]
+        i += 1
+    return clean_js[m.start() :]
+
+
 def check_api_route_source(path_label: str, source: str) -> list[Violation]:
     violations: list[Violation] = []
     clean = strip_js_and_sql_comments(source)
@@ -1653,9 +1736,8 @@ def check_api_route_source(path_label: str, source: str) -> list[Violation]:
 
     # A3: home.mjs must keep bound season pruning & returnMeta in homeVersion.
     if path_label.endswith("/routes/home.mjs") or path_label == "backend/api/src/routes/home.mjs":
-        hv_idx = clean.find("function homeVersion(")
-        if hv_idx != -1:
-            hv_body = clean[hv_idx : hv_idx + 3500]
+        hv_body = _extract_js_function_body(clean, "homeVersion")
+        if hv_body is not None:
             for token in ("peekEditions", "returnMeta", "$1::smallint"):
                 if token not in hv_body:
                     violations.append(

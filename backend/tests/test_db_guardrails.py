@@ -153,10 +153,30 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "cross_schema_bare_drop_index",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.guard_new (id int);\nCREATE INDEX shots_player_id ON agg.guard_new(id);\nSET LOCAL search_path = core, pg_catalog;\nDROP INDEX shots_player_id;\n",
             ),
+            (
+                "search_path_pg_catalog_first_switches_schema",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.matches (id int);\nSET LOCAL search_path = agg, pg_catalog;\nSET LOCAL search_path = pg_catalog, core;\nALTER TABLE matches ADD COLUMN bad int;\n",
+            ),
+            (
+                "do_block_alter_existing_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDO $$ BEGIN ALTER TABLE core.matches ADD COLUMN bad int; END $$;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
                 self.assertIn("M2", rules, f"expected M2 violation for {label}")
+
+        # Deferred function body containing ALTER TABLE is NOT executed during migration (online-safe).
+        good_deferred_fn = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION core.guard_test() RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  ALTER TABLE core.matches ADD COLUMN unused_deferred int;
+END
+$$;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_deferred_fn.sql", good_deferred_fn), [])
 
         # Additive new table + partition/index/self-FK/drop-own-index on that newly created table is valid -- vega:online!
         good_additive = """-- vega:online
@@ -539,6 +559,14 @@ const sql = `
         # Missing bound season / returnMeta in homeVersion MUST trigger A3!
         bad_a3 = "async function homeVersion(read, filters, now) { return editionsVersion(read, [], 'SELECT 1', [filters.scope.season], now); }"
         self.assertIn("A3", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/home.mjs", bad_a3)})
+
+        # Long homeVersion (>3500 chars) with all required tokens MUST still pass A3!
+        home_src = (db_guardrails.ROOT / "backend/api/src/routes/home.mjs").read_text()
+        padded_home = home_src.replace("function homeVersion(", "function homeVersion(")
+        hv_open = padded_home.find("{", padded_home.find("function homeVersion("))
+        self.assertGreater(hv_open, 0)
+        padded_home = padded_home[: hv_open + 1] + ("\n" * 4000) + padded_home[hv_open + 1 :]
+        self.assertEqual(db_guardrails.check_api_route_source("backend/api/src/routes/home.mjs", padded_home), [])
 
 
 @unittest.skipUnless(DSN and psycopg, "requires disposable local agg DB and psycopg")
