@@ -12,6 +12,7 @@ import {
   isPlayerWorthShowing,
   leagueProgress,
   inWindow,
+  matchOfTheWeekScore,
   matchdayWindow,
   playerOfTheWeek,
   previousMatchdayWindow,
@@ -312,6 +313,150 @@ test("the match of the week prefers two big clubs near the top of the table", ()
   );
   assert.equal(selectMatchOfTheWeek([ordinary], ranks).id, "ordinary");
   assert.equal(biggestWin([ordinary, klassiker]).margin, 9);
+});
+
+test("match of the week balances stakes/prestige with on-pitch spectacle without letting lower-tier shootouts hijack it", () => {
+  const LALIGA = "l_0ErfuF",
+    PL = "l_4WFCIZ",
+    BL2 = "l_3hvsne";
+  const ranks = new Map([
+    ["t_32jSEF", { rank: 1 }], // Barcelona
+    ["t_3NIiXl", { rank: 3 }], // Atlético Madrid
+    ["t_betis", { rank: 4 }], // Real Betis
+    ["t_4NZcri", { rank: 1 }], // Real Madrid
+    ["t_1cpjqO", { rank: 1 }], // Bayern
+    ["t_1gkhxH", { rank: 1 }], // Arsenal
+    ["t_0BrMnM", { rank: 2 }], // Liverpool
+    ["t_2bl_a", { rank: 1 }], // 2. Bundesliga 1st
+    ["t_2bl_b", { rank: 2 }], // 2. Bundesliga 2nd
+    ["t_2bl_c", { rank: 9 }],
+    ["t_2bl_d", { rank: 12 }],
+    ["t_mid_a", { rank: 10 }],
+    ["t_mid_b", { rank: 12 }],
+  ]);
+
+  const atletiBetis56 = match(
+    "atleti-betis-5-6",
+    LALIGA,
+    "2026-12-06",
+    "t_3NIiXl",
+    "t_betis",
+    5,
+    6,
+  );
+  const barcaAtleti21 = match(
+    "barca-atleti-2-1",
+    LALIGA,
+    "2026-12-02",
+    "t_32jSEF",
+    "t_3NIiXl",
+    2,
+    1,
+  );
+  const barcaCelta60 = match(
+    "barca-celta-6-0",
+    LALIGA,
+    "2026-12-05",
+    "t_32jSEF",
+    "t_celta",
+    6,
+    0,
+  );
+  const arsenalLiv00 = match(
+    "arsenal-liv-0-0",
+    PL,
+    "2026-12-06",
+    "t_1gkhxH",
+    "t_0BrMnM",
+    0,
+    0,
+  );
+  const uclRealBayern32 = match(
+    "ucl-real-bayern-3-2",
+    UCL,
+    "2026-12-03",
+    "t_4NZcri",
+    "t_1cpjqO",
+    3,
+    2,
+  );
+  const uclRealBayern10 = match(
+    "ucl-real-bayern-1-0",
+    UCL,
+    "2026-12-03",
+    "t_4NZcri",
+    "t_1cpjqO",
+    1,
+    0,
+  );
+  const plMid43 = match(
+    "pl-mid-4-3",
+    PL,
+    "2026-12-06",
+    "t_mid_a",
+    "t_mid_b",
+    4,
+    3,
+  );
+  const bl2Top66 = match(
+    "bl2-top-6-6",
+    BL2,
+    "2026-12-06",
+    "t_2bl_a",
+    "t_2bl_b",
+    6,
+    6,
+  );
+  const bl2Mid66 = match(
+    "bl2-mid-6-6",
+    BL2,
+    "2026-12-06",
+    "t_2bl_c",
+    "t_2bl_d",
+    6,
+    6,
+  );
+
+  // Top-4 LaLiga 5-6 thriller beats a tight 2-1 big-club clash and a 6-0 blowout
+  assert.equal(
+    selectMatchOfTheWeek([barcaAtleti21, barcaCelta60, atletiBetis56], ranks)
+      .id,
+    "atleti-betis-5-6",
+  );
+  // High-stakes LaLiga 1v3 2-1 still beats a mid-table Top-5 4-3 and any 2. Bundesliga 6-6
+  assert.equal(
+    selectMatchOfTheWeek([bl2Top66, bl2Mid66, plMid43, barcaAtleti21], ranks)
+      .id,
+    "barca-atleti-2-1",
+  );
+  // Even a tight 1-0 UCL clash of giants beats a 2. Bundesliga 1st vs 2nd 6-6
+  assert.ok(
+    matchOfTheWeekScore(uclRealBayern10, ranks) >
+      matchOfTheWeekScore(bl2Top66, ranks),
+  );
+  // A UCL 3-2 clash of giants edges a Top-4 domestic 5-6 thriller
+  assert.ok(
+    matchOfTheWeekScore(uclRealBayern32, ranks) >
+      matchOfTheWeekScore(atletiBetis56, ranks),
+  );
+  // A 0-0 stalemate loses to genuine Top-5 goal fests, and a 6-0 blowout scores below a tight clash
+  assert.ok(
+    matchOfTheWeekScore(plMid43, ranks) >
+      matchOfTheWeekScore(arsenalLiv00, ranks),
+  );
+  assert.ok(
+    matchOfTheWeekScore(barcaAtleti21, ranks) >
+      matchOfTheWeekScore(barcaCelta60, ranks),
+  );
+  // Mid-table 2. Bundesliga 6-6 is ineligible on prestige scopes and scores below Top-5 clashes
+  assert.equal(
+    isMatchWorthShowing({ ...bl2Mid66, shots: [{ teamId: "t_2bl_c" }] }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.ok(
+    matchOfTheWeekScore(arsenalLiv00, ranks) >
+      matchOfTheWeekScore(bl2Mid66, ranks),
+  );
 });
 
 test("expected goals accumulate per team and an own goal counts for the other side", () => {

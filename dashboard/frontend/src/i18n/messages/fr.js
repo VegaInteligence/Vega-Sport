@@ -169,7 +169,7 @@ export default Object.freeze({
   "home.liveForecastAria":
     "Probabilités en direct : {home} {homePct} %, nul {drawPct} %, {away} {awayPct} %",
 
-  "home.motwKicker": "Le choc de la semaine",
+  "home.motwKicker": "Le match de la semaine",
   "home.scoreAria": "Score {home} à {away}, voir le match",
   "home.matchDetailToggle": "Détail du match",
   "home.cumXg": "xG cumulés",

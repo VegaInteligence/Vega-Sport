@@ -417,22 +417,63 @@ export function isMatchWorthShowing(match, { hasPrestigeScope = false } = {}) {
   return PRESTIGE_IDS.has(leagueOf(match)) || featuredCount(match) > 0;
 }
 
-/** The week's showcase: a meeting of big clubs, ideally near the top of the table. */
+/**
+ * Match of the Week score balancing competition/club/table stakes with on-pitch spectacle.
+ * Mirrors `showcaseScoreSql` in backend/api/src/routes/home.mjs.
+ */
+export function matchOfTheWeekScore(match, ranks = new Map()) {
+  if (!match) return -Infinity;
+  const league = leagueOf(match);
+  const competition =
+    league === CHAMPIONS_LEAGUE_ID
+      ? 10
+      : TOP_FIVE_IDS.includes(league)
+        ? 8
+        : league === EUROPA_LEAGUE_ID || league === CONFERENCE_LEAGUE_ID
+          ? 6
+          : 0;
+  const clubs = featuredCount(match) * 3;
+  const rh = ranks.get(match.home?.id)?.rank,
+    ra = ranks.get(match.away?.id)?.rank;
+  const rankPoints =
+    (rh > 0 && rh <= 4 ? 2 : 0) +
+    (ra > 0 && ra <= 4 ? 2 : 0) +
+    (rh > 0 && ra > 0 && rh <= 4 && ra <= 4 ? 2 : 0) +
+    (rh > 0 && ra > 0 && rh <= 2 && ra <= 2 ? 1 : 0);
+  const hs = match.home?.score,
+    as = match.away?.score;
+  let spectacle = 0;
+  if (hasScore(hs) && hasScore(as)) {
+    const goals = hs + as,
+      margin = Math.abs(hs - as),
+      loser = Math.min(hs, as);
+    const closeness =
+      goals >= 4 && margin <= 1
+        ? 4
+        : goals >= 2 && margin <= 1
+          ? 2
+          : goals === 0
+            ? -2
+            : 0;
+    spectacle =
+      2 * Math.min(loser, 3) + Math.min(Math.max(goals - 2, 0), 5) + closeness;
+  }
+  return (
+    competition +
+    clubs +
+    rankPoints +
+    spectacle +
+    (match.shots?.length ? 1 : 0)
+  );
+}
+
+/** The week's showcase: balances stakes/prestige with how the match played out. */
 export function selectMatchOfTheWeek(results, ranks = new Map()) {
   let best = null,
     bestScore = -Infinity;
   for (const match of results || []) {
-    const clubs = featuredCount(match);
-    const rh = ranks.get(match.home?.id)?.rank,
-      ra = ranks.get(match.away?.id)?.rank;
-    const score =
-      clubs * 4 +
-      (rh && rh <= 4 ? 2 : 0) +
-      (ra && ra <= 4 ? 2 : 0) +
-      (rh && ra && Math.max(rh, ra) <= 3 ? 2 : 0) +
-      (leagueOf(match) === CHAMPIONS_LEAGUE_ID ? 3 : 0) +
-      (TOP_FIVE_IDS.includes(leagueOf(match)) ? 1 : 0) +
-      (match.shots?.length ? 1 : 0);
+    if (!match) continue;
+    const score = matchOfTheWeekScore(match, ranks);
     if (
       score > bestScore ||
       (score === bestScore && kickoffTime(match) > kickoffTime(best))

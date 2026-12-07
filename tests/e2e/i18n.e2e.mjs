@@ -344,7 +344,7 @@ try {
   // E6: Home page body localization (EN + RU desktop, RU mobile 393px) with zero French leakage
   {
     const FR_LEAK_MARKERS = [
-      "Le choc de la semaine",
+      "Le match de la semaine",
       "Joueur de la semaine",
       "Ils ont aussi brillé",
       "Le classement n’est pas encore publié",

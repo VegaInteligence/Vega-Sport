@@ -57,6 +57,8 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   assert.match(sql, /season_stats AS MATERIALIZED/, "GH374-5: season_stats must aggregate home_season_players without joining all player_grade_editions upfront");
   assert.doesNotMatch(sql, /SELECT match_id FROM billboard_window UNION SELECT match_id FROM upcoming_candidates/, "GH374-5: importance must not run on all unranked upcoming_candidates");
   assert.match(sql, /base_showcase_weight/, "weekly must compute base_showcase_weight before probing api.match_shots in featured");
+  assert.doesNotMatch(sql, /api\.home_weight_v1\('showcase'/, "Match of the Week base_showcase_weight must use the balanced stakes+spectacle formula rather than pre-match-only showcase v1");
+  assert.match(sql, /2\*least\(\(m\.score_home\)::int,\(m\.score_away\)::int,3\)/, "base_showcase_weight must factor in on-pitch two-way scoring and spectacle");
   assert.match(sql, /FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint/, "featured shot probe must pin season_id at plan time");
   assert.match(sql, /api\.home_period\([^\n]+,3650\)/, "period must keep the latest played week of the season without a 14-day cutoff");
   assert.match(sql, /featured_curr_worth AS MATERIALIZED/, "featured must evaluate current-week worthiness before falling back to prev_featured");

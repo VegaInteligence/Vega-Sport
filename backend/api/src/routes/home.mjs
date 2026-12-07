@@ -204,6 +204,23 @@ export function homeReadQuery(filters, params, now, editions) {
   const instant = `${b(new Date(now).toISOString())}::timestamptz`;
   const weight = (alias, home, away) =>
     `api.home_weight_v1('editorial',${alias}.league_id,${alias}.${home},${alias}.${away},rh.rank,ra.rank,false,l.clubs,l.top_five)`;
+  // Match of the Week score (stakes/prestige + on-pitch spectacle), mirrored in home-insights.js `matchOfTheWeekScore`.
+  const showcaseScoreSql = (league, homeClub, awayClub, homeScore, awayScore) => `(
+    CASE WHEN ${league}='l_0bfbkO' THEN 10 WHEN ${league}=ANY(l.top_five) THEN 8 WHEN ${league} IN ('l_38d9HA','l_2WZ2tt') THEN 6 ELSE 0 END
+    + 3*((${homeClub} IS NOT NULL)::int+(${awayClub} IS NOT NULL)::int)
+    + 2*coalesce((rh.rank<=4)::int,0)+2*coalesce((ra.rank<=4)::int,0)
+    + 2*coalesce((rh.rank<=4 AND ra.rank<=4)::int,0)+coalesce((rh.rank<=2 AND ra.rank<=2)::int,0)
+    + CASE WHEN ${scoreSql(homeScore)} AND ${scoreSql(awayScore)} THEN (
+        2*least((${homeScore})::int,(${awayScore})::int,3)
+        + least(greatest((${homeScore})::int+(${awayScore})::int-2,0),5)
+        + CASE
+            WHEN (${homeScore})::int+(${awayScore})::int>=4 AND abs((${homeScore})::int-(${awayScore})::int)<=1 THEN 4
+            WHEN (${homeScore})::int+(${awayScore})::int>=2 AND abs((${homeScore})::int-(${awayScore})::int)<=1 THEN 2
+            WHEN (${homeScore})::int+(${awayScore})::int=0 THEN -2
+            ELSE 0
+          END
+      ) ELSE 0 END
+  )`;
   const tableRow = (alias) => `jsonb_build_object('id',${alias}.team_id,'name',${alias}.name,'imageUrl',${alias}.image_url,'leagueId',${alias}.league_id,
     'played',${alias}.played,'points',${alias}.points,'goalsFor',${alias}.goals_for,'goalsAgainst',${alias}.goals_against,
     'cleanSheets',${alias}.clean_sheets,'results',${alias}.results,'cumulative',${alias}.cumulative,
@@ -359,7 +376,7 @@ dirty AS MATERIALIZED (
  m.home_club_id,m.away_club_id,
  m.score_home home_score,m.score_away away_score,
  ${weight("m", "home_club_id", "away_club_id")} editorial_weight,
- api.home_weight_v1('showcase',m.league_id,m.home_club_id,m.away_club_id,rh.rank,ra.rank,false,l.clubs,l.top_five) base_showcase_weight
+ ${showcaseScoreSql("m.league_id", "m.home_club_id", "m.away_club_id", "m.score_home", "m.score_away")} base_showcase_weight
  FROM window_meta m CROSS JOIN period p CROSS JOIN lists l LEFT JOIN ranks rh ON rh.team_internal_id=m.home_internal_id LEFT JOIN ranks ra ON ra.team_internal_id=m.away_internal_id
  WHERE m.status='finished' AND ${scoreSql("m.score_home")} AND ${scoreSql("m.score_away")}
  AND m.local_day BETWEEN p.start_day AND p.end_day AND m.local_day<=p.as_of_day
@@ -486,7 +503,7 @@ grade_leaders AS (
  coalesce((m.kickoff_at AT TIME ZONE 'Europe/Paris')::date,m.day) local_day,
  fch.team_id home_club_id,fca.team_id away_club_id,
  m.score_home home_score,m.score_away away_score,
- api.home_weight_v1('showcase',se.league_id,fch.team_id,fca.team_id,rh.rank,ra.rank,false,l.clubs,l.top_five) base_showcase_weight
+ ${showcaseScoreSql("se.league_id", "fch.team_id", "fca.team_id", "m.score_home", "m.score_away")} base_showcase_weight
  FROM prev_window_raw m
  JOIN scope_editions se ON se.competition_season_id=m.competition_season_id
  CROSS JOIN prev_period p CROSS JOIN lists l

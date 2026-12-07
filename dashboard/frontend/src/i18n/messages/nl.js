@@ -168,7 +168,7 @@ export default Object.freeze({
   "home.liveForecastAria":
     "Live kansen: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
 
-  "home.motwKicker": "Topper van de week",
+  "home.motwKicker": "Wedstrijd van de week",
   "home.scoreAria": "Stand {home} tegen {away}, bekijk wedstrijd",
   "home.matchDetailToggle": "Wedstrijddetails",
   "home.cumXg": "Cumulatieve xG",
