@@ -1,0 +1,113 @@
+"""Pure unit and contract tests for migration 221 & vega.preview_insights (no DB required)."""
+
+from pathlib import Path
+import re
+import unittest
+
+from vega import open_matchday_restore
+from vega.preview_insights import (
+    SLOTS,
+    channel_of_y,
+    final_third_channels_from_heatmap,
+    slot_of_position,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATION = ROOT / "sql" / "221_match_preview_insights.sql"
+
+
+class PreviewInsightsUnitTest(unittest.TestCase):
+    def test_slot_of_position_defenders_and_wingbacks(self):
+        self.assertEqual(slot_of_position(32, "4-3-3"), "LB")
+        self.assertEqual(slot_of_position(34, "4-3-3"), "CB")
+        self.assertEqual(slot_of_position(35, "4-3-3"), "CB")
+        self.assertEqual(slot_of_position(36, "4-3-3"), "CB")
+        self.assertEqual(slot_of_position(38, "4-3-3"), "RB")
+        self.assertEqual(slot_of_position(51, "3-4-3"), "LB")
+        self.assertEqual(slot_of_position(59, "3-4-3"), "RB")
+        self.assertEqual(slot_of_position(72, "3-4-3"), "LB")
+        self.assertEqual(slot_of_position(78, "3-4-3"), "RB")
+        self.assertEqual(slot_of_position(42, "4-2-3-1"), "LB")
+        self.assertEqual(slot_of_position(48, "4-2-3-1"), "RB")
+
+    def test_slot_of_position_midfielders_and_forwards(self):
+        self.assertEqual(slot_of_position(64, "4-2-3-1"), "CDM")
+        self.assertEqual(slot_of_position(65, "4-3-3"), "CDM")
+        self.assertEqual(slot_of_position(66, "4-2-3-1"), "CDM")
+        self.assertEqual(slot_of_position(74, "4-3-3"), "CM")
+        self.assertEqual(slot_of_position(75, "4-3-3"), "CM")
+        self.assertEqual(slot_of_position(76, "4-3-3"), "CM")
+        self.assertEqual(slot_of_position(85, "4-2-3-1"), "CAM")
+        self.assertEqual(slot_of_position(84, "3-4-2-1"), "CAM")
+        self.assertEqual(slot_of_position(82, "4-2-3-1"), "LW")
+        self.assertEqual(slot_of_position(88, "4-2-3-1"), "RW")
+        self.assertEqual(slot_of_position(72, "4-4-2"), "LW")
+        self.assertEqual(slot_of_position(78, "4-4-2"), "RW")
+        self.assertEqual(slot_of_position(105, "4-3-3"), "CF")
+        self.assertEqual(slot_of_position(102, "4-3-3"), "LW")
+        self.assertEqual(slot_of_position(108, "4-3-3"), "RW")
+        self.assertEqual(slot_of_position(103, "4-3-3"), "LW")
+        self.assertEqual(slot_of_position(107, "4-3-3"), "RW")
+        self.assertEqual(slot_of_position(103, "4-2-4"), "CF")
+        self.assertEqual(slot_of_position(107, "4-2-4"), "CF")
+        self.assertEqual(slot_of_position(95, "4-2-3-1", top_pos=105), "CAM")
+        self.assertEqual(slot_of_position(95, "4-4-1-1", top_pos=95), "CF")
+
+    def test_slot_of_position_excludes_gk_and_generic_subs(self):
+        for pos in (None, 0, 1, 2, 3, 11):
+            self.assertIsNone(slot_of_position(pos, "4-3-3"))
+
+    def test_every_returned_slot_is_canonical(self):
+        for formation in (None, "4-3-3", "3-4-3", "4-2-3-1", "4-4-2", "4-2-4"):
+            for pos in range(0, 120):
+                slot = slot_of_position(pos, formation)
+                if slot is not None:
+                    self.assertIn(slot, SLOTS)
+
+    def test_channel_of_y_matches_vega_orientation(self):
+        # y=0 is right touchline, y=max is left touchline (210_audit_secondary_refinements.sql)
+        self.assertEqual(channel_of_y(0.0, 100.0), "right")
+        self.assertEqual(channel_of_y(33.0, 100.0), "right")
+        self.assertEqual(channel_of_y(50.0, 100.0), "centre")
+        self.assertEqual(channel_of_y(67.0, 100.0), "left")
+        self.assertEqual(channel_of_y(100.0, 100.0), "left")
+        self.assertEqual(channel_of_y(10.0, 68.0), "right")
+        self.assertEqual(channel_of_y(34.0, 68.0), "centre")
+        self.assertEqual(channel_of_y(60.0, 68.0), "left")
+        self.assertIsNone(channel_of_y(None, 100.0))
+
+    def test_final_third_channels_from_heatmap(self):
+        cells = [0] * 192
+        # Row 0..3 = right, col 11..15 = full final third, col 10 = 1/3 weight
+        cells[0 * 16 + 11] = 10  # right: +10
+        cells[2 * 16 + 10] = 6   # right: +2
+        # Row 4..7 = centre
+        cells[5 * 16 + 12] = 7   # centre: +7
+        # Row 8..11 = left
+        cells[9 * 16 + 14] = 15  # left: +15
+        # Own half cell ignored
+        cells[9 * 16 + 3] = 99
+        left, centre, right = final_third_channels_from_heatmap(cells)
+        self.assertAlmostEqual(left, 15.0)
+        self.assertAlmostEqual(centre, 7.0)
+        self.assertAlmostEqual(right, 12.0)
+        self.assertEqual(final_third_channels_from_heatmap([]), (0.0, 0.0, 0.0))
+
+    def test_migration_221_contract(self):
+        sql = MIGRATION.read_text(encoding="utf-8")
+        # Must be strictly online with lock timeout
+        self.assertRegex(sql, r"(?m)^-- vega:online[ \t]*$")
+        self.assertIn("SET LOCAL lock_timeout = '3s';", sql)
+        # No foreign keys locking core.* tables
+        self.assertNotRegex(sql, r"\bREFERENCES\s+core\.")
+        # No new api.* views (preserves ApiViewTest view count)
+        self.assertNotRegex(sql, r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+api\.")
+        # SECURITY DEFINER function must avoid wall-clock calls so ops.track_data_changes validates versions
+        fn_body = sql.split("CREATE OR REPLACE FUNCTION api.match_preview_bundle", 1)[1]
+        self.assertNotRegex(fn_body, r"(?i)\b(now\s*\(|current_timestamp|current_date|clock_timestamp)\b")
+        # Registered in open_matchday_restore.REVIEWED_SCHEMAS
+        self.assertIn("221_match_preview_insights.sql", open_matchday_restore.REVIEWED_SCHEMAS)
+
+
+if __name__ == "__main__":
+    unittest.main()

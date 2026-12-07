@@ -10,6 +10,7 @@ import time
 from psycopg import sql
 
 from .club_indicators import PAIRED, paired_columns
+from . import preview_insights
 from .schema_contract import PLAYER_STATS_COLUMNS
 from .store import dirty_scope_order
 from .metric_catalog import (
@@ -576,6 +577,7 @@ def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=Non
         conn.execute(STANDINGS_STALE_SQL, {"cs": cs})
     if full or teams:
         refresh_game_states(conn, cs, sid, None if teams is None else set(teams))
+        preview_insights.refresh_competition_season(conn, cs, sid, teams=None if teams is None else set(teams))
     if (full or pairs) and not defer_rollups:
         # The peers of a performance (055): the edition's histogram follows its statistics.
         conn.execute("SELECT agg.refresh_performance_distribution(%s)", (cs,))
