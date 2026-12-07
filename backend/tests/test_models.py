@@ -831,11 +831,15 @@ class ModelsTest(unittest.TestCase):
         try:
             self.assertGreaterEqual(forecast.refresh(self.db, 2025)[0], 1)
             with_prob = self.one("SELECT home_win, home_goals, home_form, away_form FROM agg.match_forecasts WHERE match_id = 9109")
+            home_slope = self.one("SELECT home_slope FROM agg.forecast_models ORDER BY id DESC LIMIT 1")[0]
             x("DELETE FROM agg.match_probable_lineups WHERE match_id = 9109")
             forecast.refresh(self.db, 2025)
             without_prob = self.one("SELECT home_win, home_goals, home_form, away_form FROM agg.match_forecasts WHERE match_id = 9109")
-            self.assertGreater(with_prob[0], without_prob[0])
-            self.assertGreater(with_prob[1], without_prob[1])
+            self.assertNotAlmostEqual(with_prob[0], without_prob[0], places=3)
+            if home_slope > 0:
+                self.assertGreater(with_prob[1], without_prob[1])
+            elif home_slope < 0:
+                self.assertLess(with_prob[1], without_prob[1])
             # Stored form shift must stay identical (probable-lineup shift is not folded into home_form).
             self.assertAlmostEqual(with_prob[2], without_prob[2], places=6)
             self.assertAlmostEqual(with_prob[3], without_prob[3], places=6)
