@@ -618,9 +618,10 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
      AND ts.season_id = f.season_id
      AND ts.team_id IN (f.home_team_id, f.away_team_id)
   ),
-  -- Detect players who left the club mid-season (mirrors probable.py:811-835, 1007-1013):
+  -- Detect players who left a non-national club mid-season (mirrors probable.py:811-835, 1007-1013):
   -- either they appeared later for another non-national club, or the club's current Transfermarkt
   -- squad snapshot (read on/after their last appearance for the club) no longer lists them.
+  -- Gated on ct.is_national IS NOT TRUE so international fixtures never mark club players as departed.
   player_latest_club AS (
     SELECT
       sc.player_id,
@@ -648,10 +649,12 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
           AND coalesce(m.kickoff_at, (m.match_date + time '12:00') AT TIME ZONE 'UTC') < f.kickoff_at
       ) AS last_club_day
     FROM squad_candidates sc
+    JOIN core.teams ct ON ct.id = sc.team_id AND ct.is_national IS NOT TRUE
   ),
   tm_club_squads AS MATERIALIZED (
     SELECT i.entity_id AS team_id, q.player_key, q.read_on
     FROM team_sides ts
+    JOIN core.teams ct ON ct.id = ts.team_id AND ct.is_national IS NOT TRUE
     JOIN core.provider_ids i
       ON i.entity_type = 'team' AND i.provider = 'transfermarkt' AND i.is_current AND i.entity_id = ts.team_id
     JOIN LATERAL (

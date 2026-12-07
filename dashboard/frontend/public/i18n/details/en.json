@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Reminder badge cleared on this device.",
   "match.preview.alertIcsTitle": "Download calendar event (.ics)",
   "match.preview.alertIcsReady": ".ics file downloaded with your selected reminders.",
+  "match.preview.alertIcsDateOnlyReady": ".ics file downloaded as an all-day event (kickoff time TBC).",
+  "match.preview.alertDateOnlyNote": "Kickoff time not yet confirmed: exported as an all-day event without timed reminders.",
   "match.preview.alertIcsNote": "Imports into Apple Calendar, Google Calendar, or Outlook. Live push notifications are not yet available.",
   "match.preview.verdictTitle": "Model verdict",
   "match.preview.confidence.low": "Low confidence",

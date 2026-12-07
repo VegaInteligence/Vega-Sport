@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Отметка снята на этом устройстве.",
   "match.preview.alertIcsTitle": "Скачать событие календаря (.ics)",
   "match.preview.alertIcsReady": "Файл .ics скачан с выбранными напоминаниями.",
+  "match.preview.alertIcsDateOnlyReady": "Файл .ics скачан как событие на весь день (время начала уточняется).",
+  "match.preview.alertDateOnlyNote": "Время начала ещё не подтверждено: экспортируется как событие на весь день без напоминаний по времени.",
   "match.preview.alertIcsNote": "Подходит для Apple Calendar, Google Календаря и Outlook. Push-уведомления в реальном времени пока недоступны.",
   "match.preview.verdictTitle": "Вердикт модели",
   "match.preview.confidence.low": "Низкая уверенность",

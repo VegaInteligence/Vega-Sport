@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Markierung auf diesem Gerät entfernt.",
   "match.preview.alertIcsTitle": "Kalenderereignis herunterladen (.ics)",
   "match.preview.alertIcsReady": ".ics-Datei mit gewählten Erinnerungen heruntergeladen.",
+  "match.preview.alertIcsDateOnlyReady": ".ics-Datei als ganztägiges Ereignis heruntergeladen (Anstoßzeit noch offen).",
+  "match.preview.alertDateOnlyNote": "Anstoßzeit noch nicht bestätigt: Wird als ganztägiges Ereignis ohne zeitgesteuerte Erinnerungen exportiert.",
   "match.preview.alertIcsNote": "Für Apple Kalender, Google Kalender oder Outlook. Live-Push-Benachrichtigungen sind noch nicht verfügbar.",
   "match.preview.verdictTitle": "Modell-Prognose",
   "match.preview.confidence.low": "Geringe Sicherheit",

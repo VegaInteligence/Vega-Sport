@@ -121,6 +121,9 @@ class PreviewInsightsUnitTest(unittest.TestCase):
         self.assertIn("archive_removed_competition_season_id", sql)
         self.assertIn("ON agg.team_attacking_zones", sql)
         self.assertIn("ON agg.team_conceded_by_position", sql)
+        # Club-departure detection must exclude national teams so international matches stay intact
+        self.assertIn("JOIN core.teams ct ON ct.id = sc.team_id AND ct.is_national IS NOT TRUE", sql)
+        self.assertIn("JOIN core.teams ct ON ct.id = ts.team_id AND ct.is_national IS NOT TRUE", sql)
         # Psycopg SQL templates must never contain unescaped literal '%' modulo operators
         for name, stmt in (("ATTACKING_ZONES_SQL", ATTACKING_ZONES_SQL), ("CONCEDED_BY_POSITION_SQL", CONCEDED_BY_POSITION_SQL)):
             # Strip valid %% escapes and %(name)s / %s placeholders; zero bare '%' may remain

@@ -5,6 +5,7 @@ import { formatClock, formatShortDate } from "../i18n/details-client.js";
 import {
   DEFAULT_ALERT_PREFS,
   downloadMatchIcs,
+  hasConfirmedKickoff,
   loadMatchAlert,
   saveMatchAlert,
 } from "../services/match-alerts.js";
@@ -44,12 +45,14 @@ export default function MatchAlertButton({ match }) {
     };
   }, [open]);
 
-  if (!match?.id || (!match.timeUtc && !match.date)) return null;
+  const timedKickoff = hasConfirmedKickoff(match);
+  const hasDate = /^\d{4}-\d{2}-\d{2}$/.test(String(match?.date || "").trim());
+  if (!match?.id || (!timedKickoff && !hasDate)) return null;
 
   const homeName = match.home?.name || "";
   const awayName = match.away?.name || "";
   const kickoffDay = match.date ? formatShortDate(match.date, locale) : "";
-  const kickoffClock = match.timeUtc ? formatClock(match.timeUtc, locale) : "";
+  const kickoffClock = timedKickoff ? formatClock(match.timeUtc || match.time_utc, locale) : "";
   const kickoffLabel = [kickoffDay, kickoffClock].filter(Boolean).join(" · ");
 
   const toggle = (key) => {
@@ -59,8 +62,10 @@ export default function MatchAlertButton({ match }) {
 
   const handleAddToCalendar = () => {
     const alarms = [];
-    if (prefs.lineups) alarms.push({ minutesBefore: 60, label: td("match.preview.alertLineups") });
-    if (prefs.kickoff) alarms.push({ minutesBefore: 15, label: td("match.preview.alertKickoff") });
+    if (timedKickoff) {
+      if (prefs.lineups) alarms.push({ minutesBefore: 60, label: td("match.preview.alertLineups") });
+      if (prefs.kickoff) alarms.push({ minutesBefore: 15, label: td("match.preview.alertKickoff") });
+    }
     const ok = downloadMatchIcs(match, {
       alarms,
       description: `${homeName} – ${awayName}${match.league ? ` (${match.league})` : ""}`,
@@ -68,7 +73,9 @@ export default function MatchAlertButton({ match }) {
     if (!ok) return;
     const saved = saveMatchAlert(match.id, { ...prefs, added: true });
     setPrefs(saved);
-    setFeedback(td("match.preview.alertIcsReady"));
+    setFeedback(
+      timedKickoff ? td("match.preview.alertIcsReady") : td("match.preview.alertIcsDateOnlyReady"),
+    );
   };
 
   const handleClear = () => {
@@ -109,24 +116,28 @@ export default function MatchAlertButton({ match }) {
             </p>
           </header>
 
-          <div className={s.list}>
-            {rows.map(([key, label, sub]) => (
-              <div key={key} className={s.row}>
-                <span className={s.label}>
-                  <b>{label}</b>
-                  <small>{sub}</small>
-                </span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={Boolean(prefs[key])}
-                  aria-label={label}
-                  className={s.switch}
-                  onClick={() => toggle(key)}
-                />
-              </div>
-            ))}
-          </div>
+          {timedKickoff ? (
+            <div className={s.list}>
+              {rows.map(([key, label, sub]) => (
+                <div key={key} className={s.row}>
+                  <span className={s.label}>
+                    <b>{label}</b>
+                    <small>{sub}</small>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(prefs[key])}
+                    aria-label={label}
+                    className={s.switch}
+                    onClick={() => toggle(key)}
+                  />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className={s.fine}>{td("match.preview.alertDateOnlyNote")}</p>
+          )}
 
           <div className={s.actions}>
             <button

@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Markering gewist op dit apparaat.",
   "match.preview.alertIcsTitle": "Agenda-item downloaden (.ics)",
   "match.preview.alertIcsReady": ".ics-bestand gedownload met de gekozen herinneringen.",
+  "match.preview.alertIcsDateOnlyReady": ".ics-bestand gedownload als dagvullend evenement (aftraptijd nog te bevestigen).",
+  "match.preview.alertDateOnlyNote": "Aftraptijd nog niet bevestigd: geëxporteerd als dagvullend evenement zonder tijdgebonden herinneringen.",
   "match.preview.alertIcsNote": "Werkt in Apple Agenda, Google Agenda of Outlook. Live pushmeldingen zijn nog niet beschikbaar.",
   "match.preview.verdictTitle": "Modelverdict",
   "match.preview.confidence.low": "Lage zekerheid",

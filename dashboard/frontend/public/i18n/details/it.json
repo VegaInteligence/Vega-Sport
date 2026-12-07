@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Contrassegno rimosso su questo dispositivo.",
   "match.preview.alertIcsTitle": "Scarica evento calendario (.ics)",
   "match.preview.alertIcsReady": "File .ics scaricato con i promemoria scelti.",
+  "match.preview.alertIcsDateOnlyReady": "File .ics scaricato come evento per l’intera giornata (orario da confermare).",
+  "match.preview.alertDateOnlyNote": "Orario del calcio d’inizio non ancora confermato: esportato come evento giornaliero, senza promemoria orari.",
   "match.preview.alertIcsNote": "Importabile in Apple Calendario, Google Calendar o Outlook. Le notifiche push in diretta non sono ancora disponibili.",
   "match.preview.verdictTitle": "Verdetto del modello",
   "match.preview.confidence.low": "Fiducia bassa",

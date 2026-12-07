@@ -99,6 +99,31 @@ function formatIcsUtc(date) {
   );
 }
 
+function formatIcsDate(date) {
+  return (
+    date.getUTCFullYear() +
+    pad2(date.getUTCMonth() + 1) +
+    pad2(date.getUTCDate())
+  );
+}
+
+function parseIsoDateOnly(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || "").trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return dt;
+}
+
+/** True only when the fixture has a confirmed kickoff timestamp (not a date-only placeholder). */
+export function hasConfirmedKickoff(match) {
+  const raw = match?.timeUtc || match?.time_utc || "";
+  return typeof raw === "string" && /T\d{2}:\d{2}/.test(raw) && Number.isFinite(Date.parse(raw));
+}
+
 function escapeIcsText(value) {
   return String(value || "")
     .replace(/\\/g, "\\\\")
@@ -108,36 +133,59 @@ function escapeIcsText(value) {
 }
 
 /**
- * Build a valid RFC 5545 .ics calendar payload with selectable VALARM reminders.
- * `alarms`: array of { minutesBefore: number, label: string }. Defaults to one 60-min alarm.
- * Returns null if the match has no valid kickoff timestamp.
+ * Build a valid RFC 5545 .ics calendar payload.
+ * - Confirmed kickoff (`timeUtc` with clock time): timed VEVENT + selectable VALARM reminders.
+ * - Date-only fixture (`date` without confirmed kickoff): all-day VALUE=DATE VEVENT with zero
+ *   kickoff-relative VALARMs (never substitutes an invented kickoff hour).
+ * Returns null if the match has neither a valid kickoff timestamp nor a valid YYYY-MM-DD date.
  */
 export function buildMatchIcs(
   match,
   { alarms = null, alarmLabel = "Compositions officielles (H-1)", description = "" } = {},
 ) {
-  const rawTime = match?.timeUtc || (match?.date ? `${match.date}T12:00:00Z` : null);
-  const startMs = Date.parse(rawTime || "");
-  if (!Number.isFinite(startMs)) return null;
-  const start = new Date(startMs);
-  const end = new Date(startMs + 2 * 60 * 60 * 1000);
+  const confirmed = hasConfirmedKickoff(match);
   const home = match?.home?.name || "Home";
   const away = match?.away?.name || "Away";
   const summary = `${home} – ${away}`;
   const location = match?.venue?.name || match?.stadium || "";
-  const uid = `${match?.id || startMs}@vega-sport.app`;
 
-  const resolvedAlarms = Array.isArray(alarms)
-    ? alarms.filter((a) => Number.isFinite(a?.minutesBefore) && a.minutesBefore > 0)
-    : [{ minutesBefore: 60, label: alarmLabel }];
+  let dtStamp;
+  let dtStartLine;
+  let dtEndLine;
+  let uidFallback;
+  let alarmLines = [];
 
-  const alarmLines = resolvedAlarms.flatMap((a) => [
-    "BEGIN:VALARM",
-    `TRIGGER:-PT${Math.round(a.minutesBefore)}M`,
-    "ACTION:DISPLAY",
-    `DESCRIPTION:${escapeIcsText(`${summary} · ${a.label}`)}`,
-    "END:VALARM",
-  ]);
+  if (confirmed) {
+    const startMs = Date.parse(match.timeUtc || match.time_utc);
+    const start = new Date(startMs);
+    const end = new Date(startMs + 2 * 60 * 60 * 1000);
+    dtStamp = formatIcsUtc(start);
+    dtStartLine = `DTSTART:${formatIcsUtc(start)}`;
+    dtEndLine = `DTEND:${formatIcsUtc(end)}`;
+    uidFallback = startMs;
+
+    const resolvedAlarms = Array.isArray(alarms)
+      ? alarms.filter((a) => Number.isFinite(a?.minutesBefore) && a.minutesBefore > 0)
+      : [{ minutesBefore: 60, label: alarmLabel }];
+
+    alarmLines = resolvedAlarms.flatMap((a) => [
+      "BEGIN:VALARM",
+      `TRIGGER:-PT${Math.round(a.minutesBefore)}M`,
+      "ACTION:DISPLAY",
+      `DESCRIPTION:${escapeIcsText(`${summary} · ${a.label}`)}`,
+      "END:VALARM",
+    ]);
+  } else {
+    const dayStart = parseIsoDateOnly(match?.date);
+    if (!dayStart) return null;
+    const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+    dtStamp = `${formatIcsDate(dayStart)}T000000Z`;
+    dtStartLine = `DTSTART;VALUE=DATE:${formatIcsDate(dayStart)}`;
+    dtEndLine = `DTEND;VALUE=DATE:${formatIcsDate(dayEnd)}`;
+    uidFallback = formatIcsDate(dayStart);
+  }
+
+  const uid = `${match?.id || uidFallback}@vega-sport.app`;
 
   const lines = [
     "BEGIN:VCALENDAR",
@@ -147,9 +195,9 @@ export function buildMatchIcs(
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",
     `UID:${escapeIcsText(uid)}`,
-    `DTSTAMP:${formatIcsUtc(start)}`,
-    `DTSTART:${formatIcsUtc(start)}`,
-    `DTEND:${formatIcsUtc(end)}`,
+    `DTSTAMP:${dtStamp}`,
+    dtStartLine,
+    dtEndLine,
     `SUMMARY:${escapeIcsText(summary)}`,
     ...(location ? [`LOCATION:${escapeIcsText(location)}`] : []),
     ...(description ? [`DESCRIPTION:${escapeIcsText(description)}`] : []),

@@ -205,10 +205,12 @@ export function keyPlayerRows(match, clubs, absents, insights) {
   if (!clubs?.value) return [];
   const data = clubs.value.data;
   const apiPlayers = insights?.players || {};
+  const lookupApi = (side, id) =>
+    apiPlayers[`${side}:${id}`] || (apiPlayers[id]?.side === side ? apiPlayers[id] : null);
   const absentMap = new Map();
   for (const side of ["home", "away"]) {
     for (const a of absents?.[side]?.view?.rows || []) {
-      absentMap.set(a.player.id, a);
+      absentMap.set(`${side}:${a.player.id}`, a);
     }
   }
 
@@ -234,17 +236,17 @@ export function keyPlayerRows(match, clubs, absents, insights) {
     const teamMatches = club.matches || 0;
     const last5Ids = last5IdsBySide[side];
 
-    // Club rank by Score Vega (/100)
+    // Club rank by Score Vega (/100) among active (non-departed) squad members
     const ranked = [...squad]
-      .filter((p) => p.minutes >= SEASON_MINUTES && isNumber(p.score))
+      .filter((p) => !lookupApi(side, p.id)?.departed && p.minutes >= SEASON_MINUTES && isNumber(p.score))
       .sort((a, b) => b.score - a.score);
     const rankById = new Map(ranked.map((p, i) => [p.id, i + 1]));
 
     for (const p of squad) {
       if (!(p.minutes > 0)) continue;
-      const api = apiPlayers[p.id] || null;
+      const api = lookupApi(side, p.id);
       if (api?.departed) continue;
-      const absence = absentMap.get(p.id) || null;
+      const absence = absentMap.get(`${side}:${p.id}`) || null;
       const absent = Boolean(absence) || api?.probableRole === "absent";
       const last5 = last5Ids.map((mid) => appGrade.get(`${club.id}:${p.id}:${mid}`) ?? null);
 

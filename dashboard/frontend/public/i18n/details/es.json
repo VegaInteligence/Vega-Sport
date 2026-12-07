@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Marca eliminada en este dispositivo.",
   "match.preview.alertIcsTitle": "Descargar evento de calendario (.ics)",
   "match.preview.alertIcsReady": "Archivo .ics descargado con los avisos elegidos.",
+  "match.preview.alertIcsDateOnlyReady": "Archivo .ics descargado como evento de todo el día (hora por confirmar).",
+  "match.preview.alertDateOnlyNote": "Hora de inicio aún sin confirmar: se exporta como evento de todo el día, sin recordatorios horarios.",
   "match.preview.alertIcsNote": "Importable en Apple Calendar, Google Calendar u Outlook. Las notificaciones push en directo aún no están disponibles.",
   "match.preview.verdictTitle": "Veredicto del modelo",
   "match.preview.confidence.low": "Confianza baja",

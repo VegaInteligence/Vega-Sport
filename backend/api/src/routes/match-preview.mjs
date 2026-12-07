@@ -542,7 +542,8 @@ export function buildPlayerInsights(raw) {
         assistPct = Math.round(clamp((1 - Math.exp(-lpA)) * 100, 0, 75));
       }
     }
-    out[p.playerId] = {
+    out[`${p.side}:${p.playerId}`] = {
+      playerId: p.playerId,
       side: p.side,
       departed: p.departed,
       rotation: p.rotation,

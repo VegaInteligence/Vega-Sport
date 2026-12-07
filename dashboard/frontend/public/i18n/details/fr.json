@@ -2347,6 +2347,8 @@
   "match.preview.alertDisabled": "Marqueur retiré sur cet appareil.",
   "match.preview.alertIcsTitle": "Télécharger l’événement calendrier (.ics)",
   "match.preview.alertIcsReady": "Fichier .ics téléchargé avec les rappels choisis.",
+  "match.preview.alertIcsDateOnlyReady": "Fichier .ics téléchargé en événement journée entière (horaire à confirmer).",
+  "match.preview.alertDateOnlyNote": "Horaire du coup d’envoi non confirmé : l’événement est ajouté en journée entière, sans rappel horaire.",
   "match.preview.alertIcsNote": "Importable dans Apple Calendrier, Google Agenda ou Outlook. Les notifications push en direct ne sont pas encore disponibles.",
   "match.preview.verdictTitle": "Verdict du modèle",
   "match.preview.confidence.low": "Confiance faible",
