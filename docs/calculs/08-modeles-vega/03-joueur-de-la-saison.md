@@ -48,7 +48,7 @@ $$\omega_m^{(E)} = a_m^{\text{SV}} \cdot \text{opp}_m^{\text{SV}}, \qquad \text{
 - **Ancre de plateau gelée ($\bar E_{E,0}$)** : moyenne Elo pré-édition de **tous les participants déclarés** de $E$ (gelée avant la 1re journée — ne dérive jamais vers le haut au fil des éliminations et ne réécrit jamais les matchs passés).
 - **Grille d'enjeux complète ($a_m^{\text{SV}}$)** :
   - Championnat domestique (phase régulière et play-offs de titre) : **`1,00×`** (play-offs de titre : `1,10×` optionnel selon config d'édition).
-  - Compétitions à élimination directe : poules / phase de ligue `1,00×` · barrages KO LDC / 16es CdM `1,08×` · 8es `1,15×` · quarts `1,25×` · demies `1,35×` · petite finale `1,10×` · finale UEL/UECL `1,35×` · finale LDC / Euro / Copa `1,50×` · finale CdM `1,60×`.
+  - Compétitions à élimination directe : poules / phase de ligue `1,00×` · barrages KO LDC (`Knockout round play-offs` / `stage = 'playoff'` / `1/16`, hors tours de qualification à `1,00×`) `1,08×` · 8es `1,15×` · quarts `1,25×` · demies `1,35×` · petite finale `1,10×` · finale UEL/UECL `1,35×` · finale LDC / Euro / Copa `1,50×` · finale CdM `1,60×`.
 - **Filtre garbage time** : identique à Score Vega v11 (`1,00×` / `0,60×` à $|\text{écart}| \ge 3$, normalisé par $\bar c^{\text{SV}}$ gelé, dénominateur $\tilde t_{pm} = (m_{pm}/90)(1 - 0.4 g_{pm})$).
 - **Neutralité de $\Delta_{\text{Elo}}$ sans `club_p`** *(P0 critique)* :
   - **Ledger $X^\circ$** : centré par **poste seul** (ou sur l'adversaire seul $\text{Elo}_{\text{opp}} - \bar E_{E,0}$), **JAMAIS** sur l'écart d'équipe $\text{Elo}_{\text{own}} - \text{Elo}_{\text{opp}}$ ! Sinon, retirer `club_p = 0` créerait un lourd malus négatif sur les attaquants des grands clubs (PSG, City, Real).

@@ -50,6 +50,8 @@ $$\text{opp}_m^{\text{SV}} = \mathrm{clip}\!\left(1 + \frac{\text{Elo}_{\text{op
 | **Coupe nationale** | `1,00×` | `1,00×` | `1,00×` | `1,00×` | `1,02×` | **`1,05×`** |
 | **Championnat & qualifications** *(incl. 3e place `1,00×`)* | `1,00×` | — | — | — | — | — |
 
+*(Classification des tours : reconnaître explicitement `Knockout round play-offs` et `stage = 'playoff'` au même rang que `1/16` pour les barrages à élimination directe — `1,08×` en LDC — tout en gardant les tours de qualification préliminaires strictement exclus à `1,00×`.)*
+
 ### C. Filtre garbage-time ($c_s^{\text{SV}}$ et exposition ajustée $\tilde t_{pm}$, via `core.shots`)
 
 - **Match compétitif (`|écart| ≤ 2` avant le tir)** : $c_s^{\text{SV}} = \mathbf{1,00}$ (pas de bonus clutch tardif sur Score Vega).
@@ -64,7 +66,7 @@ $$\text{opp}_m^{\text{SV}} = \mathrm{clip}\!\left(1 + \frac{\text{Elo}_{\text{op
 $$\tau(\text{elo}_{cs}) = \max\!\left(0.35,\; \exp\!\left(-\left(\frac{\max(0,\; 1780 - \text{elo}_{cs})}{340}\right)^2\right)\right)$$
 
 - Premier League (`1 826 Elo`) → **`1,000`** · Bundesliga / LaLiga / Serie A (`~1 700–1 720`) → **`~0,946–0,962`** · Ligue 1 (`~1 682`) → **`~0,920`** · Belgique / Pays-Bas (`1 555–1 570`) → **`0,645–0,683`** · MLS (`1 521`) → **`0,557`** · Qatar / Slovaquie (`≤ 1 431,6`) → **`0,350`** (plancher).
-- Pour les championnats domestiques, $\text{elo}_{cs}$ lit la moyenne Elo des **membres réels de la saison** ($L_{j,s}$, voir [Elo des championnats](06-elo-championnats.md)). Pour les coupes continentales (LDC, Europa, CdM Clubs), $\text{elo}_{cs}$ utilise le plateau de la phase ; pour les **sélections nationales**, il applique le **[pont hybride Clubs ↔ Sélections](05-elo-clubs-et-selections.md#4-pont-déchelle-clubs--sélections-verrouillé--pour-score-vega-v11--ballon-dor-v3)** calibré sur les effectifs ($\rho_m = \max(P_E, \min(\tilde R_{\text{opp}}, 1780))$, avec $P_E = -\infty$ sur les qualifications afin qu'un `7–0` contre Saint-Marin reste au plancher `0,35` tandis qu'Espagne–France à l'Euro vaut `1,00`). L'univers féminin utilise sa propre jauge ancrée à `1 780`.
+- Pour les championnats domestiques **et les coupes nationales**, $\text{elo}_{cs}$ lit la moyenne Elo des **membres réels de la saison** du championnat national ($L_{j,s}$, voir [Elo des championnats](06-elo-championnats.md)) : un indicateur explicite `is_international` sépare les compétitions internationales des coupes nationales (ne **jamais** déduire le caractère international depuis $a_m^{\text{SV}} > 1.0$, ce qui ferait sauter le plafond domestique en demi-finale/finale de coupe nationale !). Pour les coupes continentales (LDC, Europa, CdM Clubs), $\text{elo}_{cs}$ utilise le plateau de la phase ; pour les **sélections nationales**, il applique le **[pont hybride Clubs ↔ Sélections](05-elo-clubs-et-selections.md#4-pont-déchelle-clubs--sélections-verrouillé--pour-score-vega-v11--ballon-dor-v3)** calibré sur les effectifs ($\rho_m = \max(P_E, \min(\tilde R_{\text{opp}}, 1780))$, avec $P_E = -\infty$ sur les qualifications afin qu'un `7–0` contre Saint-Marin reste au plancher `0,35` tandis qu'Espagne–France à l'Euro vaut `1,00`). L'univers féminin utilise sa propre jauge ancrée à `1 780`.
 - **Application par compétition** : un joueur disputant à la fois la MLS ($\tau = 0,56$) et la Coupe du Monde ($\tau = 1,00$) voit son excès positif MLS traduit exactement à **`0,56`** et son excès positif Coupe du Monde à **`1,00`**, sans jamais pardonner un excès négatif ($\tau = 1$ si $\le 0$).
 
 ---

@@ -48,7 +48,7 @@ Table dédiée et découplée de `power.PRESTIGE` / `power.STAGE`, couvrant Pitc
 | **Coupe nationale** | `1,00×` | `1,00×` | `1,00×` | `1,00×` | `1,05×` | **`1,15×`** |
 | **Championnat & qualifications** *(incl. 3e place `1,00×`)* | `1,00×` | — | — | — | — | — |
 
-*(Supercoupes : `1,00×` sans prime d'enjeu et `0` en trophées ; matchs amicaux : exclus.)*
+*(Supercoupes : `1,00×` sans prime d'enjeu et `0` en trophées ; matchs amicaux : exclus. Classification des tours : reconnaître explicitement `Knockout round play-offs` et `stage = 'playoff'` au même rang que `1/16` dans `_stake_round()` — `1,15×` en LDC — tout en maintenant l'exclusion des tours de qualification préliminaires à `1,00×`.)*
 
 ### B. Poids de match ($d_m$), difficulté ($\tau_{cs}$) & suppression d'`env_bonus`
 
@@ -58,7 +58,7 @@ Table dédiée et découplée de `power.PRESTIGE` / `power.STAGE`, couvrant Pitc
 - **Traduction de compétition asymétrique ($\tau_{cs}$)** :
   $$\tau(\text{elo}_{cs}) = \max\!\left(0.35,\; \exp\!\left(-\left(\frac{\max(0,\; 1780 - \text{elo}_{cs})}{340}\right)^2\right)\right)$$
   - Premier League (`1 826`) → **`1,000`** · Bundesliga / LaLiga / Serie A (`~1 700–1 720`) → **`~0,946–0,962`** · Ligue 1 (`~1 682`) → **`~0,920`** · Belgique / Pays-Bas (`1 555–1 570`) → **`0,645–0,683`** · MLS (`1 521`) → **`0,557`** · Qatar / Slovaquie (`≤ 1 431,6`) → **`0,350`**.
-  - Sur les championnats domestiques, $\text{elo}_{cs}$ lit la moyenne Elo des **membres réels de la saison** ($L_{j,s}$, [Elo des championnats](06-elo-championnats.md)). Sur les coupes continentales (LDC, Europa, CdM Clubs), il utilise le plateau de la phase ; sur les **sélections nationales**, il applique le **[pont hybride Clubs ↔ Sélections](05-elo-clubs-et-selections.md#4-pont-déchelle-clubs--sélections-verrouillé--pour-score-vega-v11--ballon-dor-v3)** calibré par effectif ($\rho_m = \max(P_E, \min(\tilde R_{\text{opp}}, 1780))$, $P_E = -\infty$ en qualifications). Les attentes de blocs hors-buts utilisent $\Delta^*$ natif borné `±1,5`.
+  - Sur les championnats domestiques **et les coupes nationales**, $\text{elo}_{cs}$ lit la moyenne Elo des **membres réels de la saison** du championnat national ($L_{j,s}$, [Elo des championnats](06-elo-championnats.md)) : un indicateur explicite `is_international` distingue les compétitions internationales (ne **jamais** l'inférer depuis `stakes > 1.0`, ce qui ferait contourner la décote de ligue faible en demi-finale/finale de coupe nationale !). Sur les coupes continentales (LDC, Europa, CdM Clubs), il utilise le plateau de la phase ; sur les **sélections nationales**, il applique le **[pont hybride Clubs ↔ Sélections](05-elo-clubs-et-selections.md#4-pont-déchelle-clubs--sélections-verrouillé--pour-score-vega-v11--ballon-dor-v3)** calibré par effectif ($\rho_m = \max(P_E, \min(\tilde R_{\text{opp}}, 1780))$, $P_E = -\infty$ en qualifications). Les attentes de blocs hors-buts utilisent $\Delta^*$ natif borné `±1,5`.
   - **Application par compétition** : $\tau_{cs}$ multiplie **uniquement l'excès positif agrégé par compétition** ($\tau_{cs}\max(\text{excès}_{cs}, 0) + \min(\text{excès}_{cs}, 0)$). Un excès négatif en ligue mineure n'est jamais pardonné, et un joueur disputant à la fois la MLS (`0,56`) et la Coupe du Monde (`1,00`) conserve exactement le facteur de chaque compétition sans biais de bruit match-à-match.
 
 ### C. Momentum / Leverage ($\tilde c_s$, tir par tir via `core.shots`)
@@ -167,7 +167,8 @@ $$C_p^* = 1 - \exp(-H_p), \qquad H_p = \sum_e \text{share}_{p,e} \cdot \text{val
 - **Facteur de championnat** : $\exp(-(\max(0, \text{Elo}_{\max} - \text{Elo}_{\text{ligue}}) / 240)^2)$ (`Elo_max` gelé sur la meilleure 1re division masculine).
 - **Rangs en championnat** : `#1 = 100 %` · `#2 = 40 %` · `#3 = 20 %` · `#4 = 10 %` · `#5+ = 0 %`.
 - **Stades en coupes / tournois** : Vainqueur `100 %` · Finale `60 %` · Demie `40 %` · Quart `25 %` · Huitième `15 %` *(le stade le plus profond atteint remplace les précédents ; une seule ligne par joueur, équipe et édition)*.
-- **Bonus individuel *back-to-back*** : **`+15 %`** sur un trophée international/continental remporté si le **même joueur** avait déjà gagné l'**édition précédente** de cette même famille canonique (`share > 0`, couvrant ainsi la LDC annuelle comme la Coupe du Monde / Euro / Copa América quadriennales), avec invalidation automatique via `prev_won_run_id`.
+- **Bonus individuel *back-to-back*** : **`+15 %`** sur un trophée international/continental remporté si le **même joueur** avait déjà gagné l'**édition précédente** de cette même famille canonique (`share > 0`, couvrant ainsi la LDC annuelle comme la Coupe du Monde / Euro / Copa América quadriennales).
+  - **Contrat d'invalidation (`prev_won_run_id`)** : chaque run publié stocke l'identifiant (ou digest des vainqueurs) du dernier run publié des saisons antérieures ayant alimenté `prev_won` ; `due()`, `stale()` et `upgradeable()` comparent cette dépendance au dernier run publié de la saison précédente afin que toute publication tardive ou correction du palmarès de $N-1$ déclenche automatiquement le recalcul de la saison $N$.
 - **Part du joueur (`share`)** : $\min(1.0,\; \sum \text{minutes\_joueur} / \sum \text{minutes\_équipe})$ aux **minutes ordinaires** (`NATIONAL_PROXY_SHARE = 0.0`).
 
 ### B. Règle sur les saisons en cours (`finished = False`) — Acquis uniquement
@@ -197,3 +198,7 @@ $$C_p^* = 1 - \exp(-H_p), \qquad H_p = \sum_e \text{share}_{p,e} \cdot \text{val
 4. **Parité exacte décembre & juin** : $\mathrm{SD}(J \mid \text{poste})$ égal entre les 9 postes à **`±5 %`** près en décembre comme en mai ; gardiens avec/sans stats secondaires à écart-type identique.
 5. **Zéro trophée fictif en décembre** : tant qu'aucun rang `≤ 4` n'est mathématiquement garanti par `rank_secured(i)`, `C* = 0` sur le championnat.
 6. **Synchronisation API / UI** : `backend/api/src/routes/rankings.mjs` lit les paramètres `(3.5, 1.0)` de la courbe `I*` depuis les métadonnées du run (`spreads` / `settings`, avec repli `major >= 3` → `(3.5, 1.0)`), et aucune version interne (`v11`, `v3`, `VOR`) n'est exposée dans l'interface utilisateur.
+7. **Coupes nationales, barrages KO & invalidation $N-1$ (revue Codex PR `#466`)** :
+   - Une demi-finale ou finale de coupe nationale dans une ligue à `1 400 Elo` conserve strictement $\tau = 0,35$ (`is_international = False`).
+   - En LDC, un tour nommé `Knockout round play-offs` (`stage = 'playoff'`) reçoit exactement le même enjeu que `1/16` (`1,15×`), tandis que les tours de qualification restent à `1,00×`.
+   - Si le palmarès publié de la saison $N-1$ change après celui de $N$, `due()` / `stale()` marque immédiatement la saison $N$ à recalculer.
