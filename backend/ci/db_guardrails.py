@@ -35,11 +35,152 @@ UNSCOPED_AGG_VIEWS = (
     "agg.match_zonal_ppda",
 )
 
-PARTITIONED_CORE_TABLES_RE = re.compile(
-    r"\b(?:FROM|JOIN)\s+core\.(match_actions|shots|opta_lineup_details|team_heatmaps|"
-    r"player_match_stats|lineup_players|player_match_advanced)\b",
-    re.I,
-)
+SQL_CLAUSE_KEYWORDS = frozenset({
+    "where", "join", "left", "right", "inner", "outer", "full", "cross",
+    "on", "using", "group", "order", "having", "limit", "offset", "union",
+    "intersect", "except", "set", "returning", "fetch", "for", "window",
+})
+
+PG_TYPE_ALIASES = {
+    "int": "integer",
+    "int4": "integer",
+    "int2": "smallint",
+    "int8": "bigint",
+    "bool": "boolean",
+    "float4": "real",
+    "float8": "double precision",
+    "varchar": "character varying",
+    "timestamptz": "timestamp with time zone",
+    "timetz": "time with time zone",
+}
+
+
+def _extract_paren_group(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Return (inside, close_idx) for balanced parentheses starting at open_idx."""
+    if open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    i, n = open_idx, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i
+        i += 1
+    return None
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == "'":
+                    if j + 1 < n and text[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(text[i:j])
+            i = j
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _normalize_pg_type(raw_type: str) -> str:
+    t = re.sub(r"\s+", " ", raw_type.strip().lower())
+    # Strip array brackets temporarily, normalize base type, re-attach brackets.
+    arr = ""
+    while t.endswith("[]"):
+        arr += "[]"
+        t = t[:-2].strip()
+    t = re.sub(r"\s+array$", "", t)
+    if t != raw_type.strip().lower() and re.search(r"\barray\s*$", raw_type, re.I):
+        arr += "[]"
+    t = PG_TYPE_ALIASES.get(t, t)
+    return t + arr
+
+
+def _normalize_func_arg_types(raw_params: str) -> tuple[str, ...]:
+    """Extract canonical input argument type tuple from CREATE FUNCTION / REVOKE ON FUNCTION parameter lists."""
+    out: list[str] = []
+    for item in _split_top_level_commas(raw_params):
+        # Drop DEFAULT ... / = ...
+        item = re.split(r"\bDEFAULT\b|=", item, maxsplit=1, flags=re.I)[0].strip()
+        if not item:
+            continue
+        # Handle parameter modes: OUT params are excluded from PostgreSQL function identity signature.
+        mode_m = re.match(r"^(OUT|INOUT|IN|VARIADIC)\b\s+(.*)$", item, re.I)
+        if mode_m:
+            if mode_m.group(1).upper() == "OUT":
+                continue
+            item = mode_m.group(2).strip()
+        # Normalize trailing SQL `ARRAY` keyword to `[]` before separating optional param name from type.
+        item = re.sub(r"\s+array\s*$", "[]", item, flags=re.I)
+        # Distinguish "param_name type_name" vs bare "type_name" (incl. multi-word PG types).
+        multi_word_types = (
+            "double precision",
+            "character varying",
+            "timestamp with time zone",
+            "timestamp without time zone",
+            "time with time zone",
+            "time without time zone",
+            "bit varying",
+        )
+        low = re.sub(r"\s+", " ", item.lower())
+        matched_multi = None
+        for mwt in multi_word_types:
+            if low == mwt or low.startswith(mwt + "[") or low.startswith(mwt + "("):
+                matched_multi = low
+                break
+            m_tail = re.search(rf"\b({re.escape(mwt)}(?:\s*\([^)]*\))?(?:\[\])*)\s*$", low)
+            if m_tail:
+                matched_multi = m_tail.group(1)
+                break
+        if matched_multi is not None:
+            out.append(_normalize_pg_type(matched_multi))
+        else:
+            tokens = item.split()
+            # If 2+ tokens (e.g. "p_match_id integer" or "season_key smallint"), drop leading param name.
+            type_str = " ".join(tokens[1:]) if len(tokens) >= 2 else tokens[0]
+            out.append(_normalize_pg_type(type_str))
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -293,7 +434,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 f"`-- vega:online` migration runs {desc} on pre-existing table `{target}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
                             )
                         )
-            if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
+            if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
                 for m in re.finditer(r"\bREFERENCES\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
                     ref_target = m.group(1).lower()
                     if ref_target not in created_tables:
@@ -305,7 +446,33 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                             )
                         )
 
-    # M3: SECURITY DEFINER hygiene (SET search_path + REVOKE ALL FROM PUBLIC).
+    # M3: SECURITY DEFINER hygiene (SET search_path + overload-exact REVOKE ALL FROM PUBLIC).
+    revoked_exact: set[tuple[str, tuple[str, ...]]] = set()
+    revoked_bare: set[str] = set()
+    for stmt in stmts:
+        rev_m = re.match(
+            r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(.+?)\s+FROM\s+(?:[^;]*,\s*)?PUBLIC\b",
+            stmt,
+            re.I | re.S,
+        )
+        if not rev_m:
+            continue
+        for entry in _split_top_level_commas(rev_m.group(1)):
+            nm = re.match(r"^([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*(\(.*\))?$", entry.strip(), re.I | re.S)
+            if not nm:
+                continue
+            rname = nm.group(1).lower()
+            if nm.group(2) is not None:
+                revoked_exact.add((rname, _normalize_func_arg_types(nm.group(2)[1:-1])))
+            else:
+                revoked_bare.add(rname)
+
+    defined_overloads: dict[str, int] = {}
+    for stmt in stmts:
+        fm = re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*\(", stmt, re.I)
+        if fm:
+            defined_overloads[fm.group(1).lower()] = defined_overloads.get(fm.group(1).lower(), 0) + 1
+
     for stmt in stmts:
         fn_m = re.match(
             r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*\(",
@@ -318,6 +485,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         stmt_outer = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$", " ", stmt, flags=re.S)
         if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
             fn_name = fn_m.group(1)
+            fn_key = fn_name.lower()
             if not re.search(r"\bSET\s+search_path\s*=", stmt_outer, re.I):
                 violations.append(
                     Violation(
@@ -326,16 +494,18 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         f"SECURITY DEFINER function `{fn_name}` must declare `SET search_path = pg_catalog`.",
                     )
                 )
-            revoke_pat = re.compile(
-                rf"\bREVOKE\s+ALL\s+ON\s+FUNCTION\s+{re.escape(fn_name)}\b[^;]*\bFROM\s+PUBLIC\b",
-                re.I | re.S,
+            paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
+            arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
+            has_revoke = (fn_key, arg_sig) in revoked_exact or (
+                fn_key in revoked_bare and defined_overloads.get(fn_key, 0) == 1
             )
-            if not revoke_pat.search(clean):
+            if not has_revoke:
+                sig_str = ", ".join(arg_sig)
                 violations.append(
                     Violation(
                         "M3",
                         path_label,
-                        f"SECURITY DEFINER function `{fn_name}` must include `REVOKE ALL ON FUNCTION {fn_name}(...) FROM PUBLIC;`.",
+                        f"SECURITY DEFINER function `{fn_name}({sig_str})` must include `REVOKE ALL ON FUNCTION {fn_name}({sig_str}) FROM PUBLIC;`.",
                     )
                 )
 
@@ -417,16 +587,41 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                         "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
                     )
                 )
-        # W3: Any query touching partitioned core.* fact tables must filter season_id.
-        m_part = PARTITIONED_CORE_TABLES_RE.search(clean)
-        if m_part and not re.search(r"\bseason_id\b", clean, re.I):
-            violations.append(
-                Violation(
-                    "W3",
-                    path_label,
-                    f"Query reads partitioned table `core.{m_part.group(1)}` without a `season_id` predicate.",
-                )
-            )
+        # W3: Every partitioned core.* fact table read must constrain season_id in a predicate (not just SELECT projection).
+        part_re = re.compile(
+            r"\b(?:FROM|JOIN)\s+core\.(match_actions|shots|opta_lineup_details|team_heatmaps|"
+            r"player_match_stats|lineup_players|player_match_advanced)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
+            re.I,
+        )
+        # Split multi-CTE queries roughly at CTE boundaries `), <cte_name> AS (` so one CTE's season_id cannot mask another.
+        cte_chunks = re.split(r"\)\s*,\s*[a-z_][a-z0-9_]*\s+AS\s+(?:MATERIALIZED\s+|NOT\s+MATERIALIZED\s+)?\(", clean, flags=re.I)
+        for chunk in cte_chunks:
+            for m_part in part_re.finditer(chunk):
+                tbl = m_part.group(1)
+                raw_alias = m_part.group(2)
+                alias = raw_alias if raw_alias and raw_alias.lower() not in SQL_CLAUSE_KEYWORDS else None
+                tail = chunk[m_part.end() :]
+                if alias:
+                    pred_re = re.compile(
+                        rf"(?:\b{re.escape(alias)}\.season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                        rf"|(?:=|>=|<=|>|<)\s*{re.escape(alias)}\.season_id\b"
+                        rf"|\bUSING\s*\([^)]*\bseason_id\b)",
+                        re.I,
+                    )
+                else:
+                    pred_re = re.compile(
+                        r"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*\b(?:[a-z_][a-z0-9_]*\.)?season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                        r"|\bUSING\s*\([^)]*\bseason_id\b)",
+                        re.I,
+                    )
+                if not pred_re.search(tail):
+                    violations.append(
+                        Violation(
+                            "W3",
+                            path_label,
+                            f"Query reads partitioned table `core.{tbl}` without a constraining `season_id` predicate.",
+                        )
+                    )
     return violations
 
 

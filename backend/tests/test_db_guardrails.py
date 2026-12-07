@@ -84,6 +84,10 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "if_not_exists_spoof_index",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE IF NOT EXISTS core.matches (id int);\nCREATE INDEX idx_spoof ON core.matches(id);\n",
             ),
+            (
+                "alter_new_table_fk_to_existing",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_t (id int PRIMARY KEY, match_id int);\nALTER TABLE agg.new_t ADD FOREIGN KEY (match_id) REFERENCES core.matches(id);\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -137,6 +141,20 @@ GRANT EXECUTE ON FUNCTION api.fn_good() TO vega_read;
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn.sql", good), [])
 
+        # Two overloads: revoking only the integer overload MUST still flag the unrevoked text overload!
+        two_overloads_bad = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.ov(p_id int) RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT p_id $$;
+CREATE OR REPLACE FUNCTION api.ov(p_key text) RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.ov(integer) FROM PUBLIC;
+"""
+        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_ov_bad.sql", two_overloads_bad)})
+
+        two_overloads_good = two_overloads_bad + "REVOKE ALL ON FUNCTION api.ov(text) FROM PUBLIC;\n"
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_ov_good.sql", two_overloads_good), [])
+
     def test_06_m4_api_view_blocks_materialized_cte_and_m5_blocks_core_grant_to_vega_read(self):
         bad_view = """-- vega:online
 SET LOCAL lock_timeout = '3s';
@@ -163,9 +181,15 @@ GRANT SELECT ON core.shots TO vega_read;
         good_w2_fstring = 'SQL = f"INSERT INTO agg.example(id, val) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE {_distinct_guard(\'target\', [\'val\'])}"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w2_fstring), [])
 
-        # W3: partitioned core table without season_id
+        # W3: partitioned core table without a constraining season_id predicate (including projection-only & multi-CTE leak)
         bad_w3 = 'SQL = "SELECT count(*) FROM core.match_actions WHERE match_id = 1"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w3)})
+        bad_w3_proj = 'SQL = "SELECT season_id, match_id FROM core.shots WHERE match_id = %(mid)s"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_proj)})
+        bad_w3_cte = 'SQL = "WITH a AS (SELECT id FROM core.matches WHERE season_id = %(sid)s), b AS (SELECT s.match_id FROM core.shots s WHERE s.match_id = 1) SELECT * FROM b"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_cte)})
+        good_w3 = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3), [])
 
         # W4: GROUP BY in probable._refresh_watermarks
         bad_w4 = 'def _refresh_watermarks(conn, first):\n    return conn.execute("SELECT team_id, count(*) FROM core.lineup_players GROUP BY team_id")\n'
