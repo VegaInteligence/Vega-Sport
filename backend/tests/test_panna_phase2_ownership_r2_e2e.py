@@ -3602,7 +3602,7 @@ class PannaPhase2OwnershipR2E2ETest(unittest.TestCase):
                                     go_ev.wait(6)
                                 return r
 
-                        batch = SimpleNamespace(rows={"core.matches": [{"id": "m_ars_che", "attendance": 4421}]}, references=[], unknown_paths=[], coverage="ok")
+                        batch = SimpleNamespace(rows={"core.matches": [{"id": "m_ars001", "attendance": 4421}]}, references=[], unknown_paths=[], coverage="ok")
                         res_sl["store"] = Store(_W()).save_matches(batch, seed["ed_epl"])
                 except psycopg.Error as exc:
                     res_sl["store_err"] = exc.sqlstate

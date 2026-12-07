@@ -1247,7 +1247,8 @@ class Lot3PerfAndParityTest(unittest.TestCase):
             self.assertEqual(opta_rows, 0, f"PitchAPI-only CONCEDED_BY_POSITION_SQL read {opta_rows} opta_lineup_details rows")
 
     def test_3_save_matches_gates_dirty_scopes_without_dropping_versions_or_dirty_editions(self):
-        from vega.sources import NormalizedFamily
+        from datetime import datetime, timezone
+        from vega.normalize import NormalizedFamily
         from vega.store import Store
 
         x = self.db.execute
@@ -1271,14 +1272,14 @@ class Lot3PerfAndParityTest(unittest.TestCase):
                        WHERE (resource_kind='home' AND resource_id=1)
                           OR (resource_kind='competition_season' AND resource_id=%s)
                           OR (resource_kind='team' AND resource_id=ANY(%s))
-                          OR (%s IS NOT NULL AND resource_kind='match' AND resource_id=%s)""",
+                          OR (%s::integer IS NOT NULL AND resource_kind='match' AND resource_id=%s::integer)""",
                     (cs, [th, ta], mid, mid),
                 ).fetchall()
             )
             return rows
 
         def save(mid_key, **fields):
-            row = {"id": mid_key, "home_team_id": "t_l3_home", "away_team_id": "t_l3_away", "match_date": "2025-12-10", **fields}
+            row = {"id": mid_key, "home_team_id": "t_l3_home", "away_team_id": "t_l3_away", "match_date": date(2025, 12, 10), **fields}
             return store.save_matches(NormalizedFamily(rows={"core.matches": [row]}), cs, family="summary")[0]
 
         def dirty_kinds():
@@ -1286,9 +1287,13 @@ class Lot3PerfAndParityTest(unittest.TestCase):
                 r[0] for r in x("SELECT scope_kind::text FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,)).fetchall()
             )
 
+        k1 = datetime(2025, 12, 10, 18, 0, tzinfo=timezone.utc)
+        k2 = datetime(2025, 12, 10, 20, 0, tzinfo=timezone.utc)
+        k3 = datetime(2025, 12, 12, 18, 0, tzinfo=timezone.utc)
+
         # 1. Insert not_started match -> 0 dirty_scopes, versions bumped, dirty_editions populated
         v0 = versions()
-        mid = save("m_l3_1", status="not_started", kickoff_at="2025-12-10T18:00:00Z")
+        mid = save("m_l3_1", status="not_started", kickoff_at=k1)
         self.assertEqual(dirty_kinds(), [])
         v1 = versions(mid)
         self.assertGreater(v1[f"competition_season:{cs}"], v0.get(f"competition_season:{cs}", 0))
@@ -1298,46 +1303,46 @@ class Lot3PerfAndParityTest(unittest.TestCase):
 
         # 2. Reschedule kickoff_at -> 0 dirty_scopes, versions bumped
         x("DELETE FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,))
-        save("m_l3_1", status="not_started", kickoff_at="2025-12-10T20:00:00Z")
+        save("m_l3_1", status="not_started", kickoff_at=k2)
         self.assertEqual(dirty_kinds(), [])
         v2 = versions(mid)
         self.assertGreater(v2[f"match:{mid}"], v1[f"match:{mid}"])
         self.assertIsNotNone(x("SELECT 1 FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,)).fetchone())
 
         # 3. Postpone -> 0 dirty_scopes, versions bumped
-        save("m_l3_1", status="postponed", kickoff_at="2025-12-10T20:00:00Z")
+        save("m_l3_1", status="postponed", kickoff_at=k2)
         self.assertEqual(dirty_kinds(), [])
         v3 = versions(mid)
         self.assertGreater(v3[f"match:{mid}"], v2[f"match:{mid}"])
 
         # 4. Live in_play transitions & live score tick -> 0 dirty_scopes, versions bumped + dirty_editions populated
         x("DELETE FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,))
-        save("m_l3_1", status="in_play", home_score=1, away_score=0, kickoff_at="2025-12-10T20:00:00Z")
-        save("m_l3_1", status="in_play", home_score=2, away_score=0, kickoff_at="2025-12-10T20:00:00Z")
+        save("m_l3_1", status="in_play", home_score=1, away_score=0, kickoff_at=k2)
+        save("m_l3_1", status="in_play", home_score=2, away_score=0, kickoff_at=k2)
         self.assertEqual(dirty_kinds(), [])
         v4 = versions(mid)
         self.assertGreater(v4[f"match:{mid}"], v3[f"match:{mid}"])
         self.assertIsNotNone(x("SELECT 1 FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,)).fetchone())
 
         # 5. Finish match -> MUST enqueue competition_season + both team_season dirty_scopes!
-        save("m_l3_1", status="finished", home_score=2, away_score=1, kickoff_at="2025-12-10T20:00:00Z")
+        save("m_l3_1", status="finished", home_score=2, away_score=1, kickoff_at=k2)
         self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
 
         # 6. Post-match score correction on finished match -> MUST enqueue dirty_scopes!
         x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
-        save("m_l3_1", status="finished", home_score=3, away_score=1, kickoff_at="2025-12-10T20:00:00Z")
+        save("m_l3_1", status="finished", home_score=3, away_score=1, kickoff_at=k2)
         self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
 
         # 7. Transition finished -> canceled -> MUST enqueue dirty_scopes (live_status was finished)!
         x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
-        save("m_l3_1", status="canceled", home_score=None, away_score=None, kickoff_at="2025-12-10T20:00:00Z")
+        save("m_l3_1", status="canceled", home_score=None, away_score=None, kickoff_at=k2)
         self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
 
         # 8. Direct not_started -> awarded -> MUST enqueue dirty_scopes!
         x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
-        save("m_l3_2", status="not_started", kickoff_at="2025-12-12T18:00:00Z")
+        save("m_l3_2", status="not_started", match_date=date(2025, 12, 12), kickoff_at=k3)
         self.assertEqual(dirty_kinds(), [])
-        save("m_l3_2", status="awarded", home_score=3, away_score=0, kickoff_at="2025-12-12T18:00:00Z")
+        save("m_l3_2", status="awarded", home_score=3, away_score=0, match_date=date(2025, 12, 12), kickoff_at=k3)
         self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
 
     def test_4_probable_watermarks_sensitivity_and_zero_spill(self):
