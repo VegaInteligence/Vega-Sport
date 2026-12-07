@@ -25,12 +25,12 @@ whose editions changed after their race; stale() the years whose race is missing
 
 from collections import defaultdict
 from datetime import date
-from math import exp, log, sqrt
+from math import exp, log, sqrt, tanh
 import re
 
 from . import level, power
 
-AWARD_VERSION = "vega-award-v3"  # a race of another version is computed again (stale)
+AWARD_VERSION = "vega-award-v4"  # a race of another version is computed again (stale)
 COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({AWARD_VERSION})
 WEIGHTS = {"individual": 0.6, "collective": 0.3, "fair_play": 0.1}
 Z_CAP = 4.0  # standard deviations, for z_F
@@ -44,7 +44,11 @@ MIN_BLOCK_WEIGHT_SHARE = 0.50  # minimum fraction of position price weight requi
 COLLECTIVE_SCALE_C = 1.00  # concave saturation scale: C* = 1 - exp(-H / c) in [0, 1); 1 World Cup = 1 - 1/e = 0.632
 INDIVIDUAL_CENTER_Z = 1.5  # tail-calibrated logistic center so +3..+5 SD candidates stay clearly separated
 INDIVIDUAL_SCALE_Z = 1.8
-FAIR_PLAY_SCALE_Z = 1.8
+FAIR_PLAY_SCALE_Z = 1.8  # retained for diagnostics
+FAIR_PLAY_POS_CAP = 0.08  # max upside above 0.50 for clean 0-card seasons (tie-breaker, never leapfrogs)
+FAIR_PLAY_POS_SCALE = 2.0
+FAIR_PLAY_NEG_CAP = 0.35  # disciplinary downside below 0.50 for red cards / reckless seasons
+FAIR_PLAY_NEG_SCALE = 2.2
 SCALE_TOP = 30  # retained for diagnostic metadata
 NATIONAL_CUP_COUNTRIES = ("ENG", "ESP", "GER", "ITA", "FRA")  # legacy reference list; v2 auto-weights every national cup by top-flight league factor
 LEAGUE_VALUE = 0.50  # a top division's title, its factor 1 and the season complete
@@ -216,6 +220,9 @@ def settings():
         "individual_center_z": INDIVIDUAL_CENTER_Z,
         "individual_scale_z": INDIVIDUAL_SCALE_Z,
         "fair_play_scale_z": FAIR_PLAY_SCALE_Z,
+        "fair_play_pos_cap": FAIR_PLAY_POS_CAP,
+        "fair_play_neg_cap": FAIR_PLAY_NEG_CAP,
+        "league_projection_honours": True,
         "national_cups_mode": "country_top_flight_gaussian",
         "league_value": LEAGUE_VALUE,
         "cup_value": CUP_VALUE,
@@ -302,13 +309,34 @@ def league_factor(league, strongest):
     return exp(-((gap / LEAGUE_SCALE) ** 2))
 
 
-def honour_value(kind, *, reached=None, league_rank=None, progress=1.0, factor=1.0, prestige=1.0, family=None):
-    """The value of one honour, before the player's share."""
+def projected_league_rank_value(projected_places):
+    """Expected league rank value Σ_{r=1..4} P(place=r) * LEAGUE_RANKS[r] from Monte Carlo
+    season projections (`agg.season_projection_places`)."""
+    if not projected_places:
+        return 0.0
+    return sum(
+        float(prob) * LEAGUE_RANKS.get(int(place), 0.0)
+        for place, prob in projected_places.items()
+        if prob is not None and float(prob) > 0.0
+    )
+
+
+def honour_value(kind, *, reached=None, league_rank=None, progress=1.0, factor=1.0, prestige=1.0, family=None,
+                 projected_places=None):
+    """The value of one honour, before the player's share.
+    For in-progress leagues (0 < progress < 1) with Monte Carlo `projected_places`, weights
+    expected final rank value by sqrt(progress); finished seasons (progress >= 1) and editions
+    without projections use exact realized LEAGUE_RANKS[league_rank] * progress."""
     if family in EXCLUDED_FAMILIES:
         return 0.0
     factor = 1.0 if factor is None else factor
     if kind == LEAGUE:
-        return LEAGUE_VALUE * factor * LEAGUE_RANKS.get(league_rank, 0.0) * (1.0 if progress is None else progress)
+        prog = 1.0 if progress is None else float(progress)
+        if prog <= 0.0:
+            return 0.0
+        if prog < 1.0 and projected_places:
+            return LEAGUE_VALUE * factor * projected_league_rank_value(projected_places) * sqrt(prog)
+        return LEAGUE_VALUE * factor * LEAGUE_RANKS.get(league_rank, 0.0) * prog
     if kind == NATIONAL_CUP:
         return CUP_VALUE * factor * ROUND_VALUE.get(reached, 0.0)
     if kind == INTERNATIONAL:
@@ -455,11 +483,16 @@ def individual_score(z_i):
 
 
 def fair_play_score(z_f, covered=True):
-    """Bounded fair-play criterion F* in (0, 1); strictly neutral 0.5 when card coverage is missing."""
+    """Asymmetric bounded fair-play criterion F* in (0.15, 0.58); strictly neutral 0.50 when
+    card coverage is missing or at position mean (z_f == 0). Compresses clean-card upside to a
+    subtle tie-breaker ([0.50, 0.58]) while keeping strong disciplinary accountability for red
+    cards and reckless seasons (down to ~0.15)."""
     if not covered:
         return 0.5
-    x = max(-30.0, min(30.0, float(z_f) / FAIR_PLAY_SCALE_Z))
-    return 1.0 / (1.0 + exp(-x))
+    zf = float(z_f)
+    if zf >= 0.0:
+        return 0.5 + FAIR_PLAY_POS_CAP * tanh(zf / FAIR_PLAY_POS_SCALE)
+    return 0.5 + FAIR_PLAY_NEG_CAP * tanh(zf / FAIR_PLAY_NEG_SCALE)
 
 
 def combined(i_star, c_star, f_star):
@@ -793,7 +826,8 @@ def evaluate(people, honours, cards, spreads=None):
     collective = defaultdict(float)
     for h in honours:
         h["value"] = h["share"] * honour_value(h["kind"], reached=h["reached"], league_rank=h["league_rank"], progress=h["progress"],
-                                               factor=h["factor"], prestige=h["prestige"], family=h.get("family"))
+                                               factor=h["factor"], prestige=h["prestige"], family=h.get("family"),
+                                               projected_places=h.get("projected_places"))
         collective[h["player"]] += h["value"]
     own_means = card_means(people, cards)
     given = (spreads or {}).get("fair_play") or {}
@@ -915,6 +949,11 @@ SELECT DISTINCT ON (competition_season_id, team_id) competition_season_id, team_
 ) t
 WHERE position IS NOT NULL
 ORDER BY competition_season_id, team_id, (group_name IS NULL) DESC, position"""
+# Monte Carlo projected top-4 finish probabilities for in-progress leagues (AW4-1).
+PROJECTION_PLACES = """
+SELECT competition_season_id, team_id, place, probability::float8
+FROM agg.season_projection_places
+WHERE competition_season_id = ANY(%(editions)s) AND place <= 4 AND probability > 0"""
 # A club's league of the year: the measured league it played most finished matches of.
 CLUB_LEAGUES = """
 SELECT DISTINCT ON (t.team) t.team, coalesce(ls.level, l.level)
@@ -1289,6 +1328,10 @@ def read_inputs(conn, season):
             "WHERE competition_season_id = ANY(%s) AND status <> 'canceled' GROUP BY 1", (leagues,)).fetchall():
         progress[edition] = [finished, total]
     ranks = {(e, t): pos for e, t, pos in conn.execute(STANDINGS, {"editions": leagues}).fetchall()} if leagues else {}
+    projections = defaultdict(dict)
+    if leagues:
+        for e, t, place, prob in conn.execute(PROJECTION_PLACES, {"editions": leagues}).fetchall():
+            projections[(e, t)][int(place)] = float(prob)
     strongest = conn.execute(
         """SELECT coalesce(
              (SELECT max(ls.level) FROM agg.league_level_seasons ls
@@ -1318,8 +1361,8 @@ def read_inputs(conn, season):
     for player, yellow, second, red in conn.execute(CARDS, window).fetchall():
         cards[player] += _points({k for k, on in (("yellow_card", yellow), ("second_yellow", second), ("red_card", red)) if on})
     covered = dict(conn.execute(COVERED, window).fetchall())
-    return {"editions": editions, "teams": teams, "progress": dict(progress), "ranks": ranks, "strongest": strongest,
-            "country_leagues": country_leagues, "club_leagues": club_leagues,
+    return {"editions": editions, "teams": teams, "progress": dict(progress), "ranks": ranks, "projections": dict(projections),
+            "strongest": strongest, "country_leagues": country_leagues, "club_leagues": club_leagues,
             "minutes": dict(minutes), "honoured": honoured, "windows": windows, "seen": seen, "national_cups": cups,
             "cards": {p: (cards.get(p, 0), covered.get(p, 0.0)) for p in set(cards) | set(covered)}}
 
@@ -1451,16 +1494,19 @@ def honours_of(inputs, players):
     editions, teams = inputs["editions"], inputs["teams"]
     strongest = inputs["strongest"]
     country_leagues = inputs.get("country_leagues") or {}
+    projections = inputs.get("projections") or {}
     for (edition, team), facts in sorted(teams.items()):
         ed = editions[edition]
         kind, league_level, prestige = ed[0], ed[1], ed[2]
         family = ed[4] if len(ed) > 4 else None
         cup_country = ed[5] if len(ed) > 5 else None
-        reason, reached, rank, progress, factor = None, None, None, None, None
+        reason, reached, rank, progress, factor, proj_places = None, None, None, None, None, None
         if kind == LEAGUE:
             finished, total = inputs["progress"].get(edition, (0, 0))
             rank, progress = inputs["ranks"].get((edition, team)), (finished / total if total else 0.0)
             factor = league_factor(league_level, strongest) if strongest is not None else 1.0
+            if 0.0 < progress < 1.0:
+                proj_places = projections.get((edition, team))
         else:
             if (edition, team) not in inputs["honoured"]:
                 continue
@@ -1486,7 +1532,8 @@ def honours_of(inputs, players):
         for p, s in sorted(shares.items()):
             if s > 0:
                 out.append({"player": p, "team": team, "edition": edition, "kind": kind, "reached": reached, "league_rank": rank, "progress": progress,
-                            "factor": factor, "prestige": prestige, "family": family, "share": s, "value": None, "reason": reason})
+                            "factor": factor, "prestige": prestige, "family": family, "share": s, "value": None, "reason": reason,
+                            "projected_places": proj_places})
     return out
 
 

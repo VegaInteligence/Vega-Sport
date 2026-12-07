@@ -93,13 +93,21 @@ import json
 import re
 from datetime import date, timedelta
 from bisect import bisect_left, bisect_right
-from math import exp, log, sqrt
+from math import exp, isfinite, log, sqrt
 from statistics import NormalDist
 
-METHOD_VERSION = "power-ranking-v8"
+METHOD_VERSION = "power-ranking-v9"
 ELO_INITIAL = 1500.0
 ELO_K = 20.0
 ELO_HOME = 60.0
+# Club Power Ranking v9 (2026-12-07, docs/FAILURE_MODES_POWER_RANKING_V9_V12_V4.md):
+# Hybrid Result + xG performance blend, dampened goal-margin multiplier with favorite
+# autocorrelation dampening, and inter-season regression toward each club's league anchor.
+CLUB_XG_WEIGHT = 0.35
+CLUB_XG_SLOPE = 0.85
+CLUB_MARGIN_LOG = 0.36
+CLUB_MARGIN_CAP = 1.75
+SEASON_REGRESSION = 0.25
 LAMBDA = 450.0
 ELIGIBILITY = 900.0
 ELIGIBILITY_SHARE = 0.5  # of the most used player's minutes, while that is less than ELIGIBILITY
@@ -253,25 +261,205 @@ def expected_score(own, opponent, home_advantage):
     return 1 / (1 + 10 ** ((opponent - own - home_advantage) / 400))
 
 
-def elo_updates(matches, *, initial=ELO_INITIAL, k=ELO_K, home=ELO_HOME, seeds=None, leagues=None, weights=None):
+def club_xg_score(home_xg, away_xg):
+    """Symmetric logistic expected-result score in (0, 1) from match xG differential.
+    Handles 0-0 xG cleanly (returns 0.5) and guarantees score(h, a) + score(a, h) == 1.0."""
+    diff = max(-10.0, min(10.0, float(home_xg) - float(away_xg)))
+    return 1.0 / (1.0 + exp(-CLUB_XG_SLOPE * diff))
+
+
+def club_performance(hs, as_, h_xg=None, a_xg=None):
+    """Hybrid Result + xG match performance (home_perf, away_perf) summing strictly to 1.0.
+    Falls back cleanly to discrete result (1 / 0.5 / 0) when either side lacks valid xG."""
+    result = 1.0 if hs > as_ else 0.0 if hs < as_ else 0.5
+    if (
+        h_xg is not None and a_xg is not None
+        and isfinite(float(h_xg)) and isfinite(float(a_xg))
+        and float(h_xg) >= 0.0 and float(a_xg) >= 0.0
+    ):
+        perf_h = (1.0 - CLUB_XG_WEIGHT) * result + CLUB_XG_WEIGHT * club_xg_score(h_xg, a_xg)
+    else:
+        perf_h = result
+    return perf_h, 1.0 - perf_h
+
+
+def club_margin_factor(margin, winner_elo_gap=0.0):
+    """Dampened logarithmic goal-margin multiplier for clubs (1.0 for 0/1 goal margin, capped at
+    CLUB_MARGIN_CAP = 1.75) with FiveThirtyEight/ClubElo autocorrelation dampening so heavy
+    favorites cannot farm inflated ratings in cup blowouts."""
+    m = abs(int(margin))
+    if m <= 1:
+        return 1.0
+    raw = min(CLUB_MARGIN_CAP, 1.0 + CLUB_MARGIN_LOG * log(m))
+    gap = max(0.0, float(winner_elo_gap))
+    autocorr = 2.2 / (2.2 + 0.001 * gap)
+    return 1.0 + (raw - 1.0) * autocorr
+
+
+def elo_updates(matches, *, initial=ELO_INITIAL, k=ELO_K, home=ELO_HOME, seeds=None, leagues=None, weights=None,
+                hybrid=False, xg=None, season_regression=0.0):
     """`matches`: (match, season, kickoff, home team, away team, home score, away score,
     neutral, …) in match order. Yields one row per side: (match, team, season, kickoff,
     before, after, expected, result). A club's first strength is its league's level
     (`seeds`, by `leagues[team]`), `initial` without one. A match moves the strengths by
-    `k` × its stakes (`weights`: {match: I_m}, 1 without one)."""
-    rating = {}
-    seeds, leagues, weights = seeds or {}, leagues or {}, weights or {}
+    `k` × its stakes (`weights`: {match: I_m}, 1 without one).
+
+    When `hybrid=True` (power-ranking-v9), ratings update using strictly zero-sum hybrid
+    Result + xG performance (`club_performance`) and dampened margin (`club_margin_factor`),
+    while preserving the discrete match `result` (1 / 0.5 / 0) in column 7 for season W/D/L
+    aggregates. When `season_regression > 0`, clubs entering a new season regress smoothly
+    toward their league anchor."""
+    rating, last_season = {}, {}
+    seeds, leagues, weights, xg = seeds or {}, leagues or {}, weights or {}, xg or {}
+    reg = max(0.0, min(1.0, float(season_regression or 0.0)))
     for mid, season, kickoff, h, a, hs, as_, neutral, *_ in matches:
-        rh = rating[h] if h in rating else seeds.get(leagues.get(h), initial)
-        ra = rating[a] if a in rating else seeds.get(leagues.get(a), initial)
+        for team in (h, a):
+            anchor = seeds.get(leagues.get(team), initial)
+            if team not in rating:
+                rating[team] = anchor
+            elif reg > 0.0 and season is not None and last_season.get(team) is not None and season > last_season[team]:
+                rating[team] = (1.0 - reg) * rating[team] + reg * anchor
+            if season is not None:
+                last_season[team] = season
+        rh, ra = rating[h], rating[a]
         advantage = 0.0 if neutral else home
         eh = expected_score(rh, ra, advantage)
         result = 1.0 if hs > as_ else 0.0 if hs < as_ else 0.5
-        step = k * weights.get(mid, 1.0)
-        rating[h] = rh + step * (result - eh)
-        rating[a] = ra + step * ((1 - result) - (1 - eh))
+        if hybrid:
+            h_xg, a_xg = xg.get(mid, (None, None))
+            perf_h, _ = club_performance(hs, as_, h_xg, a_xg)
+            winner_gap = (rh + advantage - ra) if hs > as_ else (ra - (rh + advantage)) if as_ > hs else 0.0
+            step = k * weights.get(mid, 1.0) * club_margin_factor(abs(hs - as_), winner_gap)
+            delta = step * (perf_h - eh)
+        else:
+            step = k * weights.get(mid, 1.0)
+            delta = step * (result - eh)
+        rating[h] = rh + delta
+        rating[a] = ra - delta
         yield (mid, h, season, kickoff, rh, rating[h], eh, result)
         yield (mid, a, season, kickoff, ra, rating[a], 1 - eh, 1 - result)
+
+
+def club_attack_defence_form(matches, *, xg=None, elo_rows=None, window=10, form_matches=5, ridge=0.10, half_life_days=365.0):
+    """Opponent-adjusted club attack & defence ratings, recent form, and 30-day Elo delta.
+    Uses blended 0.60 * xG + 0.40 * goals when match xG is available, falling back cleanly to
+    goals otherwise. Higher `defence` means stronger defence (fewer goals/xG conceded)."""
+    xg = xg or {}
+    teams = sorted({t for m in matches for t in (m[3], m[4])})
+    if not teams:
+        return {}
+    days = [_day(m) for m in matches]
+    valid_days = [d for d in days if d is not None]
+    as_of = max(valid_days) if valid_days else None
+    decay = log(2.0) / max(float(half_life_days), 1.0)
+    obs = []
+    recent_xgd = defaultdict(list)
+    recent_res = defaultdict(list)
+    for m, day in zip(matches, days):
+        mid, _, _, h, a, hs, as_, neutral = m[:8]
+        h_xg, a_xg = xg.get(mid, (None, None))
+        has_xg = (
+            h_xg is not None and a_xg is not None
+            and isfinite(float(h_xg)) and isfinite(float(a_xg))
+            and float(h_xg) >= 0.0 and float(a_xg) >= 0.0
+        )
+        yh = 0.60 * float(h_xg) + 0.40 * float(hs) if has_xg else float(hs)
+        ya = 0.60 * float(a_xg) + 0.40 * float(as_) if has_xg else float(as_)
+        age = max(0.0, float((as_of - day).days)) if (as_of is not None and day is not None) else 0.0
+        w = exp(-decay * age)
+        obs.append((h, a, bool(neutral), yh, ya, w))
+        diff = (float(h_xg) - float(a_xg)) if has_xg else float(hs - as_)
+        recent_xgd[h].append(diff)
+        recent_xgd[a].append(-diff)
+        if hs > as_:
+            recent_res[h].append(("W", 3))
+            recent_res[a].append(("L", 0))
+        elif hs < as_:
+            recent_res[h].append(("L", 0))
+            recent_res[a].append(("W", 3))
+        else:
+            recent_res[h].append(("D", 1))
+            recent_res[a].append(("D", 1))
+
+    mu = 0.25
+    home_adv = 0.20
+    att = {t: 0.0 for t in teams}
+    conc = {t: 0.0 for t in teams}  # log-rate conceded (lower = better defence)
+    for _ in range(30):
+        # Update intercept
+        num = den = 0.0
+        for h, a, neutral, yh, ya, w in obs:
+            lh = exp(max(-4.0, min(4.0, mu + att[h] + conc[a] + (0.0 if neutral else home_adv))))
+            la = exp(max(-4.0, min(4.0, mu + att[a] + conc[h])))
+            num += w * ((yh - lh) + (ya - la))
+            den += w * (lh + la)
+        if den > 1e-9:
+            mu = max(-2.0, min(2.0, mu + num / (den + ridge)))
+        # Update home advantage on non-neutral matches
+        h_num = h_den = 0.0
+        for h, a, neutral, yh, _, w in obs:
+            if neutral:
+                continue
+            lh = exp(max(-4.0, min(4.0, mu + att[h] + conc[a] + home_adv)))
+            h_num += w * (yh - lh)
+            h_den += w * lh
+        if h_den > 1e-9:
+            home_adv = max(-0.5, min(0.8, home_adv + (h_num - ridge * home_adv) / (h_den + ridge)))
+        # Update attack & conceded parameters
+        a_num, a_den = defaultdict(float), defaultdict(float)
+        c_num, c_den = defaultdict(float), defaultdict(float)
+        for h, a, neutral, yh, ya, w in obs:
+            lh = exp(max(-4.0, min(4.0, mu + att[h] + conc[a] + (0.0 if neutral else home_adv))))
+            la = exp(max(-4.0, min(4.0, mu + att[a] + conc[h])))
+            a_num[h] += w * (yh - lh); a_den[h] += w * lh
+            c_num[a] += w * (yh - lh); c_den[a] += w * lh
+            a_num[a] += w * (ya - la); a_den[a] += w * la
+            c_num[h] += w * (ya - la); c_den[h] += w * la
+        for t in teams:
+            att[t] = max(-2.0, min(2.0, att[t] + (a_num[t] - ridge * att[t]) / (a_den[t] + ridge)))
+            conc[t] = max(-2.0, min(2.0, conc[t] + (c_num[t] - ridge * conc[t]) / (c_den[t] + ridge)))
+        mean_a = sum(att.values()) / len(teams)
+        mean_c = sum(conc.values()) / len(teams)
+        for t in teams:
+            att[t] -= mean_a
+            conc[t] -= mean_c
+        mu += mean_a + mean_c
+
+    # 30-day Elo trend per club
+    elo_delta_30d = {t: 0.0 for t in teams}
+    if elo_rows:
+        by_team = defaultdict(list)
+        for row in elo_rows:
+            by_team[row[1]].append(row)
+        latest_ts = max((r[3] for r in elo_rows if r[3] is not None), default=None)
+        cutoff = (latest_ts - timedelta(days=30)) if latest_ts is not None else None
+        for t, trows in by_team.items():
+            if not trows:
+                continue
+            end_elo = trows[-1][5]
+            if cutoff is None:
+                elo_delta_30d[t] = end_elo - trows[0][4]
+            else:
+                recent = [r for r in trows if r[3] is not None and r[3] >= cutoff]
+                elo_delta_30d[t] = (end_elo - recent[0][4]) if recent else 0.0
+
+    out = {}
+    for t in teams:
+        a_val = att[t]
+        d_val = -conc[t]  # higher defence = stronger defence (fewer goals/xG conceded)
+        xgd_hist = recent_xgd[t][-window:]
+        res_hist = recent_res[t][-form_matches:]
+        out[t] = {
+            "attack": a_val,
+            "defence": d_val,
+            "attack_elo": ELO_INITIAL + 400.0 * a_val,
+            "defence_elo": ELO_INITIAL + 400.0 * d_val,
+            "form_xg_diff": (sum(xgd_hist) / len(xgd_hist)) if xgd_hist else 0.0,
+            "form_points": sum(pts for _, pts in res_hist),
+            "form_wdl": "".join(code for code, _ in res_hist),
+            "elo_delta_30d": elo_delta_30d.get(t, 0.0),
+        }
+    return out
 
 
 
@@ -377,13 +565,14 @@ def nation_updates(matches, *, seeds=None, steps=None, neutral=frozenset(), init
 
 
 def elo_passes(old, matches, nations, *, seeds=None, leagues=None, weights=None, nation_seeds=None, nation_steps=None,
-               nation_neutral=frozenset()):
+               nation_neutral=frozenset(), hybrid=False, xg=None, season_regression=0.0):
     """(the clubs' pass over `old`, today's population, as today; the national pass; the rows to store). `matches`:
     every match, the internationals included; `nations`: the national teams; `nation_steps`: {match: w or None}.
     Stored: the clubs' pass's rows but a national match's of NATION_START_SEASON or later, which are the national
     pass's. A national match whose weight is None is no match of the Elo."""
     nation_steps = nation_steps or {}
-    legacy = list(elo_updates(old, seeds=seeds, leagues=leagues, weights=weights))
+    legacy = list(elo_updates(old, seeds=seeds, leagues=leagues, weights=weights,
+                              hybrid=hybrid, xg=xg, season_regression=season_regression))
     national = {m[0] for m in matches if m[3] in nations and m[4] in nations}
     read = [m for m in matches if m[0] in national and nation_steps.get(m[0], 1.0) is not None]
     rows = list(nation_updates(read, seeds=nation_seeds, steps=nation_steps, neutral=nation_neutral))
@@ -508,7 +697,7 @@ SELECT m.id, m.season_id, coalesce(m.kickoff_at, m.match_date::timestamp AT TIME
   m.home_team_id, m.away_team_id, m.home_score, m.away_score, coalesce(m.is_neutral, false),
   m.match_date, cs.competition_id, cs.cup_key IS NOT NULL,
   coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false), cs.cup_key,
-  coalesce(c.kind::text IN ('cup', 'international'), false)
+  coalesce(c.kind::text IN ('cup', 'international'), false), c.name
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN core.competitions c ON c.id = cs.competition_id
@@ -522,6 +711,14 @@ WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT
                   AND (k.provider::text, k.provider_key) IN (""" + ", ".join(
     f"({_literal(provider)}, {_literal(key)})" for provider, key in sorted(ADMINISTRATIVE)) + """))
 ORDER BY 3 NULLS LAST, m.match_date NULLS LAST, m.id"""
+
+# Finished match team xG for power-ranking-v9 hybrid Elo (left-joined cleanly; absent matches fall back to Result + Margin).
+ELO_MATCH_XG = """
+SELECT m.id, sh.xg::float8, sa.xg::float8
+FROM core.matches m
+JOIN core.team_match_stats sh ON sh.season_id = m.season_id AND sh.match_id = m.id AND sh.team_id = m.home_team_id AND sh.period = 'all'
+JOIN core.team_match_stats sa ON sa.season_id = m.season_id AND sa.match_id = m.id AND sa.team_id = m.away_team_id AND sa.period = 'all'
+WHERE m.status = 'finished' AND sh.xg IS NOT NULL AND sa.xg IS NOT NULL"""
 
 
 # open-matchday's folders of a cup another source holds with its rounds: the German cup is OpenLigaDB's.
@@ -567,9 +764,37 @@ def elo_matches(rows):
     return kept
 
 
+_NON_LEAGUE_CONTINENTAL = frozenset({"EUR", "SAM", "NAM", "AFR", "ASI", "OCE"})
+_NON_LEAGUE_NAME_RE = re.compile(
+    r"\b(?:cup|coupes?|coppa|copa|ta[cç]a|pokal|beker|trophy|shield|super\s*cup|supercup|"
+    r"supercopa|supercoppa|superta[cç]a|troph[eé]e|dfb|knvb|efl|carabao|libertadores|"
+    r"sudamericana|champions\s+league|europa\s+league|conference\s+league|nations\s+league|"
+    r"world\s+cup)\b",
+    re.I,
+)
+
+
+def is_non_league_competition(kind, name=None, country_code=None):
+    """Whether a competition is a knockout cup or international tournament rather than a domestic
+    league (PR9-4: prevents misclassified PitchAPI cups such as Taca da Liga or Coppa Italia from
+    polluting agg.league_levels and /api/rankings/leagues)."""
+    if str(kind or "").strip().lower() in ("cup", "international"):
+        return True
+    code = str(country_code or "").strip().upper()
+    if code.startswith("INT") or code in _NON_LEAGUE_CONTINENTAL:
+        return True
+    if name and _NON_LEAGUE_NAME_RE.search(str(name)):
+        return True
+    return False
+
+
 def _is_non_league(m):
-    """Whether an ELO_MATCHES row belongs to a cup or international competition (PC-1, GH #401)."""
-    return len(m) > 13 and bool(m[13])
+    """Whether an ELO_MATCHES row belongs to a cup or international competition (PC-1, PR9-4)."""
+    if len(m) > 13 and bool(m[13]):
+        return True
+    if len(m) > 14 and m[14] and is_non_league_competition(None, m[14]):
+        return True
+    return False
 
 
 def home_leagues(matches, countries=None):
@@ -844,29 +1069,48 @@ def _relative_se(cov, ref):
     return [sqrt(max(0.0, cov[j][j] - 2 * col_ref[j] + ref_ref)) for j in range(n)]
 
 
-def level_pass(matches, leagues, index, seeds, weights, *, initial=ELO_INITIAL, k=ELO_K, home=ELO_HOME):
+def level_pass(matches, leagues, index, seeds, weights, *, initial=ELO_INITIAL, k=ELO_K, home=ELO_HOME,
+               hybrid=False, xg=None, season_regression=0.0):
     """One Elo pass from the leagues' levels `seeds`: the matches between leagues as the
     information matrix and the score of the levels (unit dispersion), and the dispersion φ."""
     n = len(index)
     lam, grad = [[0.0] * n for _ in range(n)], [0.0] * n
-    rating, resid, spread = {}, 0.0, 0.0
-    for mid, _, _, h, a, hs, as_, neutral, *_ in matches:
+    rating, last_season, resid, spread = {}, {}, 0.0, 0.0
+    xg = xg or {}
+    reg = max(0.0, min(1.0, float(season_regression or 0.0)))
+    for mid, season, _, h, a, hs, as_, neutral, *_ in matches:
         lh, la = leagues.get(h), leagues.get(a)
-        rh = rating[h] if h in rating else seeds.get(lh, initial)
-        ra = rating[a] if a in rating else seeds.get(la, initial)
-        eh = expected_score(rh, ra, 0.0 if neutral else home)
+        for team, lg in ((h, lh), (a, la)):
+            anchor = seeds.get(lg, initial)
+            if team not in rating:
+                rating[team] = anchor
+            elif reg > 0.0 and season is not None and last_season.get(team) is not None and season > last_season[team]:
+                rating[team] = (1.0 - reg) * rating[team] + reg * anchor
+            if season is not None:
+                last_season[team] = season
+        rh, ra = rating[h], rating[a]
+        advantage = 0.0 if neutral else home
+        eh = expected_score(rh, ra, advantage)
         result = 1.0 if hs > as_ else 0.0 if hs < as_ else 0.5
         weight = weights.get(mid, 1.0)
+        if hybrid:
+            h_xg, a_xg = xg.get(mid, (None, None))
+            perf_h, _ = club_performance(hs, as_, h_xg, a_xg)
+            winner_gap = (rh + advantage - ra) if hs > as_ else (ra - (rh + advantage)) if as_ > hs else 0.0
+            margin_mult = club_margin_factor(abs(hs - as_), winner_gap)
+        else:
+            perf_h, margin_mult = result, 1.0
         i, j = index.get(lh), index.get(la)
         if i is not None and j is not None and i != j:
             info = weight * eh * (1 - eh) * _C * _C
             lam[i][i] += info; lam[j][j] += info; lam[i][j] -= info; lam[j][i] -= info
-            score = weight * (result - eh) * _C
+            score = weight * (perf_h - eh) * _C
             grad[i] += score; grad[j] -= score
-            resid += (result - eh) ** 2
+            resid += (perf_h - eh) ** 2
             spread += eh * (1 - eh)
-        rating[h] = rh + k * weight * (result - eh)
-        rating[a] = ra + k * weight * ((1 - result) - (1 - eh))
+        delta = k * weight * margin_mult * (perf_h - eh)
+        rating[h] = rh + delta
+        rating[a] = ra - delta
     return lam, grad, (resid / spread if spread else 1.0)
 
 
@@ -878,7 +1122,7 @@ def _edge(lam, grad, i, j, mean, precision, ell):
 
 
 def league_model(matches, leagues, *, weights=None, moves=None, tiers=None, countries=None, apart=(), previous=None,
-                 exchange=LEVEL_EXCHANGE):
+                 exchange=LEVEL_EXCHANGE, hybrid=False, xg=None, season_regression=0.0):
     """Every league's level and its standard error ({league: level}, {league: se}, settings).
 
     `leagues`: {team: league}; `moves`: ([(league a, league b, movers, mean change)], variance of
@@ -897,7 +1141,8 @@ def league_model(matches, leagues, *, weights=None, moves=None, tiers=None, coun
     def fit(ell, tau, prior):
         rounds, converged = 0, False
         for rounds in range(1, NEWTON_ROUNDS + 1):
-            lam, grad, phi = level_pass(matches, leagues, index, dict(zip(ids, ell)), weights)
+            lam, grad, phi = level_pass(matches, leagues, index, dict(zip(ids, ell)), weights,
+                                        hybrid=hybrid, xg=xg, season_regression=season_regression)
             lam = [[v / phi for v in row] for row in lam]
             grad = [g / phi for g in grad]
             for i, j, m, y in pairs:
@@ -1207,6 +1452,7 @@ def refresh_elo(conn):
 
     merge = {team: keep for team, keep, *_ in identity.pairs(conn)[0]}
     fetched = conn.execute(ELO_MATCHES).fetchall()
+    match_xg = {mid: (h_xg, a_xg) for mid, h_xg, a_xg in conn.execute(ELO_MATCH_XG).fetchall()}
     # The clubs' pass reads today's population (every match but the internationals editions'), the national pass
     # every national match (§51).
     matches = elo_matches(merged_rows([r for r in fetched if not (r[12] or "").startswith(INTERNATIONALS)], merge))
@@ -1220,11 +1466,12 @@ def refresh_elo(conn):
             was_measured.add(league)
     moves = league_moves(conn, conn.execute("SELECT current_date").fetchone()[0], {l for l in leagues.values() if not isinstance(l, tuple)})
     seeds, errors, settings = league_model(matches, leagues, weights=weights, moves=moves, tiers=tiers, countries=countries,
-                                           apart=women, previous=previous)
+                                           apart=women, previous=previous, hybrid=True, xg=match_xg, season_regression=SEASON_REGRESSION)
     nations, seed_edition, national_seeds, steps, neutral = nation_inputs(conn, every, merge, weights)
     national_set = conn.execute(NATION_SET).fetchone()
     rows, national_rows, stored = elo_passes(matches, every, nations, seeds=seeds, leagues=leagues, weights=weights,
-                                             nation_seeds=national_seeds, nation_steps=steps, nation_neutral=neutral)
+                                             nation_seeds=national_seeds, nation_steps=steps, nation_neutral=neutral,
+                                             hybrid=True, xg=match_xg, season_regression=SEASON_REGRESSION)
     present = {s for (s,) in conn.execute("SELECT id FROM core.seasons").fetchall()}
     world = world_ranking(national_rows, started, seasons=present)
     movers = defaultdict(int)
@@ -1279,8 +1526,19 @@ def refresh_elo(conn):
             strengths[team] = after
         links = links_of(league_links(matches, leagues))
         conn.execute("DELETE FROM agg.league_levels")
+        comp_meta = {
+            cid: (ckind, cname, ccountry)
+            for cid, ckind, cname, ccountry in conn.execute(
+                "SELECT id, kind::text, name, country_code FROM core.competitions WHERE id = ANY(%s)",
+                (sorted(k for k in set(leagues.values()) if not isinstance(k, tuple)),),
+            ).fetchall()
+        }
         # A country's league the base does not hold has no row: its clubs only enter at its level.
+        # Domestic/international cups are explicitly excluded (PR9-4).
         for league, (mean, teams) in sorted((k, v) for k, v in league_means(strengths, leagues).items() if not isinstance(k, tuple)):
+            ckind, cname, ccountry = comp_meta.get(league, (None, None, None))
+            if is_non_league_competition(ckind, cname, ccountry):
+                continue
             se = errors.get(league)
             conn.execute(
                 """INSERT INTO agg.league_levels(competition_id, entry_level, level, teams, links, linked, run_id, level_se, tier,
@@ -1326,6 +1584,8 @@ SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_pla
   lp.is_starter,
   l.formation, cs.competition_id, m.competition_season_id, s.touches IS NOT NULL AS measured, t.is_national IS TRUE AS national,
   s.team_id IN (m.home_team_id, m.away_team_id) AS in_match,
+  CASE WHEN s.team_id = m.home_team_id THEN m.away_team_id ELSE m.home_team_id END AS opponent_team_id,
+  CASE WHEN s.team_id = m.home_team_id THEN m.home_score - m.away_score ELSE m.away_score - m.home_score END AS goal_margin,
   own.elo_before AS own_elo, opp.elo_before AS opponent_elo,
   CASE WHEN mc.events = 'ok' THEN s.goals - (SELECT count(*) FROM core.match_events e
     WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
@@ -1357,7 +1617,7 @@ LEFT JOIN core.player_match_advanced a ON a.season_id = s.season_id AND a.match_
 LEFT JOIN agg.team_elo own ON own.match_id = s.match_id AND own.team_id = s.team_id
 LEFT JOIN agg.team_elo opp ON opp.match_id = s.match_id AND opp.team_id <> s.team_id AND s.team_id IN (m.home_team_id, m.away_team_id)
 WHERE s.season_id = ANY(%s) AND s.minutes_played > 0 AND m.match_date >= %s AND m.match_date < %s"""
-_KEPT = ("match_id", "player_id", "edition", "team_id", "position_id", "is_starter", "formation", "competition_id", "competition_season_id", "measured", "national",
+_KEPT = ("match_id", "player_id", "edition", "team_id", "opponent_team_id", "position_id", "is_starter", "formation", "competition_id", "competition_season_id", "measured", "national",
          "in_match")
 # The statistics the source leaves blank at zero. A match of a few dozen players shows the
 # common ones whenever the source publishes them; the rare ones need the edition.
@@ -2144,6 +2404,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     centre = level_centres(rows)
     # The level reads the year's rows before the loop below lets them go.
     reading = None if partial else levels.read(rows, centre=centre[False], faced=level_inputs["faced"], team_passes=level_inputs["team_passes"],
+                                               team_xg=level_inputs.get("team_xg"),
                                                samples=level_inputs["kept"] is None, stakes=weights, league_elos=level_inputs.get("league_elos"))
     matches = []
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades

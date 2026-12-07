@@ -408,7 +408,7 @@ class LevelsTest(unittest.TestCase):
         self.assertGreater(out[2]["score"], out[3]["score"])
 
     def test_54g_the_version_and_the_settings_of_the_v9_1(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v12")
         self.assertEqual((level.SETTINGS["keeper_lambda"], level.SETTINGS["keeper_measured_share"]), (13291.0, 0.5))
         self.assertEqual(level.SETTINGS["position_offsets"], {"men": {"full_back": -1.05}})
         self.assertEqual(level.SETTINGS["score_anchor"], 0.0)

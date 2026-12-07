@@ -197,7 +197,7 @@ test("power rankings of players and clubs for a season", { skip }, async () => {
   assert.ok(clubs.rows.every((r, i) => !i || clubs.rows[i - 1].score >= r.score));
   // The league strength index: every men's league ranked by its level, a provisional one with its margin, the level of each season.
   const levels = (await get("/api/rankings/leagues")).body;
-  assert.equal(levels.method.version, "power-ranking-v8");
+  assert.equal(levels.method.version, "power-ranking-v9");
   assert.ok(levels.leagues.length >= 1);
   for (const league of levels.leagues) {
     assert.match(league.id, /^l_/);

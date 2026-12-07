@@ -66,7 +66,7 @@ def _person(share=0.8, *, league_elo=1700.0, club_elo=1700.0, team=1, universe="
 
 class ScoreVegaV11DeltaTests(unittest.TestCase):
     def test_v11_1_league_gated_domestic_dominance_preserving_uniform_psi(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v12")
         # Preserve PR #434 uniform PSI = 10.0 across all 9 positions and Top-5 ceiling 0.85.
         self.assertEqual(len(set(level.PSI_BY_POSITION.values())), 1)
         self.assertAlmostEqual(level.PSI, 10.0)
@@ -250,7 +250,7 @@ class ScoreVegaV11DeltaTests(unittest.TestCase):
 
 class AwardV3DeltaTests(unittest.TestCase):
     def test_aw3_1_award_v3_league_translation_club_env_and_live_pathology_fix(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v4")
         self.assertTrue(hasattr(award, "KEEPER_MATCH_GP_CAP"))
 
         # Single-match GK glitch (+6.0 GP in 90 min) must be capped at KEEPER_MATCH_GP_CAP.

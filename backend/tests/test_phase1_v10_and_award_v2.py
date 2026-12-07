@@ -19,7 +19,7 @@ from vega import award, level, open_matchday_restore, power  # noqa: E402
 
 class ScoreVegaV10Test(unittest.TestCase):
     def test_v10_1_finishing_drops_big_chances_missed_and_separates_execution(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v12")
         fin = level.V10_OUTFIELD_BLOCKS["finishing"]
         names = [spec[0] for spec in fin]
         self.assertNotIn("big_chances_missed", names)
@@ -133,7 +133,7 @@ class ScoreVegaV10Test(unittest.TestCase):
 
 class AwardV2Test(unittest.TestCase):
     def test_aw2_1_retrospective_vor_no_predictive_shrinkage_and_centered_stakes(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v4")
         self.assertLess(award.REPLACEMENT_RATE, 0.0)
         # Goalkeeper with +0.4 bias-centered goals prevented in a top league (env_elo = 1750)
         # uses the variance-matched GK_VOR_SCALE_DEFAULT + asymmetric league translation.

@@ -790,7 +790,7 @@ class NationEloTest(unittest.TestCase):
         self.assertAlmostEqual(power.stakes("l_1XLtP0", None, "final", "final"), 1.495)
         self.assertEqual(power.stakes(None, "nations-results:internationals:2024/2025", None, "Friendly"), 1.0)
         self.assertEqual(power.stakes(None, "nations-results:internationals:2024/2025", None, "UEFA Nations League"), 1.0)
-        self.assertEqual(power.METHOD_VERSION, "power-ranking-v8")
+        self.assertEqual(power.METHOD_VERSION, "power-ranking-v9")
 
 
 if __name__ == "__main__":

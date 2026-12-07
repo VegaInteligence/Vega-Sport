@@ -122,7 +122,7 @@ class StakesTest(unittest.TestCase):
         # Award v2 computes cumulative VOR strictly on the award year alone (decoupled from level.levels shrinkage and prior year).
         self.assertEqual(set(individual), set(people))
         self.assertGreater(individual[1]["level"], 0.0)
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v12")
         self.assertNotIn("stakes", level.SETTINGS)
 
     def test_60c_national_matches_enter_the_award_cells_alone_with_their_stakes(self):
@@ -722,7 +722,7 @@ class SettingsTest(unittest.TestCase):
 
     def test_60p_60u_the_version_and_the_settings(self):
         a = award()
-        self.assertEqual(a.AWARD_VERSION, "vega-award-v3")
+        self.assertEqual(a.AWARD_VERSION, "vega-award-v4")
         self.assertEqual(a.SETTINGS["weights"], {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
         self.assertEqual(a.SETTINGS["collective_scale"], "concave_bounded")
         self.assertEqual(a.SETTINGS["collective_scale_c"], 1.00)

@@ -48,7 +48,7 @@ DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
 
 class AwardV22TrophyWeightingTest(unittest.TestCase):
     def test_aw22_1_locked_competition_value_hierarchy_and_power_decoupling(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v4")
         self.assertEqual(award.COLLECTIVE_SCALE_C, 1.00)
         self.assertEqual(award.LEAGUE_VALUE, 0.50)
         self.assertEqual(award.CUP_VALUE, 0.10)

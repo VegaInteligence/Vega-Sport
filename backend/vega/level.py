@@ -37,7 +37,7 @@ from statistics import NormalDist
 
 from . import power
 
-LEVEL_VERSION = "score-vega-v11"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = "score-vega-v12"  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -107,10 +107,26 @@ BORROW_LAMBDA, BORROW_SD = 30000.0, 0.5  # the wide midfielder takes the winger'
 MIN_PAIRS, MIN_PAIRS_OWN = 20, 40  # players of two positions for a correlation; for the adjacent and the others to have their own
 DEFAULT_RHO, MAX_RHO = 0.5, 0.98
 EXECUTION_ALPHA_XG = 12.0  # prior npxG volume for finishing execution shrinkage (np_goals - npxg)
+EXECUTION_ALPHA_XA = 6.0  # prior xA volume for assist execution shrinkage (assists - xa)
+AVAILABILITY_FULL_MINUTES = 1200.0  # current-season minutes for full PREVIOUS_WEIGHT carryover
+TEAM_IMPACT_ELO_SLOPE = 0.85  # expected team xG differential per 400 Elo gap
+TEAM_IMPACT_MATCH_CAP = 3.0  # per-match guardrail on Elo-adjusted team xG differential
+TEAM_IMPACT_DEFENCE_WEIGHT = {
+    CENTRE_BACK: 0.45,
+    DEFENSIVE_MIDFIELDER: 0.30,
+    FULL_BACK: 0.30,
+    CENTRAL_MIDFIELDER: 0.20,
+    CENTRE_FORWARD: 0.0,
+    WINGER: 0.0,
+    ATTACKING_MIDFIELDER: 0.0,
+    WIDE_MIDFIELDER: 0.0,
+}
+_TEAM_IMPACT_SPEC = ("team_xg_impact", "impact", 1, None, 1.0)
 
-# Score Vega v10 outfield block specification: (name, kind, direction, denom_or_attempts, weight).
-# Finishing drops -big_chances_missed and separates chance generation (npxg 0.70, shots_on_target 0.10)
-# from finishing execution (np_goals - npxg 0.20, shrunk by npxg exposure).
+# Score Vega v10/v12 outfield block specification: (name, kind, direction, denom_or_attempts, weight).
+# Finishing drops -big_chances_missed and separates chance generation (npxg 0.65, shots_on_target 0.10)
+# from finishing execution (np_goals - npxg 0.25, shrunk by npxg exposure).
+# Creation (v12) decorrelates raw assists via orthogonal assist_execution (assists - xa, shrunk by xA).
 V10_OUTFIELD_BLOCKS = {
     "finishing": [
         ("npxg", "volume", 1, None, 0.65),
@@ -118,10 +134,10 @@ V10_OUTFIELD_BLOCKS = {
         ("finishing_execution", "execution", 1, "npxg", 0.25),
     ],
     "creation": [
-        ("assists", "volume", 1, None, 0.20),
-        ("xa", "volume", 1, None, 0.35),
-        ("chances_created", "volume", 1, None, 0.25),
+        ("xa", "volume", 1, None, 0.45),
         ("big_chances_created", "volume", 1, None, 0.20),
+        ("chances_created", "volume", 1, None, 0.20),
+        ("assist_execution", "execution", 1, "xa", 0.15),
     ],
     "progression": [
         ("passes_into_final_third", "volume", 1, None, 0.25),
@@ -161,9 +177,11 @@ COMPONENT_PRIOR_MINUTES = {
     "shots_on_target": 600.0,
     "finishing_execution": 3500.0,
     "assists": 1800.0,
+    "assist_execution": 1800.0,
     "xa": 700.0,
     "chances_created": 700.0,
     "big_chances_created": 1200.0,
+    "team_xg_impact": 1800.0,
     "passes_into_final_third": 700.0,
     "progressive_passes": 700.0,
     "progressive_carries": 900.0,
@@ -202,14 +220,40 @@ def adjacent(a, b):
 
 
 def component_value(row, name):
-    """Read a v10 component value from a player-match row (derived `finishing_execution` = np_goals - npxg)."""
+    """Read a v10/v12 component value from a player-match row (derived `finishing_execution` = np_goals - npxg
+    and `assist_execution` = assists - xa)."""
     if name == "finishing_execution":
         goals, npxg = row.get("np_goals"), row.get("npxg")
         if goals is None or npxg is None:
             return None
         return float(goals) - float(npxg)
+    if name == "assist_execution":
+        assists, xa = row.get("assists"), row.get("xa")
+        if assists is None or xa is None:
+            return None
+        return float(assists) - float(xa)
     val = row.get(name)
     return None if val is None else float(val)
+
+
+def match_quality_weight(*, stakes=1.0, opponent_elo=None, goal_margin=None):
+    """Score Vega v12 per-match component weight in [0.75, 1.25]:
+    boosts high-stakes / elite-opponent matches while gently dampening 4+ goal blowouts."""
+    w_stakes = 1.0 + 0.5 * max(0.0, float(1.0 if stakes is None else stakes) - 1.0)
+    if opponent_elo is not None:
+        w_opp = max(0.88, min(1.15, 1.0 + 0.10 * ((float(opponent_elo) - 1650.0) / 400.0)))
+    else:
+        w_opp = 1.0
+    w_blowout = 0.85 if (goal_margin is not None and abs(float(goal_margin)) >= 4.0) else 1.0
+    return max(0.75, min(1.25, w_stakes * w_opp * w_blowout))
+
+
+def availability_prev_weight(current_minutes, anchor=AVAILABILITY_FULL_MINUTES):
+    """Availability-gated previous-season weight in [0, PREVIOUS_WEIGHT]: prevents low-minute
+    injured seasons from inheriting full prior-season volume ahead of durable starters."""
+    if current_minutes is None or float(current_minutes) <= 0.0 or anchor <= 0.0:
+        return 0.0
+    return PREVIOUS_WEIGHT * min(1.0, float(current_minutes) / float(anchor))
 
 
 def conjugate_volume_score(obs, exp_, var_exp, alpha):
@@ -524,27 +568,46 @@ def _rate(cell, position, b, refs):
 
 def _mixed_components(now_components, before_components, players=None, active_players=None):
     """Pool two-season per-component sufficient statistics [s0, s1, s2, minutes] with
-    the previous season weighted at PREVIOUS_WEIGHT."""
+    availability-gated previous-season weight (V12-2)."""
     if not now_components and not before_components:
         return {}
     out = {}
+    cur_mins_by_player = defaultdict(float)
     for (player, position, _), comp_map in (now_components or {}).items():
         if players is not None and player not in players:
             continue
         if not comp_map:
             continue
         by_pos = out.setdefault(player, {}).setdefault(position, {})
+        pos_max_m = 0.0
         for name, vals in comp_map.items():
             if not vals or len(vals) < 4:
                 continue
             slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
             for i in range(4):
                 slot[i] += float(vals[i])
+            if float(vals[3]) > pos_max_m:
+                pos_max_m = float(vals[3])
+        cur_mins_by_player[player] += pos_max_m
     allowed = active_players if active_players is not None else out
+    # Cohort-calibrated availability anchor so early-season continuity stays smooth while
+    # mid/late-season low-minute players cannot coast on last year's volume.
+    if cur_mins_by_player:
+        mins_sorted = sorted(cur_mins_by_player.values())
+        p90 = mins_sorted[int(0.9 * (len(mins_sorted) - 1))]
+        avail_anchor = max(450.0, min(AVAILABILITY_FULL_MINUTES, p90))
+    else:
+        avail_anchor = AVAILABILITY_FULL_MINUTES
     for (player, position, _), comp_map in (before_components or {}).items():
         if player not in allowed or not comp_map:
             continue
         if players is not None and player not in players:
+            continue
+        cur_m = cur_mins_by_player.get(player, 0.0)
+        if cur_m <= 0.0 and active_players is not None and player in active_players:
+            cur_m = sum(v[0] for v in active_players[player].values())
+        w_prev = availability_prev_weight(cur_m, anchor=avail_anchor)
+        if w_prev <= 0.0:
             continue
         by_pos = out.setdefault(player, {}).setdefault(position, {})
         for name, vals in comp_map.items():
@@ -552,11 +615,11 @@ def _mixed_components(now_components, before_components, players=None, active_pl
                 continue
             slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
             for i in range(4):
-                slot[i] += PREVIOUS_WEIGHT * float(vals[i])
+                slot[i] += w_prev * float(vals[i])
     return out
 
 
-_CONJUGATE_DEFAULT_SD = {"volume": 0.35, "conditional": 0.05, "execution": 0.15}
+_CONJUGATE_DEFAULT_SD = {"volume": 0.35, "conditional": 0.05, "execution": 0.15, "impact": 0.45}
 
 
 def _conjugate_component_raw(spec, slot):
@@ -566,11 +629,19 @@ def _conjugate_component_raw(spec, slot):
     if mins <= 0.0:
         return None, None
     prior_m = COMPONENT_PRIOR_MINUTES.get(name, 900.0)
+    if kind == "impact":
+        denom = mins + prior_m
+        if denom <= 0.0:
+            return None, None
+        raw = 90.0 * s0 / denom
+        k_c = mins / denom
+        return direction * raw, k_c
     if kind == "execution":
-        raw = conjugate_execution_score(s0, s1, EXECUTION_ALPHA_XG)
+        alpha_exec = EXECUTION_ALPHA_XA if name == "assist_execution" else EXECUTION_ALPHA_XG
+        raw = conjugate_execution_score(s0, s1, alpha_exec)
         if raw is None:
             return None, None
-        k_c = s1 / (s1 + EXECUTION_ALPHA_XG)
+        k_c = s1 / (s1 + alpha_exec)
         return direction * raw, k_c
     if kind == "conditional":
         if s2 <= 0.0:
@@ -633,6 +704,18 @@ def _component_scales(mixed_comp):
                     if slot[3] >= ACQUIRED_MINUTES:
                         reg_by_pos[pk].append((raw, k_c))
                         reg_by_grp[gk].append((raw, k_c))
+            if TEAM_IMPACT_DEFENCE_WEIGHT.get(pos, 0.0) > 0.0:
+                imp_slot = comp_map.get("team_xg_impact")
+                if imp_slot and imp_slot[3] >= 90.0:
+                    raw, k_c = _conjugate_component_raw(_TEAM_IMPACT_SPEC, imp_slot)
+                    if raw is not None and k_c is not None:
+                        pk = (pos, DEFENCE, "team_xg_impact")
+                        gk = (gkey, DEFENCE, "team_xg_impact")
+                        all_by_pos[pk].append((raw, k_c))
+                        all_by_grp[gk].append((raw, k_c))
+                        if imp_slot[3] >= ACQUIRED_MINUTES:
+                            reg_by_pos[pk].append((raw, k_c))
+                            reg_by_grp[gk].append((raw, k_c))
 
     def _mean(pairs):
         return sum(r for r, _ in pairs) / len(pairs)
@@ -670,6 +753,24 @@ def _component_scales(mixed_comp):
                             break
                 if sd_c is None:
                     sd_c = _CONJUGATE_DEFAULT_SD.get(spec[1], 0.35)
+                stats[pk] = (mean_c, sd_c)
+        if TEAM_IMPACT_DEFENCE_WEIGHT.get(pos, 0.0) > 0.0:
+            pk = (pos, DEFENCE, "team_xg_impact")
+            gk = (gkey, DEFENCE, "team_xg_impact")
+            mean_c = None
+            for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 3), (reg_by_grp.get(gk), 15), (all_by_grp.get(gk), 3)):
+                if candidate and len(candidate) >= min_n:
+                    mean_c = _mean(candidate)
+                    break
+            if mean_c is not None:
+                sd_c = None
+                for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 15), (reg_by_grp.get(gk), 15), (all_by_grp.get(gk), 15), (all_by_pos.get(pk), 3), (all_by_grp.get(gk), 3)):
+                    if candidate and len(candidate) >= min_n:
+                        sd_c = _deattenuated_sd(candidate)
+                        if sd_c is not None:
+                            break
+                if sd_c is None:
+                    sd_c = _CONJUGATE_DEFAULT_SD["impact"]
                 stats[pk] = (mean_c, sd_c)
     for kblock, specs in V11_KEEPER_BLOCKS.items():
         for spec in specs:
@@ -719,6 +820,26 @@ def _conjugate_block_obs(comp_map, position, b, scales):
         w_sum += weight * z_c
         w_tot += weight
         k_sum += weight * k_c
+    # V12-1: Blend regularized Elo-adjusted team xG-diff impact into the defence block for
+    # defensive/controlling positions (CB 0.45, DM 0.30, FB 0.30, CM 0.20; 0 for forwards).
+    w_imp = TEAM_IMPACT_DEFENCE_WEIGHT.get(position, 0.0) if b == DEFENCE else 0.0
+    imp_slot = comp_map.get("team_xg_impact") if w_imp > 0.0 else None
+    if imp_slot and imp_slot[3] > 0.0:
+        imp_raw, imp_k = _conjugate_component_raw(_TEAM_IMPACT_SPEC, imp_slot)
+        if imp_raw is not None and imp_k is not None:
+            stat = scales.get((position, DEFENCE, "team_xg_impact"))
+            if stat is not None:
+                z_imp = (imp_raw - stat[0]) / stat[1]
+            else:
+                z_imp = imp_raw / _CONJUGATE_DEFAULT_SD["impact"]
+            z_imp = max(-COMPONENT_Z_BOUND, min(COMPONENT_Z_BOUND, z_imp))
+            if w_tot > 0.0:
+                m_r = (1.0 - w_imp) * (w_sum / w_tot) + w_imp * z_imp
+                w_r = max(1e-3, min(1.0 - 1e-6, (1.0 - w_imp) * (k_sum / w_tot) + w_imp * imp_k))
+            else:
+                m_r = z_imp
+                w_r = max(1e-3, min(1.0 - 1e-6, imp_k))
+            return m_r / w_r, (1.0 - w_r) / w_r
     if w_tot <= 0.0:
         return None
     m_r = w_sum / w_tot
@@ -1169,12 +1290,13 @@ def expectations(judged):
     return out
 
 
-def keeper_components(r, refs, fits, comp_acc):
+def keeper_components(r, refs, fits, comp_acc, *, quality_weight=1.0):
     """Accumulate secondary goalkeeper per-component sufficient statistics (distribution, aerial,
     depth) into `comp_acc` alongside v10.1's `keeper_exposure`."""
     minutes = float(r["minutes_played"])
     if minutes <= 0.0:
         return
+    qw = float(quality_weight)
     for kblock, specs in V11_KEEPER_BLOCKS.items():
         for spec in specs:
             name, kind, _, denom_col, _ = spec
@@ -1194,10 +1316,10 @@ def keeper_components(r, refs, fits, comp_acc):
                 else:
                     continue
                 slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-                slot[0] += x
-                slot[1] += expected
-                slot[2] += float(tried)
-                slot[3] += minutes
+                slot[0] += qw * x
+                slot[1] += qw * expected
+                slot[2] += qw * float(tried)
+                slot[3] += qw * minutes
             elif kind == "volume":
                 if x < 0.0:
                     continue
@@ -1208,20 +1330,22 @@ def keeper_components(r, refs, fits, comp_acc):
                 else:
                     continue
                 slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-                slot[0] += x
-                slot[1] += expected
-                slot[2] += expected
-                slot[3] += minutes
+                slot[0] += qw * x
+                slot[1] += qw * expected
+                slot[2] += qw * expected
+                slot[3] += qw * minutes
 
 
-def match_blocks(r, refs, fits, comp_acc=None):
-    """The five v10 block values of an outfield player-match against its reference group (None:
+def match_blocks(r, refs, fits, comp_acc=None, *, quality_weight=1.0):
+    """The five v10/v12 block values of an outfield player-match against its reference group (None:
     not measured in this match). Uses V10_OUTFIELD_BLOCKS (no -big_chances_missed; finishing
-    separates chance generation from execution) and pre-match context expectations across all
-    5 blocks. When `comp_acc` is provided, accumulates per-component sufficient statistics
-    [obs, exp, var_exp, minutes] for 2-season conjugate pooling."""
+    separates chance generation from execution; creation separates xA from assist_execution) and
+    pre-match context expectations across all 5 blocks. When `comp_acc` is provided, accumulates
+    match-quality-weighted per-component sufficient statistics [obs, exp, var_exp, minutes] for
+    2-season conjugate pooling."""
     group, out = r["group"], []
     minutes = r["minutes_played"]
+    qw = float(quality_weight)
     for block in BLOCKS:
         weighted_sum, weight_total = 0.0, 0.0
         for spec in V10_OUTFIELD_BLOCKS[block]:
@@ -1230,18 +1354,18 @@ def match_blocks(r, refs, fits, comp_acc=None):
             if x is None:
                 continue
             if kind == "execution":
-                npxg = r.get(denom_col)
-                if npxg is None or float(npxg) <= 0.0:
+                denom_v = r.get(denom_col)
+                if denom_v is None or float(denom_v) <= 0.0:
                     continue
-                npxg_f = float(npxg)
-                # Normalize execution residual by Bernoulli-like SD sqrt(0.85 * npxg + 0.25)
-                score = direction * x / sqrt(0.85 * npxg_f + 0.25)
+                denom_f = float(denom_v)
+                # Normalize execution residual by Bernoulli-like SD sqrt(0.85 * denom + 0.25)
+                score = direction * x / sqrt(0.85 * denom_f + 0.25)
                 if comp_acc is not None:
                     slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-                    slot[0] += x
-                    slot[1] += npxg_f
-                    slot[2] += 0.85 * npxg_f
-                    slot[3] += minutes
+                    slot[0] += qw * x
+                    slot[1] += qw * denom_f
+                    slot[2] += qw * 0.85 * denom_f
+                    slot[3] += qw * minutes
                 weighted_sum += weight * score
                 weight_total += weight
                 continue
@@ -1261,10 +1385,10 @@ def match_blocks(r, refs, fits, comp_acc=None):
                     continue
                 if comp_acc is not None:
                     slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-                    slot[0] += x
-                    slot[1] += expected
-                    slot[2] += float(tried)
-                    slot[3] += minutes
+                    slot[0] += qw * x
+                    slot[1] += qw * expected
+                    slot[2] += qw * float(tried)
+                    slot[3] += qw * minutes
                 weighted_sum += weight * score
                 weight_total += weight
                 continue
@@ -1281,10 +1405,10 @@ def match_blocks(r, refs, fits, comp_acc=None):
                 continue
             if comp_acc is not None:
                 slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-                slot[0] += x
-                slot[1] += expected
-                slot[2] += expected
-                slot[3] += minutes
+                slot[0] += qw * x
+                slot[1] += qw * expected
+                slot[2] += qw * expected
+                slot[3] += qw * minutes
             weighted_sum += weight * score
             weight_total += weight
         out.append(weighted_sum / weight_total if weight_total > 0.0 else None)
@@ -1351,15 +1475,26 @@ def recentre(cells, means=None):
     return taken
 
 
-def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=True, stakes=None, league_elos=None):
-    """A season's player-matches as Score Vega v10 reads them.
+def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, team_xg=None, samples=True, stakes=None, league_elos=None):
+    """A season's player-matches as Score Vega v12 reads them.
     Separates pre-match `league_level` = (league_elo - R_REF) / 400 and
     `dominance` = (own_elo - league_elo) / 400, fits pre-match context expectations across
-    all 5 blocks, records per-component sufficient statistics in `components`, and (when
-    `stakes` is passed) records unshrunk match-level inputs for Award v2 cumulative VOR."""
+    all 5 blocks, records match-quality-weighted per-component sufficient statistics (including
+    Elo-adjusted `team_xg_impact` when `team_xg` is provided) in `components`, and (when
+    `stakes` is passed) records unshrunk match-level inputs for Award cumulative VOR."""
     rows = sorted(rows, key=lambda r: (r.get("match_id") or 0, r.get("team_id") or 0, r.get("player_id") or 0))
     judged = judge(rows, main_roles(rows), faced)
     situations(rows, judged, team_passes)
+    match_sides = defaultdict(set)
+    for r in rows:
+        if r.get("match_id") is not None and r.get("team_id") is not None:
+            match_sides[r["match_id"]].add(r["team_id"])
+    match_opp = {}
+    for mid, side_set in match_sides.items():
+        if len(side_set) == 2:
+            a, b = side_set
+            match_opp[(mid, a)], match_opp[(mid, b)] = b, a
+    team_xg = team_xg or {}
     # Build strictly pre-match 2-feature context (elo_gap, league_c) on every judged row
     # (no dom_c double-conditioning on non-defence volume expectations).
     # For club cup matches (whose competition_id is absent from league_elos), inherit the club's domestic
@@ -1466,6 +1601,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
         player, position, minutes = r["player_id"], r["position"], r["minutes_played"]
         key = (player, position, r["team_id"])
         weight = stakes.get(r["match_id"], 1.0) if award_cells is not None else 1.0
+        qw = match_quality_weight(stakes=weight, opponent_elo=r.get("opponent_elo"), goal_margin=r.get("goal_margin"))
         if position == GOALKEEPER:
             prevented = r.get("goals_prevented")
             r_gp = None
@@ -1483,7 +1619,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
                     kslot[3] += float(minutes)
             if not national:
                 gk_acc = components.setdefault(key, {})
-                keeper_components(r, refs, fits, gk_acc)
+                keeper_components(r, refs, fits, gk_acc, quality_weight=qw)
                 if not gk_acc:
                     components.pop(key, None)
             for target, w in (((cells, 1.0),) if not national else ()) + (((award_cells, weight),) if award_cells is not None else ()):
@@ -1510,7 +1646,21 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
                 })
             continue
         comp_acc = components.setdefault(key, {}) if not national else None
-        scores = match_blocks(r, refs, fits, comp_acc=comp_acc)
+        scores = match_blocks(r, refs, fits, comp_acc=comp_acc, quality_weight=qw)
+        if not national and comp_acc is not None and team_xg:
+            mid_val, tid_val = r["match_id"], r["team_id"]
+            opp_tid = r.get("opponent_team_id")
+            if opp_tid is None:
+                opp_tid = match_opp.get((mid_val, tid_val))
+            own_xg = team_xg.get((mid_val, tid_val))
+            opp_xg = team_xg.get((mid_val, opp_tid)) if opp_tid is not None else None
+            if own_xg is not None and opp_xg is not None:
+                own_e, opp_e = r.get("own_elo"), r.get("opponent_elo")
+                exp_xgd = TEAM_IMPACT_ELO_SLOPE * ((float(own_e) - float(opp_e)) / 400.0) if (own_e is not None and opp_e is not None) else 0.0
+                raw_imp = max(-TEAM_IMPACT_MATCH_CAP, min(TEAM_IMPACT_MATCH_CAP, (float(own_xg) - float(opp_xg)) - exp_xgd))
+                imp_slot = comp_acc.setdefault("team_xg_impact", [0.0, 0.0, 0.0, 0.0])
+                imp_slot[0] += qw * raw_imp * (float(minutes) / 90.0)
+                imp_slot[3] += qw * float(minutes)
         if all(x is None for x in scores):
             continue
         if not national:
@@ -1746,6 +1896,10 @@ SETTINGS = {
     "block_bound": BLOCK_BOUND,
     "component_z_bound": COMPONENT_Z_BOUND,
     "execution_alpha_xg": EXECUTION_ALPHA_XG,
+    "execution_alpha_xa": EXECUTION_ALPHA_XA,
+    "availability_full_minutes": AVAILABILITY_FULL_MINUTES,
+    "match_quality_weighting": True,
+    "team_impact_defence_weight": dict(TEAM_IMPACT_DEFENCE_WEIGHT),
     "scale": SCALE,
     "previous_weight": PREVIOUS_WEIGHT,
     "acquired_minutes": ACQUIRED_MINUTES,
@@ -1767,8 +1921,15 @@ def read_inputs(conn, season_id, reference_season):
     seasons = [season_id, season_id + 1]
     faced = {(match, keeper) for match, keeper in conn.execute(
         "SELECT DISTINCT match_id, keeper_id FROM core.shots WHERE season_id = ANY(%s) AND keeper_id IS NOT NULL", (seasons,)).fetchall()}
-    team_passes = {(match, team): float(passes) for match, team, passes in conn.execute(
-        "SELECT match_id, team_id, passes FROM core.team_match_stats WHERE season_id = ANY(%s) AND period = 'all' AND passes IS NOT NULL", (seasons,)).fetchall()}
+    team_passes, team_xg = {}, {}
+    for match, team, passes, xg in conn.execute(
+        "SELECT match_id, team_id, passes, xg FROM core.team_match_stats WHERE season_id = ANY(%s) AND period = 'all' AND (passes IS NOT NULL OR xg IS NOT NULL)",
+        (seasons,),
+    ).fetchall():
+        if passes is not None:
+            team_passes[(match, team)] = float(passes)
+        if xg is not None:
+            team_xg[(match, team)] = float(xg)
     league_elos = {comp: float(elo) for comp, elo in conn.execute(
         "SELECT competition_id, level FROM agg.league_levels WHERE level IS NOT NULL").fetchall()}
     before, before_components = {}, {}
@@ -1786,7 +1947,7 @@ def read_inputs(conn, season_id, reference_season):
             """SELECT measured FROM agg.level_runs WHERE season_id = %s AND status = 'published' AND version = %s
                  AND reference_season = season_id AND players > 0""", (reference_season, LEVEL_VERSION)).fetchone()
         kept = unpack(row[0]) if row else None
-    return {"faced": faced, "team_passes": team_passes, "league_elos": league_elos, "before": before, "before_components": before_components, "kept": kept}
+    return {"faced": faced, "team_passes": team_passes, "team_xg": team_xg, "league_elos": league_elos, "before": before, "before_components": before_components, "kept": kept}
 
 
 def write(conn, season_id, started, out, cells, refs, reference_season, components=None):

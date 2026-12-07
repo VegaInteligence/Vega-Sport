@@ -201,7 +201,7 @@ class ModelsTest(unittest.TestCase):
                FROM agg.power_runs WHERE kind='players' AND status='published'"""
         ).fetchone()
         # 14 matches of 90 minutes: the year is young, half the most used player's minutes make a player eligible.
-        self.assertEqual(run[:7], ("power-ranking-v8", 20.0, 450.0, 630.0, 0.5, 0.5, 4.0))
+        self.assertEqual(run[:7], ("power-ranking-v9", 20.0, 450.0, 630.0, 0.5, 0.5, 4.0))
         self.assertEqual([d.isoformat() for d in run[7:]], ["2025-08-01", "2026-07-31"])
         elo = self.db.execute("SELECT seed_rounds, level_exchange, measured_se FROM agg.power_runs WHERE kind='elo' AND status='published'").fetchone()
         self.assertEqual(elo[0], 1)  # nothing ties the league to another: its level does not move
@@ -255,7 +255,7 @@ class ModelsTest(unittest.TestCase):
 
         x = self.db.execute
         run, version, reference, players, settings, measured = self.level_run()
-        self.assertEqual((version, players), ("score-vega-v11", 88))
+        self.assertEqual((version, players), ("score-vega-v12", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
         self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
                          {"psi": 10.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0,
@@ -498,8 +498,8 @@ class ModelsTest(unittest.TestCase):
                  VALUES (2024, %s, %s, 1, 900, 900, 900, 900, 900, 900, 0, 0, 0, 10, 0, 0, 0, %s)""", (player, position, previous))
             self.assertEqual(power.refresh_players(self.db, 2025), 88)
             self.assertEqual(power.stale_rankings(self.db), [])  # 2024 has no published ranking: nothing asks for its level
-            self.assertEqual(self.level_run()[1], "score-vega-v11")
-            self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
+            self.assertEqual(self.level_run()[1], "score-vega-v12")
+            self.assertEqual(level.LEVEL_VERSION, "score-vega-v12")
             self.assertEqual(self.one("SELECT minutes_two_seasons FROM agg.player_level_positions WHERE season_id = 2025 AND player_id = %s", player)[0], 1260)
             self.assertEqual(x(levels).fetchall(), kept)
         finally:
