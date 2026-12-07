@@ -158,6 +158,21 @@ class PreviewInsightsUnitTest(unittest.TestCase):
         self.assertIn("NOT v_away_is_nat", fn_body)
         self.assertIn("s.season_id = ANY(v_vs_seasons)", fn_body)
 
+    def test_migration_224_league_detection_contract(self):
+        sql = (ROOT / "sql" / "224_match_preview_league_detection.sql").read_text(encoding="utf-8")
+        self.assertRegex(sql, r"(?m)^-- vega:online[ \t]*$")
+        self.assertIn("SET LOCAL lock_timeout = '3s';", sql)
+        self.assertNotRegex(sql, r"\bCREATE\s+(?:TABLE|INDEX|VIEW)\b")
+        self.assertIn("224_match_preview_league_detection.sql", open_matchday_restore.REVIEWED_SCHEMAS)
+        fn_body = sql.split("CREATE OR REPLACE FUNCTION api.match_preview_bundle", 1)[1]
+        self.assertNotRegex(fn_body, r"(?i)\b(now\s*\(|current_timestamp|current_date|clock_timestamp)\b")
+        self.assertIn("v_is_flat_table", fn_body)
+        self.assertIn("v_is_edition_league", fn_body)
+        self.assertIn("v_comp_kind IS NULL", fn_body)
+        self.assertIn("v_cup_key IS NULL", fn_body)
+        self.assertIn("o.stage IN ('playoffs', 'apertura', 'clausura')", fn_body)
+        self.assertNotIn("core.match_actions", fn_body)
+
 
 if __name__ == "__main__":
     unittest.main()

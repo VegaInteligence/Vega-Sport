@@ -164,7 +164,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # RDS perf & role fixes: SECURITY DEFINER agg.match_xpts_v3, partition-pruned api.keeper_shot_totals, guarded api.home_importance_v2 (-- vega:online).
          "222_perf_and_role_fixes.sql",
          # Partition-pruned PL/pgSQL rewrite of api.match_preview_bundle (-- vega:online).
-         "223_match_preview_bundle_perf.sql"]
+         "223_match_preview_bundle_perf.sql",
+         # League detection fallback when core.competitions.kind IS NULL (-- vega:online).
+         "224_match_preview_league_detection.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
