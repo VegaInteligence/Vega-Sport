@@ -272,15 +272,16 @@ test("L1-L6 HomeTicker ComingTick renders live score/clock, pause, fallback with
     assert.deepEqual(hookCalls.find(([id]) => id === lid), [lid, true], `${lid} must subscribe`);
   }
 
-  // L1: in_play card shows live tone, pulsing dot, 67’, scores 2 & 1, NO is-lost, forecast intact, matchHref link
+  // L1: in_play card shows live tone, pulsing dot, 67’, scores 2 & 1, inline forecast, NO is-lost, matchHref link
   const liveTick = tickOf(html, "m_live1");
   assert.ok(liveTick.includes('data-live-tone="live"'), liveTick);
   assert.ok(liveTick.includes('class="home-tick-dot"'), liveTick);
   assert.ok(liveTick.includes("67’"), liveTick);
-  assert.ok(liveTick.includes("<span>m_live1 Home</span><b>2</b>"), liveTick);
-  assert.ok(liveTick.includes("<span>m_live1 Away</span><b>1</b>"), liveTick);
+  assert.ok(liveTick.includes("<span>m_live1 Home</span></a><small class=\"home-tick-prob\" data-side=\"home\">46 %</small><b>2</b>"), liveTick);
+  assert.ok(liveTick.includes("<span>m_live1 Away</span></a><small class=\"home-tick-prob\" data-side=\"away\">28 %</small><b>1</b>"), liveTick);
+  assert.ok(liveTick.includes('<small class="home-tick-draw">Nul 26 %</small>'), liveTick);
   assert.ok(!liveTick.includes("is-lost"), liveTick);
-  assert.ok(liveTick.includes("46 %"), liveTick);
+  assert.ok(!liveTick.includes("home-tick-foot"), liveTick);
   assert.ok(liveTick.includes("tab=results"), liveTick);
 
   // L2: half_time card shows pause tone, dot, Mi-temps, scores 1 & 1, NO is-lost
@@ -288,8 +289,8 @@ test("L1-L6 HomeTicker ComingTick renders live score/clock, pause, fallback with
   assert.ok(htTick.includes('data-live-tone="pause"'), htTick);
   assert.ok(htTick.includes('class="home-tick-dot"'), htTick);
   assert.ok(htTick.includes("Mi-temps"), htTick);
-  assert.ok(htTick.includes("<span>m_ht1 Home</span><b>1</b>"), htTick);
-  assert.ok(htTick.includes("<span>m_ht1 Away</span><b>1</b>"), htTick);
+  assert.ok(htTick.includes('<span>m_ht1 Home</span></a><small class="home-tick-prob" data-side="home">46 %</small><b>1</b>'), htTick);
+  assert.ok(htTick.includes('<span>m_ht1 Away</span></a><small class="home-tick-prob" data-side="away">28 %</small><b>1</b>'), htTick);
   assert.ok(!htTick.includes("is-lost"), htTick);
 
   // L4: fallback card (null feed, even when cached fixture has score=[4,4]) shows dot + En direct + ZERO <b>!
@@ -300,13 +301,14 @@ test("L1-L6 HomeTicker ComingTick renders live score/clock, pause, fallback with
   assert.ok(!fallTick.includes("<b>"), `Fallback must never show fake or cached fixture score: ${fallTick}`);
   assert.ok(!fallTick.includes("is-lost"), fallTick);
 
-  // L5: provisional finished card shows over tone, NO dot, Terminé, scores 3 & 1, and .is-lost on losing away side!
+  // L5: provisional finished card shows over tone, NO dot, Terminé, scores 3 & 1, NO forecast probs, and .is-lost on losing away side!
   const finTick = tickOf(html, "m_fin1");
   assert.ok(finTick.includes('data-live-tone="over"'), finTick);
   assert.ok(!finTick.includes('class="home-tick-dot"'), finTick);
   assert.ok(finTick.includes("Terminé"), finTick);
-  assert.ok(finTick.includes('class="home-tick-team"><span class="crest" data-media="m_fin1 Home"></span><span>m_fin1 Home</span><b>3</b>'), finTick);
-  assert.ok(finTick.includes('class="home-tick-team is-lost"><span class="crest" data-media="m_fin1 Away"></span><span>m_fin1 Away</span><b>1</b>'), finTick);
+  assert.ok(!finTick.includes("home-tick-prob") && !finTick.includes("home-tick-draw"), finTick);
+  assert.ok(finTick.includes('class="home-tick-team"><a href="/clubs/?id=t_m_fin1h" class="home-tick-club"><span class="crest" data-media="m_fin1 Home"></span><span>m_fin1 Home</span></a><b>3</b>'), finTick);
+  assert.ok(finTick.includes('class="home-tick-team is-lost"><a href="/clubs/?id=t_m_fin1a" class="home-tick-club"><span class="crest" data-media="m_fin1 Away"></span><span>m_fin1 Away</span></a><b>1</b>'), finTick);
 
   // L6: upcoming card has NO live tone, NO dot, NO <b>, shows Paris kickoff 22:00, links to fixtureHref
   const upTick = tickOf(html, "m_up1");
@@ -319,7 +321,7 @@ test("L1-L6 HomeTicker ComingTick renders live score/clock, pause, fallback with
   // L7 (Auditor R1 P1-1 & P2): in_play fixture with NaN time must NOT crash, live-without-score opens matchHref,
   // and .home-tick-top carries an explicit accessible aria-label announcing live state + teams!
   assert.ok(
-    liveTick.includes('aria-label="LDC — m_live1 Home – m_live1 Away, En direct 67’"'),
+    liveTick.includes('aria-label="LDC — m_live1 Home – m_live1 Away, En direct 67’ — Pronostic d’avant-match : m_live1 Home 46 %, nul 26 %, m_live1 Away 28 %"'),
     `Expected accessible live aria-label on .home-tick-top: ${liveTick}`,
   );
   liveById.set("m_nan1", { status: "in_play", minute: 12, score: null, families: { score: "live" } });

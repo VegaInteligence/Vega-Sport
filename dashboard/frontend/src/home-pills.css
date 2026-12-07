@@ -14,13 +14,13 @@
   border-radius: 0;
 }
 :root .home-page .home-ticker-day {
-  padding: 10px 6px;
+  padding: 8px 6px;
   border: 0;
   border-radius: 999px;
   background: var(--pill-quiet);
 }
 :root .home-page .home-tick {
-  padding: 10px 16px 9px;
+  padding: 10px 16px 10px;
   border: 0;
   border-radius: 22px;
   background: var(--pill-track);

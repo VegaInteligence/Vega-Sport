@@ -72,7 +72,6 @@ export default function HomeSkeleton({
                 {line(`${68 - ((i + j) % 3) * 10}%`, "0.75em")}
               </span>
             ))}
-            {line("100%", "0.25em")}
           </div>
         ))}
       </div>

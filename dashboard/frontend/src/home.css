@@ -161,16 +161,16 @@ html[data-theme="light"] {
   border-right: 1px solid var(--border);
   color: var(--ink);
 }
-.home-tick[data-tick="result"] .home-tick-top::after {
+.home-tick[data-tick] .home-tick-top::after {
   content: "";
   position: absolute;
   inset: 0;
 }
-.home-tick[data-tick="result"]:has(.home-tick-top:focus-visible) {
+.home-tick[data-tick]:has(.home-tick-top:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-.home-tick[data-tick="result"] .home-tick-top:focus-visible {
+.home-tick[data-tick] .home-tick-top:focus-visible {
   outline: none;
 }
 .home-tick:last-child {
@@ -179,24 +179,33 @@ html[data-theme="light"] {
 .home-tick:hover {
   background: var(--surface-hover);
 }
-.home-tick-top,
-.home-tick-cap {
+.home-tick-top {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
   color: var(--muted-light);
   font-size: var(--text-2xs);
-}
-.home-tick-top {
-  gap: 8px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 /* A tournament's long name (« The Kallang Football Series ») stays on one line. */
 .home-tick-top > span:first-child {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-tick-draw {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  text-transform: none;
   white-space: nowrap;
 }
 .home-tick-live {
@@ -281,7 +290,8 @@ html[data-theme="light"] {
   width: 20px;
   height: 15px;
 }
-.home-tick-xg {
+.home-tick-xg,
+.home-tick-prob {
   flex: none;
   color: var(--muted);
   font-size: var(--text-xs);
@@ -289,6 +299,9 @@ html[data-theme="light"] {
   font-variant-numeric: tabular-nums;
   line-height: 1;
   white-space: nowrap;
+}
+.home-tick-prob {
+  font-weight: 500;
 }
 .home-tick-team b {
   flex: none;
@@ -302,20 +315,6 @@ html[data-theme="light"] {
 .home-tick-team.is-lost,
 .home-tick-team.is-lost b {
   color: var(--muted);
-}
-/* A match to come's pre-match forecast: home, draw, away (colours: styles.css, the matches
-   lists' forecast bar). */
-.home-tick-odds {
-  display: flex;
-  gap: 2px;
-  height: 3px;
-  margin-top: 3px;
-  overflow: hidden;
-}
-.home-tick-odds i {
-  flex-basis: 0;
-  min-width: 4px;
-  background: var(--muted);
 }
 
 /* The visitor's country (VI-48): its menu, a line of the home's preferences panel. */
@@ -1729,7 +1728,6 @@ html[data-theme="light"] {
 }
 
 .home-tick-top,
-.home-tick-foot,
 .home-tick-team {
   color: inherit;
 }
@@ -1752,12 +1750,8 @@ a.home-tick-team:hover span:not(.crest),
   background: none;
 }
 .home-tick-top:hover > span:last-child:not(.home-tick-live),
-.home-tick-top:hover .home-tick-live[data-tone="over"],
-.home-tick-foot:hover .home-tick-cap {
+.home-tick-top:hover .home-tick-live[data-tone="over"] {
   color: var(--accent);
-}
-.home-tick-foot {
-  display: block;
 }
 
 /* Interactive charts */
@@ -2136,11 +2130,6 @@ a.home-tick-team:hover span:not(.crest),
   }
   .home-tick-top {
     align-items: center;
-  }
-  .home-tick-foot {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
   }
   .home-tabs button {
     min-height: 44px;

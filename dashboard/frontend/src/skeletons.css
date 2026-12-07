@@ -361,14 +361,14 @@
 }
 .home-skeleton-day {
   flex: 0 0 27px;
-  height: 113px;
+  height: 91px;
 }
 .home-skeleton-tick {
   display: grid;
   align-content: center;
   flex: 0 0 212px;
   gap: 9px;
-  height: 113px;
+  height: 91px;
   padding: 0 16px;
   border-radius: 22px;
   background: var(--veil);
@@ -457,8 +457,12 @@
   .home-skeleton-settings {
     width: 100%;
   }
+  .home-skeleton-day {
+    height: 73px;
+  }
   .home-skeleton-tick {
     flex-basis: 172px;
+    height: 73px;
   }
   .home-skeleton-chart {
     height: 180px;

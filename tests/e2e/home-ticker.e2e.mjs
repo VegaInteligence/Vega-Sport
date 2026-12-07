@@ -205,30 +205,24 @@ const view = (page) =>
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
   });
-// F1–F4: each tick's foot, team scores and size; the colours of its bar and of the lists' bar (a probe, removed).
+// F1–F4: each tick's inline forecast shares, team scores and uniform size.
 const feet = (page) =>
   page.evaluate(() => {
     const nav = document.querySelector(".home-ticker");
-    const probe = document.createElement("span");
-    probe.className = "list-forecast-bar";
-    probe.innerHTML = '<i data-side="home"></i><i data-side="draw"></i><i data-side="away"></i>';
-    document.body.append(probe);
-    const paint = (el) => { const c = getComputedStyle(el); return `${c.backgroundColor} ${c.opacity}`; };
-    const listColours = [...probe.children].map(paint);
-    probe.remove();
     return {
-      listColours,
       ticks: [...nav.querySelectorAll(".home-tick")].map((t) => {
-        const a = t.querySelector("a.home-tick-top"), foot = t.querySelector(".home-tick-foot"), r = t.getBoundingClientRect();
+        const a = t.querySelector("a.home-tick-top"), r = t.getBoundingClientRect();
+        const homeProb = t.querySelector('.home-tick-prob[data-side="home"]')?.textContent ?? null;
+        const drawProb = t.querySelector(".home-tick-draw")?.textContent?.match(/\d+ %/)?.[0] ?? null;
+        const awayProb = t.querySelector('.home-tick-prob[data-side="away"]')?.textContent ?? null;
         return {
           id: a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation",
           liveTone: t.getAttribute("data-live-tone"),
           top: t.querySelector(".home-tick-top > span:last-child")?.textContent,
           scores: [...t.querySelectorAll(".home-tick-team b")].map((b) => b.textContent),
-          foot: foot?.textContent ?? null,
-          caption: [...(foot?.querySelectorAll(".home-tick-cap > span") || [])].map((x) => x.textContent),
-          bar: [...(foot?.querySelectorAll(".home-tick-odds i") || [])].map((i) => [i.dataset.side, Math.round(i.getBoundingClientRect().width), paint(i)]),
-          label: foot?.getAttribute("aria-label") ?? null,
+          caption: [homeProb, drawProb, awayProb].filter(Boolean),
+          hasFoot: Boolean(t.querySelector(".home-tick-foot")),
+          label: a?.getAttribute("aria-label") ?? null,
           height: Math.round(r.height * 10) / 10,
           width: Math.round(r.width),
         };
@@ -240,21 +234,18 @@ function checkFeet(tag, got, expectedWidth = 212) {
   const wrong = open.filter((t) => {
     const w = wantShares.get(t.id);
     if (w === undefined) return true; // a tick the billboard does not hold (no favourites, no country here)
-    if (!w) return t.foot !== "" || t.bar.length || !/^Voir /.test(t.label || "");
+    if (!w) return t.caption.length > 0 || t.hasFoot || !/^Voir /.test(t.label || "");
     const caption = w.map((v) => `${v} %`);
     return JSON.stringify(t.caption) !== JSON.stringify(caption) || t.caption.reduce((a, v) => a + parseInt(v, 10), 0) !== 100 ||
-      JSON.stringify(t.bar.map(([side]) => side)) !== '["home","draw","away"]' ||
-      !(t.label || "").startsWith("Pronostic d’avant-match : ") || !(t.label || "").includes(`nul ${w[1]} %`);
+      t.hasFoot ||
+      !(t.label || "").includes("Pronostic d’avant-match : ") || !(t.label || "").includes(`nul ${w[1]} %`);
   });
-  check(`F1 ${tag}: every tick not finished shows the API's forecast as three shares summing to 100 (or an empty foot without one)`,
+  check(`F1 ${tag}: every tick not finished shows the API's forecast inline as three shares summing to 100 (or none without one)`,
     { ticks: open.length, withForecast: open.filter((t) => wantShares.get(t.id)).length, wrong: [] },
     { ticks: open.length, withForecast: open.filter((t) => t.caption.length).length, wrong, sample: open.slice(0, 3) },
     open.length > 0 && open.some((t) => t.caption.length === 3) && wrong.length === 0);
-  const colours = open.filter((t) => t.bar.length).map((t) => t.bar.map(([, , c]) => c));
-  check(`F2 ${tag}: the bar has the lists' forecast colours`, got.listColours, [...new Set(colours.map((c) => JSON.stringify(c)))],
-    colours.length > 0 && colours.every((c) => JSON.stringify(c) === JSON.stringify(got.listColours)));
-  const scored = open.filter((t) => (!t.liveTone && t.scores.length) || (t.liveTone && t.scores.length && !(t.scores.length === 2 && t.scores.every((s) => /^\d+$/.test(s)))) || (t.foot && !/^(\d+ %){3}$/.test(t.foot)));
-  check(`F3 ${tag}: no score on upcoming ticks and valid integer scores only on live ticks`, [], scored, scored.length === 0);
+  const scored = open.filter((t) => (!t.liveTone && t.scores.length) || (t.liveTone && t.scores.length && !(t.scores.length === 2 && t.scores.every((s) => /^\d+$/.test(s)))) || t.hasFoot);
+  check(`F3 ${tag}: no score on upcoming ticks, valid integer scores only on live ticks, and no bottom foot`, [], scored, scored.length === 0);
   const heights = [...new Set(got.ticks.map((t) => t.height))], widths = [...new Set(got.ticks.map((t) => t.width))];
   check(`F4 ${tag}: every tick the same height and width`, { heights: 1, widths: [expectedWidth] }, { heights, widths },
     heights.length === 1 && JSON.stringify(widths) === JSON.stringify([expectedWidth]));

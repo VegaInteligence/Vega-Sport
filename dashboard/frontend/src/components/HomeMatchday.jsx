@@ -178,10 +178,10 @@ export function HomeTicker({
 }
 
 /**
- * A match to come or in play, in a result's box: the competition and either the kick-off (Paris time, as « À l'affiche »)
- * or the live clock / status from `useLiveMatch` when `m.tick === "live"`. Teams show live scores only when the live feed
- * reports both finite scores (never stale fixture scores or fabricated 0–0); in the foot, the pre-match forecast when
- * the record has one (home, draw, away: a bar in the matches lists' colours, then the shares), else nothing.
+ * A match to come or in play, in a result's box: the competition, the draw probability when known, and either the
+ * kick-off (Paris time, as « À l'affiche ») or the live clock / status from `useLiveMatch` when `m.tick === "live"`.
+ * Each team row carries its win probability inline on the right (before any live score, matching played results'
+ * inline xG) so every card in the strip shares the same compact three-line height with zero bottom gap.
  */
 function ComingTick({ match: m, competitions, f, anchor, now }) {
   const { t } = useI18n();
@@ -221,7 +221,7 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
         ? liveForecast(rawForecast, rawRates, liveData, f.manifest?.inplayModel, { now })
         : null,
     // GH #409 (BH-02 / Fable #6): when the live in-play model is active and a live score is already displayed
-    // (e.g. 3–0), never show stale static pre-match shares underneath it; keep F1 pre-match bar only before scores arrive.
+    // (e.g. 3–0), never show stale static pre-match shares beside it; keep F1 pre-match odds only before scores arrive.
     activeForecast = live
       ? tickLive.tone === "over"
         ? null
@@ -242,16 +242,32 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
             season: fixture.season,
           })
         : fixtureHref(f, fixture),
-    topAriaLabel = live
+    oddsAriaLabel = odds
+      ? t(isLiveOdds ? "home.liveForecastAria" : "home.preMatchForecastAria", {
+          home: home.name,
+          homePct: odds.home,
+          drawPct: odds.draw,
+          away: away.name,
+          awayPct: odds.away,
+        })
+      : null,
+    liveAriaBase = live
       ? `${compLabel} — ${home.name} – ${away.name}, ${
           tickLive.tone === "live" && tickLive.clock !== t("common.live")
             ? `${t("common.live")} ${tickLive.clock}`
             : tickLive.clock
         }`
-      : undefined;
+      : null,
+    topAriaLabel = live
+      ? oddsAriaLabel
+        ? `${liveAriaBase} — ${oddsAriaLabel}`
+        : liveAriaBase
+      : oddsAriaLabel ||
+        t("home.viewMatchAria", { home: home.name, away: away.name });
   return (
     <div
       className="home-tick"
+      data-tick={live ? "live" : "upcoming"}
       data-live-tone={tickLive.tone || undefined}
       data-ticker-anchor={anchor ? "" : undefined}
     >
@@ -262,6 +278,11 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
         aria-label={topAriaLabel}
       >
         <span>{compLabel}</span>
+        {odds && (
+          <small className="home-tick-draw">
+            {`${t("filters.result.draw")} ${odds.draw} %`}
+          </small>
+        )}
         {tickLive.tone ? (
           <span className="home-tick-live" data-tone={tickLive.tone}>
             {tickLive.showDot && (
@@ -278,63 +299,41 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
           other = tickLive.scores ? tickLive.scores[1 - i] : null,
           penScore = tickLive.penalties ? tickLive.penalties[i] : null,
           penOther = tickLive.penalties ? tickLive.penalties[1 - i] : null,
+          prob = odds ? (i === 0 ? odds.home : odds.away) : null,
           lost =
             tickLive.isOver &&
             score !== null &&
             other !== null &&
             (score < other || (score === other && penScore !== null && penOther !== null && penScore < penOther));
         return (
-          <Link
+          <div
             key={i}
             className={`home-tick-team${lost ? " is-lost" : ""}`}
-            href={f.href("/clubs/", { id: team.id })}
-            prefetch={false}
           >
-            <Media
-              name={team.name}
-              url={team.image_url}
-              className="crest home-crest-xs"
-            />
-            <span>{team.name}</span>
+            <Link
+              className="home-tick-club"
+              href={f.href("/clubs/", { id: team.id })}
+              prefetch={false}
+            >
+              <Media
+                name={team.name}
+                url={team.image_url}
+                className="crest home-crest-xs"
+              />
+              <span>{team.name}</span>
+            </Link>
+            {prob !== null && (
+              <small
+                className="home-tick-prob"
+                data-side={i === 0 ? "home" : "away"}
+              >
+                {`${prob} %`}
+              </small>
+            )}
             {score !== null && <b>{penScore !== null ? `${score} (${penScore})` : score}</b>}
-          </Link>
+          </div>
         );
       })}
-      <Link
-        className="home-tick-foot"
-        href={href}
-        prefetch={false}
-        aria-label={
-          odds
-            ? t(isLiveOdds ? "home.liveForecastAria" : "home.preMatchForecastAria", {
-                home: home.name,
-                homePct: odds.home,
-                drawPct: odds.draw,
-                away: away.name,
-                awayPct: odds.away,
-              })
-            : t("home.viewMatchAria", { home: home.name, away: away.name })
-        }
-      >
-        {odds && (
-          <>
-            <span className="home-tick-odds" aria-hidden="true">
-              {["home", "draw", "away"].map((side) => (
-                <i
-                  key={side}
-                  data-side={side}
-                  style={{ flexGrow: odds[side] }}
-                />
-              ))}
-            </span>
-            <span className="home-tick-cap">
-              <span>{`${odds.home} %`}</span>
-              <span>{`${odds.draw} %`}</span>
-              <span>{`${odds.away} %`}</span>
-            </span>
-          </>
-        )}
-      </Link>
     </div>
   );
 }
@@ -376,7 +375,6 @@ function NationalTick({ match: m }) {
           </div>
         );
       })}
-      <div className="home-tick-foot" />
     </div>
   );
 }

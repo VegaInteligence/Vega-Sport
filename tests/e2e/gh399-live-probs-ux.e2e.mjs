@@ -381,19 +381,19 @@ async function run() {
       const lee = card("Leeds United FC");
       return {
         cheText: che?.textContent,
-        cheFootAria: che?.querySelector(".home-tick-foot")?.getAttribute("aria-label"),
+        cheTopAria: che?.querySelector(".home-tick-top")?.getAttribute("aria-label"),
         cheHref: che?.querySelector(".home-tick-top")?.getAttribute("href"),
-        arsHasOdds: Boolean(ars?.querySelector(".home-tick-odds")),
+        arsHasOdds: Boolean(ars?.querySelector(".home-tick-prob, .home-tick-draw")),
         arsText: ars?.textContent,
-        leeFootAria: lee?.querySelector(".home-tick-foot")?.getAttribute("aria-label"),
+        leeTopAria: lee?.querySelector(".home-tick-top")?.getAttribute("aria-label"),
         overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       };
     });
     assert.ok(homeTickData.cheText.includes("50 %") && homeTickData.cheText.includes("26 %") && homeTickData.cheText.includes("24 %"), JSON.stringify(homeTickData));
-    assert.ok(homeTickData.cheFootAria?.includes("Probabilités en direct"), homeTickData.cheFootAria);
+    assert.ok(homeTickData.cheTopAria?.includes("Probabilités en direct"), homeTickData.cheTopAria);
     assert.ok(homeTickData.cheHref?.includes("tab=results"), homeTickData.cheHref);
-    assert.equal(homeTickData.arsHasOdds, false, "Finished live tick must hide forecast odds bar");
-    assert.ok(homeTickData.leeFootAria?.includes("Pronostic d’avant-match"), homeTickData.leeFootAria);
+    assert.equal(homeTickData.arsHasOdds, false, "Finished live tick must hide forecast odds");
+    assert.ok(homeTickData.leeTopAria?.includes("Pronostic d’avant-match"), homeTickData.leeTopAria);
     assert.equal(homeTickData.overflowX, false, "Desktop home has horizontal overflow");
     await page.screenshot({ path: join(out, "01-desktop-home-live-probs.png"), fullPage: false });
     evidence.checks.push({ name: "home_ticker_live_probs_desktop", ok: true, homeTickData });
