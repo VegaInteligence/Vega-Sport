@@ -151,13 +151,13 @@ class ExpectedPointsLawTest(unittest.TestCase):
     def test_7_api_match_xpts_readable_under_vega_read_with_shots(self):
         # Migration 222: agg.match_xpts_v3 must be SECURITY DEFINER so api.match_xpts succeeds
         # under vega_read (which has no SELECT on core.shots) without SQLSTATE 42501.
-        self.db.execute(
-            """INSERT INTO core.shots(season_id, match_id, shot_no, team_id, outcome, situation, xg, minute, minute_added)
-               VALUES (2025, 1, 1, 102, 'goal', 'regular_play', 0.40, 12, 0),
-                      (2025, 1, 2, 103, 'saved', 'regular_play', 0.20, 44, 0)
-               ON CONFLICT DO NOTHING"""
-        )
-        with self.db.transaction():
+        with self.db.transaction(force_rollback=True):
+            self.db.execute(
+                """INSERT INTO core.shots(season_id, match_id, shot_no, team_id, outcome, situation, xg, minute, minute_added)
+                   VALUES (2025, 1, 1, 102, 'goal', 'regular_play', 0.40, 12, 0),
+                          (2025, 1, 2, 103, 'saved', 'regular_play', 0.20, 44, 0)
+                   ON CONFLICT DO NOTHING"""
+            )
             self.db.execute("SET LOCAL ROLE vega_read")
             row = self.db.execute(
                 "SELECT p_win, p_draw, p_loss, xpts FROM api.match_xpts WHERE season_id=2025 AND match_id=1 AND team_id=102"
@@ -335,28 +335,6 @@ class ServerIndicatorSupportTest(unittest.TestCase):
                 if (value is None) != (cohort is None) or (value is not None and not math.isclose(value, cohort, rel_tol=1e-6, abs_tol=1e-9)):
                     wrong.append(f"{team} {key}: {value} != {cohort}")
         self.assertEqual(wrong, [])
-
-    def test_7_api_match_xpts_readable_under_vega_read_with_shots(self):
-        # Migration 222: agg.match_xpts_v3 must be SECURITY DEFINER so api.match_xpts succeeds
-        # under vega_read (which has no SELECT on core.shots) without SQLSTATE 42501.
-        self.db.execute(
-            """INSERT INTO core.shots(season_id, match_id, shot_no, team_id, outcome, situation, xg, minute, minute_added)
-               VALUES (2025, 1, 1, 102, 'goal', 'regular_play', 0.40, 12, 0),
-                      (2025, 1, 2, 103, 'saved', 'regular_play', 0.20, 44, 0)
-               ON CONFLICT DO NOTHING"""
-        )
-        with self.db.transaction():
-            self.db.execute("SET LOCAL ROLE vega_read")
-            row = self.db.execute(
-                "SELECT p_win, p_draw, p_loss, xpts FROM api.match_xpts WHERE season_id=2025 AND match_id=1 AND team_id=102"
-            ).fetchone()
-        self.assertIsNotNone(row)
-        self.assertIsNotNone(row[3])
-        # Shot-by-shot (0.40 vs 0.20): win=0.32, draw=0.56, loss=0.12 -> xPts=1.52
-        self.assertAlmostEqual(row[0], 0.32, delta=1e-4)
-        self.assertAlmostEqual(row[1], 0.56, delta=1e-4)
-        self.assertAlmostEqual(row[2], 0.12, delta=1e-4)
-        self.assertAlmostEqual(row[3], 1.52, delta=1e-4)
 
     def test_6_the_published_season_row_keeps_its_columns(self):
         # BC: a replacement of api.team_season keeps the baseline's columns, order and types first.
