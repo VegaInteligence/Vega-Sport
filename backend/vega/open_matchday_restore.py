@@ -48,7 +48,7 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
                       "agg.match_forecast_log", "core.match_redirects", "ops.reep_links",
-                      "ops.position_repair_212"}
+                      "ops.position_repair_212", "core.match_highlights"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -194,6 +194,10 @@ REFS = {
 # core.matches, and core.lineup_players, optimizes api.team_change_matches/player_identities/team_identities/home_graded_appearances,
 # adds lean read-only views api.home_leader_matches, api.home_finishing_stats, and api.home_player_played, and tunes
 # autovacuum reloptions on agg.player_season_stats/player_grade_editions/player_list_editions; no new table, no column of core.matches or agg.power_runs.
+# 219 adds core.highlight_channels (channel registry, no match FK), core.match_highlights (match_id integer REFERENCES
+# core.matches ON DELETE CASCADE, registered in ADDED_DEPENDENCIES; only populated for recent finished matches with
+# official YouTube highlights, so none of the 35 restored Open Matchday matches has a row), and api.match_highlights;
+# no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -222,7 +226,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "215_perf_read_api_hotpaths.sql",
                     "216_home_read_timeout_and_freshness.sql",
                     "217_perf_players_and_clubs.sql",
-                    "218_perf_home_and_substitutions.sql")
+                    "218_perf_home_and_substitutions.sql",
+                    "219_match_highlights.sql")
 
 
 class Refusal(RuntimeError):

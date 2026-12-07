@@ -2318,6 +2318,13 @@ const detailsFr = {
   "report.thread.potm": "Joueur du match : {name}, {grade}/100.",
   "player.tile.outOf10": "sur 10",
   "player.overview.matchGradeAvg": "Note / match",
+  "match.highlights.title": "Résumé vidéo",
+  "match.highlights.playAria": "Lire le résumé vidéo sur YouTube ({broadcaster})",
+  "match.highlights.watchOnYoutube": "Voir sur YouTube",
+  "match.highlights.embedNotice": "Lecteur YouTube chargé uniquement au clic.",
+  "match.highlights.externalOnly": "Ce diffuseur propose la lecture directement sur YouTube.",
+  "match.highlights.broadcasterAria": "Choisir le diffuseur du résumé vidéo",
+  "match.highlights.officialChannel": "Chaîne officielle",
 };
 
 export default detailsFr;

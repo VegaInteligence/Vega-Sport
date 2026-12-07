@@ -27,6 +27,22 @@ Parameters:
     Type: String
     Default: ''
     Description: SSM parameter of The Odds API key (bookmakers' odds of the coming matches); empty to leave that source off
+  YoutubeApiKeyParameter:
+    Type: String
+    Default: ''
+    Description: SSM parameter of the YouTube Data API v3 key (finished match highlights); empty to fall back to public Atom RSS
+  VkApiTokenParameter:
+    Type: String
+    Default: ''
+    Description: SSM parameter of the VK API token for Russian VK Video highlights (Okko Sport / Match TV); empty to leave off
+  ChinaHighlightsApiKeyParameter:
+    Type: String
+    Default: ''
+    Description: SSM parameter of the China partner highlights API key (Migu Video / iQIYI Sports / Bilibili); empty to leave off
+  ChinaHighlightsApiBaseParameter:
+    Type: String
+    Default: ''
+    Description: SSM parameter of the China partner highlights HTTPS API base URL; empty to leave off
   ArchiveSourcesBucket:
     Type: String
     Default: ''
@@ -62,6 +78,10 @@ Conditions:
   HasTemplateDigest: !Not [!Equals [!Ref TemplateDigest, '']]
   HasArchiveSources: !Not [!Equals [!Ref ArchiveSourcesBucket, '']]
   HasOddsApi: !Not [!Equals [!Ref OddsApiKeyParameter, '']]
+  HasYoutubeApi: !Not [!Equals [!Ref YoutubeApiKeyParameter, '']]
+  HasVkApi: !Not [!Equals [!Ref VkApiTokenParameter, '']]
+  HasChinaHighlightsApi: !Not [!Equals [!Ref ChinaHighlightsApiKeyParameter, '']]
+  HasChinaHighlightsApiBase: !Not [!Equals [!Ref ChinaHighlightsApiBaseParameter, '']]
 Resources:
   Repository:
     Type: AWS::ECR::Repository
@@ -104,6 +124,10 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PasswordParameterPrefix}-*'
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PitchApiKeyParameter}'
                   - !If [HasOddsApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OddsApiKeyParameter}', !Ref AWS::NoValue]
+                  - !If [HasYoutubeApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${YoutubeApiKeyParameter}', !Ref AWS::NoValue]
+                  - !If [HasVkApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${VkApiTokenParameter}', !Ref AWS::NoValue]
+                  - !If [HasChinaHighlightsApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiKeyParameter}', !Ref AWS::NoValue]
+                  - !If [HasChinaHighlightsApiBase, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiBaseParameter}', !Ref AWS::NoValue]
               - Effect: Allow
                 Action: ['secretsmanager:GetSecretValue']
                 Resource: !ImportValue vega-v2-db-master-secret
@@ -222,6 +246,22 @@ Resources:
               - HasOddsApi
               - {Name: V2_ODDS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OddsApiKeyParameter}'}
               - !Ref AWS::NoValue
+            - !If
+              - HasYoutubeApi
+              - {Name: V2_YOUTUBE_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${YoutubeApiKeyParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasVkApi
+              - {Name: V2_VK_API_TOKEN, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${VkApiTokenParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasChinaHighlightsApi
+              - {Name: V2_CHINA_HIGHLIGHTS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiKeyParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasChinaHighlightsApiBase
+              - {Name: V2_CHINA_HIGHLIGHTS_API_BASE, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiBaseParameter}'}
+              - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: daily}
@@ -264,6 +304,22 @@ Resources:
             - !If
               - HasOddsApi
               - {Name: V2_ODDS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OddsApiKeyParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasYoutubeApi
+              - {Name: V2_YOUTUBE_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${YoutubeApiKeyParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasVkApi
+              - {Name: V2_VK_API_TOKEN, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${VkApiTokenParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasChinaHighlightsApi
+              - {Name: V2_CHINA_HIGHLIGHTS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiKeyParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasChinaHighlightsApiBase
+              - {Name: V2_CHINA_HIGHLIGHTS_API_BASE, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiBaseParameter}'}
               - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs

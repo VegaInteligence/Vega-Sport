@@ -48,6 +48,7 @@ const MatchPreview = lazy(() => import("./MatchPreview.jsx"));
 const PreviewStrip = lazy(() =>
   import("./MatchPreview.jsx").then((m) => ({ default: m.PreviewStrip })),
 );
+const MatchHighlights = lazy(() => import("./MatchHighlights.jsx"));
 import MatchFlow from "./MatchFlow.jsx";
 import { MatchAbsences } from "./Absences.jsx";
 import { useMatchWinProbability } from "../services/forecasts.js";
@@ -1322,6 +1323,11 @@ export default function MatchDetail({ match: initialMatch }) {
                   <Empty>{td("match.noGradesCollected")}</Empty>
                 )}
               </Card>
+              {match.status === "finished" && !running && (
+                <Suspense fallback={null}>
+                  <MatchHighlights match={match} />
+                </Suspense>
+              )}
             </div>
           ))}
         {view === "context" && (

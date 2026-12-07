@@ -417,6 +417,7 @@ class Worker:
         self._lineups = None  # UTC day of the last look at the line-up model (lineup.refresh)
         self._lineup_seen = {}  # matches whose line-ups gave no forecast: lineup.forecast_matches
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
+        self._highlights = None  # when official YouTube highlights were last polled (highlights.refresh)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
         self._last_daily_errors = []  # step names that failed during the current/last daily() pass (OP-01)
@@ -858,6 +859,41 @@ class Worker:
                 return counts
         return None
 
+    def match_highlights(self, now=None, *, stop=None):
+        """Lightweight YouTube highlight poll (highlights.EVERY = 30m): runs inside the isolated
+        --side-work media child process under --side-work ecs so network stalls never block score
+        collection, publish(), or wake DailyTask."""
+        if self.source_get is None:
+            return None
+        from . import highlights
+
+        instant = now or self.clock()
+        period = highlights.refresh_period()
+        if self._highlights is None or instant >= self._highlights + period:
+            started = time.monotonic()
+            ok, counts = self._daily_step(
+                ("match highlights",),
+                instant,
+                lambda: highlights.refresh(self.conn, self.source_get, instant, stop=stop),
+                persist_success=True,
+            )
+            if ok:
+                if counts and counts.get("incomplete"):
+                    # Budget reached: yield to other work (e.g. mirror()) and resume unchecked channels soon.
+                    self._highlights = instant - period + timedelta(minutes=2)
+                else:
+                    self._highlights = instant
+                if counts and (counts.get("channels") or counts.get("written")):
+                    print(
+                        f"match highlights channels={counts['channels']} fetched={counts['fetched']} "
+                        f"written={counts['written']} errors={counts['errors']} "
+                        f"incomplete={bool(counts.get('incomplete'))} "
+                        f"seconds={time.monotonic() - started:.1f}",
+                        flush=True,
+                    )
+                return counts
+        return None
+
     def daily(self, *, stop=None):
         """Levels, competition strength, squad profiles, similarities and power rankings
         (models.refresh_daily) for the seasons due_seasons() names, after the action values
@@ -922,6 +958,7 @@ class Worker:
             # forecast reads them. Every side in scope is computed again at most every probable.EVERY, before the seasons'
             # models, which can take the rest of the hour: the line-ups and the absence reads that came since are in.
             self.probable_lineups(now)
+            self.match_highlights(now, stop=stop)
             _, due = self._daily_step(("due",), now, lambda: due_seasons(self.calc_conn, now))
             # A season whose models failed stays due: it waits like any failed step. The most
             # recent season first: a past season's ranking is the pass that takes the most memory,
@@ -2235,11 +2272,11 @@ def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_ME
 
 
 def media_loop(worker, *, stop, media_every=SIDE_MEDIA_EVERY, sleep=time.sleep, clock=time.monotonic):
-    """Dedicated lightweight image-mirroring loop for --side-work ecs (W11-11).
+    """Dedicated lightweight image-mirroring & highlights loop for --side-work ecs (W11-11).
 
-    Keeps sequential HTTP downloads (up to 200 images × 20 s timeout) off the collector loop
-    without opening calc_conn or running heavy daily computation. Ends with
-    psycopg.OperationalError when the DB is lost.
+    Keeps sequential external HTTP work (image downloads + YouTube/broadcaster highlight polling)
+    completely off the collector loop without opening calc_conn or running heavy daily computation.
+    Ends with psycopg.OperationalError when the DB is lost.
     """
     last_media = float("-inf")
     while not stop():
@@ -2248,6 +2285,8 @@ def media_loop(worker, *, stop, media_every=SIDE_MEDIA_EVERY, sleep=time.sleep, 
         tick = clock()
         if tick - last_media >= media_every:
             worker.mirror()
+            if hasattr(worker, "match_highlights") and not stop():
+                worker.match_highlights(stop=stop)
             last_media = clock()
         sleep(1)
 
@@ -2485,8 +2524,9 @@ def main(argv=None):
         elif args.schedule_windows is False:
             side_cmd.append("--no-schedule-windows")
         side = SideProcess(side_cmd)
-    elif args.side_work == "ecs" and bucket:
-        # Keep sequential HTTP image downloads off the collector thread (W11-11): dedicated lightweight child on 1 collect conn.
+    elif args.side_work == "ecs":
+        # Keep sequential external HTTP work (image downloads + match highlight polling) off the
+        # collector thread (W11-11): dedicated lightweight child on 1 collect conn.
         media_proc = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "media"], name="media")
     elif args.side_work in ("only", "media"):
         print(f"side work oom_victim={prefer_as_oom_victim()}", flush=True)
@@ -2553,7 +2593,15 @@ def main(argv=None):
                 calc_conn=conns[0] if (calc_only or media_only) else (conns[1] if needs_calc else None),
                 calc_dsn=calc_dsn if ecs_calc_child else None,
                 deferred_rollups=state["pending_rollups"],
-                source_get=None if args.lanes == "backfill" or args.calc_work == "only" or media_only else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
+                source_get=(
+                    None
+                    if args.lanes == "backfill" or args.calc_work == "only"
+                    else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(
+                        interval=0.25, retries=1, timeout=10
+                    )
+                    if media_only
+                    else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter()
+                ),
                 backfill=(
                     {"first_season": args.backfill_from, "last_season": args.backfill_to,
                      "competitions": args.backfill_competitions.split(",") if args.backfill_competitions else None}
