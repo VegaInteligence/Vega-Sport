@@ -78,6 +78,103 @@ class TestCodexPR415Wiring(unittest.TestCase):
         self.assertIn("match_zonal_ppda", calculator.TEAM_SQL)
         self.assertIn("opp_passes_def60", calculator.TEAM_SQL)
         self.assertIn("def_actions_att60", calculator.TEAM_SQL)
+        # Regression guard: TEAM_SQL must scope action/shot enrichment and scoring via picked_matches,
+        # never bare LEFT JOIN agg.match_zonal_ppda / agg.team_match_stats_enriched (causes 14 GB full-season scans).
+        self.assertIn("picked_matches AS MATERIALIZED", calculator.TEAM_SQL)
+        self.assertIn("picked_action_teams AS MATERIALIZED", calculator.TEAM_SQL)
+        self.assertIn("match_scoring_scoped AS MATERIALIZED", calculator.TEAM_SQL)
+        self.assertNotIn("LEFT JOIN agg.match_zonal_ppda", calculator.TEAM_SQL)
+        self.assertNotIn("LEFT JOIN agg.team_match_stats_enriched", calculator.TEAM_SQL)
+        self.assertNotIn("LEFT JOIN LATERAL (SELECT ms.* FROM agg.match_scoring", calculator.TEAM_SQL)
+
+    def test_migration_222_perf_and_role_fixes_contract(self):
+        self.assertIn("222_perf_and_role_fixes.sql", open_matchday_restore.REVIEWED_SCHEMAS)
+        sql = (ROOT / "sql" / "222_perf_and_role_fixes.sql").read_text(encoding="utf-8")
+        self.assertRegex(sql, r"(?m)^-- vega:online[ \t]*$")
+        self.assertIn("SET LOCAL lock_timeout = '3s';", sql)
+        # 1. agg.match_xpts_v3 must be SECURITY DEFINER with search_path=pg_catalog for vega_read api.match_xpts
+        xpts_idx = sql.index("CREATE OR REPLACE FUNCTION agg.match_xpts_v3")
+        xpts_end = sql.index("CREATE OR REPLACE VIEW api.keeper_shot_totals")
+        xpts_sql = sql[xpts_idx:xpts_end]
+        self.assertIn("SECURITY DEFINER SET search_path = pg_catalog", xpts_sql)
+        self.assertIn("REVOKE ALL ON FUNCTION agg.match_xpts_v3", xpts_sql)
+        self.assertIn("TO vega_calc, vega_read;", xpts_sql)
+        # 2. api.keeper_shot_totals must not materialize a shared cross-season from_shots CTE
+        keeper_end = sql.index("CREATE OR REPLACE FUNCTION api.home_importance_v2")
+        keeper_sql = sql[xpts_end:keeper_end]
+        self.assertNotIn("WITH from_shots AS", keeper_sql)
+        self.assertIn("pms.saves + pms.goals_conceded", keeper_sql)
+        self.assertIn("GRANT SELECT ON api.keeper_shot_totals TO vega_read;", keeper_sql)
+        # 3. api.home_importance_v2 must push th/ta NULL guards inside LATERAL WHERE
+        imp_sql = sql[keeper_end:]
+        self.assertIn("WHERE th.team_id IS NULL AND ts.team_id = p.home_team_id", imp_sql)
+        self.assertIn("WHERE ta.team_id IS NULL AND ts.team_id = p.away_team_id", imp_sql)
+        self.assertIn("SELECT ops.track_data_changes();", imp_sql)
+
+    def test_worker_calculate_drains_dirty_editions_before_process_dirty(self):
+        from unittest.mock import MagicMock, patch
+        from vega import models
+        from vega.worker import Worker
+
+        order = []
+        store = MagicMock()
+        calc_conn = MagicMock()
+        def fake_exec(stmt, *args, **kwargs):
+            res = MagicMock()
+            if "drain_dirty_editions" in str(stmt):
+                order.append("drain_dirty_editions")
+                res.fetchone.return_value = (1,)
+            else:
+                res.fetchall.return_value = []
+                res.fetchone.return_value = (0,)
+            return res
+        calc_conn.execute.side_effect = fake_exec
+        store.conn = calc_conn
+        w = Worker(store, MagicMock(), calc_conn=calc_conn)
+        with (
+            patch.object(calculator, "process_dirty", side_effect=lambda *a, **kw: order.append("process_dirty") or 0),
+            patch.object(models, "process_cohorts", return_value=0),
+        ):
+            w.calculate()
+        self.assertEqual(order[:2], ["drain_dirty_editions", "process_dirty"])
+
+    def test_probable_refresh_reuses_watermark_when_cached_tick_changes(self):
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+        from vega import probable
+
+        probable.reset_refresh_cache()
+        conn = MagicMock()
+        conn.info.dsn = "fake://probable-reuse"
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        probable._LAST_REFRESH[conn.info.dsn] = {
+            "method": probable.METHOD,
+            "fingerprint": ("old",),
+            "history_pairs": (),
+            "players": (),
+            "earliest_at": None,
+            "written_with_method": set(),
+            "player_sig": (0, 0),
+            "matches": 0,
+            "sides": 0,
+        }
+        wm_calls = []
+        def fake_wm(c, first):
+            wm_calls.append(first)
+            return ("wm",)
+        try:
+            with (
+                patch.object(probable, "_refresh_watermarks", side_effect=fake_wm),
+                patch.object(probable, "_refresh_fingerprint", return_value=("new",)),
+                patch.object(probable, "compute", return_value=[]),
+                patch.object(probable, "_output_integrity", return_value=(set(), (0, 0))),
+            ):
+                res = probable.refresh(conn, now)
+            self.assertFalse(res["skipped"])
+            # Exactly 2 watermark calls (pre + post), never 3 (cache-check + duplicate pre + post).
+            self.assertEqual(len(wm_calls), 2)
+        finally:
+            probable.reset_refresh_cache()
 
     def test_cc_415_10_normalize_opta_shot_coords_uses_piecewise_opta_to_meters(self):
         # Opta penalty spot is (88.5, 50.0) -> exact FIFA 11m from 105m goal line = (94.0, 34.0), NOT linear 92.925!

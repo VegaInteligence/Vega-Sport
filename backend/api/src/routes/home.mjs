@@ -245,6 +245,10 @@ scope_editions AS MATERIALIZED (
  SELECT ek.competition_season_id,ek.league_id
  FROM api.edition_keys ek
  WHERE ek.season_id=${season}::smallint AND ek.competition_season_id=ANY(${ids}::int[])
+),
+scoped_competitions AS MATERIALIZED (
+ SELECT c.* FROM api.competitions c
+ WHERE c.id=ANY(ARRAY(SELECT DISTINCT se.league_id FROM scope_editions se))
 ),${filters.archive ? "" : `
 prestige_scope AS MATERIALIZED (
  SELECT EXISTS(SELECT 1 FROM scope_editions se WHERE se.league_id=ANY(${topFive}||${uefa})) has_prestige
@@ -315,8 +319,12 @@ dirty AS MATERIALIZED (
  e.clean_sheets,e.streak,e.results,e.cumulative,e.difference,e.form,
  row_number() OVER(PARTITION BY e.league_id ORDER BY e.points DESC,e.difference DESC,e.goals_for DESC,${normalizedSql("e.name")},e.name COLLATE "C",e.team_id)::int rank
  FROM api.edition_table_form e
- WHERE ${inScope("e")} AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=e.competition_season_id)
- AND (e.league_id=ANY(${simpleLeagues}) OR e.league_id=ANY(${uefa}))${fence}
+ WHERE ${seasonPin("e")}
+ AND e.competition_season_id=ANY(ARRAY(
+  SELECT se.competition_season_id FROM scope_editions se
+  WHERE (se.league_id=ANY(${simpleLeagues}) OR se.league_id=ANY(${uefa}))
+  AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=se.competition_season_id)
+ ))${fence}
 ), league_sides AS MATERIALIZED (
  SELECT f.match_id,f.league_id,f.day,coalesce(f.kickoff_at,(f.day+time '12:00') AT TIME ZONE 'UTC') kickoff,
  s.team_internal_id,s.gf,s.ga,
@@ -369,7 +377,7 @@ dirty AS MATERIALIZED (
         ELSE greatest(0,(count(*)-1)*2) END
   ELSE max(scheduled) END)::int games FROM ranked GROUP BY league_id
 ), displayed_tables AS (
- SELECT t.* FROM table_totals t LEFT JOIN api.competitions c ON c.id=t.league_id
+ SELECT t.* FROM table_totals t LEFT JOIN scoped_competitions c ON c.id=t.league_id
  WHERE t.played>0 AND t.team_count>=4 ORDER BY ${tableOrder("t")} LIMIT 10
 ), weekly AS MATERIALIZED (
  SELECT m.match_id,m.season_id,m.competition_season_id,m.league_id,m.day,m.kickoff_at,m.kickoff,m.local_day,
@@ -805,7 +813,7 @@ SELECT publication.*,
  (SELECT coalesce(jsonb_agg(jsonb_build_object('leagueId',t.league_id,'played',t.played,'games',t.games,'teamCount',t.team_count,
  'rows',(SELECT jsonb_agg(${tableRow("r")} ORDER BY r.rank) FROM ranked r WHERE r.league_id=t.league_id AND r.rank<=6))
  ORDER BY ${tableOrder("t")}),'[]'::jsonb)
- FROM displayed_tables t LEFT JOIN api.competitions c ON c.id=t.league_id) tables,
+ FROM displayed_tables t LEFT JOIN scoped_competitions c ON c.id=t.league_id) tables,
  (SELECT coalesce(jsonb_agg(jsonb_build_array(team_id,jsonb_build_object('id',team_id,'rank',rank,'leagueId',league_id,'form',form)) ORDER BY team_id),'[]'::jsonb) FROM ranks) ranks,
  (SELECT ${tableRow("s")} FROM streak s) streak,
  (SELECT coalesce(jsonb_agg(${tableRow("d")}||jsonb_build_object('perGame',d.per_game) ORDER BY d.per_game,d.clean_sheets DESC,d.league_id,d.rank),'[]'::jsonb) FROM defences d) defences,
@@ -820,7 +828,7 @@ SELECT publication.*,
  EXISTS(SELECT 1 FROM season_stats) has_season_players,
  (EXISTS(SELECT 1 FROM champions_stages WHERE stage ~ '^(1/2|semi ?finals?|demi finales?|final|finale)$' AND finished)
  OR (SELECT count(*)>=8 AND bool_and(finished) FROM champions_stages WHERE stage ~ '^(1/4|quarter ?finals?|quarts? de finale)$')) race_open,
- ${jsonRows(`SELECT c.* FROM api.competitions c WHERE c.id IN(SELECT DISTINCT se.league_id FROM scope_editions se WHERE true${fence} AND EXISTS(SELECT 1 FROM api.home_match_dates m WHERE m.season_id=${season}::smallint AND m.competition_season_id=se.competition_season_id)) ORDER BY c.id`)} competitions
+ ${jsonRows(`SELECT c.* FROM scoped_competitions c WHERE c.id IN(SELECT DISTINCT se.league_id FROM scope_editions se WHERE true${fence} AND EXISTS(SELECT 1 FROM api.home_match_dates m WHERE m.season_id=${season}::smallint AND m.competition_season_id=se.competition_season_id)) ORDER BY c.id`)} competitions
 FROM publication`;
   return { sql, values };
 }

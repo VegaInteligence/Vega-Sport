@@ -5,9 +5,10 @@ reflected exactly. A dirty row is cleared only if its revision did not move whil
 scope was being computed; a newer correction therefore always triggers another pass.
 """
 
+import re
 import time
 
-from psycopg import sql
+from psycopg import pq, sql
 
 from .club_indicators import PAIRED, paired_columns
 from . import preview_insights
@@ -232,7 +233,8 @@ def _paired_aggregates():
     def _remap(expr):
         out = expr
         for col in _ENRICHED_COLS:
-            out = out.replace(f"o.{col}", f"oe.{col}").replace(f"p.{col}", f"pe.{col}")
+            out = re.sub(rf"\bo\.{col}\b", f"oe.{col}", out)
+            out = re.sub(rf"\bp\.{col}\b", f"pe.{col}", out)
         return out
 
     items = []
@@ -273,14 +275,91 @@ def _team_sql():
              "has_goals_for", "has_goals_against", "has_xg_for", "has_xg_against",
              "keeper_xgot_against", "keeper_goals_against", "keeper_matches", "placement_sum", "placement_matches"]
     statement = f"""
-WITH side AS (
-  SELECT m.id AS match_id, m.season_id, x.team_id, x.opp_id, x.gf, x.ga, x.home
+WITH picked_matches AS MATERIALIZED (
+  SELECT m.id AS match_id, m.season_id, m.home_team_id, m.away_team_id, m.home_score, m.away_score
   FROM core.matches m
+  WHERE m.competition_season_id = %(cs)s AND m.season_id = %(sid)s AND m.status = 'finished'
+    AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+    AND (
+      %(all)s
+      OR (m.home_team_id IS NOT NULL AND m.home_team_id = ANY(%(teams)s::integer[]))
+      OR (m.away_team_id IS NOT NULL AND m.away_team_id = ANY(%(teams)s::integer[]))
+    )
+),
+side AS MATERIALIZED (
+  SELECT m.match_id, m.season_id, x.team_id, x.opp_id, x.gf, x.ga, x.home
+  FROM picked_matches m
   CROSS JOIN LATERAL (VALUES (m.home_team_id, m.away_team_id, m.home_score, m.away_score, true),
                              (m.away_team_id, m.home_team_id, m.away_score, m.home_score, false)) AS x(team_id, opp_id, gf, ga, home)
-  WHERE m.competition_season_id = %(cs)s AND m.season_id = %(sid)s AND m.status = 'finished'
-    AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND x.team_id IS NOT NULL
+  WHERE x.team_id IS NOT NULL
     AND (%(all)s OR x.team_id = ANY(%(teams)s::integer[]))
+),
+-- Single-pass action & shot summaries strictly scoped to picked_matches (replaces unpushed
+-- full-season scans of the 209 enrichment/zonal-PPDA views while preserving exact 209 parity).
+picked_action_teams AS MATERIALIZED (
+  SELECT a.match_id, a.team_id,
+    count(*) AS actions_n,
+    count(*) FILTER (WHERE a.type_code = 1 AND a.outcome_code = 1)::double precision AS passes_ok,
+    count(*) FILTER (WHERE a.type_code = 1 AND a.outcome_code = 1 AND a.x <= 60)::double precision AS passes_def60,
+    count(*) FILTER (WHERE a.type_code IN (4, 7, 8, 45) AND a.x >= 40)::double precision AS def_att60
+  FROM core.match_actions a
+  WHERE a.season_id = %(sid)s
+    AND a.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))
+    AND a.team_id IS NOT NULL
+  GROUP BY a.match_id, a.team_id
+),
+picked_action_match_passes AS MATERIALIZED (
+  SELECT match_id, sum(passes_ok) AS total_passes
+  FROM picked_action_teams
+  GROUP BY match_id
+),
+picked_shots_agg AS MATERIALIZED (
+  SELECT sh.match_id, sh.team_id,
+    sum(sh.xg) FILTER (WHERE coalesce(sh.situation::text, 'regular_play') IN ('regular_play', 'fast_break', 'individual_play')) AS shot_xg_open,
+    sum(sh.xg) FILTER (WHERE sh.situation::text IN ('from_corner', 'set_piece', 'free_kick', 'throw_in_set_piece')) AS shot_xg_set,
+    count(*) FILTER (WHERE sh.xg >= 0.30 AND sh.is_own_goal IS NOT TRUE)::smallint AS shot_big_chances
+  FROM core.shots sh
+  WHERE sh.season_id = %(sid)s
+    AND sh.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))
+    AND sh.xg IS NOT NULL AND sh.period IS DISTINCT FROM 'penalties'
+  GROUP BY sh.match_id, sh.team_id
+),
+team_match_stats_enriched AS MATERIALIZED (
+  SELECT s.season_id, s.match_id, s.team_id, s.period,
+    coalesce(s.possession_pct, CASE WHEN coalesce(pmp.total_passes, 0) > 0 THEN 100.0 * coalesce(pa.passes_ok, 0) / pmp.total_passes END)::real AS possession_pct,
+    coalesce(s.big_chances, coalesce(ss.shot_big_chances, 0::smallint)) AS big_chances,
+    coalesce(s.xg_open_play, ss.shot_xg_open)::real AS xg_open_play,
+    coalesce(s.xg_set_play, ss.shot_xg_set)::real AS xg_set_play
+  FROM core.team_match_stats s
+  LEFT JOIN picked_action_match_passes pmp ON pmp.match_id = s.match_id
+  LEFT JOIN picked_action_teams pa ON pa.match_id = s.match_id AND pa.team_id = s.team_id
+  LEFT JOIN picked_shots_agg ss ON ss.match_id = s.match_id AND ss.team_id = s.team_id
+  WHERE s.season_id = %(sid)s
+    AND s.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))
+    AND s.period = 'all'
+),
+match_zonal_ppda AS MATERIALIZED (
+  SELECT zs.season_id, zs.match_id, zs.team_id,
+    coalesce(po.passes_def60, 0)::double precision AS opp_passes_def60,
+    coalesce(pt.def_att60, 0)::double precision AS def_actions_att60,
+    coalesce(po.passes_def60, 0)::double precision / nullif(coalesce(pt.def_att60, 0)::double precision, 0) AS zonal_ppda
+  FROM (
+    SELECT season_id, match_id, home_team_id AS team_id, away_team_id AS opp_id
+    FROM picked_matches WHERE home_team_id IS NOT NULL AND away_team_id IS NOT NULL
+    UNION ALL
+    SELECT season_id, match_id, away_team_id AS team_id, home_team_id AS opp_id
+    FROM picked_matches WHERE home_team_id IS NOT NULL AND away_team_id IS NOT NULL
+  ) zs
+  LEFT JOIN picked_action_teams pt ON pt.match_id = zs.match_id AND pt.team_id = zs.team_id
+  LEFT JOIN picked_action_teams po ON po.match_id = zs.match_id AND po.team_id = zs.opp_id
+  WHERE CASE WHEN zs.team_id = zs.opp_id THEN coalesce(pt.actions_n, 0)
+             ELSE coalesce(pt.actions_n, 0) + coalesce(po.actions_n, 0) END > 0
+),
+match_scoring_scoped AS MATERIALIZED (
+  SELECT ms.season_id, ms.match_id, ms.own_goals_for_home, ms.own_goals_for_away, ms.penalties_home, ms.penalties_away
+  FROM agg.match_scoring ms
+  WHERE ms.season_id = %(sid)s
+    AND ms.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))
 )
 INSERT INTO agg.team_season_stats AS target (team_id, competition_season_id, season_id, {", ".join(fixed)}, {", ".join(cols)})
 SELECT side.team_id, %(cs)s, %(sid)s,
@@ -308,17 +387,17 @@ SELECT side.team_id, %(cs)s, %(sid)s,
   count(*) FILTER (WHERE o.xg IS NOT NULL AND o.xgot IS NOT NULL)::integer,
   {", ".join(items)}
 FROM side
-LEFT JOIN core.team_match_stats o ON o.season_id = side.season_id AND o.match_id = side.match_id AND o.team_id = side.team_id AND o.period = 'all'
-LEFT JOIN core.team_match_stats p ON p.season_id = side.season_id AND p.match_id = side.match_id AND p.team_id = side.opp_id AND p.period = 'all'
-LEFT JOIN agg.team_match_stats_enriched oe ON oe.season_id = side.season_id AND oe.match_id = side.match_id AND oe.team_id = side.team_id
-LEFT JOIN agg.team_match_stats_enriched pe ON pe.season_id = side.season_id AND pe.match_id = side.match_id AND pe.team_id = side.opp_id
-LEFT JOIN agg.match_zonal_ppda zp ON zp.season_id = side.season_id AND zp.match_id = side.match_id AND zp.team_id = side.team_id
-LEFT JOIN core.team_match_advanced oa ON oa.season_id = side.season_id AND oa.match_id = side.match_id AND oa.team_id = side.team_id
-LEFT JOIN core.team_match_advanced pa ON pa.season_id = side.season_id AND pa.match_id = side.match_id AND pa.team_id = side.opp_id
+LEFT JOIN core.team_match_stats o ON o.season_id = %(sid)s AND o.match_id = side.match_id AND o.team_id = side.team_id AND o.period = 'all'
+LEFT JOIN core.team_match_stats p ON p.season_id = %(sid)s AND p.match_id = side.match_id AND p.team_id = side.opp_id AND p.period = 'all'
+LEFT JOIN team_match_stats_enriched oe ON oe.season_id = side.season_id AND oe.match_id = side.match_id AND oe.team_id = side.team_id
+LEFT JOIN team_match_stats_enriched pe ON pe.season_id = side.season_id AND pe.match_id = side.match_id AND pe.team_id = side.opp_id
+LEFT JOIN match_zonal_ppda zp ON zp.season_id = side.season_id AND zp.match_id = side.match_id AND zp.team_id = side.team_id
+LEFT JOIN core.team_match_advanced oa ON oa.season_id = %(sid)s AND oa.match_id = side.match_id AND oa.team_id = side.team_id
+LEFT JOIN core.team_match_advanced pa ON pa.season_id = %(sid)s AND pa.match_id = side.match_id AND pa.team_id = side.opp_id
 CROSS JOIN LATERAL agg.match_xpts_v3(side.season_id, side.match_id, side.team_id, side.opp_id, o.xg, p.xg) xl
 -- The match's scoring, one definition with the read API (132, agg.match_scoring: VI-23 stage 8,
 -- FAILURE_MODES §17): own goals from the goal events, penalty attempts from the reconciled shot set.
-LEFT JOIN LATERAL (SELECT ms.* FROM agg.match_scoring ms WHERE ms.season_id = side.season_id AND ms.match_id = side.match_id) sc ON true
+LEFT JOIN match_scoring_scoped sc ON sc.season_id = side.season_id AND sc.match_id = side.match_id
 CROSS JOIN LATERAL (SELECT CASE WHEN side.home THEN sc.own_goals_for_home ELSE sc.own_goals_for_away END AS own_goals_for,
                            CASE WHEN side.home THEN sc.own_goals_for_away ELSE sc.own_goals_for_home END AS own_goals_against,
                            CASE WHEN side.home THEN sc.penalties_home ELSE sc.penalties_away END AS penalties) q
@@ -537,6 +616,9 @@ ROLLUP_MAX_AGE_SECONDS = 120.0
 
 
 def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=None, defer_rollups=False):
+    # Guard against runaway full-table regressions saturating RDS I/O for 10+ minutes.
+    if getattr(getattr(conn, "info", None), "transaction_status", None) == pq.TransactionStatus.INTRANS:
+        conn.execute("SET LOCAL statement_timeout = '120s'")
     full = players is None and teams is None
     pairs = sorted(players or [])
     player_args = {

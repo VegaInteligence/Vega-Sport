@@ -744,22 +744,22 @@ class Worker:
     # failed at the same place, and collected nothing for as long as the season stayed due.
 
     def calculate(self, limit=500, *, defer_rollups=False, clock=time.monotonic):
-        """Season aggregates first, then fast dirty-edition drains, then debounced cohorts."""
+        """Fast dirty-edition drains first (keeps home standings off dirty fallback), then season aggregates, then debounced cohorts."""
         started = time.monotonic()
         try:
             now = clock()
-            done = calculator.process_dirty(
-                self.calc_conn,
-                limit=limit,
-                deferred_rollups=self._deferred_rollups if defer_rollups else None,
-                now=now,
-            )
             drained = 0
             try:
                 row = self.calc_conn.execute("SELECT ops.drain_dirty_editions()").fetchone()
                 drained = int(row[0] or 0) if row else 0
             except psycopg.errors.UndefinedFunction:
                 drained = 0
+            done = calculator.process_dirty(
+                self.calc_conn,
+                limit=limit,
+                deferred_rollups=self._deferred_rollups if defer_rollups else None,
+                now=now,
+            )
             flushed = 0
             if defer_rollups:
                 flushed = calculator.flush_deferred_rollups(self.calc_conn, self._deferred_rollups, now=clock())

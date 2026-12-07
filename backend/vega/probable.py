@@ -1045,17 +1045,21 @@ def refresh(conn, now, method=METHOD):
     # One cache slot per database DSN (not per method) so switching methods always invalidates cleanly.
     db_key = cache_key.dsn if cache_key is not None else id(conn)
     cached = _LAST_REFRESH.get(db_key)
+    first = (now - LOOKBACK).year - 1
+    pre_wm = None
     if (
         cached is not None
         and cached["method"] == method
         and (cached["earliest_at"] is None or now - LOOKBACK <= cached["earliest_at"])
     ):
+        pre_wm = _refresh_watermarks(conn, first)
         fingerprint = _refresh_fingerprint(
             conn,
             now,
             method,
             history_pairs=cached["history_pairs"],
             tracked_players=cached["players"],
+            precomputed_watermarks=pre_wm,
         )
         if cached["fingerprint"] == fingerprint:
             held_sides, held_players = _output_integrity(conn)
@@ -1064,8 +1068,8 @@ def refresh(conn, now, method=METHOD):
                     with conn.transaction():
                         conn.execute("UPDATE agg.match_probable_lineups SET computed_at = %s", (now,))
                 return {"matches": cached["matches"], "sides": cached["sides"], "deleted": 0, "skipped": True}
-    first = (now - LOOKBACK).year - 1
-    pre_wm = _refresh_watermarks(conn, first)
+    if pre_wm is None:
+        pre_wm = _refresh_watermarks(conn, first)
     meta = {}
     sides = compute(conn, now, method, _meta=meta)
     history_pairs = meta.get("history_pairs", ())

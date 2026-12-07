@@ -78,6 +78,10 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   const cleanStart = sql.indexOf("clean_ranked AS");
   const dirtyStart = sql.indexOf("league_sides AS");
   assert.ok(cleanStart >= 0 && dirtyStart > cleanStart, "clean_ranked AS ... league_sides AS order must stay intact");
+  const cleanSection = sql.slice(cleanStart, dirtyStart);
+  assert.match(cleanSection, /SELECT se\.competition_season_id FROM scope_editions se/, "clean_ranked must push title_race/UEFA + non-dirty edition IDs into api.edition_table_form");
+  assert.match(sql, /scoped_competitions AS MATERIALIZED/, "homeReadQuery must materialize api.competitions once per scope instead of scanning it 3 times");
+  assert.equal((sql.match(/FROM api\.competitions\b/g) || []).length, 1, "api.competitions must appear only once in homeReadQuery");
   const dirtyLeagueSides = sql.slice(dirtyStart, sql.indexOf("league_teams AS"));
   assert.doesNotMatch(dirtyLeagueSides, /FROM api\.fixtures/, "GH374-5: dirty league_sides must not scan 15-join api.fixtures");
   // PR #375 Codex P2 (4801731147): 199_home_read_performance.sql creates an index on core.matches (SHARE lock)

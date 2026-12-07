@@ -174,7 +174,7 @@ combined AS (
   UNION ALL
   SELECT * FROM act
 ),
-agg_rows AS (
+agg_rows AS MATERIALIZED (
   SELECT
     %(cs)s::integer AS competition_season_id,
     %(sid)s::smallint AS season_id,
@@ -188,24 +188,47 @@ agg_rows AS (
   FROM combined
   GROUP BY team_id
   HAVING sum(left_a + centre_a + right_a) > 0
+),
+upserted AS (
+  INSERT INTO agg.team_attacking_zones (
+    competition_season_id, season_id, team_id, matches,
+    left_actions, centre_actions, right_actions, total_actions, source, updated_at
+  )
+  SELECT
+    competition_season_id, season_id, team_id, matches,
+    left_actions, centre_actions, right_actions, total_actions, source, now()
+  FROM agg_rows
+  ON CONFLICT (competition_season_id, team_id) DO UPDATE SET
+    season_id = EXCLUDED.season_id,
+    matches = EXCLUDED.matches,
+    left_actions = EXCLUDED.left_actions,
+    centre_actions = EXCLUDED.centre_actions,
+    right_actions = EXCLUDED.right_actions,
+    total_actions = EXCLUDED.total_actions,
+    source = EXCLUDED.source,
+    updated_at = now()
+  WHERE (
+    agg.team_attacking_zones.season_id,
+    agg.team_attacking_zones.matches,
+    agg.team_attacking_zones.left_actions,
+    agg.team_attacking_zones.centre_actions,
+    agg.team_attacking_zones.right_actions,
+    agg.team_attacking_zones.total_actions,
+    agg.team_attacking_zones.source
+  ) IS DISTINCT FROM (
+    EXCLUDED.season_id,
+    EXCLUDED.matches,
+    EXCLUDED.left_actions,
+    EXCLUDED.centre_actions,
+    EXCLUDED.right_actions,
+    EXCLUDED.total_actions,
+    EXCLUDED.source
+  )
 )
-INSERT INTO agg.team_attacking_zones (
-  competition_season_id, season_id, team_id, matches,
-  left_actions, centre_actions, right_actions, total_actions, source, updated_at
-)
-SELECT
-  competition_season_id, season_id, team_id, matches,
-  left_actions, centre_actions, right_actions, total_actions, source, now()
-FROM agg_rows
-ON CONFLICT (competition_season_id, team_id) DO UPDATE SET
-  season_id = EXCLUDED.season_id,
-  matches = EXCLUDED.matches,
-  left_actions = EXCLUDED.left_actions,
-  centre_actions = EXCLUDED.centre_actions,
-  right_actions = EXCLUDED.right_actions,
-  total_actions = EXCLUDED.total_actions,
-  source = EXCLUDED.source,
-  updated_at = now()
+DELETE FROM agg.team_attacking_zones z
+WHERE z.competition_season_id = %(cs)s
+  AND (%(all)s OR z.team_id = ANY(%(teams)s::integer[]))
+  AND NOT EXISTS (SELECT 1 FROM agg_rows a WHERE a.team_id = z.team_id)
 """
 
 
@@ -282,7 +305,7 @@ team_counts AS MATERIALIZED (
   WHERE p.slot IS NOT NULL
   GROUP BY p.team_id
 ),
-agg_rows AS (
+agg_rows AS MATERIALIZED (
   SELECT
     %(cs)s::integer AS competition_season_id,
     %(sid)s::smallint AS season_id,
@@ -302,27 +325,56 @@ agg_rows AS (
   LEFT JOIN opp_players p ON p.team_id = tc.team_id AND p.slot = s.slot
   WHERE tc.matches > 0
   GROUP BY tc.team_id, s.slot, tc.matches, tc.xg_matches, tc.xt_matches
+),
+upserted AS (
+  INSERT INTO agg.team_conceded_by_position (
+    competition_season_id, season_id, team_id, slot,
+    matches, goals, assists, gi, xg, xa, xg_matches, xt, xt_matches, updated_at
+  )
+  SELECT
+    competition_season_id, season_id, team_id, slot,
+    matches, goals, assists, gi, xg, xa, xg_matches, xt, xt_matches, now()
+  FROM agg_rows
+  ON CONFLICT (competition_season_id, team_id, slot) DO UPDATE SET
+    season_id = EXCLUDED.season_id,
+    matches = EXCLUDED.matches,
+    goals = EXCLUDED.goals,
+    assists = EXCLUDED.assists,
+    gi = EXCLUDED.gi,
+    xg = EXCLUDED.xg,
+    xa = EXCLUDED.xa,
+    xg_matches = EXCLUDED.xg_matches,
+    xt = EXCLUDED.xt,
+    xt_matches = EXCLUDED.xt_matches,
+    updated_at = now()
+  WHERE (
+    agg.team_conceded_by_position.season_id,
+    agg.team_conceded_by_position.matches,
+    agg.team_conceded_by_position.goals,
+    agg.team_conceded_by_position.assists,
+    agg.team_conceded_by_position.gi,
+    agg.team_conceded_by_position.xg,
+    agg.team_conceded_by_position.xa,
+    agg.team_conceded_by_position.xg_matches,
+    agg.team_conceded_by_position.xt,
+    agg.team_conceded_by_position.xt_matches
+  ) IS DISTINCT FROM (
+    EXCLUDED.season_id,
+    EXCLUDED.matches,
+    EXCLUDED.goals,
+    EXCLUDED.assists,
+    EXCLUDED.gi,
+    EXCLUDED.xg,
+    EXCLUDED.xa,
+    EXCLUDED.xg_matches,
+    EXCLUDED.xt,
+    EXCLUDED.xt_matches
+  )
 )
-INSERT INTO agg.team_conceded_by_position (
-  competition_season_id, season_id, team_id, slot,
-  matches, goals, assists, gi, xg, xa, xg_matches, xt, xt_matches, updated_at
-)
-SELECT
-  competition_season_id, season_id, team_id, slot,
-  matches, goals, assists, gi, xg, xa, xg_matches, xt, xt_matches, now()
-FROM agg_rows
-ON CONFLICT (competition_season_id, team_id, slot) DO UPDATE SET
-  season_id = EXCLUDED.season_id,
-  matches = EXCLUDED.matches,
-  goals = EXCLUDED.goals,
-  assists = EXCLUDED.assists,
-  gi = EXCLUDED.gi,
-  xg = EXCLUDED.xg,
-  xa = EXCLUDED.xa,
-  xg_matches = EXCLUDED.xg_matches,
-  xt = EXCLUDED.xt,
-  xt_matches = EXCLUDED.xt_matches,
-  updated_at = now()
+DELETE FROM agg.team_conceded_by_position d
+WHERE d.competition_season_id = %(cs)s
+  AND (%(all)s OR d.team_id = ANY(%(teams)s::integer[]))
+  AND NOT EXISTS (SELECT 1 FROM agg_rows a WHERE a.team_id = d.team_id AND a.slot = d.slot)
 """
 
 
@@ -338,30 +390,11 @@ def refresh_competition_season(conn, cs, sid, teams=None):
     """Refresh pre-game tactical zone & conceded-by-position aggregates for one edition.
 
     Safe to call on schemas prior to migration 221 (no-ops when tables do not exist yet).
+    Each statement atomically upserts changed rows (IS DISTINCT FROM) and prunes stale rows
+    for both full and incremental team refreshes.
     """
     if not _tables_ready(conn):
         return
     args = {"cs": cs, "sid": sid, "all": teams is None, "teams": sorted(teams or [])}
     conn.execute(ATTACKING_ZONES_SQL, args)
     conn.execute(CONCEDED_BY_POSITION_SQL, args)
-    if teams is None:
-        conn.execute(
-            """DELETE FROM agg.team_attacking_zones z
-               WHERE z.competition_season_id = %s
-                 AND NOT EXISTS (
-                   SELECT 1 FROM core.matches m
-                   WHERE m.season_id = %s AND m.competition_season_id = %s AND m.status = 'finished'
-                     AND (m.home_team_id = z.team_id OR m.away_team_id = z.team_id)
-                 )""",
-            (cs, sid, cs),
-        )
-        conn.execute(
-            """DELETE FROM agg.team_conceded_by_position d
-               WHERE d.competition_season_id = %s
-                 AND NOT EXISTS (
-                   SELECT 1 FROM core.matches m
-                   WHERE m.season_id = %s AND m.competition_season_id = %s AND m.status = 'finished'
-                     AND (m.home_team_id = d.team_id OR m.away_team_id = d.team_id)
-                 )""",
-            (cs, sid, cs),
-        )
