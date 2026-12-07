@@ -201,6 +201,8 @@ REFS = {
 # 221 adds agg.team_attacking_zones and agg.team_conceded_by_position (keyed by competition_season_id and team_id,
 # no match_id column and no FKs on core.*), pure immutable core.tactical_slot(), and SECURITY DEFINER function
 # api.match_preview_bundle(integer); no column of core.matches or agg.power_runs.
+# 223 rewrites api.match_preview_bundle(integer) as PL/pgSQL with explicit season_id partition pruning (function-only,
+# no table or column changes).
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -233,7 +235,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "219_match_highlights.sql",
                     "220_physical_walking_read.sql",
                     "221_match_preview_insights.sql",
-                    "222_perf_and_role_fixes.sql")
+                    "222_perf_and_role_fixes.sql",
+                    "223_match_preview_bundle_perf.sql")
 
 
 class Refusal(RuntimeError):

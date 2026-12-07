@@ -134,6 +134,30 @@ class PreviewInsightsUnitTest(unittest.TestCase):
             self.assertIn("DELETE FROM agg.", stmt, f"{name} must prune stale aggregate rows atomically")
             self.assertIn("%(all)s OR", stmt, f"{name} stale prune must handle both full and incremental team refreshes")
 
+    def test_migration_223_perf_contract(self):
+        perf = (ROOT / "sql" / "223_match_preview_bundle_perf.sql").read_text(encoding="utf-8")
+        # Strictly online function-only rewrite with lock timeout
+        self.assertRegex(perf, r"(?m)^-- vega:online[ \t]*$")
+        self.assertIn("SET LOCAL lock_timeout = '3s';", perf)
+        self.assertNotRegex(perf, r"\bCREATE\s+(?:TABLE|INDEX|VIEW)\b")
+        # Registered in open_matchday_restore.REVIEWED_SCHEMAS
+        self.assertIn("223_match_preview_bundle_perf.sql", open_matchday_restore.REVIEWED_SCHEMAS)
+        # PL/pgSQL with direct v_season_id partition pruning and zero wall-clock calls
+        self.assertIn("LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog", perf)
+        fn_body = perf.split("CREATE OR REPLACE FUNCTION api.match_preview_bundle", 1)[1]
+        self.assertNotRegex(fn_body, r"(?i)\b(now\s*\(|current_timestamp|current_date|clock_timestamp)\b")
+        # Never scan core.match_actions live on the Read API
+        self.assertNotIn("core.match_actions", fn_body)
+        # Preserves all Codex round-1/2/3 invariants
+        self.assertNotIn("'in_progress'", fn_body)
+        self.assertIn("n.status IN ('not_started', 'in_play')", fn_body)
+        self.assertIn("WHERE p.slot IS NOT NULL", fn_body)
+        self.assertIn("sum(s.xg) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)", fn_body)
+        self.assertIn("sum(s.xa) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)", fn_body)
+        self.assertIn("NOT v_home_is_nat", fn_body)
+        self.assertIn("NOT v_away_is_nat", fn_body)
+        self.assertIn("s.season_id = ANY(v_vs_seasons)", fn_body)
+
 
 if __name__ == "__main__":
     unittest.main()
