@@ -203,6 +203,7 @@ REFS = {
 # api.match_preview_bundle(integer); no column of core.matches or agg.power_runs.
 # 223 rewrites api.match_preview_bundle(integer) as PL/pgSQL with explicit season_id partition pruning (function-only,
 # no table or column changes).
+# 224 updates league detection inside api.match_preview_bundle(integer) when core.competitions.kind IS NULL (function-only).
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -236,7 +237,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "220_physical_walking_read.sql",
                     "221_match_preview_insights.sql",
                     "222_perf_and_role_fixes.sql",
-                    "223_match_preview_bundle_perf.sql")
+                    "223_match_preview_bundle_perf.sql",
+                    "224_match_preview_league_detection.sql")
 
 
 class Refusal(RuntimeError):
