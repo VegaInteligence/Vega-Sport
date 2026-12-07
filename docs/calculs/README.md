@@ -74,7 +74,7 @@ Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs 
 - [Ballon d'Or](08-modeles-vega/02-ballon-dor.md) — course rétrospective de la saison (`v3`, Article 4 `60 / 30 / 10`, même moteur 9 postes en volume cumulé, pleins enjeux + momentum, `env_bonus = 0`, parité P95 et trophées acquis uniquement).
 - [Joueur de la saison d'une compétition](08-modeles-vega/03-joueur-de-la-saison.md) — moteur Score Vega restreint aux seuls matchs d'une compétition-saison donnée (zéro autre compétition, zéro saison $N-1$, zéro a priori club, priors $c_E$ unifiés et padding KO).
 - [Note du match](08-modeles-vega/04-note-du-match.md) — note individuelle sur 100 sur un match seul (`v2`, moteur 9 postes centré/standardisé, alignement entrées en jeu, BLP sans inflation, discipline post-quantile, parité `arrival_grades.py` et Note moyenne).
-- [Elo des clubs et des sélections](08-modeles-vega/05-elo-clubs-et-selections.md) — force Elo continue (`agg.team_elo`), protocole `v2` (marge bornée normalisée, rappel conservatif, avantage domicile) et pont hybride Clubs ↔ Sélections par effectifs.
+- [Elo des clubs et des sélections](08-modeles-vega/05-elo-clubs-et-selections.md) — force Elo continue (`agg.team_elo`), protocole `v2` (marge bornée normalisée, rappel conservatif, avantage domicile, signal hybride xG, attaque/défense) et pont hybride Clubs ↔ Sélections par effectifs.
 - [Elo des championnats](08-modeles-vega/06-elo-championnats.md) — niveaux de ligues (`agg.league_levels` & `agg.league_level_seasons`), hotfix membres courants `v4.1`, filtre d'espace d'états `v5`, migration anti-circulaire `league_moves` `v11` et univers féminin.
 
 ### 9. Audit des calculs du 16 novembre 2026

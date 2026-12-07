@@ -28,7 +28,7 @@ $$R_A \leftarrow R_A + K\,I_m\,(r_A - E_A), \qquad R_B \leftarrow R_B - K\,I_m\,
 - **Point d'entrée d'un club** : jamais `1500` arbitraire, mais le **`entry_level` $\ell_j$ de son championnat d'entrée** (issu de [Elo des championnats](06-elo-championnats.md), éventuellement ajusté de $-\delta_{\text{promo}} \approx -50$ pour un club nouvellement apparu en tant que promu).
 - **Enjeu $I_m = \text{prestige} \times \text{tour}$** : `1,00` championnat/coupe nationale · `1,04` Conference · `1,08` Europa/Sudamericana · `1,10` CdM Clubs · `1,15` LDC/Libertadores/CONCACAF/CAF · tours : KO `1,05`, demie `1,10`, finale `1,15` (soit `1,15² = 1,3225` en finale de LDC — déjà validé out-of-sample en **score de Brier** : `0,1659 → 0,1655`).
 
-### B. Trois évolutions candidates `club-elo-v2` *(strictement soumises à validation out-of-sample rolling-origin)*
+### B. Cinq évolutions candidates `club-elo-v2` *(strictement soumises à validation out-of-sample rolling-origin)*
 
 > **Garde-fou d'audit (P0)** : tout changement de `club-elo-v2` décale l'ensemble des $\Delta_{\text{Elo}}$ historiques ; il impose donc un **bump atomique** `(elo_version, α/β, grade_refs)` et une vérification que la moyenne PL / Top 5 reste à `±5` Elo (ou ré-ancrage de `1780`). Tant que la validation out-of-sample n'établit pas un gain statistiquement significatif (bootstrap par blocs temporels sur log-loss binaire fractionnaire, Brier et pente de calibration `1,00 ± 0,03` sur $E \ge 0.75$), les paramètres `v1` restent actifs.
 
@@ -52,6 +52,14 @@ $$R_A \leftarrow R_A + K\,I_m\,(r_A - E_A), \qquad R_B \leftarrow R_B - K\,I_m\,
 3. **Avantage du terrain $h_m$ avec pooling partiel** :
    - Utiliser un indicateur de terrain réel $h_m = H_g (v_h - v_a)$ (détection de l'hôte étendue hors Coupe du Monde, gérant terrains neutres et hôtes désignés à l'extérieur).
    - Tester jusqu'à 8 groupes `(confédération × domestique/continental)` lissés vers la moyenne globale $\hat H_g = (n_g \tilde H_g + 1500 \bar H)/(n_g + 1500)$ (gelés par année sportive) contre la référence globale `60`.
+4. **Signal hybride Résultat / xG strictement à somme nulle** :
+   - Sur les matchs couverts en `xG`, tester un signal hybride continu dans l'équation de mise à jour (repli `100 %` résultat discret si `xG` absent ; la colonne `agg.team_elo.result` conserve strictement le résultat officiel discret `1 / 0,5 / 0` pour les bilans V/N/D) :
+     $$r_A^{\text{hyb}} = (1 - \alpha_{\text{xG}})\,r_A + \alpha_{\text{xG}}\,\sigma\!\Big(\beta_{\text{xG}}\,\mathrm{clip}\big(\text{xG}_A - \text{xG}_B,\; -3.0,\; +3.0\big)\Big)$$
+     avec $\sigma(u) = 1 / (1 + e^{-u})$, grille $\alpha_{\text{xG}} \in \{0.00,\; 0.20,\; 0.30,\; 0.35\}$ et $\beta_{\text{xG}}$ calibré par vraisemblance sur la fenêtre d'entraînement (`~0,7–1,0`).
+   - Par antisymétrie ($\sigma(-u) = 1 - \sigma(u)$), **$r_A^{\text{hyb}} + r_B^{\text{hyb}} \equiv 1$ strictement** (zéro dérive de masse Elo) : amortit les victoires « hold-up » (`1–0` sur `0,4 xG` vs `2,8 xG`) tout en laissant `65–80 %` du poids au résultat réel.
+5. **Décomposition Attaque ($A_i$) & Défense ($D_i$) par club** :
+   - Maintenir en parallèle de l'Elo global deux indices régularisés en continu par club (Elo/Poisson sur buts + `xG`, ajustés à l'adversaire et au terrain, soumis au même protocole rolling-origin).
+   - Double débouché : (i) classements dédiés **Attaque / Défense** côté site, et (ii) centrage du Ledger offensif des modèles joueurs ([Score Vega v11](01-score-vega.md), [Ballon d'Or v3](02-ballon-dor.md), [Note du match v2](04-note-du-match.md)) sur la **force défensive adverse $D_{\text{opp}}$** plutôt que sur le seul Elo global $\text{Elo}_{\text{opp}}$ (distingue un club offensif perméable d'un bloc défensif hermétique à Elo global égal — activation conditionnée au backtest comparatif).
 
 ---
 
@@ -62,6 +70,7 @@ $$R_A \leftarrow R_A + K\,I_m\,(r_A - E_A), \qquad R_B \leftarrow R_B - K\,I_m\,
   1. Remplacer la marge non plafonnée `(11 + Δg)/8` par la famille bornée et normalisée $G_{\lambda_n}(\Delta g)/\bar g_{\lambda_n}(x)$ ($\lambda_n \approx 0.75$–$0.8$, plafond 5 buts) pour supprimer les ~`+80` Elo de biais pro-UEFA/AFC sur les matchs contre les petites nations.
   2. Ré-estimer $h_n$ empiriquement sur les matchs non neutres de sélections (vraisemblablement `75–95`, plus élevé qu'en clubs).
   3. Lors d'un replay historique propre, démarrer sur l'édition FIFA **`2021-05-27`** (départ `2021-05-28`, avant l'Euro 2020 et la Copa América 2021 plutôt que de couper ces tournois au 1er juillet).
+  4. **Détecteur de dérive inter-confédérations (via l'ancre d'effectif $Q_n$ de §4)** : les sélections disputant ~95 % de leurs matchs dans leur propre confédération entre deux Coupes du Monde, auditer trimestriellement l'écart moyen par confédération $\bar R_{\text{conf}} - \bar R_{\text{pont}}(\bar Q_{\text{conf}})$ (UEFA, CONMEBOL, CAF, AFC, CONCACAF, OFC) pour détecter toute dérive structurelle d'échelle avant qu'elle ne biaise les pronostics ou le pont de §4.
 
 ---
 
