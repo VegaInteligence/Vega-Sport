@@ -434,10 +434,11 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
     # M2: Strict -- vega:online contract (zero blocking locks on pre-existing tables).
     if ONLINE_MARKER_RE.search(raw_sql):
-        # Track unconditional CREATE TABLE statements strictly in statement order so a later
-        # CREATE TABLE cannot exempt an earlier DROP/ALTER/TRUNCATE on a pre-existing table;
-        # CREATE TABLE IF NOT EXISTS is excluded since it may target an existing table.
+        # Track unconditional CREATE TABLE statements and indexes created on them strictly in
+        # statement order so a later CREATE cannot exempt an earlier blocking DDL statement.
+        # CREATE TABLE IF NOT EXISTS is excluded since it may target a pre-existing table.
         created_tables: set[str] = set()
+        created_indexes: dict[str, str] = {}
         for stmt in stmts:
             create_m = re.match(
                 r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
@@ -466,6 +467,78 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 f"`-- vega:online` migration runs {desc} on pre-existing table `{target}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
                             )
                         )
+
+            # Record indexes created on newly created tables so DROP INDEX on them stays allowed.
+            idx_m = re.match(
+                r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\s+ON\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                stmt,
+                re.I,
+            )
+            if idx_m:
+                idx_name = idx_m.group(1).lower()
+                owner_tbl = idx_m.group(2).lower()
+                if owner_tbl in created_tables:
+                    owner_schema = owner_tbl.split(".", 1)[0]
+                    created_indexes[idx_name] = owner_tbl
+                    created_indexes[f"{owner_schema}.{idx_name}"] = owner_tbl
+
+            # Non-concurrent DROP INDEX acquires ACCESS EXCLUSIVE on the owning table.
+            drop_idx_m = re.match(
+                r"^\s*DROP\s+INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+EXISTS\s+)?(.+?)(?:\s+(?:CASCADE|RESTRICT)\s*)?$",
+                stmt,
+                re.I | re.S,
+            )
+            if drop_idx_m:
+                for raw_target in _split_top_level_commas(drop_idx_m.group(1)):
+                    im = re.search(r"\b((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", raw_target, re.I)
+                    if im:
+                        itgt = im.group(1).lower()
+                        if itgt not in created_indexes:
+                            violations.append(
+                                Violation(
+                                    "M2",
+                                    path_label,
+                                    f"`-- vega:online` migration runs blocking `DROP INDEX` on pre-existing index `{itgt}` (acquires ACCESS EXCLUSIVE lock). Omit `-- vega:online` so deploy.sh stops the worker first.",
+                                )
+                            )
+                        else:
+                            owner = created_indexes.pop(itgt, None)
+                            if owner:
+                                bare = itgt.split(".", 1)[-1]
+                                created_indexes.pop(bare, None)
+                                created_indexes.pop(f"{owner.split('.', 1)[0]}.{bare}", None)
+
+            # Non-concurrent REINDEX / CLUSTER / VACUUM FULL / LOCK TABLE block live queries.
+            reindex_m = re.match(
+                r"^\s*REINDEX\s+(?:\([^)]*\)\s+)?(INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+(?!CONCURRENTLY\b)([a-z_][a-z0-9_.]*)\b",
+                stmt,
+                re.I,
+            )
+            if reindex_m:
+                rkind = reindex_m.group(1).upper()
+                rtgt = reindex_m.group(2).lower()
+                is_new = (rkind == "TABLE" and rtgt in created_tables) or (
+                    rkind == "INDEX" and rtgt in created_indexes
+                )
+                if not is_new:
+                    violations.append(
+                        Violation(
+                            "M2",
+                            path_label,
+                            f"`-- vega:online` migration runs blocking `REINDEX {rkind} {rtgt}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
+                        )
+                    )
+            if re.match(r"^\s*(?:CLUSTER\b|VACUUM\s+(?:\([^)]*\bFULL\b[^)]*\)|FULL\b)|LOCK\s+(?:TABLE\s+)?)", stmt, re.I):
+                cl_m = re.match(r"^\s*CLUSTER\s+(?:VERBOSE\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I)
+                if not (cl_m and cl_m.group(1).lower() in created_tables):
+                    violations.append(
+                        Violation(
+                            "M2",
+                            path_label,
+                            "`-- vega:online` migration runs blocking table-maintenance/lock DDL (`CLUSTER`/`VACUUM FULL`/`LOCK`). Omit `-- vega:online`.",
+                        )
+                    )
+
             # Multi-target DROP TABLE / TRUNCATE: check every target in the comma-separated list.
             for pattern, desc in (
                 (r"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(.+?)(?:\s+(?:CASCADE|RESTRICT)\s*)?$", "DROP TABLE"),
@@ -490,6 +563,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 )
                             elif desc == "DROP TABLE":
                                 created_tables.discard(tgt)
+                                for k in [k for k, v in created_indexes.items() if v == tgt]:
+                                    del created_indexes[k]
             if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
                 for m in re.finditer(r"\bPARTITION\s+OF\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
                     parent_target = m.group(1).lower()
@@ -519,9 +594,23 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
     # M3: SECURITY DEFINER hygiene (safe SET search_path + overload-exact REVOKE FROM PUBLIC + explicit GRANT EXECUTE).
     revoked_exact: set[tuple[str, tuple[str, ...]]] = set()
     revoked_bare: set[str] = set()
+    revoked_schema_at: dict[str, int] = {}
     granted_exact: dict[tuple[str, tuple[str, ...]], set[str]] = {}
     granted_bare: dict[str, set[str]] = {}
-    for stmt in stmts:
+    granted_schema_events: list[tuple[int, set[str], set[str]]] = []
+    for idx, stmt in enumerate(stmts):
+        rev_all_m = re.match(
+            r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+ALL\s+(?:FUNCTIONS|ROUTINES)\s+IN\s+SCHEMA\s+(.+?)\s+FROM\s+(?:[^;]*,\s*)?PUBLIC\b",
+            stmt,
+            re.I | re.S,
+        )
+        if rev_all_m:
+            for sch in _split_top_level_commas(rev_all_m.group(1)):
+                sname = sch.strip().strip('"').lower()
+                if sname:
+                    revoked_schema_at[sname] = idx
+            continue
+
         rev_m = re.match(
             r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(.+?)\s+FROM\s+(?:[^;]*,\s*)?PUBLIC\b",
             stmt,
@@ -537,6 +626,23 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                     revoked_exact.add((rname, _normalize_func_arg_types(nm.group(2)[1:-1])))
                 else:
                     revoked_bare.add(rname)
+            continue
+
+        gr_all_m = re.match(
+            r"^\s*GRANT\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+ALL\s+(?:FUNCTIONS|ROUTINES)\s+IN\s+SCHEMA\s+(.+?)\s+TO\s+(.+)$",
+            stmt,
+            re.I | re.S,
+        )
+        if gr_all_m:
+            schemas = {s.strip().strip('"').lower() for s in _split_top_level_commas(gr_all_m.group(1)) if s.strip()}
+            grantees_raw = re.sub(r"\s+WITH\s+GRANT\s+OPTION\s*$", "", gr_all_m.group(2), flags=re.I).strip()
+            grantees = {
+                re.sub(r"^\s*GROUP\s+", "", g, flags=re.I).strip().strip('"').lower()
+                for g in _split_top_level_commas(grantees_raw)
+                if g.strip()
+            }
+            if schemas and grantees:
+                granted_schema_events.append((idx, schemas, grantees))
             continue
 
         gr_m = re.match(
@@ -568,7 +674,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         if fm:
             defined_overloads[fm.group(1).lower()] = defined_overloads.get(fm.group(1).lower(), 0) + 1
 
-    for stmt in stmts:
+    for fn_idx, stmt in enumerate(stmts):
         fn_m = re.match(
             r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*\(",
             stmt,
@@ -581,6 +687,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
             fn_name = fn_m.group(1)
             fn_key = fn_name.lower()
+            fn_schema = fn_key.split(".", 1)[0]
             sp_matches = list(
                 re.finditer(
                     r"\bSET\s+search_path\s*(?:=|\bTO\b)\s*(.+?)(?=\s+(?:AS|SET|RESET|BEGIN|LANGUAGE|IMMUTABLE|STABLE|VOLATILE|STRICT|CALLED|RETURNS|SECURITY|PARALLEL|COST|ROWS|SUPPORT|LEAKPROOF|NOT|WINDOW|EXTERNAL)\b|$)",
@@ -599,8 +706,10 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
             arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
             sig_str = ", ".join(arg_sig)
-            has_revoke = (fn_key, arg_sig) in revoked_exact or (
-                fn_key in revoked_bare and defined_overloads.get(fn_key, 0) == 1
+            has_revoke = (
+                (fn_key, arg_sig) in revoked_exact
+                or (fn_key in revoked_bare and defined_overloads.get(fn_key, 0) == 1)
+                or revoked_schema_at.get(fn_schema, -1) > fn_idx
             )
             if not has_revoke:
                 violations.append(
@@ -613,6 +722,9 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             roles = set(granted_exact.get((fn_key, arg_sig), ()))
             if defined_overloads.get(fn_key, 0) == 1:
                 roles.update(granted_bare.get(fn_key, ()))
+            for ev_idx, ev_schemas, ev_grantees in granted_schema_events:
+                if ev_idx > fn_idx and fn_schema in ev_schemas:
+                    roles.update(ev_grantees)
             if "public" in roles:
                 violations.append(
                     Violation(
@@ -726,7 +838,7 @@ def _split_sql_scopes(clean_sql: str) -> list[str]:
         if paren is None:
             break
         body, end_idx = paren
-        scopes.append(body)
+        scopes.extend(_split_sql_scopes(body))
         pos = end_idx + 1
         comma_m = re.match(r"\s*,", clean_sql[pos:])
         if comma_m:
@@ -755,19 +867,23 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                         f"Query joins unscoped cross-season view `{bad_view}`. Scope to `picked_matches` with `season_id` + `match_id = ANY(...)` instead.",
                     )
                 )
-        # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must guard with IS DISTINCT FROM.
-        if re.search(r"\bINSERT\s+INTO\s+agg\.[a-z_][a-z0-9_]*\b", clean, re.I) and re.search(
-            r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", clean, re.I | re.S
-        ):
-            after_update = re.split(r"\bDO\s+UPDATE\s+SET\b", clean, maxsplit=1, flags=re.I)[1]
-            if not re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", after_update, re.I):
-                violations.append(
-                    Violation(
-                        "W2",
-                        path_label,
-                        "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
+        # Isolate every SQL statement and CTE body so each upsert & read is checked independently.
+        scopes = [sc for sql_stmt in split_sql_statements(clean) for sc in _split_sql_scopes(sql_stmt)]
+        # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must independently guard with IS DISTINCT FROM.
+        for scope in scopes:
+            if re.search(r"\bINSERT\s+INTO\s+agg\.[a-z_][a-z0-9_]*\b", scope, re.I) and re.search(
+                r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", scope, re.I | re.S
+            ):
+                after_update = re.split(r"\bDO\s+UPDATE\s+SET\b", scope, maxsplit=1, flags=re.I)[1]
+                after_update = re.split(r"\bRETURNING\b", after_update, maxsplit=1, flags=re.I)[0]
+                if not re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", after_update, re.I):
+                    violations.append(
+                        Violation(
+                            "W2",
+                            path_label,
+                            "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
+                        )
                     )
-                )
         # W3: Every partitioned core.* fact table read must constrain season_id in a predicate (not just SELECT projection).
         part_re = re.compile(
             r"\b(?:FROM|JOIN)\s+core\.(match_actions|match_events|match_momentum|shots|lineups|lineup_players|"
@@ -777,10 +893,7 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
             r"pass_network_edges|pass_network_nodes|pass_network_teams)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
             re.I,
         )
-        # Isolate each CTE body and the outer statement via balanced parens so predicates in
-        # one CTE or the outer INSERT/SELECT cannot mask an unscoped read in another CTE.
-        cte_chunks = _split_sql_scopes(clean)
-        for chunk in cte_chunks:
+        for chunk in scopes:
             for m_part in part_re.finditer(chunk):
                 tbl = m_part.group(1)
                 raw_alias = m_part.group(2)
@@ -863,7 +976,8 @@ def check_models_source(path_label: str, source: str) -> list[Violation]:
     tree = ast.parse(source)
     fn_idx = _find_function_node(tree, "refresh_player_index")
     if fn_idx is not None:
-        sql_blob = "\n".join(strip_sql_comments(lit) for lit in _extract_python_sql_literals(fn_idx))
+        lits = [strip_sql_comments(lit) for lit in _extract_python_sql_literals(fn_idx)]
+        sql_blob = "\n".join(lits)
         if re.search(r"\bFROM\s+agg\.player_percentiles\b[^;]*\bGROUP\s+BY\b", sql_blob, re.I | re.S):
             violations.append(
                 Violation(
@@ -872,14 +986,20 @@ def check_models_source(path_label: str, source: str) -> list[Violation]:
                     "`refresh_player_index()` must not run a full-season `GROUP BY` scan over `agg.player_percentiles`; keep tie-only lookup via `tied_pairs` / `tied_minutes`.",
                 )
             )
-        if "ON CONFLICT" in sql_blob.upper() and not re.search(r"\bIS\s+DISTINCT\s+FROM\b", sql_blob, re.I):
-            violations.append(
-                Violation(
-                    "W2",
-                    path_label,
-                    "`refresh_player_index()` upsert must include `IS DISTINCT FROM` to prevent no-op row rewrites.",
-                )
-            )
+        for clean in lits:
+            for sql_stmt in split_sql_statements(clean):
+                for scope in _split_sql_scopes(sql_stmt):
+                    if re.search(r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", scope, re.I | re.S):
+                        after_update = re.split(r"\bDO\s+UPDATE\s+SET\b", scope, maxsplit=1, flags=re.I)[1]
+                        after_update = re.split(r"\bRETURNING\b", after_update, maxsplit=1, flags=re.I)[0]
+                        if not re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", after_update, re.I):
+                            violations.append(
+                                Violation(
+                                    "W2",
+                                    path_label,
+                                    "`refresh_player_index()` upsert must include `IS DISTINCT FROM` to prevent no-op row rewrites.",
+                                )
+                            )
     fn_proc = _find_function_node(tree, "process_cohorts")
     if fn_proc is not None:
         proc_src = ast.unparse(fn_proc)
@@ -910,29 +1030,71 @@ def check_store_source(path_label: str, source: str) -> list[Violation]:
             and node.func.value.id == "self"
         )
 
-    def _walk(node: ast.AST, guards: tuple[str, ...] = ()) -> None:
+    SAFE_STATUS_VALUES = frozenset({"finished", "awarded"})
+    SAFE_FLAG_NAMES = frozenset({"moved", "linked_opta_match"})
+
+    def _const_str_collection(expr: ast.expr) -> set[str] | None:
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            vals: set[str] = set()
+            for elt in expr.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    vals.add(elt.value)
+                else:
+                    return None
+            return vals
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in ("frozenset", "set", "tuple")
+            and len(expr.args) == 1
+        ):
+            return _const_str_collection(expr.args[0])
+        return None
+
+    def _is_safe_dirty_guard_expr(expr: ast.expr) -> bool:
+        """True iff AST predicate strictly admits moved/linked_opta_match or positive finished/awarded checks."""
+        if isinstance(expr, ast.Name):
+            return expr.id in SAFE_FLAG_NAMES
+        if isinstance(expr, ast.BoolOp):
+            if isinstance(expr.op, ast.Or):
+                return bool(expr.values) and all(_is_safe_dirty_guard_expr(v) for v in expr.values)
+            if isinstance(expr.op, ast.And):
+                return any(_is_safe_dirty_guard_expr(v) for v in expr.values)
+            return False
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            op = expr.ops[0]
+            left, right = expr.left, expr.comparators[0]
+            if isinstance(op, ast.In):
+                vals = _const_str_collection(right)
+                return bool(vals) and vals.issubset(SAFE_STATUS_VALUES)
+            if isinstance(op, ast.Eq):
+                if isinstance(right, ast.Constant) and right.value in SAFE_STATUS_VALUES:
+                    return True
+                if isinstance(left, ast.Constant) and left.value in SAFE_STATUS_VALUES:
+                    return True
+            return False
+        return False
+
+    def _walk(node: ast.AST, guards: tuple[ast.expr, ...] = ()) -> None:
         if _is_dirty_call(node):
-            is_guarded = any(
-                "moved" in g
-                or (re.search(r"['\"]finished['\"]", g) and re.search(r"['\"]awarded['\"]", g))
-                for g in guards
-            )
+            is_guarded = any(_is_safe_dirty_guard_expr(g) for g in guards)
             if not is_guarded:
-                guard_desc = " and ".join(guards) if guards else "<none>"
+                guard_desc = " and ".join(ast.unparse(g) for g in guards) if guards else "<none>"
                 violations.append(
                     Violation(
                         "W6",
                         path_label,
-                        f"`Store._save_matches_once()` calls `self._dirty(...)` under weak guard `{guard_desc}`; must gate on moved/linked/finished/awarded so reschedules and live `in_play` updates do not flood `ops.dirty_scopes`.",
+                        f"`Store._save_matches_once()` calls `self._dirty(...)` under weak or inverted guard `{guard_desc}`; must positively gate on moved/linked_opta_match/finished/awarded so reschedules and live `in_play` updates do not flood `ops.dirty_scopes`.",
                     )
                 )
             return
         if isinstance(node, ast.If):
-            inner_guards = (*guards, ast.unparse(node.test))
+            inner_guards = (*guards, node.test)
             for child in node.body:
                 _walk(child, inner_guards)
+            else_guards = (*guards, ast.UnaryOp(op=ast.Not(), operand=node.test))
             for child in node.orelse:
-                _walk(child, guards)
+                _walk(child, else_guards)
             return
         for child in ast.iter_child_nodes(node):
             _walk(child, guards)

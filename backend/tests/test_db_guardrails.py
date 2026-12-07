@@ -121,12 +121,24 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "alter_before_create",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nALTER TABLE agg.rebuilt ADD COLUMN x int;\nCREATE TABLE agg.rebuilt (id integer);\n",
             ),
+            (
+                "drop_existing_index",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDROP INDEX core.shots_player_id;\n",
+            ),
+            (
+                "multi_target_drop_index",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_t (id int);\nCREATE INDEX idx_new_t ON agg.new_t(id);\nDROP INDEX agg.idx_new_t, core.shots_player_id;\n",
+            ),
+            (
+                "reindex_existing_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nREINDEX TABLE core.matches;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
                 self.assertIn("M2", rules, f"expected M2 violation for {label}")
 
-        # Additive new table + partition/index/self-FK on that newly created table is valid -- vega:online!
+        # Additive new table + partition/index/self-FK/drop-own-index on that newly created table is valid -- vega:online!
         good_additive = """-- vega:online
 SET LOCAL lock_timeout = '3s';
 CREATE TABLE agg.new_insights (
@@ -136,6 +148,8 @@ CREATE TABLE agg.new_insights (
 ) PARTITION BY LIST (competition_season_id);
 CREATE TABLE agg.new_insights_2099 PARTITION OF agg.new_insights FOR VALUES IN (2099);
 CREATE INDEX new_insights_team ON agg.new_insights(team_id);
+DROP INDEX agg.new_insights_team;
+CREATE INDEX new_insights_team_v2 ON agg.new_insights(team_id);
 CREATE TABLE agg.new_tree (
   id integer PRIMARY KEY,
   parent_id integer REFERENCES agg.new_tree(id)
@@ -267,6 +281,26 @@ REVOKE ALL ON FUNCTION ops.trg_guard() FROM PUBLIC;
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_trg.sql", good_trigger), [])
 
+        # Schema-wide GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA api TO vega_read (after CREATE FUNCTION) is valid.
+        good_schema_grant = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_schema_grant() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_schema_grant() FROM PUBLIC;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA api TO vega_read;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_schema_grant.sql", good_schema_grant), [])
+
+        # Schema-wide GRANT executed BEFORE CREATE FUNCTION does NOT grant to the newly created function in PostgreSQL.
+        bad_schema_grant_order = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA api TO vega_read;
+CREATE OR REPLACE FUNCTION api.fn_schema_late() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_schema_late() FROM PUBLIC;
+"""
+        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_schema_late.sql", bad_schema_grant_order)})
+
     def test_06_m4_api_view_blocks_materialized_cte_and_m5_blocks_core_grant_to_vega_read(self):
         bad_view = """-- vega:online
 SET LOCAL lock_timeout = '3s';
@@ -312,9 +346,16 @@ SELECT * FROM all_shots;
         self.assertNotEqual(mutated_calc, calc_src)
         self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", mutated_calc)})
 
-        # W2: upsert without IS DISTINCT FROM fails, while f-string interpolating ONLY the guard passes!
+        # W2: upsert without IS DISTINCT FROM fails (including outer upsert after a guarded CTE upsert),
+        # while f-string interpolating ONLY the guard passes!
         bad_w2 = 'SQL = "INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts"'
         self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2)})
+        bad_w2_cte_plus_outer = (
+            'SQL = "WITH first_up AS ('
+            'INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts WHERE agg.standings.pts IS DISTINCT FROM EXCLUDED.pts RETURNING id'
+            ') INSERT INTO agg.team_season_stats(id, pts) SELECT id, 3 FROM first_up ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts"'
+        )
+        self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2_cte_plus_outer)})
         good_w2_fstring = 'SQL = f"INSERT INTO agg.example(id, val) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE {_distinct_guard(\'target\', [\'val\'])}"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w2_fstring), [])
 
@@ -349,7 +390,8 @@ def process_cohorts(conn):
         self.assertIn("W5", rules_w5)
         self.assertIn("W2", rules_w5)
 
-        # W6: unguarded self._dirty inside _save_matches_once fails, while nested inner condition inside status guard passes
+        # W6: unguarded or inverted-polarity self._dirty inside _save_matches_once fails,
+        # while nested inner condition inside positive status guard passes.
         bad_w6 = """
 class Store:
     def _save_matches_once(self):
@@ -357,6 +399,28 @@ class Store:
             self._dirty(mid, cs, teams)
 """
         self.assertIn("W6", {v.rule for v in db_guardrails.check_store_source("backend/vega/store.py", bad_w6)})
+        bad_w6_inverted = """
+class Store:
+    def _save_matches_once(self):
+        if moved or live_status not in ("finished", "awarded"):
+            self._dirty(mid, cs, teams)
+"""
+        self.assertIn("W6", {v.rule for v in db_guardrails.check_store_source("backend/vega/store.py", bad_w6_inverted)})
+        bad_w6_not_moved = """
+class Store:
+    def _save_matches_once(self):
+        if not moved:
+            self._dirty(mid, cs, teams)
+"""
+        self.assertIn("W6", {v.rule for v in db_guardrails.check_store_source("backend/vega/store.py", bad_w6_not_moved)})
+        # Live store.py mutation: inverting `in ("finished", "awarded")` to `not in` MUST be caught!
+        store_src = (db_guardrails.ROOT / "backend/vega/store.py").read_text()
+        mutated_store = store_src.replace(
+            'or live_status in ("finished", "awarded")',
+            'or live_status not in ("finished", "awarded")',
+        )
+        self.assertNotEqual(mutated_store, store_src)
+        self.assertIn("W6", {v.rule for v in db_guardrails.check_store_source("backend/vega/store.py", mutated_store)})
         good_w6_nested = """
 class Store:
     def _save_matches_once(self):
