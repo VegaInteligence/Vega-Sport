@@ -50,6 +50,7 @@
   place-items: center;
   width: 38px;
   height: 38px;
+  border-radius: var(--radius-sm);
   color: var(--muted);
   transition:
     background 0.15s,
@@ -85,6 +86,7 @@
   align-items: center;
   width: 100%;
   height: 48px;
+  border-radius: var(--radius);
   font-size: 14px;
   font-weight: 550;
   transition:
@@ -486,7 +488,7 @@
   height: 36px;
   padding: 0 14px;
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: var(--radius);
   background: var(--surface);
   color: var(--ink-strong);
   font-size: 13px;
@@ -648,7 +650,7 @@
   height: 40px;
   padding: 0 12px;
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: var(--radius);
   background: var(--bg);
   color: var(--ink-strong);
   font-size: 14px;
@@ -966,7 +968,7 @@
 .account-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   padding: 22px 24px;
 }
 .account-list-card,
@@ -1344,7 +1346,7 @@
   flex-wrap: wrap;
   padding: 16px 20px;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 .account-banner-danger {
   border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
