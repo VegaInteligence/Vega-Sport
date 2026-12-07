@@ -531,7 +531,11 @@ def services_after(state, stack, before_params, before_sha):
     for name, desired_key in (("worker", "DesiredCount"), ("backfill", "BackfillDesiredCount")):
         service = state.setdefault("services", {}).setdefault(name, {"desired": 0, "revision": 0, "starts": 0, "stops": 0,
                                                                        "replacements": 0, "image": None, "timeline": []})
-        keys = ["ImageTag", "SecretsRevision"] + (["OddsApiKeyParameter"] if name == "worker" else [])
+        keys = ["ImageTag", "SecretsRevision"] + (
+            ["OddsApiKeyParameter", "YoutubeApiKeyParameter", "VkApiTokenParameter", "ChinaHighlightsApiKeyParameter"]
+            if name == "worker"
+            else []
+        )
         fingerprint = [params.get(k, "") for k in keys] + [stack.get("template_sha")]
         old = service.get("fingerprint")
         desired = int(params.get(desired_key) or 0)

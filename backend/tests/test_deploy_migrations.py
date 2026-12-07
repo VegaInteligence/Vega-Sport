@@ -154,7 +154,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Players & clubs hotpath covering indexes, inline shot public IDs, and lean match_player_summary / club_directory_sides views.
          "217_perf_players_and_clubs.sql",
          # Home, home-favourites & substitutions hotpath indexes, single-pass team_change_matches, and lean home views.
-         "218_perf_home_and_substitutions.sql"]
+         "218_perf_home_and_substitutions.sql",
+         # Official broadcaster/competition YouTube highlights for finished matches (core.highlight_channels, core.match_highlights, api.match_highlights).
+         "219_match_highlights.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

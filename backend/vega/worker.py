@@ -416,6 +416,7 @@ class Worker:
         self._lineups = None  # UTC day of the last look at the line-up model (lineup.refresh)
         self._lineup_seen = {}  # matches whose line-ups gave no forecast: lineup.forecast_matches
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
+        self._highlights = None  # when official YouTube highlights were last polled (highlights.refresh)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
         self._last_daily_errors = []  # step names that failed during the current/last daily() pass (OP-01)
@@ -857,6 +858,34 @@ class Worker:
                 return counts
         return None
 
+    def match_highlights(self, now=None):
+        """Lightweight YouTube highlight poll (highlights.EVERY = 30m): stays in the always-on
+        worker under --side-work ecs so DailyTask is never launched just to check highlights."""
+        if self.source_get is None:
+            return None
+        from . import highlights
+
+        instant = now or self.clock()
+        if self._highlights is None or instant >= self._highlights + highlights.refresh_period():
+            started = time.monotonic()
+            ok, counts = self._daily_step(
+                ("match highlights",),
+                instant,
+                lambda: highlights.refresh(self.conn, self.source_get, instant),
+                persist_success=True,
+            )
+            if ok:
+                self._highlights = instant
+                if counts and (counts.get("channels") or counts.get("written")):
+                    print(
+                        f"match highlights channels={counts['channels']} fetched={counts['fetched']} "
+                        f"written={counts['written']} errors={counts['errors']} "
+                        f"seconds={time.monotonic() - started:.1f}",
+                        flush=True,
+                    )
+                return counts
+        return None
+
     def daily(self, *, stop=None):
         """Levels, competition strength, squad profiles, similarities and power rankings
         (models.refresh_daily) for the seasons due_seasons() names, after the action values
@@ -909,6 +938,7 @@ class Worker:
         # forecast reads them. Every side in scope is computed again at most every probable.EVERY, before the seasons'
         # models, which can take the rest of the hour: the line-ups and the absence reads that came since are in.
         self.probable_lineups(now)
+        self.match_highlights(now)
         _, due = self._daily_step(("due",), now, lambda: due_seasons(self.calc_conn, now))
         # A season whose models failed stays due: it waits like any failed step. The most
         # recent season first: a past season's ranking is the pass that takes the most memory,
@@ -1150,6 +1180,7 @@ class Worker:
                     self.side_process.tick()
                 elif self.daily_dispatcher is not None:
                     self.probable_lineups()
+                    self.match_highlights()
                     self.daily_dispatcher.tick(self)
                 elif self.side_enabled and self.backfill is None:
                     self.daily(stop=stop)

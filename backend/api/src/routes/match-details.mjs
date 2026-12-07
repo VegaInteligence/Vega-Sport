@@ -30,7 +30,7 @@ import { createDataVersions } from "../data-versions.mjs";
 import { finishedMatchTtl } from "./matches.mjs";
 import * as F from "../match-families.mjs";
 
-const ROUTE = /^\/api\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7}))(\/(?:lineups\/probable|lineups|events|shots|stats|players|players\/(?:halves|display)|momentum|advanced|advanced\/players|advanced\/network|heatmaps|h2h))?$/;
+const ROUTE = /^\/api\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7}))(\/(?:highlights|lineups\/probable|lineups|events|shots|stats|players|players\/(?:halves|display)|momentum|advanced|advanced\/players|advanced\/network|heatmaps|h2h))?$/;
 const FAMILY = {
   "/lineups": "lineups", "/events": "events", "/shots": "shots", "/stats": "team_stats", "/players": "player_stats", "/players/display": "player_stats",
   "/players/halves": "player_halves", "/momentum": "momentum", "/advanced": "advanced", "/advanced/players": "advanced_players",
@@ -234,6 +234,58 @@ async function body(read, f, suffix, params) {
   return missing();
 }
 
+/** Official broadcaster YouTube highlights of a finished match (219_match_highlights.sql): all territories in one cacheable payload. */
+async function highlights(read, req, id, params, clock) {
+  if (params.has("v") && !/^[\w.-]{1,200}$/.test(params.get("v"))) reject(400, "Paramètre invalide.");
+  const [f] = await read(
+    `SELECT f.match_id, f.id, f.status, f.kickoff_at, f.day, f.revision FROM api.match_detail_fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
+    [id],
+  );
+  if (!f) reject(404, "Match introuvable.");
+  const rows =
+    f.status === "finished"
+      ? await read(
+          `SELECT channel_key, platform, video_id, embed_url, watch_url, broadcaster_name, territories, language, title,
+                  published_at, duration_seconds, embeddable, thumbnail_url, region_allowed, region_blocked, priority, fetched_at
+           FROM api.match_highlights WHERE match_key=$1
+           ORDER BY priority ASC, published_at DESC, video_id ASC`,
+          [f.match_id],
+        )
+      : [];
+  const iso = (v) => (v == null ? null : (v instanceof Date ? v : new Date(v)).toISOString());
+  const items = rows.map((r) => ({
+    channel_key: r.channel_key,
+    platform: r.platform || "youtube",
+    video_id: r.video_id,
+    embed_url: r.embed_url ?? null,
+    watch_url: r.watch_url ?? null,
+    broadcaster_name: r.broadcaster_name,
+    territories: Array.isArray(r.territories) ? r.territories : [],
+    language: r.language,
+    title: r.title,
+    published_at: iso(r.published_at),
+    duration_seconds: r.duration_seconds == null ? null : Number(r.duration_seconds),
+    embeddable: r.embeddable !== false,
+    thumbnail_url: r.thumbnail_url,
+    region_allowed: Array.isArray(r.region_allowed) ? r.region_allowed : null,
+    region_blocked: Array.isArray(r.region_blocked) ? r.region_blocked : null,
+    priority: Number(r.priority ?? 50),
+  }));
+  const stamp = rows.map((r) => `${r.channel_key}:${r.platform || "youtube"}:${r.video_id}:${iso(r.fetched_at) ?? ""}`).join(",");
+  const url = new URL(req.url);
+  const etag = `W/"match-highlights-v1-${createHash("sha256").update(`${url.pathname}|${f.revision}|${stamp}`).digest("hex")}"`;
+  const kickoffMs = f.kickoff_at ? new Date(f.kickoff_at).getTime() : NaN;
+  const ageMs = Number.isFinite(kickoffMs) ? clock() - kickoffMs : Infinity;
+  const ttl =
+    f.status !== "finished"
+      ? 60
+      : ageMs < 7 * 24 * 3600 * 1000
+        ? 300
+        : finishedMatchTtl(f.status, f.kickoff_at, f.day, clock());
+  if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl });
+  return send(req, { data: { match_id: f.id, highlights: items } }, 200, { etag, ttl });
+}
+
 /** Our probable elevens (§61): their own rows and ETag (each run of the worker's step writes them again). */
 async function probable(read, req, id, params) {
   if (params.has("v") && !/^[\w.-]{1,200}$/.test(params.get("v"))) reject(400, "Paramètre invalide.");
@@ -310,6 +362,7 @@ export function createMatchDetailRoute(read, { versioned = createDataVersions(re
     if (!m) return null;
     const [, id, suffix = ""] = m;
     validateParams(params, suffix === "/heatmaps" ? ["frame", "v"] : ["v"]);
+    if (suffix === "/highlights") return highlights(read, req, id, params, clock);
     if (suffix === "/lineups/probable") return probable(read, req, id, params);
     if (params.has("frame") && !/^(acting_ltr|home_ltr)$/.test(params.get("frame"))) reject(400, "Paramètre invalide.");
     if (params.has("v") && !/^[\w.-]{1,200}$/.test(params.get("v"))) reject(400, "Paramètre invalide.");
