@@ -725,7 +725,20 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
   // What the thresholds read beyond the sums; everything else waits for the page.
   const needsRole = filters.positions.length > 0 || filters.groups.length > 0,
     needsText = Boolean(filters.q);
-  const paged = (alias, early) => (early ? "" : ` AND ${alias}.player_id=ANY(ARRAY(SELECT internal_id FROM page))`);
+  // Push minute thresholds into aggregates HAVING and restrict early identities/roles/names CTEs to
+  // surviving players whenever minTotalMinutes, minutes, or teamIds narrows the candidate pool.
+  const earlyHaving = [];
+  if (filters.minTotalMinutes)
+    earlyHaving.push(
+      `${comparisonNumberSql("sum(r.total_minutes)::float8")}>=${comparisonNumberSql(bindValue(values, filters.minTotalMinutes))}`,
+    );
+  if (filters.minutes)
+    earlyHaving.push(
+      `sum(r.matches)::int>0 AND ${comparisonNumberSql("sum(r.total_minutes)::float8/nullif(sum(r.matches)::int,0)")}>=${comparisonNumberSql(bindValue(values, filters.minutes))}`,
+    );
+  const restrictEarlyDetails = earlyHaving.length > 0 || Boolean(filters.teamIds?.length);
+  const earlyAggFilter = (alias) => (restrictEarlyDetails ? ` AND ${alias}.player_id IN(SELECT player_id FROM aggregates)` : "");
+  const paged = (alias, early) => (early ? earlyAggFilter(alias) : ` AND ${alias}.player_id=ANY(ARRAY(SELECT internal_id FROM page))`);
   const edition = (alias) => `JOIN editions e ON e.competition_season_id=${alias}.competition_season_id`;
   // The most recent row of the player (prefix identity), or the most recent played one
   // (prefix latest, where he played): one candidate per edition, the first is kept.
@@ -736,7 +749,7 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
  SELECT DISTINCT ON(r.player_id) r.player_id,r.${prefix}_match_id match_id,r.${prefix}_date date,r.${prefix}_team_id team_id,
  e.league_id,e.league,r.${prefix}_position position_number
  FROM ${rows.editions} r ${edition("r")}
- WHERE ${scope("r")}${prefix === "latest" ? " AND r.matches>0" : ""}
+ WHERE ${scope("r")}${earlyAggFilter("r")}${prefix === "latest" ? " AND r.matches>0" : ""}
  ORDER BY r.player_id,r.${prefix}_date DESC NULLS LAST,e.league_id,r.${prefix}_kickoff NULLS LAST,r.${prefix}_match_id
 )`
       : `${name} AS (
@@ -755,7 +768,7 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
      (jsonb_agg(r.first_order ORDER BY e.league_id,r.first_order)->0) first_ord
    FROM ${early ? rows.teams : "page_teams"} r ${edition("r")}
    JOIN api.team_keys t ON t.team_id=r.team_id
-   WHERE ${early ? `${scope("r")} AND ` : ""}t.name<>''
+   WHERE ${early ? `${scope("r")}${earlyAggFilter("r")} AND ` : ""}t.name<>''
    GROUP BY r.player_id,t.name
  ) n GROUP BY player_id
 )`;
@@ -764,7 +777,7 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
       ? `league_names AS (
  SELECT player_id,array_agg(league ORDER BY first_league) names FROM (
    SELECT r.player_id,e.league,min(e.league_id) first_league FROM ${rows.editions} r ${edition("r")}
-   WHERE ${scope("r")} AND e.league<>'' GROUP BY r.player_id,e.league
+   WHERE ${scope("r")}${earlyAggFilter("r")} AND e.league<>'' GROUP BY r.player_id,e.league
  ) l GROUP BY player_id
 )`
       : `league_names AS (
@@ -968,12 +981,12 @@ team_ids AS (
 WITH publication AS MATERIALIZED (${publication}),
 ${worked ? worked.before : ""}editions AS MATERIALIZED (
  SELECT e.competition_season_id,e.league_id,e.league FROM api.edition_keys e WHERE ${scope("e")}
-), ${teamFilterCte}aggregates AS (
+), ${teamFilterCte}aggregates AS${restrictEarlyDetails ? " MATERIALIZED" : ""} (
  SELECT r.player_id,sum(r.matches)::int matches,sum(r.total_minutes)::float8 total_minutes,
  sum(r.unknown_matches)::int unknown_minutes,sum(r.starts)::int starts,sum(r.known_starts)::int known_starts,
  ${seasonGradeSql("sum(r.grade_zm)", "sum(r.grade_minutes)")} grade,coalesce(sum(r.grade_count),0)::int grade_count${earlyAggregates ? `,\n${earlyAggregates}` : ""}
  FROM ${rows.editions} r WHERE ${scope("r")}${teamFilterWhere}${generation}
- GROUP BY r.player_id
+ GROUP BY r.player_id${earlyHaving.length ? `\n HAVING ${earlyHaving.join(" AND ")}` : ""}
 ),
 ${detailSql(true)}averages AS (
  SELECT a.player_id internal_id,k.public_id player_id,coalesce(nullif(k.name,''),'Joueur') name,k.name raw_name,k.image_url,

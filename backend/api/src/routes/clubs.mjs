@@ -184,8 +184,8 @@ dirty AS MATERIALIZED (
  s.team_id internal_team_id,s.team_public_id team_id,s.name,s.image_url,s.country,
  s.match_id,coalesce(s.time_utc,(s.date::timestamp AT TIME ZONE 'UTC')) chronology,
  s.side,s.own,s.against,s.scored
- FROM api.club_match_sides s
- WHERE ${scope("s")} AND EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=s.competition_season_id)${fence}
+ FROM api.club_directory_sides s
+ WHERE s.season_id=${sid}::smallint AND s.competition_season_id=ANY(ARRAY(SELECT competition_season_id FROM dirty))${fence}
 ), dirty_first AS (
  SELECT DISTINCT ON(competition_season_id,internal_team_id)
  competition_season_id,internal_team_id,chronology first_chronology,match_id first_order_seq

@@ -41,18 +41,27 @@ const ACTOR = { player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/, club: /^t_(?:[A-Za-z0-9
 
 const clubScoresFreshness = (season) =>
   `SELECT greatest(
-    (SELECT max(computed_at) FROM api.player_levels WHERE season_id=${season}),
-    (SELECT max(computed_at) FROM api.power_players WHERE season_id=${season})
+    (SELECT max(r.finished_at) FROM api.level_run_times r WHERE r.season_id=${season}
+      AND EXISTS(SELECT 1 FROM api.player_levels_keys l WHERE l.season_id=${season} AND l.run_id=r.id)),
+    (SELECT max(r.finished_at) FROM api.power_run_times r WHERE r.season_id=${season} AND r.kind='players'
+      AND EXISTS(SELECT 1 FROM api.power_players_keys w WHERE w.season_id=${season} AND w.run_id=r.id))
   )`;
 
 /** The club's matches to come in the scope and their forecasts, as one value. forecast.refresh
  * rewrites them without an edition's version or a publication (GH139): the club's validators
  * read them. `season`, `club`, `editions` (null: the season's every edition): bound parameters. */
-const clubForecasts = (season, club, editions) =>
-  `SELECT coalesce(json_agg(json_build_array(x.match_id,mf.home_win,mf.draw,mf.away_win) ORDER BY x.match_id),'[]'::json)
-   FROM api.fixtures x JOIN api.match_forecasts mf ON mf.match_key=x.match_id
-   WHERE (x.home_internal_id=${club} OR x.away_internal_id=${club}) AND x.season_id=${season}${editions ? ` AND x.competition_season_id=ANY(${editions})` : ""}
-     AND x.status='not_started'`;
+const clubForecasts = (season, club, editions) => {
+  const scopeFilter = editions ? ` AND x.competition_season_id=ANY(${editions})` : "";
+  return `SELECT coalesce(json_agg(json_build_array(x.match_id,mf.home_win,mf.draw,mf.away_win) ORDER BY x.match_id),'[]'::json)
+   FROM (
+     SELECT x.match_id FROM api.home_match_dates x
+     WHERE x.home_internal_id=${club} AND x.season_id=${season}${scopeFilter} AND x.status='not_started'
+     UNION ALL
+     SELECT x.match_id FROM api.home_match_dates x
+     WHERE x.away_internal_id=${club} AND x.home_internal_id IS DISTINCT FROM ${club} AND x.season_id=${season}${scopeFilter} AND x.status='not_started'
+   ) x
+   JOIN api.match_forecasts mf ON mf.match_key=x.match_id`;
+};
 
 /** A club's match to come says it has no forecast (null); an answer before GH139 has no such field. */
 const clubFixture = (row) => (row.status === "not_started" ? { forecast: null, ...fixture(row) } : fixture(row));
@@ -108,15 +117,26 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
   const isPreview = kind === "club" && detail === "preview";
   const candidates =
     kind === "league"
-      ? `SELECT x.season_id,x.match_id,x.id,x.day FROM api.fixtures x WHERE ${inScope("x")}${played ? " AND x.status='finished'" : ""}${fence}`
+      ? `SELECT x.season_id,x.match_id,mk.public_id AS id,x.day
+         FROM api.home_match_dates x JOIN api.match_keys mk ON mk.match_id=x.match_id
+         WHERE ${inScope("x")}${played ? " AND x.status='finished'" : ""}${fence}`
       : kind === "player"
-      ? // His matches by their ids, then their fixtures: joined to the appearances, the
-        // fixtures of the whole season were built first (0.2 s for 14 matches).
-        `SELECT x.season_id,x.match_id,x.id,x.day FROM api.fixtures x
-         WHERE ${pin("x")} AND x.match_id=ANY(ARRAY(SELECT a.match_id FROM api.player_appearances a
-           WHERE a.player_id=${actorId} AND ${inScope("a")}))${fence}`
-      : `SELECT x.season_id,x.match_id,x.id,x.day FROM api.fixtures x
-         WHERE (x.home_internal_id=${actorId} OR x.away_internal_id=${actorId}) AND ${inScope("x")}${played ? " AND x.status='finished'" : ""}${fence}`;
+      ? // His matches via pure Index-Only Scans on api.player_match_keys, then lean api.home_match_dates
+        // for day/edition filtering so 15-table api.fixtures only runs on the final page `f`.
+        `SELECT x.season_id,x.match_id,mk.public_id AS id,x.day
+         FROM api.home_match_dates x JOIN api.match_keys mk ON mk.match_id=x.match_id
+         WHERE ${inScope("x")} AND x.match_id=ANY(ARRAY(SELECT DISTINCT a.match_id FROM api.player_match_keys a
+           WHERE a.player_id=${actorId} AND ${pin("a")}))${fence}`
+      : `SELECT x.season_id,x.match_id,mk.public_id AS id,x.day
+         FROM (
+           SELECT m.season_id,m.match_id,m.day FROM api.home_match_dates m
+           WHERE m.home_internal_id=${actorId} AND ${inScope("m")}${played ? " AND m.status='finished'" : ""}
+           UNION ALL
+           SELECT m.season_id,m.match_id,m.day FROM api.home_match_dates m
+           WHERE m.away_internal_id=${actorId} AND m.home_internal_id IS DISTINCT FROM ${actorId} AND ${inScope("m")}${played ? " AND m.status='finished'" : ""}
+         ) x
+         JOIN api.match_keys mk ON mk.match_id=x.match_id
+         WHERE true${fence}`;
   // A club's fixtures are read with their forecast (skipped when played=1 since no upcoming fixtures exist).
   const fixtures = kind === "club" && !played ? `(SELECT f.*,${FORECAST_COLUMN} FROM f) f` : "f",
     forecastKey = kind === "club" && !played && generation !== null ? `(${clubForecasts(season, actorId, editions)}) forecast_key,` : "";
@@ -126,7 +146,7 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
   // page would read the season's matches (and, for the appearances, the season's players).
   const paged = (alias) => `${pin(alias)} AND ${alias}.match_id=ANY(ARRAY(SELECT match_id FROM page))`;
   // Skip api.match_team_sides in SQL for /api/read/player?detail=summary (SP-5), and skip
-  // per-match player_appearances aggregate when detail is summary/preview (m.players is built in JS).
+  // per-match match_player_summary aggregate when detail is summary/preview (m.players is built in JS).
   const recordColumns = matchRecordColumns({
     shots: !isPreview && includes.has("shots"),
     players: detail === "full",
@@ -134,32 +154,56 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
     scoring: !isPreview,
     season,
   });
+  const appearancesCte = withAppearances
+    ? `,
+    actor_appearances AS MATERIALIZED (
+      SELECT ${isPreview ? PREVIEW_APPEARANCE_COLUMNS : "a.*"},f.id AS match_key,
+        f.id||':'||pk.public_id AS appearance_id,
+        pk.public_id AS player_key,tk.public_id AS team_key
+      FROM f
+      JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
+      LEFT JOIN api.player_keys pk ON pk.player_id=a.player_id
+      LEFT JOIN api.team_keys tk ON tk.team_id=a.team_id
+      WHERE a.${kind === "player" ? "player_id" : "team_id"}=${actorId} AND ${paged("a")}
+    )`
+    : "";
   const sql = `WITH publication AS MATERIALIZED (${publication}),
     actor_matches AS MATERIALIZED (${candidates}),
     page AS MATERIALIZED (SELECT * FROM actor_matches ORDER BY day DESC NULLS LAST,id DESC LIMIT ${limit} OFFSET ${offset}),
     f AS MATERIALIZED (SELECT x.* FROM api.fixtures x WHERE ${paged("x")}),
-    context_teams AS (SELECT home_internal_id AS id FROM f UNION SELECT away_internal_id FROM f${kind === "club" ? ` UNION SELECT ${actorId}` : ""})
+    context_teams AS MATERIALIZED (SELECT id FROM (SELECT home_internal_id AS id FROM f UNION SELECT away_internal_id FROM f${kind === "club" ? ` UNION SELECT ${actorId}` : ""}) ct WHERE id IS NOT NULL),
+    context_team_matches AS MATERIALIZED (
+      SELECT x.home_internal_id AS team_id,x.season_id,x.match_id,x.competition_season_id
+      FROM api.home_match_dates x
+      WHERE ${inScope("x")} AND x.home_internal_id=ANY(ARRAY(SELECT id FROM context_teams))
+      UNION ALL
+      SELECT x.away_internal_id AS team_id,x.season_id,x.match_id,x.competition_season_id
+      FROM api.home_match_dates x
+      WHERE ${inScope("x")} AND x.away_internal_id=ANY(ARRAY(SELECT id FROM context_teams))
+        AND x.home_internal_id IS DISTINCT FROM x.away_internal_id
+    ),
+    context_team_stats AS (
+      SELECT m.team_id,
+        array_agg(DISTINCT e.league_id ORDER BY e.league_id) AS league_ids,
+        count(*) FILTER(WHERE d.detail_collected)::int AS sample_matches
+      FROM context_team_matches m
+      JOIN api.edition_keys e ON e.competition_season_id=m.competition_season_id
+      LEFT JOIN api.match_detail_state d ON d.season_id=m.season_id AND d.match_id=m.match_id AND ${pin("d")}
+      GROUP BY m.team_id
+    )${appearancesCte}
     SELECT publication.*,${forecastKey}(SELECT count(*)::int FROM actor_matches) AS total,
       (SELECT coalesce(json_agg(row_to_json(f) ORDER BY f.day DESC NULLS LAST,f.id DESC),'[]'::json) FROM ${fixtures}) fixtures,
       (SELECT coalesce(json_agg(r ORDER BY r.day DESC NULLS LAST,r.id DESC),'[]'::json) FROM (
          SELECT f.day,f.id,${recordColumns} FROM f) r) records,
       ${
         withAppearances
-          ? `(SELECT coalesce(json_agg(r ORDER BY r.match_key,r.appearance_id),'[]'::json) FROM (
-         SELECT ${isPreview ? PREVIEW_APPEARANCE_COLUMNS : "a.*"},f.id AS match_key,f.id||':'||api.public_id('player',a.player_id) AS appearance_id,
-           api.public_id('player',a.player_id) AS player_key,api.public_id('team',a.team_id) AS team_key
-         FROM f JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
-         WHERE a.${kind === "player" ? "player_id" : "team_id"}=${actorId} AND ${paged("a")}) r)`
+          ? `(SELECT coalesce(json_agg(r ORDER BY r.match_key,r.appearance_id),'[]'::json) FROM actor_appearances r)`
           : "'[]'::json"
       } appearances,${
         kind === "club" && withAppearances
           ? `
-      (SELECT coalesce(jsonb_object_agg(api.public_id('player', sp.player_key), round(coalesce(lv.score, pp.score)::numeric, 1)), '{}'::jsonb)
-       FROM (
-         SELECT DISTINCT a.player_id AS player_key
-         FROM f JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
-         WHERE a.team_id=${actorId} AND ${paged("a")}
-       ) sp
+      (SELECT coalesce(jsonb_object_agg(sp.player_public_id, round(coalesce(lv.score, pp.score)::numeric, 1)), '{}'::jsonb)
+       FROM (SELECT DISTINCT a.player_id AS player_key, a.player_key AS player_public_id FROM actor_appearances a) sp
        LEFT JOIN api.player_levels_keys lv ON lv.season_id=${season} AND lv.player_key=sp.player_key
        LEFT JOIN api.power_players_keys pp ON pp.season_id=${season} AND pp.player_key=sp.player_key
        WHERE coalesce(lv.score, pp.score) IS NOT NULL) player_scores,`
@@ -167,11 +211,10 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
       }
       (SELECT coalesce(json_agg(r ORDER BY r.id),'[]'::json) FROM (
          SELECT k.public_id AS id,k.name,k.image_url,k.country,
-           (SELECT array_agg(DISTINCT x.league_id ORDER BY x.league_id) FROM api.fixtures x
-             WHERE (x.home_internal_id=k.team_id OR x.away_internal_id=k.team_id) AND ${inScope("x")}) league_ids,
-           (SELECT count(*)::int FROM api.fixtures x JOIN api.match_detail_state d ON d.season_id=x.season_id AND d.match_id=x.match_id
-             WHERE (x.home_internal_id=k.team_id OR x.away_internal_id=k.team_id) AND d.detail_collected AND ${inScope("x")} AND ${pin("d")}) sample_matches
+           ts.league_ids,
+           coalesce(ts.sample_matches,0) AS sample_matches
          FROM api.team_keys k
+         LEFT JOIN context_team_stats ts ON ts.team_id=k.team_id
          WHERE k.team_id IN (SELECT id FROM context_teams)) r) teams,
       (SELECT coalesce(json_agg(c ORDER BY c.id),'[]'::json) FROM api.competitions c WHERE c.id IN (SELECT league_id FROM f)) competitions
     FROM publication`;
@@ -195,10 +238,21 @@ function actorVersion(read, kind, scope, actor, resolved, now, { played = false,
   if (kind === "league") return scopeVersion(read, SHAPE.league, scope, now);
   const values = [resolved.seasonId, resolved.actorId];
   const editions = scope.leagueIds === null ? null : `${bindValue(values, resolved.ids)}::int[]`;
-  const matches =
+  const editionFilter = editions ? ` AND m.competition_season_id=ANY(${editions})` : "";
+  const source =
     kind === "player"
-      ? `api.player_appearances x WHERE x.player_id=$2::int`
-      : `api.fixtures x WHERE (x.home_internal_id=$2::int OR x.away_internal_id=$2::int)`;
+      ? `SELECT DISTINCT m.competition_season_id AS id
+         FROM (SELECT DISTINCT a.match_id FROM api.player_match_keys a WHERE a.player_id=$2::int AND a.season_id=$1::smallint) pm
+         JOIN api.home_match_dates m ON m.season_id=$1::smallint AND m.match_id=pm.match_id
+         WHERE true${editionFilter}`
+      : `SELECT DISTINCT x.competition_season_id AS id
+         FROM (
+           SELECT m.competition_season_id FROM api.home_match_dates m
+           WHERE m.home_internal_id=$2::int AND m.season_id=$1::smallint${editionFilter}
+           UNION ALL
+           SELECT m.competition_season_id FROM api.home_match_dates m
+           WHERE m.away_internal_id=$2::int AND m.home_internal_id IS DISTINCT FROM $2::int AND m.season_id=$1::smallint${editionFilter}
+         ) x`;
   const shape = kind === "club" && played ? "club-played-2" : SHAPE[kind];
   const clubExtra =
     kind === "club"
@@ -213,7 +267,7 @@ function actorVersion(read, kind, scope, actor, resolved, now, { played = false,
   return editionsVersion(
     read,
     [shape, scope.season, actor],
-    `SELECT DISTINCT x.competition_season_id AS id FROM ${matches} AND x.season_id=$1::smallint${editions ? ` AND x.competition_season_id=ANY(${editions})` : ""}`,
+    source,
     values,
     now,
     clubExtra ? { extra: clubExtra } : undefined,

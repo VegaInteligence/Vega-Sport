@@ -150,7 +150,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Read API hotpath covering indexes, lean key/metadata views, and single-pass manifest/nation views.
          "215_perf_read_api_hotpaths.sql",
          # Home read timeout & freshness: matches_finished_season_kickoff, lean api.home_forecast_log, and partition-pruned api.home_internationals.
-         "216_home_read_timeout_and_freshness.sql"]
+         "216_home_read_timeout_and_freshness.sql",
+         # Players & clubs hotpath covering indexes, inline shot public IDs, and lean match_player_summary / club_directory_sides views.
+         "217_perf_players_and_clubs.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

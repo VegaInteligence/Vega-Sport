@@ -391,15 +391,15 @@ const summarySql = `WITH f AS MATERIALIZED (SELECT * FROM api.match_detail_fixtu
 SELECT g.version||':'||f.revision AS version,row_to_json(f) AS fixture,
  (SELECT json_agg(s ORDER BY s.side DESC) FROM api.match_sides s WHERE s.season_id=f.season_id AND s.match_id=f.match_id) sides,
  (SELECT coalesce(json_agg(json_build_object('id',x.id,
-   'team_id',CASE WHEN x.team_id=f.home_internal_id THEN f.home_team_id WHEN x.team_id=f.away_internal_id THEN f.away_team_id ELSE api.public_id('team',x.team_id) END,
-   'player_id',api.public_id('player',x.player_id),
+   'team_id',CASE WHEN x.team_id=f.home_internal_id THEN f.home_team_id WHEN x.team_id=f.away_internal_id THEN f.away_team_id ELSE x.team_public_id END,
+   'player_id',x.player_public_id,
    'player_name',x.player_name,'minute',x.minute,'minute_added',x.minute_added,'period',x.period,'xg',x.xg,'is_goal',x.is_goal,'is_own_goal',x.is_own_goal)
    ORDER BY x.shot_no),'[]'::json) FROM api.match_shots x WHERE x.season_id=f.season_id AND x.match_id=f.match_id) shots,
  (SELECT row_to_json(d) FROM api.match_detail_state d WHERE d.season_id=f.season_id AND d.match_id=f.match_id) state,
  (SELECT json_build_object('listed',count(*),'played',count(*) FILTER(WHERE a.minutes>0),
    'graded',count(*) FILTER(WHERE a.minutes>0 AND a.grade IS NOT NULL),'xg',count(*) FILTER(WHERE a.minutes>0 AND a.xg IS NOT NULL),
    'xa',count(*) FILTER(WHERE a.minutes>0 AND a.xa IS NOT NULL))
-   FROM api.player_appearances a WHERE a.season_id=f.season_id AND a.match_id=f.match_id) players,
+   FROM api.match_player_summary a WHERE a.season_id=f.season_id AND a.match_id=f.match_id) players,
  (SELECT coalesce(json_agg(l ORDER BY l.grade_z DESC,l.id),'[]'::json) FROM (
    SELECT f.id||':'||api.public_id('player',a.player_id) id,api.public_id('player',a.player_id) player_id,f.id match_id,
    CASE WHEN a.team_id=f.home_internal_id THEN f.home_team_id WHEN a.team_id=f.away_internal_id THEN f.away_team_id ELSE api.public_id('team',a.team_id) END team_id,

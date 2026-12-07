@@ -24,7 +24,7 @@ import { currentPlayerSeason } from "../services/actor-reads.js";
 import { loadPlayerCompetitionFixtures } from "../services/player-competition-fixtures.js";
 import { playerCompetitionHistory } from "../services/player-competition-history.js";
 import { playerCompetitionHref } from "../services/player-competition-navigation.js";
-import { supportsCompactRead } from "../services/compact-reads.js";
+import { compactGeneration, supportsCompactRead } from "../services/compact-reads.js";
 import { UEFA_NATIONS_ID } from "../services/uefa-nations-snapshot.js";
 import { number } from "../services/format.js";
 import { nationalTeamName } from "../services/national-flags.js";
@@ -332,6 +332,22 @@ function SeasonTable({
 export default function PlayerSeasonStats({ id, season }) {
   const f = useFootball();
   const { td } = useI18n();
+  const playerMeta = f.data?.meta;
+  const currentComplete =
+    playerMeta?.complete === true &&
+    playerMeta.actor?.kind === "player" &&
+    playerMeta.actor.id === id &&
+    playerMeta.currentSeason === season &&
+    playerMeta.generation === compactGeneration(f.manifest);
+  const seasonReady = Boolean(
+    f.manifest &&
+      id &&
+      season &&
+      (season !== f.season ||
+        currentComplete ||
+        !supportsCompactRead(f.manifest, "player") ||
+        (!f.loading && Boolean(f.data || f.error))),
+  );
   const history = useResource(
     playerHistoryKey(f.manifest, id, season),
     ({ signal }) =>
@@ -340,7 +356,7 @@ export default function PlayerSeasonStats({ id, season }) {
         season,
         cachedSeason: (value) => currentPlayerSeason(f, id, value),
       }),
-    Boolean(f.manifest && id && season),
+    seasonReady,
   );
   const groups = useMemo(
     () =>

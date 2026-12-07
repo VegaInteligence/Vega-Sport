@@ -10,10 +10,14 @@ import { createNationRoute, NATIONS_SPEC } from "../src/routes/nations.mjs";
 import { createMatchRoute } from "../src/routes/matches.mjs";
 import { createHomeReadRoute, createHomeLocalRoute } from "../src/routes/home.mjs";
 import { createPlayerReadRoute, playerRollupQuery, parsePlayerRead } from "../src/routes/players.mjs";
+import { actorQuery, createActorRoute } from "../src/routes/actors.mjs";
+import { clubReadQuery, parseClubRead } from "../src/routes/clubs.mjs";
+import { matchRecordColumns } from "../src/match-record.mjs";
 import { createDataVersions, VERSION_SQL } from "../src/data-versions.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SQL_215 = path.resolve(HERE, "../../sql/215_perf_read_api_hotpaths.sql");
+const SQL_217 = path.resolve(HERE, "../../sql/217_perf_players_and_clubs.sql");
 const RESTORE_PY = path.resolve(HERE, "../../vega/open_matchday_restore.py");
 
 test("215_perf_read_api_hotpaths.sql declares lock_timeout, covering indexes, lean views, grants, and REVIEWED_SCHEMAS", () => {
@@ -221,4 +225,108 @@ test("nations.mjs declares and joins lean api.power_clubs_keys", async () => {
   const dataSql = queries.find((q) => q !== VERSION_SQL);
   assert.ok(dataSql.includes("LEFT JOIN api.power_clubs_keys"));
   assert.doesNotMatch(dataSql, /api\.power_clubs\b/);
+});
+
+test("217_perf_players_and_clubs.sql declares lock_timeout, covering indexes, lean views, grants, and REVIEWED_SCHEMAS", () => {
+  const sql = fs.readFileSync(SQL_217, "utf8");
+  assert.match(sql, /SET LOCAL lock_timeout = '3s';/);
+  assert.doesNotMatch(sql, /^--\s*vega:online\b/m, "index migration on core.*/agg.* must not be marked vega:online");
+
+  for (const idx of [
+    "lineup_players_player_season",
+    "player_match_stats_player_season_match",
+    "player_list_teams_season_player_cover",
+    "player_list_positions_season_player_cover",
+    "player_list_teams_season_edition_team_cover",
+    "player_list_positions_season_edition_cover",
+  ]) {
+    assert.ok(sql.includes(idx), `migration 217 must create index ${idx}`);
+  }
+
+  for (const view of ["api.match_shots", "api.match_player_summary", "api.club_directory_sides"]) {
+    assert.ok(sql.includes(`CREATE OR REPLACE VIEW ${view}`), `migration 217 must define ${view}`);
+  }
+  assert.match(sql, /GRANT SELECT ON[\s\S]*api\.club_directory_sides[\s\S]*TO vega_read;/);
+  assert.match(sql, /SELECT ops\.track_data_changes\(\);/);
+
+  const restorePy = fs.readFileSync(RESTORE_PY, "utf8");
+  assert.ok(restorePy.includes('"217_perf_players_and_clubs.sql"'), "open_matchday_restore.REVIEWED_SCHEMAS must list 217");
+});
+
+test("actors.mjs eliminates correlated api.fixtures subqueries, 8-table freshness scans, and per-row api.public_id()", async () => {
+  const scope = { season: "2026/2027", leagueIds: null };
+  const resolved = { seasonId: 2026, ids: [], actorId: 42 };
+  const page = { page: 1, limit: 25, offset: 0 };
+
+  const clubFull = actorQuery("club", scope, "t_32jSEF", new Set(["appearances", "shots"]), page, null, resolved, { detail: "full" });
+  assert.ok(clubFull.sql.includes("context_team_matches AS MATERIALIZED"), "must compute context team stats via set-based CTE");
+  assert.ok(clubFull.sql.includes("actor_appearances AS MATERIALIZED"), "must materialize appearances once for both payload and player_scores");
+  assert.ok(clubFull.sql.includes("FROM api.match_player_summary"), "full record players aggregate must use lean api.match_player_summary");
+  assert.doesNotMatch(clubFull.sql, /api\.public_id\(/, "club actor query must not call SECURITY DEFINER api.public_id()");
+  assert.equal((clubFull.sql.match(/FROM api\.fixtures\b/g) || []).length, 1, "api.fixtures must only execute for final page CTE `f`");
+
+  const playerFull = actorQuery("player", scope, "p_2e0FPo", new Set(["appearances", "shots"]), page, null, resolved, { detail: "full" });
+  assert.ok(playerFull.sql.includes("FROM api.player_match_keys"), "player candidates must use api.player_match_keys");
+  assert.doesNotMatch(playerFull.sql, /api\.public_id\(/, "player actor query must not call SECURITY DEFINER api.public_id()");
+  assert.equal((playerFull.sql.match(/FROM api\.fixtures\b/g) || []).length, 1, "player query must only read api.fixtures for page `f`");
+
+  // Versioned actor routes must use lean freshness & home_match_dates / player_match_keys
+  const queries = [];
+  const read = async (sql) => {
+    queries.push(sql);
+    if (sql.includes("api.internal_id")) return [{ season_id: 2026, ids: [1], actor: 42 }];
+    if (sql.includes("AS editions")) return [{ editions: [], extra: null }];
+    return [{ generation: "1", total: 0, fixtures: [], records: [], appearances: [], teams: [], competitions: [], player_scores: {} }];
+  };
+  const route = createActorRoute(read, { clock: () => Date.parse("2026-12-06T12:00:00Z") });
+
+  queries.length = 0;
+  const clubRes = await route(
+    new Request("https://api.test/api/read/club?season=2026/2027&leagues=all&team=t_32jSEF&include=appearances"),
+    "/api/read/club",
+    new URLSearchParams("season=2026/2027&leagues=all&team=t_32jSEF&include=appearances"),
+  );
+  assert.equal(clubRes.status, 200);
+  const clubVerSql = queries.find((q) => q.includes("AS editions"));
+  assert.ok(clubVerSql.includes("api.level_run_times"), "club freshness must read api.level_run_times");
+  assert.ok(clubVerSql.includes("api.power_run_times"), "club freshness must read api.power_run_times");
+  assert.ok(clubVerSql.includes("api.home_match_dates"), "club version & forecasts must read api.home_match_dates");
+  assert.doesNotMatch(clubVerSql, /FROM api\.player_levels\b/, "club freshness must not scan 8-table api.player_levels");
+  assert.doesNotMatch(clubVerSql, /FROM api\.power_players\b/, "club freshness must not scan 8-table api.power_players");
+  assert.doesNotMatch(clubVerSql, /FROM api\.fixtures\b/, "club version & forecasts must not scan 15-table api.fixtures");
+
+  queries.length = 0;
+  const playerRes = await route(
+    new Request("https://api.test/api/read/player?season=2026/2027&leagues=all&player=p_2e0FPo&detail=summary"),
+    "/api/read/player",
+    new URLSearchParams("season=2026/2027&leagues=all&player=p_2e0FPo&detail=summary"),
+  );
+  assert.equal(playerRes.status, 200);
+  const playerVerSql = queries.find((q) => q.includes("AS editions"));
+  assert.ok(playerVerSql.includes("api.player_match_keys"), "player version must read api.player_match_keys");
+  assert.ok(playerVerSql.includes("api.home_match_dates"), "player version must join api.home_match_dates");
+  assert.doesNotMatch(playerVerSql, /FROM api\.player_appearances\b/, "player version must not scan 10-table api.player_appearances");
+});
+
+test("match-record.mjs, clubs.mjs, and players.mjs use 217 lean views & HAVING pushdown", () => {
+  const cols = matchRecordColumns({ shots: true, players: true, teamStats: true, scoring: true, season: "$1::smallint" });
+  assert.ok(cols.includes("x.player_public_id"), "shot fields must use inline player_public_id");
+  assert.ok(cols.includes("x.keeper_public_id"), "shot fields must use inline keeper_public_id");
+  assert.ok(cols.includes("FROM api.match_player_summary"), "match record players aggregate must use api.match_player_summary");
+  assert.doesNotMatch(cols, /api\.public_id\(/, "matchRecordColumns must not call api.public_id()");
+
+  const clubParams = new URLSearchParams("season=2026/2027&leagues=all&page=1&limit=24");
+  const { sql: clubSql } = clubReadQuery(parseClubRead(clubParams), clubParams, { seasonId: 2026, ids: [1, 2] });
+  assert.ok(clubSql.includes("FROM api.club_directory_sides"), "dirty_sides must read lean api.club_directory_sides");
+  assert.doesNotMatch(clubSql, /FROM api\.club_match_sides\b/, "non-analysis /api/read/clubs must not scan 16-table api.club_match_sides");
+
+  const cohortParams = new URLSearchParams("season=2026/2027&leagues=all&detail=profile&group=O&whole=1&minutes=0&minTotalMinutes=450");
+  const { sql: cohortSql } = playerRollupQuery(parsePlayerRead(cohortParams), cohortParams, { seasonId: 2026, ids: [1] });
+  assert.match(cohortSql, /aggregates AS MATERIALIZED[\s\S]*HAVING/, "minTotalMinutes>0 must push HAVING into materialized aggregates");
+  assert.match(cohortSql, /identities AS[\s\S]*r\.player_id IN\(SELECT player_id FROM aggregates\)/, "early identities must restrict to aggregates survivors");
+  assert.match(cohortSql, /position_totals AS[\s\S]*r\.player_id IN\(SELECT player_id FROM aggregates\)/, "early position_totals must restrict to aggregates survivors");
+
+  const minAvgParams = new URLSearchParams("season=2026/2027&leagues=all&minutes=60");
+  const { sql: minAvgSql } = playerRollupQuery(parsePlayerRead(minAvgParams), minAvgParams, { seasonId: 2026, ids: [1] });
+  assert.match(minAvgSql, /nullif\(sum\(r\.matches\)::int,0\)/, "minutes HAVING must guard against division by zero with nullif()");
 });

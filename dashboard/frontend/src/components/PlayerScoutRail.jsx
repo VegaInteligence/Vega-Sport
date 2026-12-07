@@ -130,16 +130,6 @@ export function usePlayerScoutData({ id, profile, record, season, team, playingT
   );
   const market = marketServed ? marketRead : MARKET_VALUES_UNSERVED;
   const valuation = localizeMarketValuation(market.value?.history, record, locale, td);
-  // The season the page has just read is not read again (GH129): the history takes it, as PlayerSeasonStats does.
-  const history = useResource(
-    playerHistoryKey(f.manifest, id),
-    ({ signal }) => loadPlayerHistory(f.manifest, id, { signal, cachedSeason: (value) => currentPlayerSeason(f, id, value) }),
-    Boolean(id && f.manifest),
-  );
-  const nation = useMemo(
-    () => selection(history.value, td, t, lang, locale),
-    [history.value, td, t, lang, locale],
-  );
   const timeTeam = playingTime?.team;
   const playerMeta = f.data?.meta;
   const generation = compactGeneration(f.manifest);
@@ -149,6 +139,26 @@ export function usePlayerScoutData({ id, profile, record, season, team, playingT
     playerMeta.actor.id === id &&
     playerMeta.currentSeason === season &&
     playerMeta.generation === generation;
+  // Wait for the current season's actor read to settle before fetching multi-season history so
+  // currentPlayerSeason() hits (no duplicate current-season fetch) and history never contends with
+  // the primary player profile requests on the browser API queue.
+  const historyReady = Boolean(
+    id &&
+      f.manifest &&
+      (complete ||
+        !supportsCompactRead(f.manifest, "player") ||
+        (!f.loading && Boolean(f.data || f.error))),
+  );
+  // The season the page has just read is not read again (GH129): the history takes it, as PlayerSeasonStats does.
+  const history = useResource(
+    playerHistoryKey(f.manifest, id),
+    ({ signal }) => loadPlayerHistory(f.manifest, id, { signal, cachedSeason: (value) => currentPlayerSeason(f, id, value) }),
+    historyReady,
+  );
+  const nation = useMemo(
+    () => selection(history.value, td, t, lang, locale),
+    [history.value, td, t, lang, locale],
+  );
   const calendar = useActorRead(
     f.manifest,
     "club",

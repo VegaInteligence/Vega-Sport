@@ -187,6 +187,9 @@ REFS = {
 # api.home_internationals, and api.nation_list; no new table, no column of core.matches or agg.power_runs.
 # 216 adds matches_finished_season_kickoff on core.matches, lean api.home_forecast_log view, and partition-pruned
 # UTC-day-indexed api.home_internationals; no new table, no column of core.matches or agg.power_runs.
+# 217 adds covering indexes on core.lineup_players, core.player_match_stats, agg.player_list_teams, and
+# agg.player_list_positions, appends inline public-ID columns to api.match_shots, and adds lean read-only views
+# api.match_player_summary and api.club_directory_sides; no new table, no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -213,7 +216,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "213_standings_phases.sql",
                     "214_award_v22_trophy_families.sql",
                     "215_perf_read_api_hotpaths.sql",
-                    "216_home_read_timeout_and_freshness.sql")
+                    "216_home_read_timeout_and_freshness.sql",
+                    "217_perf_players_and_clubs.sql")
 
 
 class Refusal(RuntimeError):

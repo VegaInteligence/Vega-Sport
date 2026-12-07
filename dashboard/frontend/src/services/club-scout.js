@@ -175,7 +175,7 @@ export function leagueCohort(
           {
             season,
             leagues: compactScope([league.id]),
-            generation,
+            ...(versioned?.clubs ? {} : { generation }),
             limit: 100,
           },
           {},
