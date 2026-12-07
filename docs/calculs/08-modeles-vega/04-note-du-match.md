@@ -24,28 +24,29 @@
 ### B. Bloc 1 — Ledger centré et standardisé en écarts-types du poste *(P0)*
 Soit $t = m/90$, le contexte pré-match borné $\Delta^* = \mathrm{clip}\!\big((R_{\text{own}}^- - R_{\text{opp}}^- + h_m)/400,\; -1.5,\; +1.5\big)$ (sur l'Elo natif du match, avec $h_m = 0$ sur terrain neutre), et $M_k \in \{0, 1\}$ le masque de couverture exact de chaque terme :
 
-1. **Verrouillage `c̃_s^note ≡ 1,0`** *(P0 parité `arrival_grades.py`)* : aucun bonus de momentum ni décote de garbage time sur la note descriptive d'un match seul. Ainsi $\sum_s (0.75\,\mathbb{1}_{\text{but}_s} - 0.25\,\text{xG}_s) \equiv 0.75\,\text{npG} - 0.25\,\text{npxG}$ : l'arrivée décalée de `core.shots` après `core.player_match_stats` ne provoque **aucune dérive de note** (`0,0` point d'écart).
+1. **Verrouillage `c̃_s^note ≡ 1,0`** *(P0 parité `arrival_grades.py`)* : aucun bonus de momentum ni décote de garbage time sur la note descriptive d'un match seul. Ainsi $\sum_s (0.50\,\mathbb{1}_{\text{but}_s} + 0.10\,\text{xG}_s) \equiv 0.50\,\text{npG} + 0.10\,\text{npxG}$ : l'arrivée décalée de `core.shots` après `core.player_match_stats` ne provoque **aucune dérive de note** (`0,0` point d'écart).
 2. **Termes comptables bruts** (tirs au but exclus ; CSC exclus des tirs subis par le gardien ; `own_goals` et `penalties_conceded` retirés de `_discipline_penalty` pour zéro double comptage ; `-big_chances_missed` supprimé) :
-   - **Champ** :
-     $$L_{\text{out}} = \big(0.75\,\text{npG} - 0.25\,\text{npxG}\big) + \big(0.25\,A + 0.30\,\text{xA}\big) + (P - Q) + 0.55(\text{PW} - \text{PC}) - 0.65\,\text{OG}$$
-     *(Terme penalty $P - Q$ évalué uniquement si buts sur penalty et tentatives/ratés sont conjointement connus, afin qu'un penalty marqué ne vaille jamais `+1,00` au lieu de `+0,22`.)*
+   - **Champ (positif-monotone en $\text{xG}$ et en buts — identique à `01` et `02`)** :
+     $$L_{\text{out}} = \big(0.50\,\text{npG} + 0.10\,\text{npxG}\big) + \big(0.25\,A + 0.30\,\text{xA}\big) + (P - Q) + 0.55(\text{PW} - \text{PC}) - 0.65\,\text{OG}$$
+     *(Un attaquant se créant `1,80 xG` sans marquer reste strictement au-dessus d'un attaquant invisible à `0,00 xG`, tout en restant nettement sous un buteur. Terme penalty $P - Q$ évalué uniquement si buts sur penalty et tentatives/ratés sont conjointement connus, afin qu'un penalty marqué ne vaille jamais `+1,00` au lieu de `+0,22`.)*
    - **Gardien** *(repli agrégé exact inclus pour parité `arrival_grades`)* :
      $$L_{\text{GK}} = 0.75 \cdot \mathrm{clip}\!\Big(\text{xGOT}_{\text{faced}} - (\text{GC} - \text{OG}_{\text{on\_pitch}}) - \hat\beta_{cs}\cdot\text{SoT}_{\text{faced}},\; -3\sqrt{t},\; +3\sqrt{t}\Big)$$
      - Borne en **$\pm 3\sqrt{t}$** (constante `~3,6 σ` à toute durée, unifiée avec `01` et `02`, évitant d'écraser un gardien entré à la 75e qui fait 2 parades décisives).
      - **CSC sur le terrain (`OG_on_pitch`)** : exclure uniquement les buts contre son camp encaissés pendant la présence effective de ce gardien (`[minute_entrée, minute_sortie]` via `core.match_events`, égal à `OG_team` si un seul gardien dispute le match) — évite de créditer un CSC à un gardien déjà sorti ou pas encore entré.
+     - **Repli penalty `xGOT`** : sur un tir `situation = 'penalty'` avec `xgot IS NULL`, imputer **`xgot_s = 0,78`** (évite de facturer `-0,75` au lieu de `-0,17` sur un penalty encaissé).
      - **Contrat `SoT_faced` (colonne absente de `core.player_match_stats`)** : compter les tirs cadrés sur ce gardien dans `core.shots` (hors `period = 'penalties'`, `is_own_goal = true` et `is_saved_off_line = true`) ; en l'absence de `core.shots`, repli `saves + max(0, goals_conceded - og_on_pitch)`.
      - Un match **couvert** sans aucun tir cadré subi (`saves = 0` et `goals_conceded = 0`) donne exactement **`0,0`** (distinct d'un flux `xGOT` manquant).
 3. **Centrage complet par terme couvert et standardisation en unités-SD 90 min** *(P0)* :
    - Pour chaque terme non centré $k \in \{\text{npxG}, A, \text{xA}, \text{PW}, \text{PC}, \text{OG}\}$, on ajuste une attente pré-match log-linéaire (incluant un indicateur remplaçant $\gamma_k \mathbb{1}_{\text{sub}}$ car les entrants produisent ~20 % plus par minute) :
      $$\lambda_{k,r}(\Delta^*, \text{sub}) = \exp(\alpha_{k,r} + \beta_{k,r}\Delta^* + \gamma_k \mathbb{1}_{\text{sub}})$$
-     $$\mu_{L,r}(t, \Delta^*, \text{sub}) = t \cdot \Big[0.50\,M_{\text{shots}}\lambda_{\text{npxG}} + 0.25\,M_A\lambda_A + 0.30\,M_{\text{xA}}\lambda_{\text{xA}} + 0.55(M_{\text{PW}}\lambda_{\text{PW}} - M_{\text{PC}}\lambda_{\text{PC}}) - 0.65\,M_{\text{OG}}\lambda_{\text{OG}}\Big]$$
+     $$\mu_{L,r}(t, \Delta^*, \text{sub}) = t \cdot \Big[0.60\,M_{\text{shots}}\lambda_{\text{npxG}} + 0.25\,M_A\lambda_A + 0.30\,M_{\text{xA}}\lambda_{\text{xA}} + 0.55(M_{\text{PW}}\lambda_{\text{PW}} - M_{\text{PC}}\lambda_{\text{PC}}) - 0.65\,M_{\text{OG}}\lambda_{\text{OG}}\Big]$$
      *(Si un terme est `NULL`, on masque conjointement le terme observé **et** son attente ; $(P - Q)$ et $L_{\text{GK}}$ sont déjà d'espérance nulle.)*
    - **Standardisation à variance proportionnelle au temps $t$** (ne **jamais** diviser par $\sqrt{t}$, ce qui multiplierait un but à 15 min par $\sqrt{6}$) :
      $$B_L^* = \frac{L - \mu_{L,r}(t, \Delta^*, \text{sub})}{s_{L,r}}, \qquad s_{L,r}^2 = \mathrm{Var}_{\text{ref}}\!\left(\frac{L - \mu_{L,r}}{\sqrt{t}}\right)$$
      *(Ainsi $\mathrm{Var}(B_L^* \mid t) = t$ pour chaque poste — un but de défenseur central ou un arrêt de gardien pèse exactement le poids prévu par la grille !)*
 
 ### C. Bloc 2 — Jeu hors-buts sur 1 match (`progression`, `defence`, `retention` / GK secondaires)
-- Mêmes indicateurs que Score Vega v11 (y compris le **profil Latéral `FB` Mendes/Hakimi** : `35 % progressive_carries`, `20 % dribbles_succeeded`, `20 % passes_into_final_third`, `15 % progressive_passes`, `10 % touches_opp_box`).
+- **Mêmes indicateurs et pondérations par poste que [Score Vega v11 §3.B](01-score-vega.md#3-moteur-football-unifié-bloc-1-ledger-en-deux-vitesses--bloc-2-jeu)** : `defence` pondérée par poste + `challenge_rate = tackles / (tackles + dribbled_past)`, `retention` ajustée à la difficulté de passe (`long_balls_total`, `crosses`) et conditionnée aux `touches` (+ `was_fouled`), `progression` avec valeur nette de dribble pour `W`/`AM`/`WM`, profil `FB` Mendes/Hakimi, et repli natif **`line_breaking_passes`** lorsque `core.player_match_advanced` est absent.
 - **Transformation exacte à moyenne `0` et variance contrôlée (`v_min = 0,25` + caps `±4 / ±3 / ±2`)** *(P0)* :
   - **Volume** (avec $e = t\,\lambda_{j,r}(\Delta^*, \text{sub})$, $A(x) = 2\sqrt{x + 3/8}$, espérance exacte $a(e) = \mathbb{E}_{\text{Pois}(e)}[A(X)]$ et variance exacte $v(e) = 4(e + 3/8) - a(e)^2$ précalculées dans une petite table gelée — jamais le naïf $2\sqrt{e + 3/8}$ qui introduit un biais de concavité de `-0,13` !) :
     $$D_j = \mathrm{clip}\!\left(\sqrt{t}\,\frac{A(x) - a(e)}{\sqrt{\max(v(e),\; 0.25)}},\; -4.0,\; +4.0\right)$$
