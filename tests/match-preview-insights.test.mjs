@@ -132,7 +132,7 @@ test("verdictSummary classifies confidence levels and edge direction accurately"
   assert.equal(vEven.verdictKey, "even");
 });
 
-test("buildMatchIcs emits valid RFC 5545 calendar event with H-1 alarm", () => {
+test("buildMatchIcs emits valid RFC 5545 calendar event with selectable VALARM reminders", () => {
   const ics = buildMatchIcs(
     {
       id: "m_2FVfvL",
@@ -141,7 +141,13 @@ test("buildMatchIcs emits valid RFC 5545 calendar event with H-1 alarm", () => {
       away: { name: "Bournemouth" },
       venue: { name: "Emirates Stadium, London" },
     },
-    { alarmLabel: "Compositions officielles (H-1)", description: "Premier League" },
+    {
+      alarms: [
+        { minutesBefore: 60, label: "Compositions officielles" },
+        { minutesBefore: 15, label: "Coup d'envoi" },
+      ],
+      description: "Premier League",
+    },
   );
   assert.ok(ics);
   assert.match(ics, /^BEGIN:VCALENDAR\r\n/);
@@ -150,6 +156,7 @@ test("buildMatchIcs emits valid RFC 5545 calendar event with H-1 alarm", () => {
   assert.match(ics, /SUMMARY:Arsenal – Bournemouth\r\n/);
   assert.match(ics, /LOCATION:Emirates Stadium\\, London\r\n/);
   assert.match(ics, /TRIGGER:-PT60M\r\n/);
+  assert.match(ics, /TRIGGER:-PT15M\r\n/);
   assert.match(ics, /END:VCALENDAR\r\n$/);
 
   assert.equal(buildMatchIcs({ id: "m_none" }), null);

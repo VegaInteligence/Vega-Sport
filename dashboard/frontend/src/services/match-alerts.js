@@ -1,16 +1,15 @@
 /**
- * Pre-game match alert preferences, model verdict feedback persistence, and RFC 5545 .ics export.
+ * Pre-game calendar reminder (.ics) preferences, RFC 5545 multi-VALARM export,
+ * and local model verdict feedback persistence.
  */
 
 const ALERTS_KEY = "vega.match-alerts.v1";
 const FEEDBACK_KEY = "vega.preview-feedback.v1";
 
 export const DEFAULT_ALERT_PREFS = Object.freeze({
-  active: false,
+  added: false,
   lineups: true,
   kickoff: true,
-  goals: false,
-  final: false,
 });
 
 function readStore(key) {
@@ -27,7 +26,6 @@ function readStore(key) {
 function writeStore(key, obj) {
   if (typeof window === "undefined") return;
   try {
-    // Bound stored entries so localStorage stays compact across seasons.
     const entries = Object.entries(obj).slice(-120);
     window.localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
   } catch {
@@ -39,15 +37,24 @@ export function loadMatchAlert(matchId) {
   if (!matchId) return { ...DEFAULT_ALERT_PREFS };
   const all = readStore(ALERTS_KEY);
   const saved = all[matchId];
-  return saved ? { ...DEFAULT_ALERT_PREFS, ...saved } : { ...DEFAULT_ALERT_PREFS };
+  return saved
+    ? {
+        added: Boolean(saved.added),
+        lineups: saved.lineups !== false,
+        kickoff: saved.kickoff !== false,
+      }
+    : { ...DEFAULT_ALERT_PREFS };
 }
 
 export function saveMatchAlert(matchId, prefs) {
-  if (!matchId) return;
+  if (!matchId) return { ...DEFAULT_ALERT_PREFS };
   const all = readStore(ALERTS_KEY);
-  const next = { ...DEFAULT_ALERT_PREFS, ...prefs };
-  next.active = Boolean(next.lineups || next.kickoff || next.goals || next.final);
-  if (!next.active) {
+  const next = {
+    added: Boolean(prefs.added),
+    lineups: Boolean(prefs.lineups),
+    kickoff: Boolean(prefs.kickoff),
+  };
+  if (!next.added) {
     delete all[matchId];
   } else {
     all[matchId] = next;
@@ -101,10 +108,14 @@ function escapeIcsText(value) {
 }
 
 /**
- * Build a valid RFC 5545 .ics calendar payload with a 60-minute reminder alarm for a match.
+ * Build a valid RFC 5545 .ics calendar payload with selectable VALARM reminders.
+ * `alarms`: array of { minutesBefore: number, label: string }. Defaults to one 60-min alarm.
  * Returns null if the match has no valid kickoff timestamp.
  */
-export function buildMatchIcs(match, { alarmLabel = "Compositions officielles (H-1)", description = "" } = {}) {
+export function buildMatchIcs(
+  match,
+  { alarms = null, alarmLabel = "Compositions officielles (H-1)", description = "" } = {},
+) {
   const rawTime = match?.timeUtc || (match?.date ? `${match.date}T12:00:00Z` : null);
   const startMs = Date.parse(rawTime || "");
   if (!Number.isFinite(startMs)) return null;
@@ -116,10 +127,22 @@ export function buildMatchIcs(match, { alarmLabel = "Compositions officielles (H
   const location = match?.venue?.name || match?.stadium || "";
   const uid = `${match?.id || startMs}@vega-sport.app`;
 
+  const resolvedAlarms = Array.isArray(alarms)
+    ? alarms.filter((a) => Number.isFinite(a?.minutesBefore) && a.minutesBefore > 0)
+    : [{ minutesBefore: 60, label: alarmLabel }];
+
+  const alarmLines = resolvedAlarms.flatMap((a) => [
+    "BEGIN:VALARM",
+    `TRIGGER:-PT${Math.round(a.minutesBefore)}M`,
+    "ACTION:DISPLAY",
+    `DESCRIPTION:${escapeIcsText(`${summary} · ${a.label}`)}`,
+    "END:VALARM",
+  ]);
+
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
-    "PRODID:-//Vega Sport//Match Alert//FR",
+    "PRODID:-//Vega Sport//Match Reminder//FR",
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",
@@ -130,11 +153,7 @@ export function buildMatchIcs(match, { alarmLabel = "Compositions officielles (H
     `SUMMARY:${escapeIcsText(summary)}`,
     ...(location ? [`LOCATION:${escapeIcsText(location)}`] : []),
     ...(description ? [`DESCRIPTION:${escapeIcsText(description)}`] : []),
-    "BEGIN:VALARM",
-    "TRIGGER:-PT60M",
-    "ACTION:DISPLAY",
-    `DESCRIPTION:${escapeIcsText(`${summary} · ${alarmLabel}`)}`,
-    "END:VALARM",
+    ...alarmLines,
     "END:VEVENT",
     "END:VCALENDAR",
   ];

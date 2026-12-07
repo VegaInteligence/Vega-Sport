@@ -10,7 +10,11 @@ import {
 } from "../services/match-alerts.js";
 import s from "./MatchAlertButton.module.css";
 
-/** Pre-game "☆ M'alerter" popover button in MatchNav: local alert preferences + RFC 5545 .ics calendar export. */
+/**
+ * Pre-game "☆ M'alerter" calendar reminder popover in MatchNav:
+ * Every toggle directly configures a real RFC 5545 VALARM inside the downloaded .ics file
+ * (Apple Calendar, Google Calendar, Outlook). No undeliverable push toggles are shown.
+ */
 export default function MatchAlertButton({ match }) {
   const { td, locale } = useI18n();
   const popId = useId();
@@ -40,7 +44,7 @@ export default function MatchAlertButton({ match }) {
     };
   }, [open]);
 
-  if (!match?.id) return null;
+  if (!match?.id || (!match.timeUtc && !match.date)) return null;
 
   const homeName = match.home?.name || "";
   const awayName = match.away?.name || "";
@@ -53,47 +57,44 @@ export default function MatchAlertButton({ match }) {
     setFeedback(null);
   };
 
-  const handleSave = () => {
-    const anyOn = Boolean(prefs.lineups || prefs.kickoff || prefs.goals || prefs.final);
-    const saved = saveMatchAlert(match.id, anyOn ? prefs : { ...prefs, lineups: true, kickoff: true });
-    if (saved) setPrefs(saved);
-    setFeedback(td("match.preview.alertSaved"));
-  };
-
-  const handleDisable = () => {
-    const cleared = saveMatchAlert(match.id, { lineups: false, kickoff: false, goals: false, final: false });
-    setPrefs({ ...DEFAULT_ALERT_PREFS, ...cleared, active: false });
-    setFeedback(td("match.preview.alertDisabled"));
-  };
-
-  const handleIcs = () => {
+  const handleAddToCalendar = () => {
+    const alarms = [];
+    if (prefs.lineups) alarms.push({ minutesBefore: 60, label: td("match.preview.alertLineups") });
+    if (prefs.kickoff) alarms.push({ minutesBefore: 15, label: td("match.preview.alertKickoff") });
     const ok = downloadMatchIcs(match, {
-      alarmLabel: td("match.preview.alertLineupsSub"),
+      alarms,
       description: `${homeName} – ${awayName}${match.league ? ` (${match.league})` : ""}`,
     });
-    if (ok) setFeedback(td("match.preview.alertIcsReady"));
+    if (!ok) return;
+    const saved = saveMatchAlert(match.id, { ...prefs, added: true });
+    setPrefs(saved);
+    setFeedback(td("match.preview.alertIcsReady"));
+  };
+
+  const handleClear = () => {
+    const cleared = saveMatchAlert(match.id, { ...prefs, added: false });
+    setPrefs(cleared);
+    setFeedback(td("match.preview.alertDisabled"));
   };
 
   const rows = [
     ["lineups", td("match.preview.alertLineups"), td("match.preview.alertLineupsSub")],
-    ["kickoff", td("match.preview.alertKickoff"), kickoffLabel || td("match.preview.alertKickoffSub")],
-    ["goals", td("match.preview.alertGoals"), td("match.preview.alertGoalsSub")],
-    ["final", td("match.preview.alertFinal"), td("match.preview.alertFinalSub")],
+    ["kickoff", td("match.preview.alertKickoff"), kickoffLabel ? `${kickoffLabel} · −15 min` : td("match.preview.alertKickoffSub")],
   ];
 
   return (
     <div ref={wrapRef} className={s.wrap}>
       <button
         type="button"
-        className={`button button-secondary ${s.trigger}${prefs.active ? ` ${s.active}` : ""}`}
+        className={`button button-secondary ${s.trigger}${prefs.added ? ` ${s.active}` : ""}`}
         aria-expanded={open}
         aria-controls={popId}
         onClick={() => setOpen((v) => !v)}
       >
         <span className={s.star} aria-hidden="true">
-          {prefs.active ? "★" : "☆"}
+          {prefs.added ? "★" : "☆"}
         </span>
-        <span>{prefs.active ? td("match.preview.alertActive") : td("match.preview.alertMe")}</span>
+        <span>{prefs.added ? td("match.preview.alertActive") : td("match.preview.alertMe")}</span>
       </button>
 
       {open && (
@@ -128,22 +129,22 @@ export default function MatchAlertButton({ match }) {
           </div>
 
           <div className={s.actions}>
-            <button type="button" className={s.primary} onClick={handleSave}>
-              {prefs.active ? td("match.preview.alertUpdate") : td("match.preview.alertEnable")}
+            <button
+              type="button"
+              className={s.primary}
+              onClick={handleAddToCalendar}
+              title={td("match.preview.alertIcsTitle")}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="16" rx="3" />
+                <path d="M3 10h18M8 3v4M16 3v4" />
+              </svg>
+              {prefs.added ? td("match.preview.alertUpdate") : td("match.preview.alertEnable")}
             </button>
-            {match.timeUtc || match.date ? (
-              <button type="button" className={s.secondary} onClick={handleIcs} title={td("match.preview.alertIcsTitle")}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <rect x="3" y="5" width="18" height="16" rx="3" />
-                  <path d="M3 10h18M8 3v4M16 3v4" />
-                </svg>
-                .ics
-              </button>
-            ) : null}
           </div>
 
-          {prefs.active && (
-            <button type="button" className={s.disable} onClick={handleDisable}>
+          {prefs.added && (
+            <button type="button" className={s.disable} onClick={handleClear}>
               {td("match.preview.alertTurnOff")}
             </button>
           )}

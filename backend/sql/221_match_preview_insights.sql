@@ -179,11 +179,16 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
       st.position AS official_pos
     FROM fixture f
     JOIN agg.team_season_stats ts ON ts.competition_season_id = f.competition_season_id AND ts.season_id = f.season_id
-    LEFT JOIN agg.standings st
-      ON st.competition_season_id = f.competition_season_id
-     AND st.team_id = ts.team_id
-     AND st.stage IS NULL
-     AND st.group_name IS NULL
+    LEFT JOIN LATERAL (
+      SELECT s.position
+      FROM agg.standings s
+      WHERE s.competition_season_id = f.competition_season_id
+        AND s.team_id = ts.team_id
+        AND s.group_name IS NULL
+        AND (s.stage IS NULL OR s.stage = 'regular')
+      ORDER BY (s.stage IS NULL) DESC, s.id ASC
+      LIMIT 1
+    ) st ON true
     WHERE f.comp_kind = 'league'
   ),
   league_ranked AS (
@@ -262,7 +267,7 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
     JOIN core.matches m2
       ON (m2.home_team_id = ts.team_id OR m2.away_team_id = ts.team_id)
      AND m2.id <> ts.match_id
-     AND m2.status IN ('not_started', 'in_progress')
+     AND m2.status IN ('not_started', 'in_play')
      AND coalesce(m2.kickoff_at, (m2.match_date + time '12:00') AT TIME ZONE 'UTC') > ts.kickoff_at
      AND coalesce(m2.kickoff_at, (m2.match_date + time '12:00') AT TIME ZONE 'UTC') <= ts.kickoff_at + interval '10 days'
     JOIN core.competition_seasons cs ON cs.id = m2.competition_season_id
@@ -392,24 +397,9 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
       ON lp.season_id = fm.season_id AND lp.match_id = fm.match_id AND lp.team_id = fm.opp_team_id AND lp.position_id > 11
     GROUP BY fm.match_id, fm.opp_team_id
   ),
-  def_fb_team_counts AS MATERIALIZED (
+  def_fb_players AS MATERIALIZED (
     SELECT
-      fm.side, fm.team_id,
-      count(DISTINCT fm.match_id)::integer AS matches,
-      count(DISTINCT fm.match_id) FILTER (WHERE EXISTS (
-        SELECT 1 FROM core.player_match_stats ps
-        WHERE ps.season_id = fm.season_id AND ps.match_id = fm.match_id AND ps.team_id = fm.opp_team_id AND ps.xg IS NOT NULL
-      ))::integer AS xg_matches,
-      count(DISTINCT fm.match_id) FILTER (WHERE EXISTS (
-        SELECT 1 FROM core.player_match_advanced pa
-        WHERE pa.season_id = fm.season_id AND pa.match_id = fm.match_id AND pa.team_id = fm.opp_team_id AND pa.xt_total IS NOT NULL
-      ))::integer AS xt_matches
-    FROM def_fb_matches fm
-    GROUP BY fm.side, fm.team_id
-  ),
-  def_fb_players AS (
-    SELECT
-      fm.side, fm.team_id,
+      fm.side, fm.team_id, fm.match_id,
       core.tactical_slot(
         coalesce(
           CASE WHEN fm.match_source = 'opta' THEN core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation) END,
@@ -421,8 +411,10 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
       ) AS slot,
       coalesce(ps.goals, 0)::integer AS goals,
       coalesce(ps.assists, 0)::integer AS assists,
+      (ps.xg IS NOT NULL) AS has_xg,
       coalesce(ps.xg, 0)::double precision AS xg,
       coalesce(ps.xa, 0)::double precision AS xa,
+      (pa.xt_total IS NOT NULL) AS has_xt,
       pa.xt_total::double precision AS xt_total
     FROM def_fb_matches fm
     JOIN core.player_match_stats ps
@@ -438,6 +430,17 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
     LEFT JOIN core.player_match_advanced pa
       ON pa.season_id = fm.season_id AND pa.match_id = fm.match_id AND pa.player_id = ps.player_id
   ),
+  -- Count ONLY matches where opposing players decoded to usable tactical slots (never fabricate 0.00 locks on uncovered games)
+  def_fb_team_counts AS MATERIALIZED (
+    SELECT
+      p.side, p.team_id,
+      count(DISTINCT p.match_id)::integer AS matches,
+      count(DISTINCT p.match_id) FILTER (WHERE p.has_xg)::integer AS xg_matches,
+      count(DISTINCT p.match_id) FILTER (WHERE p.has_xt)::integer AS xt_matches
+    FROM def_fb_players p
+    WHERE p.slot IS NOT NULL
+    GROUP BY p.side, p.team_id
+  ),
   def_fb AS (
     SELECT
       tc.side, tc.team_id, s.slot,
@@ -445,10 +448,10 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
       coalesce(sum(p.goals), 0)::integer AS goals,
       coalesce(sum(p.assists), 0)::integer AS assists,
       coalesce(sum(p.goals + p.assists), 0)::integer AS gi,
-      coalesce(sum(p.xg), 0)::double precision AS xg,
-      coalesce(sum(p.xa), 0)::double precision AS xa,
+      coalesce(sum(p.xg) FILTER (WHERE p.has_xg), 0)::double precision AS xg,
+      coalesce(sum(p.xa) FILTER (WHERE p.has_xg), 0)::double precision AS xa,
       tc.xg_matches,
-      CASE WHEN tc.xt_matches > 0 THEN coalesce(sum(p.xt_total), 0)::double precision END AS xt,
+      CASE WHEN tc.xt_matches > 0 THEN coalesce(sum(p.xt_total) FILTER (WHERE p.has_xt), 0)::double precision END AS xt,
       tc.xt_matches
     FROM def_fb_team_counts tc
     CROSS JOIN (VALUES ('LW'), ('CF'), ('RW'), ('CAM'), ('CDM'), ('CM'), ('LB'), ('CB'), ('RB')) AS s(slot)
@@ -608,8 +611,8 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
       sum(s.minutes_played)::integer AS minutes,
       coalesce(sum(s.goals), 0)::integer AS goals,
       coalesce(sum(s.assists), 0)::integer AS assists,
-      sum(s.xg)::double precision AS xg,
-      sum(s.xa)::double precision AS xa,
+      sum(s.xg) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)::double precision AS xg,
+      sum(s.xa) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)::double precision AS xa,
       sum(s.minutes_played) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)::integer AS xgi_minutes
     FROM squad_candidates sc
     CROSS JOIN fixture f

@@ -238,24 +238,10 @@ opp_top AS MATERIALIZED (
     ON lp.season_id = %(sid)s AND lp.match_id = tm.match_id AND lp.team_id = tm.opp_team_id AND lp.position_id > 11
   GROUP BY tm.match_id, tm.opp_team_id
 ),
-team_counts AS MATERIALIZED (
+opp_players AS MATERIALIZED (
   SELECT
     tm.team_id,
-    count(DISTINCT tm.match_id)::integer AS matches,
-    count(DISTINCT tm.match_id) FILTER (WHERE EXISTS (
-      SELECT 1 FROM core.player_match_stats ps
-      WHERE ps.season_id = %(sid)s AND ps.match_id = tm.match_id AND ps.team_id = tm.opp_team_id AND ps.xg IS NOT NULL
-    ))::integer AS xg_matches,
-    count(DISTINCT tm.match_id) FILTER (WHERE EXISTS (
-      SELECT 1 FROM core.player_match_advanced pa
-      WHERE pa.season_id = %(sid)s AND pa.match_id = tm.match_id AND pa.team_id = tm.opp_team_id AND pa.xt_total IS NOT NULL
-    ))::integer AS xt_matches
-  FROM team_matches tm
-  GROUP BY tm.team_id
-),
-opp_players AS (
-  SELECT
-    tm.team_id,
+    tm.match_id,
     core.tactical_slot(
       coalesce(
         CASE WHEN tm.match_source = 'opta' THEN core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation) END,
@@ -267,8 +253,10 @@ opp_players AS (
     ) AS slot,
     coalesce(ps.goals, 0)::integer AS goals,
     coalesce(ps.assists, 0)::integer AS assists,
+    (ps.xg IS NOT NULL) AS has_xg,
     coalesce(ps.xg, 0)::double precision AS xg,
     coalesce(ps.xa, 0)::double precision AS xa,
+    (pa.xt_total IS NOT NULL) AS has_xt,
     pa.xt_total::double precision AS xt_total
   FROM team_matches tm
   JOIN core.player_match_stats ps
@@ -284,6 +272,16 @@ opp_players AS (
   LEFT JOIN core.player_match_advanced pa
     ON pa.season_id = %(sid)s AND pa.match_id = tm.match_id AND pa.player_id = ps.player_id
 ),
+team_counts AS MATERIALIZED (
+  SELECT
+    p.team_id,
+    count(DISTINCT p.match_id)::integer AS matches,
+    count(DISTINCT p.match_id) FILTER (WHERE p.has_xg)::integer AS xg_matches,
+    count(DISTINCT p.match_id) FILTER (WHERE p.has_xt)::integer AS xt_matches
+  FROM opp_players p
+  WHERE p.slot IS NOT NULL
+  GROUP BY p.team_id
+),
 agg_rows AS (
   SELECT
     %(cs)s::integer AS competition_season_id,
@@ -294,10 +292,10 @@ agg_rows AS (
     coalesce(sum(p.goals), 0)::integer AS goals,
     coalesce(sum(p.assists), 0)::integer AS assists,
     coalesce(sum(p.goals + p.assists), 0)::integer AS gi,
-    coalesce(sum(p.xg), 0)::double precision AS xg,
-    coalesce(sum(p.xa), 0)::double precision AS xa,
+    coalesce(sum(p.xg) FILTER (WHERE p.has_xg), 0)::double precision AS xg,
+    coalesce(sum(p.xa) FILTER (WHERE p.has_xg), 0)::double precision AS xa,
     tc.xg_matches,
-    CASE WHEN tc.xt_matches > 0 THEN coalesce(sum(p.xt_total), 0)::double precision END AS xt,
+    CASE WHEN tc.xt_matches > 0 THEN coalesce(sum(p.xt_total) FILTER (WHERE p.has_xt), 0)::double precision END AS xt,
     tc.xt_matches
   FROM team_counts tc
   CROSS JOIN (VALUES ('LW'), ('CF'), ('RW'), ('CAM'), ('CDM'), ('CM'), ('LB'), ('CB'), ('RB')) AS s(slot)

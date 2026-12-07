@@ -107,6 +107,16 @@ class PreviewInsightsUnitTest(unittest.TestCase):
         self.assertNotRegex(fn_body, r"(?i)\b(now\s*\(|current_timestamp|current_date|clock_timestamp)\b")
         # Registered in open_matchday_restore.REVIEWED_SCHEMAS
         self.assertIn("221_match_preview_insights.sql", open_matchday_restore.REVIEWED_SCHEMAS)
+        # Valid core.match_status enum values only (no 'in_progress')
+        self.assertNotIn("'in_progress'", sql)
+        self.assertIn("m2.status IN ('not_started', 'in_play')", sql)
+        # vs_opp sums must match xgi_minutes joint xG+xA coverage filter
+        self.assertIn("sum(s.xg) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)", sql)
+        self.assertIn("sum(s.xa) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)", sql)
+        # Defensive concession denominators count only matches with decoded opposing tactical slots
+        self.assertIn("WHERE p.slot IS NOT NULL", sql)
+        from vega.preview_insights import CONCEDED_BY_POSITION_SQL
+        self.assertIn("WHERE p.slot IS NOT NULL", CONCEDED_BY_POSITION_SQL)
 
 
 if __name__ == "__main__":
