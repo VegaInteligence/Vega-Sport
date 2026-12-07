@@ -133,6 +133,14 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "reindex_existing_table",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nREINDEX TABLE core.matches;\n",
             ),
+            (
+                "unqualified_alter_via_search_path",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nSET LOCAL search_path = core, pg_catalog;\nALTER TABLE matches ADD COLUMN guard_test integer;\n",
+            ),
+            (
+                "unqualified_drop_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDROP TABLE matches;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -384,6 +392,10 @@ SELECT * FROM all_shots;
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_union), [])
         good_w3_unaliased = 'SQL = "SELECT match_id FROM core.shots WHERE season_id = %(sid)s AND match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_unaliased), [])
+        good_w3_unaliased_reversed = 'SQL = "SELECT match_id FROM core.shots WHERE %(sid)s = season_id AND match_id = %(mid)s"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_unaliased_reversed), [])
+        good_w1_ms_unaliased_reversed = 'SQL = "SELECT match_id FROM agg.match_scoring WHERE %(sid)s = season_id AND %(mid)s = match_id"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w1_ms_unaliased_reversed), [])
 
         # W4: GROUP BY in probable._refresh_watermarks
         bad_w4 = 'def _refresh_watermarks(conn, first):\n    return conn.execute("SELECT team_id, count(*) FROM core.lineup_players GROUP BY team_id")\n'
@@ -406,6 +418,11 @@ def refresh_player_index(conn, season):
     conn.execute("INSERT INTO agg.player_index AS t VALUES (1, true) ON CONFLICT (player_id, season_id) DO UPDATE SET flag = (t.flag IS DISTINCT FROM EXCLUDED.flag)")
 """
         self.assertIn("W2", {v.rule for v in db_guardrails.check_models_source("backend/vega/models.py", bad_w5_set_distinct)})
+        # Live models.py mutation: inverting `!= "team"` to `== "team"` MUST trigger W5!
+        models_src = (db_guardrails.ROOT / "backend/vega/models.py").read_text()
+        mutated_models = models_src.replace('if c.get("entity") != "team":', 'if c.get("entity") == "team":')
+        self.assertNotEqual(mutated_models, models_src)
+        self.assertIn("W5", {v.rule for v in db_guardrails.check_models_source("backend/vega/models.py", mutated_models)})
 
         # W6: unguarded or inverted-polarity self._dirty inside _save_matches_once fails,
         # while nested inner condition inside positive status guard passes.
@@ -448,12 +465,15 @@ class Store:
         self.assertEqual(db_guardrails.check_store_source("backend/vega/store.py", good_w6_nested), [])
 
     def test_08_read_api_rules_a1_to_a3_catch_regressions_without_comment_false_positives(self):
-        # Comment mentioning EXISTS(SELECT 1 FROM api.match_shots) must NOT trigger A1!
+        # Comment mentioning EXISTS(SELECT 1 FROM api.match_shots) or trailing SQL `-- FROM core.matches`
+        # must NOT trigger A1/A2!
         comment_only = """
 // Replaced EXISTS(SELECT 1 FROM api.match_shots) with LATERAL
 const sql = `
   -- avoids EXISTS(SELECT 1 FROM api.match_shots sh WHERE sh.match_id=w.match_id)
-  SELECT 1 FROM api.matches m LEFT JOIN LATERAL (SELECT 1 FROM api.match_shots sh WHERE sh.match_id=m.id LIMIT 1) s ON true
+  SELECT 1 FROM api.matches m -- formerly FROM core.matches
+  LEFT JOIN LATERAL (SELECT 1 FROM api.match_shots sh WHERE sh.match_id=m.id LIMIT 1) s ON true
+  WHERE m.id = $1
 `;
 """
         self.assertEqual(db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", comment_only), [])

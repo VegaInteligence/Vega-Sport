@@ -362,12 +362,144 @@ def split_sql_statements(sql: str) -> list[str]:
     return stmts
 
 
+def _strip_sql_comments_in_template(tpl: str) -> str:
+    """Strip SQL -- and /* */ comments inside a JS template literal while preserving SQL quotes and ${...}."""
+    out: list[str] = []
+    i, n = 0, len(tpl)
+    while i < n:
+        ch = tpl[i]
+        # Preserved SQL single-quoted string literal
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if tpl[j] == "'":
+                    if j + 1 < n and tpl[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(tpl[i:j])
+            i = j
+        # Preserved JS template interpolation ${ ... }
+        elif ch == "$" and i + 1 < n and tpl[i + 1] == "{":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                c = tpl[j]
+                if c in ("'", '"'):
+                    q = c
+                    j += 1
+                    while j < n:
+                        if tpl[j] == "\\":
+                            j += 2
+                            continue
+                        if tpl[j] == q:
+                            j += 1
+                            break
+                        j += 1
+                    continue
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                j += 1
+            out.append(tpl[i:j])
+            i = j
+        # Trailing or full-line SQL -- comment
+        elif ch == "-" and i + 1 < n and tpl[i + 1] == "-":
+            j = tpl.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+        # SQL block comment /* ... */
+        elif ch == "/" and i + 1 < n and tpl[i + 1] == "*":
+            j = tpl.find("*/", i + 2)
+            if j == -1:
+                break
+            out.append(" ")
+            i = j + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def strip_js_and_sql_comments(source: str) -> str:
-    """Strip JS // and /* */ comments plus SQL -- comments inside JS template literals."""
-    no_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
-    no_js_line = re.sub(r"(?<![:\\\"'])//[^\n]*", "", no_block)
-    no_sql_line = re.sub(r"(?m)^\s*--[^\n]*$", "", no_js_line)
-    return no_sql_line
+    """Strip JS // and /* */ comments plus inline/trailing SQL -- comments inside JS template literals."""
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        # JS single or double quoted string
+        if ch in ("'", '"'):
+            q = ch
+            j = i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == q:
+                    j += 1
+                    break
+                j += 1
+            out.append(source[i:j])
+            i = j
+        # JS template literal `...` — strip SQL comments inside it (tracking nested ${...} braces)
+        elif ch == "`":
+            j = i + 1
+            brace_depth = 0
+            while j < n:
+                c = source[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if brace_depth == 0 and c == "`":
+                    break
+                if c == "$" and j + 1 < n and source[j + 1] == "{":
+                    brace_depth += 1
+                    j += 2
+                    continue
+                if brace_depth > 0:
+                    if c in ("'", '"'):
+                        q = c
+                        j += 1
+                        while j < n:
+                            if source[j] == "\\":
+                                j += 2
+                                continue
+                            if source[j] == q:
+                                j += 1
+                                break
+                            j += 1
+                        continue
+                    if c == "{":
+                        brace_depth += 1
+                    elif c == "}":
+                        brace_depth -= 1
+                j += 1
+            inner = source[i + 1 : j]
+            out.append("`" + _strip_sql_comments_in_template(inner) + ("`" if j < n else ""))
+            i = j + 1
+        # JS line comment // ...
+        elif ch == "/" and i + 1 < n and source[i + 1] == "/":
+            j = source.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+        # JS block comment /* ... */
+        elif ch == "/" and i + 1 < n and source[i + 1] == "*":
+            j = source.find("*/", i + 2)
+            if j == -1:
+                break
+            out.append(" ")
+            i = j + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def _extract_python_sql_literals(node: ast.AST) -> list[str]:
@@ -435,30 +567,54 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
     # M2: Strict -- vega:online contract (zero blocking locks on pre-existing tables).
     if ONLINE_MARKER_RE.search(raw_sql):
         # Track unconditional CREATE TABLE statements and indexes created on them strictly in
-        # statement order so a later CREATE cannot exempt an earlier blocking DDL statement.
-        # CREATE TABLE IF NOT EXISTS is excluded since it may target a pre-existing table.
+        # statement order (resolving unqualified targets against the active search_path schema)
+        # so neither a later CREATE nor `SET LOCAL search_path = core; ALTER TABLE matches ...`
+        # can bypass the online deployment-safety check.
         created_tables: set[str] = set()
         created_indexes: dict[str, str] = {}
+        active_schema = "public"
+
+        def _qualify_table(raw_name: str) -> str:
+            low = raw_name.strip().strip('"').lower()
+            return low if "." in low else f"{active_schema}.{low}"
+
         for stmt in stmts:
+            sp_stmt_m = re.match(
+                r"^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?search_path\s*(?:=|\bTO\b)\s*(.+)$",
+                stmt,
+                re.I | re.S,
+            )
+            if sp_stmt_m:
+                first_sch = [
+                    p.strip().strip("'\"").lower()
+                    for p in sp_stmt_m.group(1).split(",")
+                    if p.strip()
+                ]
+                if first_sch and first_sch[0] not in ("", "default", "pg_catalog", "pg_temp"):
+                    active_schema = first_sch[0]
+                elif first_sch and first_sch[0] == "default":
+                    active_schema = "public"
+                continue
+
             create_m = re.match(
-                r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
                 stmt,
                 re.I,
             )
-            new_tbl = create_m.group(1).lower() if create_m else None
+            new_tbl = _qualify_table(create_m.group(1)) if create_m else None
 
             for pattern, desc in (
                 (
-                    r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                    r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
                     "ALTER TABLE",
                 ),
                 (
-                    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-z_][a-z0-9_]*\s+)?ON\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-z_][a-z0-9_]*\s+)?ON\s+(?:ONLY\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
                     "blocking CREATE INDEX",
                 ),
             ):
                 for m in re.finditer(pattern, stmt, re.I):
-                    target = m.group(1).lower()
+                    target = _qualify_table(m.group(1))
                     if target not in created_tables:
                         violations.append(
                             Violation(
@@ -470,13 +626,13 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
             # Record indexes created on newly created tables so DROP INDEX on them stays allowed.
             idx_m = re.match(
-                r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\s+ON\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\s+ON\s+(?:ONLY\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
                 stmt,
                 re.I,
             )
             if idx_m:
                 idx_name = idx_m.group(1).lower()
-                owner_tbl = idx_m.group(2).lower()
+                owner_tbl = _qualify_table(idx_m.group(2))
                 if owner_tbl in created_tables:
                     owner_schema = owner_tbl.split(".", 1)[0]
                     created_indexes[idx_name] = owner_tbl
@@ -493,7 +649,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                     im = re.search(r"\b((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", raw_target, re.I)
                     if im:
                         itgt = im.group(1).lower()
-                        if itgt not in created_indexes:
+                        if itgt not in created_indexes and _qualify_table(itgt) not in created_indexes:
                             violations.append(
                                 Violation(
                                     "M2",
@@ -502,9 +658,10 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 )
                             )
                         else:
-                            owner = created_indexes.pop(itgt, None)
+                            key_used = itgt if itgt in created_indexes else _qualify_table(itgt)
+                            owner = created_indexes.pop(key_used, None)
                             if owner:
-                                bare = itgt.split(".", 1)[-1]
+                                bare = key_used.split(".", 1)[-1]
                                 created_indexes.pop(bare, None)
                                 created_indexes.pop(f"{owner.split('.', 1)[0]}.{bare}", None)
 
@@ -517,8 +674,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             if reindex_m:
                 rkind = reindex_m.group(1).upper()
                 rtgt = reindex_m.group(2).lower()
-                is_new = (rkind == "TABLE" and rtgt in created_tables) or (
-                    rkind == "INDEX" and rtgt in created_indexes
+                is_new = (rkind == "TABLE" and _qualify_table(rtgt) in created_tables) or (
+                    rkind == "INDEX" and (rtgt in created_indexes or _qualify_table(rtgt) in created_indexes)
                 )
                 if not is_new:
                     violations.append(
@@ -529,8 +686,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         )
                     )
             if re.match(r"^\s*(?:CLUSTER\b|VACUUM\s+(?:\([^)]*\bFULL\b[^)]*\)|FULL\b)|LOCK\s+(?:TABLE\s+)?)", stmt, re.I):
-                cl_m = re.match(r"^\s*CLUSTER\s+(?:VERBOSE\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I)
-                if not (cl_m and cl_m.group(1).lower() in created_tables):
+                cl_m = re.match(r"^\s*CLUSTER\s+(?:VERBOSE\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", stmt, re.I)
+                if not (cl_m and _qualify_table(cl_m.group(1)) in created_tables):
                     violations.append(
                         Violation(
                             "M2",
@@ -550,9 +707,10 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 mm = re.match(pattern, stmt, re.I | re.S)
                 if mm:
                     for raw_target in _split_top_level_commas(mm.group(1)):
-                        tm = re.search(r"\b([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", raw_target, re.I)
+                        cleaned_target = re.sub(r"^\s*ONLY\s+", "", raw_target, flags=re.I)
+                        tm = re.search(r"\b((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", cleaned_target, re.I)
                         if tm:
-                            tgt = tm.group(1).lower()
+                            tgt = _qualify_table(tm.group(1))
                             if tgt not in created_tables:
                                 violations.append(
                                     Violation(
@@ -566,8 +724,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 for k in [k for k, v in created_indexes.items() if v == tgt]:
                                     del created_indexes[k]
             if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
-                for m in re.finditer(r"\bPARTITION\s+OF\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
-                    parent_target = m.group(1).lower()
+                for m in re.finditer(r"\bPARTITION\s+OF\s+((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", stmt, re.I):
+                    parent_target = _qualify_table(m.group(1))
                     if parent_target not in created_tables:
                         violations.append(
                             Violation(
@@ -578,8 +736,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         )
             if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
                 allowed_refs = created_tables | ({new_tbl} if new_tbl else set())
-                for m in re.finditer(r"\bREFERENCES\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
-                    ref_target = m.group(1).lower()
+                for m in re.finditer(r"\bREFERENCES\s+((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", stmt, re.I):
+                    ref_target = _qualify_table(m.group(1))
                     if ref_target not in allowed_refs:
                         violations.append(
                             Violation(
@@ -1077,13 +1235,15 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 if alias:
                     pred_re = re.compile(
                         rf"(?:\b{re.escape(alias)}\.season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
-                        rf"|(?:=|>=|<=|>|<)\s*{re.escape(alias)}\.season_id\b"
+                        rf"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*{re.escape(alias)}\.season_id\b"
                         rf"|\bUSING\s*\([^)]*\bseason_id\b)",
                         re.I,
                     )
                 else:
                     pred_re = re.compile(
-                        r"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*\b(?:[a-z_][a-z0-9_]*\.)?season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                        r"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*(?:"
+                        r"\b(?:[a-z_][a-z0-9_]*\.)?season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                        r"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*(?:[a-z_][a-z0-9_]*\.)?season_id\b)"
                         r"|\bUSING\s*\([^)]*\bseason_id\b)",
                         re.I,
                     )
@@ -1105,13 +1265,15 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                     if alias:
                         col_re = re.compile(
                             rf"(?:\b{re.escape(alias)}\.{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
-                            rf"|(?:=|>=|<=|>|<)\s*{re.escape(alias)}\.{col}\b"
+                            rf"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*{re.escape(alias)}\.{col}\b"
                             rf"|\bUSING\s*\([^)]*\b{col}\b)",
                             re.I,
                         )
                     else:
                         col_re = re.compile(
-                            rf"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*\b(?:[a-z_][a-z0-9_]*\.)?{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                            rf"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*(?:"
+                            rf"\b(?:[a-z_][a-z0-9_]*\.)?{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                            rf"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*(?:[a-z_][a-z0-9_]*\.)?{col}\b)"
                             rf"|\bUSING\s*\([^)]*\b{col}\b)",
                             re.I,
                         )
@@ -1174,15 +1336,93 @@ def check_models_source(path_label: str, source: str) -> list[Violation]:
                             )
     fn_proc = _find_function_node(tree, "process_cohorts")
     if fn_proc is not None:
-        proc_src = ast.unparse(fn_proc)
-        if "refresh_player_index" in proc_src and '"team"' not in proc_src and "'team'" not in proc_src:
-            violations.append(
-                Violation(
-                    "W5",
-                    path_label,
-                    "`process_cohorts()` must skip `refresh_player_index()` when only `team` cohorts were refreshed.",
+        def _excludes_team_cohort(expr: ast.expr) -> bool:
+            if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+                inner = expr.operand
+                if isinstance(inner, ast.Compare) and len(inner.ops) == 1 and isinstance(inner.ops[0], ast.Eq):
+                    l, r = inner.left, inner.comparators[0]
+                    return (
+                        (isinstance(r, ast.Constant) and r.value == "team")
+                        or (isinstance(l, ast.Constant) and l.value == "team")
+                    )
+                return False
+            if isinstance(expr, ast.BoolOp):
+                if isinstance(expr.op, ast.And):
+                    return any(_excludes_team_cohort(v) for v in expr.values)
+                if isinstance(expr.op, ast.Or):
+                    return bool(expr.values) and all(_excludes_team_cohort(v) for v in expr.values)
+                return False
+            if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+                op = expr.ops[0]
+                l, r = expr.left, expr.comparators[0]
+                if isinstance(op, ast.NotEq):
+                    return (
+                        (isinstance(r, ast.Constant) and r.value == "team")
+                        or (isinstance(l, ast.Constant) and l.value == "team")
+                    )
+                if isinstance(op, ast.Eq):
+                    return (
+                        (isinstance(r, ast.Constant) and r.value == "player")
+                        or (isinstance(l, ast.Constant) and l.value == "player")
+                    )
+                if isinstance(op, ast.NotIn) and isinstance(r, (ast.Tuple, ast.List, ast.Set)):
+                    return any(isinstance(e, ast.Constant) and e.value == "team" for e in r.elts)
+                if isinstance(op, ast.In) and isinstance(r, (ast.Tuple, ast.List, ast.Set)):
+                    vals = [e.value for e in r.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                    return bool(vals) and len(vals) == len(r.elts) and "team" not in vals
+            return False
+
+        refresh_calls: list[tuple[tuple[ast.expr, ...], set[str]]] = []
+        collection_writes: dict[str, list[tuple[ast.expr, ...]]] = {}
+
+        def _walk_proc(node: ast.AST, guards: tuple[ast.expr, ...] = (), loop_sources: set[str] | None = None) -> None:
+            loop_sources = loop_sources or set()
+            if isinstance(node, ast.Call):
+                is_rpi = (isinstance(node.func, ast.Name) and node.func.id == "refresh_player_index") or (
+                    isinstance(node.func, ast.Attribute) and node.func.attr == "refresh_player_index"
                 )
+                if is_rpi:
+                    refresh_calls.append((guards, set(loop_sources)))
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("add", "update", "append", "extend")
+                    and isinstance(node.func.value, ast.Name)
+                ):
+                    collection_writes.setdefault(node.func.value.id, []).append(guards)
+            if isinstance(node, ast.If):
+                for child in node.body:
+                    _walk_proc(child, (*guards, node.test), loop_sources)
+                else_guards = (*guards, ast.UnaryOp(op=ast.Not(), operand=node.test))
+                for child in node.orelse:
+                    _walk_proc(child, else_guards, loop_sources)
+                return
+            if isinstance(node, ast.For):
+                src_names = {n.id for n in ast.walk(node.iter) if isinstance(n, ast.Name)}
+                for child in node.body:
+                    _walk_proc(child, guards, loop_sources | src_names)
+                for child in node.orelse:
+                    _walk_proc(child, guards, loop_sources)
+                return
+            for child in ast.iter_child_nodes(node):
+                _walk_proc(child, guards, loop_sources)
+
+        _walk_proc(fn_proc)
+        for call_guards, src_vars in refresh_calls:
+            directly_guarded = any(_excludes_team_cohort(g) for g in call_guards)
+            if directly_guarded:
+                continue
+            matching_writes = [w for v in src_vars for w in collection_writes.get(v, ())]
+            indirectly_guarded = bool(matching_writes) and all(
+                any(_excludes_team_cohort(g) for g in w_guards) for w_guards in matching_writes
             )
+            if not indirectly_guarded:
+                violations.append(
+                    Violation(
+                        "W5",
+                        path_label,
+                        "`process_cohorts()` must positively exclude `team` cohorts (e.g. `if c.get('entity') != 'team':`) before queuing or calling `refresh_player_index()`.",
+                    )
+                )
     return violations
 
 
