@@ -450,31 +450,30 @@ export default function MatchLineups({ match, before, now, live = null }) {
   );
   return (
     <section className={`card ${s.panel}`} data-lineups={before ? "before" : "played"}>
-      {before ? (
-        <SidesHead match={match} sides={sides} bubble={bubble} />
-      ) : (
-        <div className={s.lineupHead}>
-          <div className={s.lineupSide} data-side="home">
-            <h3>{match.home.name}</h3>
-            {sides.home?.formation && <span className={s.sideFormation}>{sides.home.formation}</span>}
-          </div>
-          {happened && (
-            <div className={s.legend}>
-              <span>⚽ {td("match.legendGoal")}</span>
-              <span>
-                <i className={`${s.cardIcon} ${s.yellow}`} /> {td("match.legendCard")}
-              </span>
-              <span className={s.off}>▼ {td("match.legendSubOff")}</span>
-            </div>
-          )}
-          <div className={s.lineupSide} data-side="away">
-            <h3>{match.away.name}</h3>
-            {sides.away?.formation && <span className={s.sideFormation}>{sides.away.formation}</span>}
-          </div>
-        </div>
-      )}
+      {before && <SidesHead match={match} sides={sides} bubble={bubble} />}
       <div className={o.lineups}>
         <div className={o.pitchCol}>
+          {!before && (
+            <div className={s.lineupHead}>
+              <div className={s.lineupSide} data-side="home">
+                <h3>{match.home.name}</h3>
+                {sides.home?.formation && <span className={s.sideFormation}>{sides.home.formation}</span>}
+              </div>
+              {happened && (
+                <div className={s.legend}>
+                  <span>⚽ {td("match.legendGoal")}</span>
+                  <span>
+                    <i className={`${s.cardIcon} ${s.yellow}`} /> {td("match.legendCard")}
+                  </span>
+                  <span className={s.off}>▼ {td("match.legendSubOff")}</span>
+                </div>
+              )}
+              <div className={s.lineupSide} data-side="away">
+                <h3>{match.away.name}</h3>
+                {sides.away?.formation && <span className={s.sideFormation}>{sides.away.formation}</span>}
+              </div>
+            </div>
+          )}
           <div className={`${s.pitch} ${standing ? s.pitchStanding : ""}`} data-lineup-pitch="">
             <PitchLines standing={standing} />
             {["home", "away"].flatMap((side) =>
