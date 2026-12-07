@@ -134,6 +134,9 @@ _MATCHUP_SEP_RE = re.compile(r"\s+(?:vs?\.?|x)\s+|\s*[-–—|/×対]\s*", re.IG
 _SCORE_RE = re.compile(r"(?<![A-Za-z0-9/])(\d{1,2})\s*[-–—:]\s*(\d{1,2})(?![A-Za-z0-9/])")
 _SEASON_PAIR_RE = re.compile(r"^(?:19|20)?(\d{2})\s*[-–—/]\s*(\d{2})$")
 _FORMATION_RE = re.compile(r"\b\d-\d-\d(?:-\d)?\b")
+_CALENDAR_DATE_RE = re.compile(
+    r"\b(?:(?:19|20)\d{2}[-–—/.]\d{1,2}[-–—/.]\d{1,2}|\d{1,2}[-–—/.]\d{1,2}[-–—/.](?:19|20)?\d{2})\b"
+)
 
 _STRIP_PREFIX_RE = re.compile(
     r"^(?:fc|cf|sc|ac|as|afc|ogc|rc|rcd|ud|cd|sd|sv|vfb|vfl|tsg|rb|ss|ssc|us|aj|ca|se|cr|ec|fk|sk|nk|gnk|pae|gd|bv|sl|cs|"
@@ -159,7 +162,14 @@ _AMBIGUOUS_ALIASES = frozenset({
     "north", "south", "new", "old", "big", "top", "pro", "first", "second", "super", "liga",
     "league", "cup", "paris", "madrid", "manchester", "london", "lisbon", "bristol",
     "sheffield", "glasgow", "istanbul", "athens", "moscow", "vienna", "zurich", "prague",
-    "portugal", "spain", "espana", "france", "england", "italy", "italia", "germany",
+})
+# Country names must never be derived as stripped club aliases (e.g. 'Sporting Clube de Portugal'
+# -> 'portugal'), but remain valid when the fixture's actual team IS that national team (World Cup).
+_COUNTRY_NAMES = frozenset({
+    "portugal", "spain", "espana", "espagne", "france", "england", "angleterre",
+    "italy", "italia", "italie", "germany", "allemagne", "deutschland",
+    "brazil", "brasil", "bresil", "argentina", "argentine", "netherlands", "holland", "pays bas",
+    "belgium", "belgique", "belgie", "morocco", "maroc", "japan", "japon", "mexico", "mexique",
 })
 
 # High-frequency broadcaster shorthands (normalized canonical key -> extra normalized aliases).
@@ -438,11 +448,13 @@ def _clean_regions(values):
     return cleaned or None
 
 
-def _safe_alias(raw, *, allow_short=False):
+def _safe_alias(raw, *, allow_short=False, allow_country=False):
     norm = normalize_text(raw)
     if not norm:
         return None
     if norm in _AMBIGUOUS_ALIASES:
+        return None
+    if not allow_country and norm in _COUNTRY_NAMES:
         return None
     if len(norm) < 2 or (not allow_short and len(norm) < 3):
         return None
@@ -461,30 +473,32 @@ def _strip_affixes(raw):
 
 
 def team_aliases(name, extra_names=()):
-    """Build deterministic normalized aliases for a club (primary name + DB aliases + broadcaster shorthands)."""
+    """Build deterministic normalized aliases for a club or national team."""
     aliases = set()
+    primary_norm = normalize_text(name)
+    is_national_team = primary_norm in _COUNTRY_NAMES
     seeds = [name, *(extra_names or ())]
     for raw in seeds:
         if not raw:
             continue
-        norm = _safe_alias(raw)
+        norm = _safe_alias(raw, allow_country=is_national_team)
         if norm:
             aliases.add(norm)
         stripped = _strip_affixes(raw)
-        stripped_norm = _safe_alias(stripped)
+        stripped_norm = _safe_alias(stripped, allow_country=is_national_team)
         if stripped_norm:
             aliases.add(stripped_norm)
         # Check curated shorthand table on both full and iteratively stripped forms.
         for key in (normalize_text(raw), normalize_text(stripped)):
             for shorthand in _CLUB_SHORTHANDS.get(key, ()):
-                cand = _safe_alias(shorthand, allow_short=True)
+                cand = _safe_alias(shorthand, allow_short=True, allow_country=is_national_team)
                 if cand:
                     aliases.add(cand)
             parts = key.split()
             if len(parts) >= 2:
                 without_first = " ".join(parts[1:])
                 for shorthand in _CLUB_SHORTHANDS.get(without_first, ()):
-                    cand = _safe_alias(shorthand, allow_short=True)
+                    cand = _safe_alias(shorthand, allow_short=True, allow_country=is_national_team)
                     if cand:
                         aliases.add(cand)
     return tuple(sorted(aliases, key=lambda s: (-len(s), s)))
@@ -602,8 +616,8 @@ def extract_scores(title):
     """Extract plausible football score pairs from a video title, ignoring seasons/formations/dates."""
     if not title:
         return []
-    # Mask tactical formations like 4-3-3 or 4-4-2 before scanning for scores.
-    masked = _FORMATION_RE.sub(" ", str(title))
+    # Mask calendar dates (2026-12-07, 07-12-2026) and tactical formations (4-3-3) before scanning scores.
+    masked = _FORMATION_RE.sub(" ", _CALENDAR_DATE_RE.sub(" ", str(title)))
     scores = []
     for m in _SCORE_RE.finditer(masked):
         raw = m.group(0).strip()

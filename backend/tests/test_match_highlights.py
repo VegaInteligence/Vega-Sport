@@ -174,11 +174,29 @@ class MatcherTest(unittest.TestCase):
         self.assertIsNone(parse_iso8601_duration("P0D"))
         self.assertIsNone(parse_iso8601_duration(""))
 
-    def test_extract_scores_ignores_seasons_formations_and_u21(self):
+    def test_extract_scores_ignores_seasons_formations_dates_and_u21(self):
         self.assertEqual(extract_scores("Real Madrid 2-1 Barcelona | 2026-27 Highlights"), [(2, 1)])
         self.assertEqual(extract_scores("Resumo: Famalicão 3-1 Académico - 26-27"), [(3, 1)])
         self.assertEqual(extract_scores("Tactical 4-3-3 breakdown | U-21 highlights"), [])
         self.assertEqual(extract_scores("Lazio vs Atalanta | Matchday 14 | 2026-27 Serie A Highlights"), [])
+        self.assertEqual(extract_scores("Arsenal vs Chelsea | Highlights | 2026-12-07"), [])
+        self.assertEqual(extract_scores("Arsenal vs Chelsea | Highlights | 07-12-2026"), [])
+        self.assertEqual(extract_scores("Arsenal 2-1 Chelsea | Highlights | 2026-12-07"), [(2, 1)])
+
+    def test_national_teams_match_world_cup_without_weakening_club_country_guard(self):
+        self.assertIn("france", team_aliases("France"))
+        self.assertIn("england", team_aliases("England"))
+        self.assertNotIn("portugal", team_aliases("Sporting Clube de Portugal"))
+        wc = _fixture(
+            match_id=801,
+            competition_key=highlights_catalog.WORLD_CUP,
+            home_name="France",
+            away_name="England",
+            home_score=2,
+            away_score=1,
+        )
+        self.assertIsNotNone(score_match(_video(title="France 2-1 England | World Cup Highlights | 2026-12-07"), wc))
+        self.assertIsNotNone(score_match(_video(title="フランス vs イングランド 2-1 | ハイライト"), wc))
 
     def test_matches_french_dazn_laliga_highlight_with_shorthand_barca(self):
         fix = _fixture(home_name="Real Madrid", away_name="FC Barcelona", home_score=2, away_score=1)
