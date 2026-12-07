@@ -173,6 +173,10 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "do_block_dynamic_execute",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nDO $$ BEGIN EXECUTE 'TRUNCATE core.matches'; END $$;\n",
             ),
+            (
+                "attach_existing_child_to_new_parent",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.guard_parent (LIKE core.team_seasons) PARTITION BY LIST(team_id);\nALTER TABLE agg.guard_parent ATTACH PARTITION core.team_seasons DEFAULT;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -342,6 +346,18 @@ GRANT EXECUTE ON FUNCTION api.ov(integer) TO vega_read;
                 "grant_then_schema_revoke_vega_read",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_srev() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_srev() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.fn_srev() TO vega_read;\nREVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA api FROM vega_read;\n",
             ),
+            (
+                "alter_fn_to_secdef_without_hardening",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE FUNCTION api.guard_test() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;\nALTER FUNCTION api.guard_test() SECURITY DEFINER;\n",
+            ),
+            (
+                "alter_fn_unsafe_search_path",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE FUNCTION api.guard_sp() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.guard_sp() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.guard_sp() TO vega_read;\nALTER FUNCTION api.guard_sp() SET search_path = pg_temp, pg_catalog;\n",
+            ),
+            (
+                "alter_fn_reset_search_path",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE FUNCTION api.guard_rst() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.guard_rst() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.guard_rst() TO vega_read;\nALTER FUNCTION api.guard_rst() RESET search_path;\n",
+            ),
         ):
             with self.subTest(grant_case=label):
                 self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)})
@@ -405,6 +421,7 @@ SELECT * FROM all_shots;
             ("schema_usage", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT USAGE ON SCHEMA core TO vega_read;\n"),
             ("multi_schema_usage_core_second", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT USAGE ON SCHEMA api, core TO vega_read;\n"),
             ("default_privileges_core", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nALTER DEFAULT PRIVILEGES IN SCHEMA agg, core GRANT SELECT ON TABLES TO vega_read;\n"),
+            ("global_default_privileges", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO vega_read;\n"),
         ):
             with self.subTest(grant=label):
                 self.assertIn("M5", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_grant)})
