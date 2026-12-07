@@ -243,15 +243,21 @@ export function keyPlayerRows(match, clubs, absents, insights) {
     for (const p of squad) {
       if (!(p.minutes > 0)) continue;
       const api = apiPlayers[p.id] || null;
+      if (api?.departed) continue;
       const absence = absentMap.get(p.id) || null;
       const absent = Boolean(absence) || api?.probableRole === "absent";
       const last5 = last5Ids.map((mid) => appGrade.get(`${club.id}:${p.id}:${mid}`) ?? null);
 
-      const xgSum = profileCount(p, "xg");
-      const xaSum = profileCount(p, "xa");
+      const xgStat = p.stats?.xg;
+      const xaStat = p.stats?.xa;
       const fallbackXgi90 =
-        p.minutes >= 90 && isNumber(xgSum) && isNumber(xaSum)
-          ? Number((((xgSum + xaSum) * 90) / p.minutes).toFixed(2))
+        xgStat &&
+        xaStat &&
+        isNumber(xgStat.sum) &&
+        isNumber(xaStat.sum) &&
+        xgStat.minutes >= 90 &&
+        xaStat.minutes >= 90
+          ? Number(((xgStat.sum * 90) / xgStat.minutes + (xaStat.sum * 90) / xaStat.minutes).toFixed(2))
           : null;
       const xgiPer90 = isNumber(api?.xgiPer90) ? api.xgiPer90 : fallbackXgi90;
       const minsPct = isNumber(api?.minsPct)
@@ -264,12 +270,20 @@ export function keyPlayerRows(match, clubs, absents, insights) {
       const assistPct = absent ? null : isNumber(api?.assistPct) ? api.assistPct : null;
       const rotation = absent ? null : api?.rotation || null;
       const vsOpponent = api?.vsOpponent || null;
+      const positionLabel =
+        typeof p.position === "string"
+          ? p.position
+          : typeof p.role === "string"
+            ? p.role
+            : typeof p.role?.label === "string"
+              ? p.role.label
+              : null;
 
       rows.push({
         id: p.id,
         name: p.name,
         imageUrl: p.imageUrl,
-        position: p.position || p.role || null,
+        position: positionLabel,
         side,
         teamName: match[side]?.name || "",
         score: isNumber(p.score) ? p.score : null,

@@ -214,10 +214,39 @@ test("buildStyleAndTraits builds 8 axes and non-empty vsSimilarSides", () => {
   }
 });
 
-test("buildPlayerInsights computes rotation, EB probabilities, and keeps absent players null", () => {
-  const players = buildPlayerInsights(makeFixtureBundle());
+test("buildPlayerInsights computes rotation, EB probabilities, and excludes absent/departed players", () => {
+  const bundle = makeFixtureBundle();
+  bundle.players.push({
+    player_id: "p_000003",
+    side: "home",
+    appearances: 8,
+    starts: 7,
+    minutes: 620,
+    team_matches: 14,
+    goals: 4,
+    assists: 2,
+    xg: 3.6,
+    xg_min: 620,
+    xa: 1.5,
+    xa_min: 620,
+    probable_role: null,
+    probable_share: null,
+    replaces_id: null,
+    departed: true,
+    recent_starts: 0,
+    recent_matches: 5,
+    vs_matches: 0,
+    vs_minutes: 0,
+    vs_goals: 0,
+    vs_assists: 0,
+    vs_xg: null,
+    vs_xa: null,
+    vs_xgi_minutes: 0,
+  });
+  const players = buildPlayerInsights(bundle);
   const p1 = players.p_000001;
   assert.equal(p1.rotation, "low");
+  assert.equal(p1.departed, false);
   assert.ok(p1.toScorePct > 0 && p1.toScorePct <= 85);
   assert.ok(p1.assistPct > 0 && p1.assistPct <= 75);
   assert.equal(p1.vsOpponent.matches, 4);
@@ -229,6 +258,13 @@ test("buildPlayerInsights computes rotation, EB probabilities, and keeps absent 
   assert.equal(p2.assistPct, null);
   assert.equal(p2.rotation, null);
   assert.equal(p2.vsOpponent, null);
+
+  const p3 = players.p_000003;
+  assert.equal(p3.departed, true);
+  assert.equal(p3.probableRole, "departed");
+  assert.equal(p3.toScorePct, null);
+  assert.equal(p3.assistPct, null);
+  assert.equal(p3.rotation, null);
 });
 
 test("buildXPos and buildCongestion gracefully handle empty inputs", () => {

@@ -46,6 +46,22 @@ CREATE INDEX IF NOT EXISTS team_conceded_by_position_season_idx
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON agg.team_attacking_zones, agg.team_conceded_by_position TO vega_calc;
 
+-- Guard unprotected competition_season_id references against tombstoned archive editions (141_archive_removal_guards.sql, §24).
+-- Using triggers instead of foreign keys keeps this migration strictly -- vega:online (zero locks on core.competition_seasons).
+DROP TRIGGER IF EXISTS archive_removed_competition_season_id ON agg.team_attacking_zones;
+CREATE TRIGGER archive_removed_competition_season_id
+  BEFORE INSERT OR UPDATE OF competition_season_id ON agg.team_attacking_zones
+  FOR EACH ROW
+  WHEN (NEW.competition_season_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('edition', 'competition_season_id');
+
+DROP TRIGGER IF EXISTS archive_removed_competition_season_id ON agg.team_conceded_by_position;
+CREATE TRIGGER archive_removed_competition_season_id
+  BEFORE INSERT OR UPDATE OF competition_season_id ON agg.team_conceded_by_position
+  FOR EACH ROW
+  WHEN (NEW.competition_season_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('edition', 'competition_season_id');
+
 -- 3. Deterministic 9-slot tactical decoder matching power.py:role_of orientation
 --    (tens = vertical row 3..11; units = horizontal lane 1,2=left, 4..6=centre, 8,9=right).
 CREATE OR REPLACE FUNCTION core.tactical_slot(
@@ -602,6 +618,96 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
      AND ts.season_id = f.season_id
      AND ts.team_id IN (f.home_team_id, f.away_team_id)
   ),
+  -- Detect players who left the club mid-season (mirrors probable.py:811-835, 1007-1013):
+  -- either they appeared later for another non-national club, or the club's current Transfermarkt
+  -- squad snapshot (read on/after their last appearance for the club) no longer lists them.
+  player_latest_club AS (
+    SELECT
+      sc.player_id,
+      sc.team_id,
+      (
+        SELECT lp.team_id
+        FROM core.lineup_players lp
+        JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
+        JOIN core.teams t ON t.id = lp.team_id AND t.is_national IS NOT TRUE
+        CROSS JOIN fixture f
+        WHERE lp.player_id = sc.player_id
+          AND lp.season_id = f.season_id
+          AND coalesce(m.kickoff_at, (m.match_date + time '12:00') AT TIME ZONE 'UTC') < f.kickoff_at
+        ORDER BY coalesce(m.kickoff_at, (m.match_date + time '12:00') AT TIME ZONE 'UTC') DESC, m.id DESC
+        LIMIT 1
+      ) AS latest_club_id,
+      (
+        SELECT max(m.match_date)
+        FROM core.lineup_players lp
+        JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
+        CROSS JOIN fixture f
+        WHERE lp.player_id = sc.player_id
+          AND lp.team_id = sc.team_id
+          AND lp.season_id = f.season_id
+          AND coalesce(m.kickoff_at, (m.match_date + time '12:00') AT TIME ZONE 'UTC') < f.kickoff_at
+      ) AS last_club_day
+    FROM squad_candidates sc
+  ),
+  tm_club_squads AS MATERIALIZED (
+    SELECT i.entity_id AS team_id, q.player_key, q.read_on
+    FROM team_sides ts
+    JOIN core.provider_ids i
+      ON i.entity_type = 'team' AND i.provider = 'transfermarkt' AND i.is_current AND i.entity_id = ts.team_id
+    JOIN LATERAL (
+      SELECT max(s.season_year) AS year
+      FROM core.provider_squads s
+      WHERE s.provider = 'transfermarkt' AND s.club_key = i.provider_key AND s.absent_since IS NULL
+    ) last_yr ON last_yr.year IS NOT NULL
+    JOIN core.provider_squads q
+      ON q.provider = 'transfermarkt' AND q.club_key = i.provider_key
+     AND q.season_year = last_yr.year AND q.absent_since IS NULL
+    WHERE NOT EXISTS (
+      SELECT 1 FROM ops.provider_links k
+      WHERE k.entity_type = 'team' AND k.provider = 'transfermarkt'
+        AND k.provider_key = i.provider_key AND k.quarantined_at IS NOT NULL
+    )
+  ),
+  tm_club_read AS (
+    SELECT team_id, max(read_on) AS read_on
+    FROM tm_club_squads
+    GROUP BY team_id
+  ),
+  player_departed AS (
+    SELECT
+      lc.player_id,
+      lc.team_id,
+      (
+        (lc.latest_club_id IS NOT NULL AND lc.latest_club_id <> lc.team_id)
+        OR (
+          tcr.read_on IS NOT NULL
+          AND (lc.last_club_day IS NULL OR tcr.read_on >= lc.last_club_day)
+          AND EXISTS (
+            SELECT 1 FROM core.provider_ids pi
+            WHERE pi.entity_type = 'player' AND pi.provider = 'transfermarkt'
+              AND pi.is_current AND pi.entity_id = lc.player_id
+              AND NOT EXISTS (
+                SELECT 1 FROM ops.provider_links k
+                WHERE k.entity_type = 'player' AND k.provider = 'transfermarkt'
+                  AND k.provider_key = pi.provider_key AND k.quarantined_at IS NOT NULL
+              )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM core.provider_ids pi
+            JOIN tm_club_squads tcs ON tcs.team_id = lc.team_id AND tcs.player_key = pi.provider_key
+            WHERE pi.entity_type = 'player' AND pi.provider = 'transfermarkt'
+              AND pi.is_current AND pi.entity_id = lc.player_id
+              AND NOT EXISTS (
+                SELECT 1 FROM ops.provider_links k
+                WHERE k.entity_type = 'player' AND k.provider = 'transfermarkt'
+                  AND k.provider_key = pi.provider_key AND k.quarantined_at IS NOT NULL
+              )
+          )
+        )
+      ) AS departed
+    FROM player_latest_club lc
+    LEFT JOIN tm_club_read tcr ON tcr.team_id = lc.team_id
+  ),
   -- Historical player performance vs the opposing club (last 5 seasons, finished matches only)
   vs_opp AS (
     SELECT
@@ -648,6 +754,7 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
       pr.role AS probable_role,
       pr.share AS probable_share,
       pr.replaces_id,
+      coalesce(pd.departed, false) AS departed,
       coalesce(rs.recent_starts, 0) AS recent_starts,
       coalesce(rs.recent_matches, 0) AS recent_matches,
       vo.matches AS vs_matches,
@@ -660,6 +767,7 @@ LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
     FROM squad_candidates sc
     LEFT JOIN squad_team_matches stm ON stm.team_id = sc.team_id
     LEFT JOIN probable_rows pr ON pr.team_id = sc.team_id AND pr.player_id = sc.player_id
+    LEFT JOIN player_departed pd ON pd.team_id = sc.team_id AND pd.player_id = sc.player_id
     LEFT JOIN recent_starts rs ON rs.team_id = sc.team_id AND rs.player_id = sc.player_id
     LEFT JOIN vs_opp vo ON vo.player_id = sc.player_id AND vo.side = sc.side
   )

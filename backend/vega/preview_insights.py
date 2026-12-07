@@ -141,12 +141,12 @@ team_matches AS MATERIALIZED (
 hm AS MATERIALIZED (
   SELECT
     tm.team_id, tm.match_id,
-    coalesce(sum(CASE WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) % 16 >= 11 THEN u.v::double precision
-                      WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) % 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS left_a,
-    coalesce(sum(CASE WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) % 16 >= 11 THEN u.v::double precision
-                      WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) % 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS centre_a,
-    coalesce(sum(CASE WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) % 16 >= 11 THEN u.v::double precision
-                      WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) % 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS right_a,
+    coalesce(sum(CASE WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
+                      WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS left_a,
+    coalesce(sum(CASE WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
+                      WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS centre_a,
+    coalesce(sum(CASE WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
+                      WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS right_a,
     'heatmaps'::text AS src
   FROM team_matches tm
   JOIN core.team_heatmaps h

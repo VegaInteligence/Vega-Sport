@@ -437,7 +437,8 @@ export function buildPlayerInsights(raw) {
     const probableShare = num(r.probable_share);
     const recentStarts = num(r.recent_starts) ?? 0;
     const recentMatches = num(r.recent_matches) ?? 0;
-    const absent = probableRole === "absent";
+    const departed = Boolean(r.departed);
+    const absent = probableRole === "absent" || departed;
 
     // Rotation risk
     let rotation = null;
@@ -510,7 +511,8 @@ export function buildPlayerInsights(raw) {
       playerId: r.player_id,
       side,
       absent,
-      probableRole,
+      departed,
+      probableRole: departed ? "departed" : probableRole,
       probableShare: probableShare == null ? null : round(probableShare, 2),
       replacesId: r.replaces_id || null,
       rotation,
@@ -542,6 +544,7 @@ export function buildPlayerInsights(raw) {
     }
     out[p.playerId] = {
       side: p.side,
+      departed: p.departed,
       rotation: p.rotation,
       probableRole: p.probableRole,
       probableShare: p.probableShare,

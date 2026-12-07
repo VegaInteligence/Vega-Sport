@@ -115,8 +115,17 @@ class PreviewInsightsUnitTest(unittest.TestCase):
         self.assertIn("sum(s.xa) FILTER (WHERE s.xg IS NOT NULL AND s.xa IS NOT NULL)", sql)
         # Defensive concession denominators count only matches with decoded opposing tactical slots
         self.assertIn("WHERE p.slot IS NOT NULL", sql)
-        from vega.preview_insights import CONCEDED_BY_POSITION_SQL
+        from vega.preview_insights import ATTACKING_ZONES_SQL, CONCEDED_BY_POSITION_SQL
         self.assertIn("WHERE p.slot IS NOT NULL", CONCEDED_BY_POSITION_SQL)
+        # Unprotected competition_season_id tables must carry archive removal guard triggers (§24)
+        self.assertIn("archive_removed_competition_season_id", sql)
+        self.assertIn("ON agg.team_attacking_zones", sql)
+        self.assertIn("ON agg.team_conceded_by_position", sql)
+        # Psycopg SQL templates must never contain unescaped literal '%' modulo operators
+        for name, stmt in (("ATTACKING_ZONES_SQL", ATTACKING_ZONES_SQL), ("CONCEDED_BY_POSITION_SQL", CONCEDED_BY_POSITION_SQL)):
+            # Strip valid %% escapes and %(name)s / %s placeholders; zero bare '%' may remain
+            stripped = re.sub(r"%%|%\([a-zA-Z_][a-zA-Z0-9_]*\)s|%s", "", stmt)
+            self.assertNotIn("%", stripped, f"Unescaped '%' found in {name}")
 
 
 if __name__ == "__main__":

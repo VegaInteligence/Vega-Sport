@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   computeMatchupModel,
+  keyPlayerRows,
   lastSixSummary,
   verdictSummary,
 } from "../dashboard/frontend/src/services/match-preview-insights.js";
@@ -160,4 +161,47 @@ test("buildMatchIcs emits valid RFC 5545 calendar event with selectable VALARM r
   assert.match(ics, /END:VCALENDAR\r\n$/);
 
   assert.equal(buildMatchIcs({ id: "m_none" }), null);
+});
+
+test("keyPlayerRows extracts role.label, uses covered minutes for fallback xGI/90, and skips departed players", () => {
+  const match = {
+    home: { id: "t_h", name: "Arsenal" },
+    away: { id: "t_a", name: "Bournemouth" },
+  };
+  const clubs = {
+    value: {
+      season: "2026/2027",
+      data: {
+        playerScores: { p_1: 78, p_dep: 72 },
+        appearances: [
+          // Player 1: 1 covered match (90m, 0.8 xG, 0.2 xA) + 1 uncovered match (90m, null xG/xA) -> xGI/90 MUST be 1.00, not 0.50!
+          { playerId: "p_1", teamId: "t_h", matchId: "m1", name: "Bukayo Saka", date: "2026-12-01", minutes: 90, positionId: 108, xg: 0.8, xa: 0.2, goals: 1, assists: 0, grade: 0.9 },
+          { playerId: "p_1", teamId: "t_h", matchId: "m2", name: "Bukayo Saka", date: "2026-12-05", minutes: 90, positionId: 108, xg: null, xa: null, goals: 0, assists: 0, grade: 0.5 },
+          // Departed player still in historical season appearances
+          { playerId: "p_dep", teamId: "t_h", matchId: "m1", name: "Departed Mid", date: "2026-10-01", minutes: 90, positionId: 75, xg: 0.4, xa: 0.3, goals: 0, assists: 1, grade: 0.4 },
+        ],
+      },
+    },
+    home: {
+      id: "t_h",
+      matches: 2,
+      games: [
+        { id: "m1", status: "finished" },
+        { id: "m2", status: "finished" },
+      ],
+      forms: [{ match: { id: "m2" } }, { match: { id: "m1" } }],
+    },
+    away: { id: "t_a", matches: 0, games: [], forms: [] },
+  };
+  const insights = {
+    players: {
+      p_dep: { side: "home", departed: true, probableRole: "departed", toScorePct: null, assistPct: null },
+    },
+  };
+  const rows = keyPlayerRows(match, clubs, null, insights);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, "p_1");
+  assert.equal(typeof rows[0].position, "string");
+  assert.notEqual(rows[0].position, "[object Object]");
+  assert.equal(rows[0].xgiPer90, 1.0);
 });
