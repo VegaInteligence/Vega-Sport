@@ -97,6 +97,7 @@ import { seasonLabel } from "../model.js";
 import { parisDay, validDay } from "../services/fixtures.js";
 import { pagedMatchList } from "../services/season-version.js";
 import { BookmarkButton } from "./ResearchUI.jsx";
+import MatchAlertButton from "./MatchAlertButton.jsx";
 import useCrestColours from "../hooks/useCrestColours.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
@@ -1085,6 +1086,7 @@ export default function MatchDetail({ match: initialMatch }) {
               name={`${homeName} – ${awayName}`}
               season={seasonLabel(match.season || f.season)}
             />
+            {upcoming && <MatchAlertButton match={match} />}
           </>
         }
       />

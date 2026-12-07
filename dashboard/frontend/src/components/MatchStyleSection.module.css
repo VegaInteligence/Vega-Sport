@@ -1,0 +1,250 @@
+.styleCard,
+.similarCard {
+  min-width: 0;
+}
+
+.profilesBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.faceBody {
+  flex: 1;
+}
+
+.styleMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.crestLegend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--ink);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.crestLegend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.settledBadge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.axes {
+  display: grid;
+  gap: 10px;
+  margin: 4px 0;
+}
+
+.axisRow {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 112px;
+  gap: 10px;
+  align-items: center;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.axisRow.hl {
+  color: var(--ink);
+}
+
+.poleLeft {
+  text-align: right;
+  line-height: 1.25;
+}
+
+.poleRight {
+  text-align: left;
+  line-height: 1.25;
+}
+
+.tierHint {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted-light);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.track {
+  position: relative;
+  height: 22px;
+}
+
+.track::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  left: 0;
+  right: 0;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--surface-subtle);
+}
+
+.seg {
+  position: absolute;
+  top: 10px;
+  height: 3px;
+}
+
+.marker {
+  position: absolute;
+  top: 2px;
+  line-height: 0;
+  transform: translateX(-50%);
+  transition: transform 0.14s ease;
+  cursor: default;
+}
+
+.marker:hover {
+  z-index: 2;
+  transform: translateX(-50%) scale(1.18);
+}
+
+.cardFooter {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-xs);
+}
+
+.footerLink {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.footerLink:hover {
+  text-decoration: underline;
+}
+
+.footerEnd {
+  margin-left: auto;
+}
+
+/* Similar sides (Piste B clean edge-to-edge table) */
+.simWrap {
+  flex: 1;
+  margin: 0 -18px;
+  overflow-x: auto;
+}
+
+.simTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.simTable th {
+  padding: 6px 10px 8px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.simTable th:first-child,
+.simTable td:first-child {
+  padding-left: 18px;
+  text-align: left;
+}
+
+.simTable th:last-child,
+.simTable td:last-child {
+  padding-right: 18px;
+}
+
+.simTable td {
+  padding: 9px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--ink);
+  text-align: right;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.simTable td:first-child {
+  white-space: normal;
+}
+
+.simTable td b {
+  color: var(--ink-strong);
+  font-weight: 700;
+}
+
+.groupRow td {
+  padding-top: 9px;
+  padding-bottom: 7px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.groupLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.delta {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.dg {
+  color: light-dark(#13804f, #5cc28f);
+}
+
+.db {
+  color: var(--danger);
+}
+
+@media (max-width: 760px) {
+  .axisRow {
+    grid-template-columns: 78px minmax(0, 1fr) 78px;
+    gap: 6px;
+    font-size: 10px;
+  }
+
+  .simWrap {
+    margin: 0 -14px;
+  }
+
+  .simTable th:first-child,
+  .simTable td:first-child {
+    padding-left: 14px;
+  }
+
+  .simTable th:last-child,
+  .simTable td:last-child {
+    padding-right: 14px;
+  }
+}

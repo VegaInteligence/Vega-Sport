@@ -10,10 +10,11 @@ import { chmod, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { createHandler } from "../src/handler.mjs";
 
-const ROOT = new URL("../../../", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const run = promisify(execFile);
 const API_YAML = await readFile(join(ROOT, "infra/aws/api.yaml"), "utf8");
 const REPORT = join(ROOT, "infra/aws/edge-cache-report.mjs");
@@ -67,7 +68,7 @@ const ID = { m: "m_2FVfvL", p: "p_4NUmpH", t: "t_1LpqZD", l: "l_3FJFUl" };
 // The read API's routes whose path carries an id (backend/api/src: match-details.mjs, matches.mjs, profiles.mjs,
 // nations.mjs, worldcup.mjs) and the live function's.
 const PATTERNS = [
-  ...["", "/summary", "/absences", "/highlights", "/lineups/probable", "/lineups", "/events", "/shots", "/stats", "/players", "/players/halves", "/players/display",
+  ...["", "/summary", "/absences", "/preview", "/highlights", "/lineups/probable", "/lineups", "/events", "/shots", "/stats", "/players", "/players/halves", "/players/display",
     "/momentum", "/advanced", "/advanced/players", "/advanced/network", "/heatmaps", "/h2h"].map((s) => `/api/matches/${ID.m}${s}`),
   ...["", "/actions", "/faced", "/halves", "/injuries", "/partners", "/physical", "/return", "/similar", "/style", "/transfers"].map((s) => `/api/players/${ID.p}${s}`),
   ...["", "/absences", "/age-profile", "/passing", "/similar", "/squad", "/substitutions"].map((s) => `/api/teams/${ID.t}${s}`),
