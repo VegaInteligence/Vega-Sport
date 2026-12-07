@@ -373,13 +373,21 @@ FROM agg.player_match_grades g WHERE g.season_id = %s AND g.match_id = ANY(%s)
 ORDER BY g.match_id, g.player_id"""
 
 
-def refresh(conn, season, now=None):
+def refresh(conn, season, now=None, *, editions=None):
     """Close the league rounds of an edition season that are over, publishing their Team of
     the Round and Player of the Season race; mark amended a closed round whose late match
-    was played. Returns the editions with a round newly closed or amended."""
+    was played. When `editions` is given, only those competition_season_ids are touched.
+    Returns the editions with a round newly closed or amended."""
+    edition_set = None if editions is None else frozenset(editions)
+    if edition_set is not None and not edition_set:
+        return set()
     now = now or datetime.now(timezone.utc)
     raw_rows = conn.execute(MATCHES, (season,)).fetchall()
     rounds = season_rounds(raw_rows)
+    if edition_set is not None:
+        rounds = {e: by_key for e, by_key in rounds.items() if e in edition_set}
+        if not rounds:
+            return set()
     runs = ranked_at(conn, season)
     known = {
         (e, k): (s, p, m, ex, lm, lb, ws, we)
@@ -476,15 +484,18 @@ def refresh(conn, season, now=None):
                         (len(matches), played, amended_last, edition, key),
                     )
                     closed_now.add(edition)
-    complete_races(conn, season)
+    complete_races(conn, season, editions=edition_set)
     return closed_now
 
 
-def complete_races(conn, season):
+def complete_races(conn, season, *, editions=None):
     """The races a round closed before VI-44 kept to its first ten (LEGACY_RACE rows): the rest
     of the race after that round is appended once, ranked from 11 on, the ten published players
     and their order untouched (FAILURE_MODES § 83). A round whose whole race holds ten players
     or fewer is read again and left as it is. Returns {(edition, round_key): rows added}."""
+    edition_set = None if editions is None else frozenset(editions)
+    if edition_set is not None and not edition_set:
+        return {}
     added = {}
     for edition, key in conn.execute(
         """SELECT r.competition_season_id, r.round_key FROM agg.league_rounds r
@@ -493,6 +504,8 @@ def complete_races(conn, season):
            GROUP BY 1, 2 HAVING count(*) = %s AND max(s.rank) = %s ORDER BY 1, 2""",
         (season, LEGACY_RACE, LEGACY_RACE),
     ).fetchall():
+        if edition_set is not None and edition not in edition_set:
+            continue
         kept = {p for (p,) in conn.execute(
             "SELECT player_id FROM agg.round_season_race WHERE competition_season_id = %s AND round_key = %s", (edition, key)).fetchall()}
         rest = [r for r in race_after(conn, edition, key, season) if r[0] not in kept]

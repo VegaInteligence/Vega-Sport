@@ -25,7 +25,7 @@ import traceback
 
 import psycopg
 
-from . import calculator, media, models, planner, profiles, scope
+from . import calculator, media, models, planner, profiles, schedule, scope
 from .jobs import LeaseLost, ack, claim, fail, release
 from .normalize import NormalizedFamily, NormalizationError, normalize_family
 from .pilot import DETAILS, safe_code
@@ -385,7 +385,7 @@ def publish(conn, now, *, force=False):
 
 
 class Worker:
-    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, calc_dsn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None):
+    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, calc_dsn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None, schedule_windows=False):
         unknown = set(lanes) - set(LANE_ORDER)
         if unknown or not lanes:
             raise ValueError("invalid lanes")
@@ -402,6 +402,7 @@ class Worker:
         self.cohort_delay = cohort_delay
         self.source_get = source_get  # sources other than PitchAPI; None disables them
         self.media_io = media_io  # (download, put) of the image copies; None disables them
+        self.schedule_windows = bool(schedule_windows)
         # The backfill task plans history only (planner.plan_backfill keyword arguments).
         self.backfill = backfill if backfill is not None else ({} if self.lanes == ("backfill",) else None)
         self.results = Counter()
@@ -861,165 +862,217 @@ class Worker:
         """Levels, competition strength, squad profiles, similarities and power rankings
         (models.refresh_daily) for the seasons due_seasons() names, after the action values
         of the ranked seasons that lack them. Each step stands alone: one that fails is logged
-        and waits RETRY_DAILY_AFTER, the others run."""
+        and waits RETRY_DAILY_AFTER, the others run.
+
+        When `self.schedule_windows` is enabled (`VEGA_SCHEDULE_WINDOWS=1`), global heavy
+        steps run only during `schedule.GLOBAL_NIGHT_WINDOW_UTC` (01:00-05:00 UTC) and
+        per-edition round/projection passes run only for regions in their ~03:00 local
+        night window (`schedule.REGION_WINDOWS_UTC`)."""
         stop = stop or (lambda: False)
         self._last_daily_errors = []
         now = self.clock()
-        scalar = lambda sql: lambda: self.calc_conn.execute(sql).fetchone()[0]
-        if self._scoped != now.date():
-            # The competitions the user removed (scope.py): what was written of them before
-            # goes, before this pass's levels and rankings are computed.
-            ok, removed = self._daily_step(("scope",), now, lambda: scope.purge(self.conn, self.calc_conn), persist_success=True)
-            if ok:
-                self._scoped = now.date()
-                if removed:
-                    print("scope purge " + " ".join(f"{k}={v}" for k, v in sorted(removed.items())), flush=True)
-        if self._archive_twins != now.date():
-            # The archive matches stored twice become one (archives.merge_twins), independent of scope.purge (#164).
-            from . import archives
-
-            ok, merged = self._daily_step(("archive twins",), now, lambda: archives.merge_twins(self.conn), persist_success=True)
-            if ok:
-                self._archive_twins = now.date()
-                if merged:
-                    print(f"archive twins merged={sum(merged.values())} seasons={len(merged)}", flush=True)
-        if self._analyzed != now.date():
-            # Autovacuum analyses each partition, never the partitioned table itself (056).
-            ok, tables = self._daily_step(("analyze",), now, scalar("SELECT ops.analyze_partitioned()"), persist_success=True)
-            if ok:
-                self._analyzed = now.date()
-                print(f"analyze partitioned tables={tables}", flush=True)
-        if self._fetch_log_purged != now.date():
-            # Drop monthly fetch_log partitions older than 3 months (#178).
-            ok, dropped = self._daily_step(("fetch log purge",), now, scalar("SELECT ops.purge_old_fetch_log(3)"), persist_success=True)
-            if ok:
-                self._fetch_log_purged = now.date()
-                if dropped:
-                    print(f"fetch log purge dropped={dropped}", flush=True)
-        if self._archives != now.date():
-            # The archive index's counts per season (058): an import, or goals a collected
-            # match brought to an archive match, show in the index at this pass.
-            ok, changed = self._daily_step(("archives",), now, scalar("SELECT agg.refresh_archive_seasons()"), persist_success=True)
-            if ok:
-                self._archives = now.date()
-                print(f"archive seasons changed={changed}", flush=True)
-        if stop():
+        in_global = (not self.schedule_windows) or schedule.in_global_night_window(now)
+        active_regions = None if not self.schedule_windows else schedule.active_regions(now)
+        if not in_global and not active_regions:
+            print(f"daily skipped=outside_window utc={now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%MZ')}", flush=True)
             return []
-        # Our probable elevens of the club matches of the next 7 days (probable.py, §61): display only, nothing of the
-        # forecast reads them. Every side in scope is computed again at most every probable.EVERY, before the seasons'
-        # models, which can take the rest of the hour: the line-ups and the absence reads that came since are in.
-        self.probable_lineups(now)
-        _, due = self._daily_step(("due",), now, lambda: due_seasons(self.calc_conn, now))
-        # A season whose models failed stays due: it waits like any failed step. The most
-        # recent season first: a past season's ranking is the pass that takes the most memory,
-        # and when the task is killed on it the season in progress must already be done.
-        seasons = sorted(
-            (season for season in due or [] if (self._retry_deadline(("season", season)) or now) <= now),
-            reverse=True,
-        )
-        if self.source_get is not None and not stop():
-            # Rankings and other sources first: the levels read the UEFA coefficients.
-            from . import sources
-            from .sources import uefa
+        scalar = lambda sql: lambda: self.calc_conn.execute(sql).fetchone()[0]
+        seasons = []
+        if in_global:
+            if self._scoped != now.date():
+                # The competitions the user removed (scope.py): what was written of them before
+                # goes, before this pass's levels and rankings are computed.
+                ok, removed = self._daily_step(("scope",), now, lambda: scope.purge(self.conn, self.calc_conn), persist_success=True)
+                if ok:
+                    self._scoped = now.date()
+                    if removed:
+                        print("scope purge " + " ".join(f"{k}={v}" for k, v in sorted(removed.items())), flush=True)
+            if self._archive_twins != now.date():
+                # The archive matches stored twice become one (archives.merge_twins), independent of scope.purge (#164).
+                from . import archives
 
-            def run_sources():
-                for (name, scope), outcome in sources.run_due(self.conn, self.source_get, now).items():
-                    print(f"source={name} scope={scope} outcome={outcome}", flush=True)
-                with self._scoped_calc_conn() as cc:
-                    with self.conn.transaction():
-                        # As every source scope (sources.LOCK_WAIT): never wait on another writer.
-                        self.conn.execute(f"SET LOCAL lock_timeout = '{sources.LOCK_WAIT}'")
-                        merged_uefa = uefa.reconcile_teams(self.conn, calc_conn=cc)
-                    if merged_uefa:
-                        # PN-98: Purge merged UEFA team agg.* rows strictly AFTER self.conn commits!
-                        from .panna.reconcile import purge_merged_team_agg
+                ok, merged = self._daily_step(("archive twins",), now, lambda: archives.merge_twins(self.conn), persist_success=True)
+                if ok:
+                    self._archive_twins = now.date()
+                    if merged:
+                        print(f"archive twins merged={sum(merged.values())} seasons={len(merged)}", flush=True)
+            if self._analyzed != now.date():
+                # Autovacuum analyses each partition, never the partitioned table itself (056).
+                ok, tables = self._daily_step(("analyze",), now, scalar("SELECT ops.analyze_partitioned()"), persist_success=True)
+                if ok:
+                    self._analyzed = now.date()
+                    print(f"analyze partitioned tables={tables}", flush=True)
+            if self._fetch_log_purged != now.date():
+                # Drop monthly fetch_log partitions older than 3 months (#178).
+                ok, dropped = self._daily_step(("fetch log purge",), now, scalar("SELECT ops.purge_old_fetch_log(3)"), persist_success=True)
+                if ok:
+                    self._fetch_log_purged = now.date()
+                    if dropped:
+                        print(f"fetch log purge dropped={dropped}", flush=True)
+            if self._archives != now.date():
+                # The archive index's counts per season (058): an import, or goals a collected
+                # match brought to an archive match, show in the index at this pass.
+                ok, changed = self._daily_step(("archives",), now, scalar("SELECT agg.refresh_archive_seasons()"), persist_success=True)
+                if ok:
+                    self._archives = now.date()
+                    print(f"archive seasons changed={changed}", flush=True)
+            if stop():
+                return []
+            # Our probable elevens of the club matches of the next 7 days (probable.py, §61): display only, nothing of the
+            # forecast reads them. Every side in scope is computed again at most every probable.EVERY, before the seasons'
+            # models, which can take the rest of the hour: the line-ups and the absence reads that came since are in.
+            self.probable_lineups(now)
+            _, due = self._daily_step(("due",), now, lambda: due_seasons(self.calc_conn, now))
+            # A season whose models failed stays due: it waits like any failed step. The most
+            # recent season first: a past season's ranking is the pass that takes the most memory,
+            # and when the task is killed on it the season in progress must already be done.
+            seasons = sorted(
+                (season for season in due or [] if (self._retry_deadline(("season", season)) or now) <= now),
+                reverse=True,
+            )
+            if self.source_get is not None and not stop():
+                # Rankings and other sources first: the levels read the UEFA coefficients.
+                from . import sources
+                from .sources import uefa
 
-                        purge_merged_team_agg(self.conn, cc, dry_run=False, rebuild_historical=False)
+                def run_sources():
+                    for (name, scope), outcome in sources.run_due(self.conn, self.source_get, now).items():
+                        print(f"source={name} scope={scope} outcome={outcome}", flush=True)
+                    with self._scoped_calc_conn() as cc:
+                        with self.conn.transaction():
+                            # As every source scope (sources.LOCK_WAIT): never wait on another writer.
+                            self.conn.execute(f"SET LOCAL lock_timeout = '{sources.LOCK_WAIT}'")
+                            merged_uefa = uefa.reconcile_teams(self.conn, calc_conn=cc)
+                        if merged_uefa:
+                            # PN-98: Purge merged UEFA team agg.* rows strictly AFTER self.conn commits!
+                            from .panna.reconcile import purge_merged_team_agg
 
-            self._daily_step(("sources",), now, run_sources)
-        if stop():
-            return seasons
-        # The action values of a season whose ranking exists and that has none of the present
-        # version (actions.py): one statement, so such a season never becomes due for a whole
-        # pass because of them (a past season's pass is its whole ranking again), and before
-        # the seasons' models, which can take the rest of the hour.
-        from . import actions
+                            purge_merged_team_agg(self.conn, cc, dry_run=False, rebuild_historical=False)
 
-        _, waiting = self._daily_step(("actions",), now, lambda: actions.pending(self.calc_conn))
-        for season in waiting or []:
+                self._daily_step(("sources",), now, run_sources)
             if stop():
                 return seasons
-            ok, counts = self._daily_step(("actions", season), now, lambda: actions.refresh(self.calc_conn, season))
-            if ok:
-                print(f"action values season={season} players={counts[0]} placed={counts[1]}", flush=True)
-        from . import lineup
+            # The action values of a season whose ranking exists and that has none of the present
+            # version (actions.py): one statement, so such a season never becomes due for a whole
+            # pass because of them (a past season's pass is its whole ranking again), and before
+            # the seasons' models, which can take the rest of the hour.
+            from . import actions
 
-        if self._lineups != now.date() and not stop():
-            # What a line-up is worth (lineup.py): looked at once a day, fitted when there is
-            # no model yet or when the base has grown enough since the last fit.
-            ok, fitted = self._daily_step(("lineups",), now, lambda: lineup.refresh(self.calc_conn), persist_success=True)
-            if ok:
-                self._lineups = now.date()
-                if fitted is not None:
-                    print(f"lineup model matches={fitted}", flush=True)
-        # Each club's usual line-up of the award year, written again after each ranking of
-        # the year: the forecast of a match reads its two confirmed elevens against them.
-        _, years = self._daily_step(("usual lineups",), now, lambda: lineup.usuals_due(self.calc_conn, now.date()))
-        for year in years or []:
+            _, waiting = self._daily_step(("actions",), now, lambda: actions.pending(self.calc_conn))
+            for season in waiting or []:
+                if stop():
+                    return seasons
+                ok, counts = self._daily_step(("actions", season), now, lambda s=season: actions.refresh(self.calc_conn, s))
+                if ok:
+                    print(f"action values season={season} players={counts[0]} placed={counts[1]}", flush=True)
+            from . import lineup
+
+            if self._lineups != now.date() and not stop():
+                # What a line-up is worth (lineup.py): looked at once a day, fitted when there is
+                # no model yet or when the base has grown enough since the last fit.
+                ok, fitted = self._daily_step(("lineups",), now, lambda: lineup.refresh(self.calc_conn), persist_success=True)
+                if ok:
+                    self._lineups = now.date()
+                    if fitted is not None:
+                        print(f"lineup model matches={fitted}", flush=True)
+            # Each club's usual line-up of the award year, written again after each ranking of
+            # the year: the forecast of a match reads its two confirmed elevens against them.
+            _, years = self._daily_step(("usual lineups",), now, lambda: lineup.usuals_due(self.calc_conn, now.date()))
+            for year in years or []:
+                if stop():
+                    return seasons
+                ok, clubs = self._daily_step(("usual lineups", year), now, lambda y=year: lineup.refresh_usuals(self.calc_conn, y))
+                if ok:
+                    print(f"usual lineups year={year} clubs={clubs}", flush=True)
+            # A complementary source changed what the Elo reads (elo_due): due without a native season (§37, E04k).
+            _, stale_elo = self._daily_step(("elo due",), now, lambda: elo_due(self.calc_conn))
+            if (seasons or stale_elo) and not stop():
+                # The Elo covers every match in order: once for the pass, never once per season
+                # (with ~140 archive seasons due at once it rewrote agg.team_elo 95 times).
+                from . import power
+
+                self._daily_step(("elo",), now, lambda: power.refresh_elo(self.calc_conn))
+            for season in seasons:
+                if stop():
+                    return seasons
+                ok, _ = self._daily_step(("season", season), now, lambda s=season: models.refresh_daily(self.calc_conn, s, elo=False, global_models=False))
+                gc.collect()
+                if ok:
+                    print(f"daily models season={season} outcome=ok", flush=True)
+            if seasons and not stop():
+                # Global models (inplay, returns) run ONCE per pass rather than once per due season (#165).
+                from . import inplay, returns
+
+                self._daily_step(("inplay",), now, lambda: inplay.refresh(self.calc_conn))
+                if not stop():
+                    self._daily_step(("returns",), now, lambda: returns.refresh(self.calc_conn, now.date()))
             if stop():
                 return seasons
-            ok, clubs = self._daily_step(("usual lineups", year), now, lambda: lineup.refresh_usuals(self.calc_conn, year))
-            if ok:
-                print(f"usual lineups year={year} clubs={clubs}", flush=True)
-        # A complementary source changed what the Elo reads (elo_due): due without a native season (§37, E04k).
-        _, stale_elo = self._daily_step(("elo due",), now, lambda: elo_due(self.calc_conn))
-        if (seasons or stale_elo) and not stop():
-            # The Elo covers every match in order: once for the pass, never once per season
-            # (with ~140 archive seasons due at once it rewrote agg.team_elo 95 times).
-            from . import power
-
-            self._daily_step(("elo",), now, lambda: power.refresh_elo(self.calc_conn))
-        for season in seasons:
-            if stop():
-                return seasons
-            ok, _ = self._daily_step(("season", season), now, lambda: models.refresh_daily(self.calc_conn, season, elo=False, global_models=False))
-            gc.collect()
-            if ok:
-                print(f"daily models season={season} outcome=ok", flush=True)
-        if seasons and not stop():
-            # Global models (inplay, returns) run ONCE per pass rather than once per due season (#165).
-            from . import inplay, returns
-
-            self._daily_step(("inplay",), now, lambda: inplay.refresh(self.calc_conn))
-            if not stop():
-                self._daily_step(("returns",), now, lambda: returns.refresh(self.calc_conn, now.date()))
-        if stop():
-            return seasons
         # The leagues' matchweeks (rounds.py): a round that is over closes, with its Team of the
         # Round and the Player of the Season race, and the leagues' projections take it in.
         from . import forecast, rounds
 
-        _, live = self._daily_step(("live seasons",), now, lambda: [s for (s,) in self.calc_conn.execute(
-            "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1", (now, now)).fetchall()])
-        attempted_projections = set()
-        for season in live or []:
-            if stop():
-                return seasons
-            ok, closed = self._daily_step(("rounds", season), now, lambda: rounds.refresh(self.calc_conn, season, now))
-            if ok and closed:
-                print(f"rounds season={season} closed_editions={len(closed)}", flush=True)
+        if self.schedule_windows:
+            if active_regions:
+                _, live = self._daily_step(("live seasons",), now, lambda: [s for (s,) in self.calc_conn.execute(
+                    "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1", (now, now)).fetchall()])
+                attempted_editions = defaultdict(set)
+                for season in live or []:
+                    if stop():
+                        return seasons
+                    allowed = _active_season_editions(self.calc_conn, season, active_regions)
+                    if not allowed:
+                        continue
+                    ok, closed = self._daily_step(
+                        ("rounds", season), now, lambda s=season, eds=allowed: rounds.refresh(self.calc_conn, s, now, editions=eds)
+                    )
+                    if ok and closed:
+                        print(f"rounds season={season} regions={','.join(sorted(active_regions))} closed_editions={len(closed)}", flush=True)
+                        closed_eds = frozenset(closed)
+                        attempted_editions[season].update(closed_eds)
+                        self._daily_step(
+                            ("projections", season), now, lambda s=season, eds=closed_eds: forecast.refresh(self.calc_conn, s, editions=eds)
+                        )
+                _, stale_proj_map = self._daily_step(
+                    ("projections due",),
+                    now,
+                    lambda: projections_due_by_edition(self.calc_conn, active_regions=active_regions),
+                    persist_success=False,
+                )
+                for season, stale_editions in sorted((stale_proj_map or {}).items()):
+                    if stop():
+                        return seasons
+                    remaining = frozenset(stale_editions) - attempted_editions[season]
+                    if not remaining:
+                        continue
+                    attempted_editions[season].update(remaining)
+                    self._daily_step(
+                        ("projections", season), now, lambda s=season, eds=remaining: forecast.refresh(self.calc_conn, s, editions=eds)
+                    )
+        else:
+            _, live = self._daily_step(("live seasons",), now, lambda: [s for (s,) in self.calc_conn.execute(
+                "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1", (now, now)).fetchall()])
+            attempted_projections = set()
+            for season in live or []:
+                if stop():
+                    return seasons
+                ok, closed = self._daily_step(("rounds", season), now, lambda s=season: rounds.refresh(self.calc_conn, s, now))
+                if ok and closed:
+                    print(f"rounds season={season} closed_editions={len(closed)}", flush=True)
+                    attempted_projections.add(season)
+                    self._daily_step(("projections", season), now, lambda s=season: forecast.refresh(self.calc_conn, s))
+            # Catch up any season whose published projections are older than a closed or amended round
+            # (e.g. after a late/amended match or an interrupted daily pass).
+            _, stale_proj = self._daily_step(("projections due",), now, lambda: projections_due(self.calc_conn), persist_success=False)
+            for season in stale_proj or []:
+                if stop():
+                    return seasons
+                if season in attempted_projections:
+                    continue
                 attempted_projections.add(season)
-                self._daily_step(("projections", season), now, lambda: forecast.refresh(self.calc_conn, season))
-        # Catch up any season whose published projections are older than a closed or amended round
-        # (e.g. after a late/amended match or an interrupted daily pass).
-        _, stale_proj = self._daily_step(("projections due",), now, lambda: projections_due(self.calc_conn), persist_success=False)
-        for season in stale_proj or []:
-            if stop():
-                return seasons
-            if season in attempted_projections:
-                continue
-            attempted_projections.add(season)
-            self._daily_step(("projections", season), now, lambda: forecast.refresh(self.calc_conn, season))
+                self._daily_step(("projections", season), now, lambda s=season: forecast.refresh(self.calc_conn, s))
+        if not in_global:
+            return seasons
         # Every season's player ranking is of the present method: a season the rules above leave
         # out (no match in 400 days, an archive season) is ranked again, its ranking alone, most
         # recent first and STALE_RANKINGS a pass. Without player statistics it is a quick, empty run.
@@ -1041,7 +1094,7 @@ class Worker:
         for season in (stale or [])[:STALE_RANKINGS]:
             if stop():
                 return seasons
-            ok, players = self._daily_step(("ranking", season), now, lambda: power.refresh_players(self.calc_conn, season))
+            ok, players = self._daily_step(("ranking", season), now, lambda s=season: power.refresh_players(self.calc_conn, s))
             gc.collect()
             if ok:
                 print(f"player ranking season={season} method={power.METHOD_VERSION} players={players}", flush=True)
@@ -1056,7 +1109,7 @@ class Worker:
         for season in sorted(self._award_due):
             if stop():
                 return seasons
-            ok, players = self._daily_step(("award", season), now, lambda: award.reread(self.calc_conn, season))
+            ok, players = self._daily_step(("award", season), now, lambda s=season: award.reread(self.calc_conn, s))
             gc.collect()
             if ok:
                 self._award_due.discard(season)
@@ -1669,16 +1722,34 @@ def _read_daily_steps(conn):
     return {name: (last_on, last_at, retry_at) for name, last_on, last_at, retry_at in rows}
 
 
-def rounds_due(calc_conn, now, *, blocked=None):
+def _active_season_editions(calc_conn, season, active_regions):
+    """Return competition_season_ids in `season` whose competition country falls in `active_regions`."""
+    if not active_regions:
+        return frozenset()
+    rows = calc_conn.execute(
+        """SELECT cs.id, c.country_code
+             FROM core.competition_seasons cs
+             JOIN core.competitions c ON c.id = cs.competition_id
+            WHERE cs.season_id = %s AND cs.archive_key IS NULL""",
+        (season,),
+    ).fetchall()
+    return frozenset(eid for eid, code in rows if schedule.region_of(code) in active_regions)
+
+
+def rounds_due(calc_conn, now, *, blocked=None, schedule_windows=False):
     """Read-only check mirroring rounds.refresh() across live seasons (W11-12).
 
     Detects time-driven round closures (e.g. 6-hour grace expiry or 7-day hard cap) as well as
     unseen played rounds, updated open rounds, and newly played late matches on closed rounds,
     while honoring persisted ops.daily_steps backoff for `rounds <season>` and avoiding spin on
     rounds whose match list shrank or on permanent 10-player legacy races.
+    When `schedule_windows=True`, restricts checks to editions in `schedule.active_regions(now)`.
     """
     from . import rounds
 
+    active_regions = schedule.active_regions(now) if schedule_windows else None
+    if schedule_windows and not active_regions:
+        return []
     blocked = blocked or (lambda _name: False)
     live = [
         s
@@ -1691,8 +1762,13 @@ def rounds_due(calc_conn, now, *, blocked=None):
     for season in live:
         if blocked(f"rounds {season}"):
             continue
+        allowed = _active_season_editions(calc_conn, season, active_regions) if schedule_windows else None
+        if schedule_windows and not allowed:
+            continue
         raw_rows = calc_conn.execute(rounds.MATCHES, (season,)).fetchall()
         by_edition = rounds.season_rounds(raw_rows)
+        if allowed is not None:
+            by_edition = {e: v for e, v in by_edition.items() if e in allowed}
         if not by_edition:
             continue
         runs = rounds.ranked_at(calc_conn, season)
@@ -1755,11 +1831,48 @@ def rounds_due(calc_conn, now, *, blocked=None):
     return due
 
 
-def projections_due(calc_conn, *, blocked=None):
+def projections_due_by_edition(calc_conn, *, blocked=None, active_regions=None):
+    """Return {season_id: set(competition_season_id)} whose published season projections
+    are older than a closed or amended league round of the same edition and season.
+    When `active_regions` is provided, only editions in those schedule regions are returned."""
+    if active_regions is not None and not active_regions:
+        return {}
+    blocked = blocked or (lambda _name: False)
+    rows = calc_conn.execute(
+        """SELECT DISTINCT sp.season_id, sp.competition_season_id, c.country_code
+             FROM (
+               SELECT sp.season_id, sp.competition_season_id, max(fm.fitted_at) AS fitted_at
+                 FROM agg.season_projections sp
+                 JOIN agg.forecast_models fm ON fm.id = sp.model_id
+                GROUP BY sp.season_id, sp.competition_season_id
+             ) sp
+             JOIN agg.league_rounds r
+               ON r.competition_season_id = sp.competition_season_id
+              AND r.season_id = sp.season_id
+             JOIN core.competition_seasons cs ON cs.id = sp.competition_season_id
+             JOIN core.competitions c ON c.id = cs.competition_id
+            WHERE r.status IN ('closed', 'amended')
+              AND r.updated_at > sp.fitted_at
+            ORDER BY 1, 2"""
+    ).fetchall()
+    out = defaultdict(set)
+    for season, edition, country_code in rows:
+        if blocked(f"projections {season}"):
+            continue
+        if active_regions is not None and schedule.region_of(country_code) not in active_regions:
+            continue
+        out[season].add(edition)
+    return dict(out)
+
+
+def projections_due(calc_conn, *, blocked=None, now=None, schedule_windows=False):
     """Seasons whose published season projections are older than a closed or amended
     league round of the same edition and season (e.g. after a late/amended match or an
     interrupted daily pass). Honors persisted ops.daily_steps retry backoff on
     `projections <season>`."""
+    if schedule_windows:
+        active = schedule.active_regions(now or _now())
+        return sorted(projections_due_by_edition(calc_conn, blocked=blocked, active_regions=active))
     blocked = blocked or (lambda _name: False)
     rows = calc_conn.execute(
         """SELECT DISTINCT sp.season_id
@@ -1779,13 +1892,20 @@ def projections_due(calc_conn, *, blocked=None):
     return [s for (s,) in rows if not blocked(f"projections {s}")]
 
 
-def daily_work_due(conn, calc_conn, now, *, check_sources=True):
+def daily_work_due(conn, calc_conn, now, *, check_sources=True, schedule_windows=False):
     """Lightweight SQL readiness probe for on-demand DailyTask dispatch (W11-3 / W11-4 / W11-12).
 
     Returns a list of due heavy-work reasons, or [] when nothing heavy is due. Deliberately excludes
     lightweight `probable lineups` (which runs locally every 15m in WorkerTask) and respects persisted
     `ops.daily_steps.retry_at` and `ops.source_runs` backoff windows so failing steps never spin-launch.
+    When `schedule_windows=True`, mirrors Worker.daily() night-window gating exactly so DailyTask is
+    never launched outside active global/regional night windows.
     """
+    in_global = (not schedule_windows) or schedule.in_global_night_window(now)
+    active_regions = None if not schedule_windows else schedule.active_regions(now)
+    if not in_global and not active_regions:
+        return []
+
     steps = _read_daily_steps(conn)
     today = now.date()
 
@@ -1794,51 +1914,58 @@ def daily_work_due(conn, calc_conn, now, *, check_sources=True):
         return bool(entry and entry[2] is not None and now < entry[2])
 
     reasons = []
-    for name in DAILY_ONCE_STEPS:
-        entry = steps.get(name)
-        last_on = entry[0] if entry else None
-        if last_on != today and not blocked(name):
-            reasons.append(name)
+    if in_global:
+        for name in DAILY_ONCE_STEPS:
+            entry = steps.get(name)
+            last_on = entry[0] if entry else None
+            if last_on != today and not blocked(name):
+                reasons.append(name)
 
-    award_entry = steps.get("award due")
-    if (award_entry[0] if award_entry else None) != today and not blocked("award due"):
-        from . import award
+        award_entry = steps.get("award due")
+        if (award_entry[0] if award_entry else None) != today and not blocked("award due"):
+            from . import award
 
-        due_awards = award.due(calc_conn)
-        if not due_awards or any(not blocked(f"award {season}") for season in due_awards):
-            reasons.append("award due")
+            due_awards = award.due(calc_conn)
+            if not due_awards or any(not blocked(f"award {season}") for season in due_awards):
+                reasons.append("award due")
 
-    due = due_seasons(calc_conn, now)
-    if any(not blocked(f"season {season}") for season in due):
-        reasons.append("due_seasons")
+        due = due_seasons(calc_conn, now)
+        if any(not blocked(f"season {season}") for season in due):
+            reasons.append("due_seasons")
 
-    from . import actions, lineup, power
+        from . import actions, lineup, power
 
-    if any(not blocked(f"actions {season}") for season in actions.pending(calc_conn)):
-        reasons.append("actions")
+        if any(not blocked(f"actions {season}") for season in actions.pending(calc_conn)):
+            reasons.append("actions")
 
-    if any(not blocked(f"usual lineups {year}") for year in lineup.usuals_due(calc_conn, today)):
-        reasons.append("usual_lineups")
+        if any(not blocked(f"usual lineups {year}") for year in lineup.usuals_due(calc_conn, today)):
+            reasons.append("usual_lineups")
 
-    if not blocked("elo") and elo_due(calc_conn):
-        reasons.append("elo")
+        if not blocked("elo") and elo_due(calc_conn):
+            reasons.append("elo")
 
-    if rounds_due(calc_conn, now, blocked=blocked):
-        reasons.append("rounds")
+    if schedule_windows:
+        if active_regions and rounds_due(calc_conn, now, blocked=blocked, schedule_windows=True):
+            reasons.append("rounds")
+        if active_regions and projections_due_by_edition(calc_conn, blocked=blocked, active_regions=active_regions):
+            reasons.append("projections")
+    else:
+        if rounds_due(calc_conn, now, blocked=blocked):
+            reasons.append("rounds")
+        if projections_due(calc_conn, blocked=blocked):
+            reasons.append("projections")
 
-    if projections_due(calc_conn, blocked=blocked):
-        reasons.append("projections")
+    if in_global:
+        if any(not blocked(f"ranking {season}") for season in (power.stale_rankings(calc_conn) or [])[:STALE_RANKINGS]):
+            reasons.append("stale_rankings")
 
-    if any(not blocked(f"ranking {season}") for season in (power.stale_rankings(calc_conn) or [])[:STALE_RANKINGS]):
-        reasons.append("stale_rankings")
+        if check_sources and not blocked("sources"):
+            from . import sources
 
-    if check_sources and not blocked("sources"):
-        from . import sources
-
-        for name, adapter in sources.adapters().items():
-            if sources.due(conn, now, name, adapter):
-                reasons.append("sources")
-                break
+            for name, adapter in sources.adapters().items():
+                if sources.due(conn, now, name, adapter):
+                    reasons.append("sources")
+                    break
 
     return reasons
 
@@ -1865,6 +1992,7 @@ class EcsDailyDispatcher:
         ecs_client=None,
         due_check=daily_work_due,
         started_by="vega-daily",
+        schedule_windows=False,
     ):
         self.cluster = cluster
         self.task_definition = task_definition
@@ -1884,6 +2012,7 @@ class EcsDailyDispatcher:
         self._client = ecs_client
         self.due_check = due_check
         self.started_by = started_by
+        self.schedule_windows = bool(schedule_windows)
 
     def _ecs(self):
         if self._client is None:
@@ -1917,7 +2046,13 @@ class EcsDailyDispatcher:
             elapsed = float("inf")
 
         cur_version = _db_version_token(worker.conn)
-        cur_day = worker.clock().date() if hasattr(worker, "clock") else None
+        now_utc = worker.clock() if hasattr(worker, "clock") else None
+        if now_utc is None:
+            cur_day = None
+        elif self.schedule_windows:
+            cur_day = (now_utc.date(), schedule.window_signature(now_utc))
+        else:
+            cur_day = now_utc.date()
         if (
             not force
             and not retrying
@@ -1929,6 +2064,22 @@ class EcsDailyDispatcher:
             return "throttled"
 
         started = self.clock()
+        if (
+            self.schedule_windows
+            and self.due_check is daily_work_due
+            and now_utc is not None
+            and not schedule.in_global_night_window(now_utc)
+            and not schedule.active_regions(now_utc)
+        ):
+            self._last_check = self.clock()
+            self._last_version = cur_version
+            self._last_day = cur_day
+            self._backoff = self._initial_backoff
+            self._next_retry = float("-inf")
+            return "idle"
+        due_kwargs = {"check_sources": getattr(worker, "source_get", None) is not None}
+        if self.schedule_windows:
+            due_kwargs["schedule_windows"] = True
         transient_calc_cm = None
         transient_calc_conn = None
         try:
@@ -1951,7 +2102,7 @@ class EcsDailyDispatcher:
                         worker.conn,
                         transient_calc_conn,
                         worker.clock(),
-                        check_sources=getattr(worker, "source_get", None) is not None,
+                        **due_kwargs,
                     )
                 except psycopg.OperationalError as error:
                     if getattr(transient_calc_conn, "closed", False) and not getattr(worker.conn, "closed", False):
@@ -1973,14 +2124,14 @@ class EcsDailyDispatcher:
                         worker.conn,
                         calc_conn,
                         worker.clock(),
-                        check_sources=getattr(worker, "source_get", None) is not None,
+                        **due_kwargs,
                     )
             else:
                 reasons = self.due_check(
                     worker.conn,
                     worker.calc_conn,
                     worker.clock(),
-                    check_sources=getattr(worker, "source_get", None) is not None,
+                    **due_kwargs,
                 )
             self._last_check = self.clock()
             self._last_version = cur_version
@@ -2054,7 +2205,13 @@ def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_ME
         elapsed_daily = tick - last_daily
         if elapsed_daily >= daily_every:
             cur_version = _db_version_token(worker.conn)
-            cur_day = worker.clock().date() if hasattr(worker, "clock") else None
+            now_utc = worker.clock() if hasattr(worker, "clock") else None
+            if now_utc is None:
+                cur_day = None
+            elif getattr(worker, "schedule_windows", False):
+                cur_day = (now_utc.date(), schedule.window_signature(now_utc))
+            else:
+                cur_day = now_utc.date()
             unchanged = (
                 cur_version is not None
                 and cur_version == last_version
@@ -2262,7 +2419,15 @@ def main(argv=None):
         help="the Transfermarkt reader (vega/transfermarkt.py): off, in a child process this one starts and watches (process), "
         "or nothing else (only: what the child runs)",
     )
+    parser.add_argument(
+        "--schedule-windows",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="gate heavy daily work and regional round/projection passes to local ~03:00 night windows "
+        "(default: VEGA_SCHEDULE_WINDOWS env var)",
+    )
     args = parser.parse_args(argv)
+    schedule_windows = schedule.enabled_from_env() if args.schedule_windows is None else bool(args.schedule_windows)
     if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once", "media") or args.calc_work == "only"):
         parser.error("--transfermarkt process/only is for the long-running worker")
     if args.side_work in ("process", "only", "ecs", "media") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work == "only"):
@@ -2301,6 +2466,7 @@ def main(argv=None):
             task_definition=daily_taskdef,
             subnets=daily_subnets,
             security_groups=daily_sgs,
+            schedule_windows=schedule_windows,
         )
     calc_dsn = os.environ.get("V2_CALC_DATABASE_URL")
     bucket = os.environ.get("V2_MEDIA_BUCKET")
@@ -2313,7 +2479,12 @@ def main(argv=None):
     media_proc = None
     if args.side_work == "process":
         # The child is this module again, with this process's environment (its connections are its own).
-        side = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "only", "--cohort-delay", str(args.cohort_delay)])
+        side_cmd = [sys.executable, "-m", "vega.worker", "--side-work", "only", "--cohort-delay", str(args.cohort_delay)]
+        if args.schedule_windows is True:
+            side_cmd.append("--schedule-windows")
+        elif args.schedule_windows is False:
+            side_cmd.append("--no-schedule-windows")
+        side = SideProcess(side_cmd)
     elif args.side_work == "ecs" and bucket:
         # Keep sequential HTTP image downloads off the collector thread (W11-11): dedicated lightweight child on 1 collect conn.
         media_proc = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "media"], name="media")
@@ -2389,6 +2560,7 @@ def main(argv=None):
                     if args.lanes == "backfill"
                     else None
                 ),
+                schedule_windows=schedule_windows,
             )
             if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only" and args.side_work not in ("once", "ecs"):
                 worker.media_io = (media.downloader(), media.s3_writer(bucket))
