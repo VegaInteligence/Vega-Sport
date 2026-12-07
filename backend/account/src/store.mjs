@@ -43,6 +43,7 @@ export function createPool(connectionString, { max = 1, timeoutMs = 5000, role =
 const COMMANDS = {
   session: { required: [], optional: [] },
   completeOnboarding: { required: [], optional: [] },
+  getBilling: { required: [], optional: [] },
   getPreferences: { required: [], optional: [] },
   putPreferences: { required: ["preferences"], optional: ["ifMatch"] },
   export: { required: [], optional: [] },
@@ -162,6 +163,37 @@ const GET_PREFERENCES_SQL = `SELECT EXISTS (SELECT 1 FROM account.erasures WHERE
 FROM (SELECT $1::text AS account_id) q
 LEFT JOIN account.preferences p ON p.account_id = q.account_id`;
 
+const GET_BILLING_SQL = `SELECT
+       EXISTS (SELECT 1 FROM account.erasures WHERE account_id = $1) AS is_erased,
+       greatest(1, account.level_of($1))::smallint AS level,
+       EXISTS (SELECT 1 FROM account.stripe_customers WHERE account_id = $1) AS has_stripe_customer,
+       EXISTS (
+         SELECT 1 FROM account.subscriptions
+         WHERE account_id = $1 AND status IN ('trialing', 'active', 'past_due') AND current_period_end > now()
+       ) AS has_active_subscription,
+       g.level AS grant_level,
+       g.reason AS grant_reason,
+       g.granted_at AS grant_at,
+       s.subscription_id,
+       s.level AS sub_level,
+       s.status AS sub_status,
+       s.current_period_end AS sub_period_end,
+       s.cancel_at_period_end AS sub_cancel_at_period_end,
+       s.updated_at AS sub_updated_at
+FROM (SELECT $1::text AS account_id) q
+LEFT JOIN account.grants g ON g.account_id = q.account_id
+LEFT JOIN LATERAL (
+  SELECT subscription_id, level, status, current_period_end, cancel_at_period_end, updated_at
+  FROM account.subscriptions
+  WHERE account_id = q.account_id
+  ORDER BY
+    (status IN ('trialing', 'active', 'past_due') AND current_period_end > now()) DESC,
+    level DESC,
+    current_period_end DESC,
+    updated_at DESC
+  LIMIT 1
+) s ON true`;
+
 /**
  * The store's handler. `pool`: from createPool. `hooks.beforeDocument`: a test's way to fail a
  * write halfway (D6); none in production.
@@ -246,6 +278,33 @@ export function createStore({ pool, hooks = {} }) {
         return { isOnboarded: row.is_onboarded, onboardedAt: iso(row.onboarded_at) };
       }, { write: true }),
     // Single read-only statement (PERF-ACC-2: 4 -> 1 SQL round-trip, no BEGIN/COMMIT overhead).
+    getBilling: (id) =>
+      withRetry(async (client) => {
+        const row = (await client.query(GET_BILLING_SQL, [id])).rows[0];
+        if (row?.is_erased) return refuse("ACCOUNT_ERASED", "this account was erased");
+        return {
+          ok: true,
+          value: {
+            level: Number(row?.level ?? 1),
+            hasStripeCustomer: Boolean(row?.has_stripe_customer),
+            hasActiveSubscription: Boolean(row?.has_active_subscription),
+            grant:
+              row?.grant_level != null
+                ? { level: Number(row.grant_level), reason: row.grant_reason, grantedAt: iso(row.grant_at) }
+                : null,
+            subscription: row?.subscription_id
+              ? {
+                  subscriptionId: row.subscription_id,
+                  level: Number(row.sub_level),
+                  status: row.sub_status,
+                  currentPeriodEnd: iso(row.sub_period_end),
+                  cancelAtPeriodEnd: Boolean(row.sub_cancel_at_period_end),
+                  updatedAt: iso(row.sub_updated_at),
+                }
+              : null,
+          },
+        };
+      }),
     getPreferences: (id) =>
       withRetry(async (client) => {
         const row = (await client.query(GET_PREFERENCES_SQL, [id])).rows[0];

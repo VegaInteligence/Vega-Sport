@@ -47,10 +47,11 @@ async function call(method, path, opts = {}, setupOptions = {}) {
   return { ...s, response, status: response.status, body: text ? JSON.parse(text) : null };
 }
 
-test("the six routes, exactly", () => {
+test("the account routes, exactly", () => {
   assert.deepEqual(ACCOUNT_ROUTES, {
     session: ["POST"],
     onboarding: ["POST"],
+    billing: ["GET"],
     preferences: ["GET", "PUT"],
     export: ["GET"],
     "": ["DELETE"],
@@ -78,6 +79,9 @@ test("P2 another method: 405 with Allow", async () => {
   const onboardingGet = await call("GET", "/api/account/onboarding", {});
   assert.equal(onboardingGet.status, 405);
   assert.equal(onboardingGet.response.headers.get("allow"), "POST");
+  const billingPost = await call("POST", "/api/account/billing", { headers: sameOrigin, body: "{}" });
+  assert.equal(billingPost.status, 405);
+  assert.equal(billingPost.response.headers.get("allow"), "GET");
 });
 
 test("P3 a query string is refused", async () => {
@@ -166,6 +170,7 @@ test("P6 the JWT goes upstream in X-Vega-Session only; the browser's cookies and
   assert.equal((await call("POST", "/api/account/session", { headers: sameOrigin, body: "{}" })).calls[0].body, undefined);
   assert.equal((await call("POST", "/api/account/onboarding", { headers: sameOrigin, body: "{}" })).calls[0].url, `${UPSTREAM}/account/onboarding`);
   assert.equal((await call("POST", "/api/account/onboarding", { headers: sameOrigin, body: "{}" })).calls[0].body, undefined);
+  assert.equal((await call("GET", "/api/account/billing")).calls[0].url, `${UPSTREAM}/account/billing`);
   assert.equal((await call("GET", "/api/account/export")).calls[0].url, `${UPSTREAM}/account/export`);
   assert.equal((await call("DELETE", "/api/account", { headers: sameOrigin })).calls[0].url, `${UPSTREAM}/account`);
   // An If-Match that is not a revision is not forwarded.

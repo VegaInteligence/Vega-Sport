@@ -1,163 +1,119 @@
 "use client";
-// /compte « Lettre » (VI-38, docs/COMPTES_SITE.md section 10): one narrow column read from top to bottom, like a
-// letter. The one title in the logo's letters, who is signed in on one line, then the favourites in the same letters
-// (the person's own content), the settings and the security in the site's text. No tab, no frame, no icon.
-import Link from "next/link";
-import { Media } from "./UI.jsx";
-import LanguagePicker from "./LanguagePicker.jsx";
+// /compte tabbed account settings shell: monogram hero header, horizontal tab bar
+// (Profile, Security, Billing & Subscription, Notifications, AI assistants) with full
+// keyboard & #hash anchor support, hosting the modular tab panels.
+import { useRef } from "react";
+import { Bell, Bot, CreditCard, Lock, User } from "lucide-react";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { pluralKey } from "../i18n/engine.js";
-import {
-  CompetitionsChoice,
-  CountryChoice,
-  DeleteAction,
-  ExportAction,
-  PAGES,
-  PasswordAction,
-  SignOutButton,
-  SyncNote,
-  ThemeChoice,
-  UnsavedNotice,
-  useSectionHash,
-} from "./AccountParts.jsx";
+import { accountInitial } from "../services/account-summary.js";
+import { ACCOUNT_TABS } from "../services/account-page.js";
+import { SignOutButton, SyncNote, UnsavedNotice, useAccountTabs } from "./AccountParts.jsx";
+import AccountProfileTab from "./account/AccountProfileTab.jsx";
+import AccountSecurityTab from "./account/AccountSecurityTab.jsx";
+import AccountBillingTab from "./account/AccountBillingTab.jsx";
+import AccountNotificationsTab from "./account/AccountNotificationsTab.jsx";
+import AccountAssistantsTab from "./account/AccountAssistantsTab.jsx";
 
-function Favourite({ entry, href }) {
-  return (
-    <li>
-      <Link href={href} prefetch={false}>
-        <Media name={entry.name} url={entry.imageUrl} kind={entry.kind === "players" ? "player" : "club"} size={28} />
-        <span>{entry.name}</span>
-      </Link>
-    </li>
-  );
-}
+const TAB_META = Object.freeze({
+  profile: { Icon: User, labelKey: "account.tab.profile" },
+  security: { Icon: Lock, labelKey: "account.tab.security" },
+  billing: { Icon: CreditCard, labelKey: "account.tab.billing" },
+  notifications: { Icon: Bell, labelKey: "account.tab.notifications" },
+  assistants: { Icon: Bot, labelKey: "account.tab.assistants" },
+});
 
 export default function AccountLetter({ page }) {
   const { t } = useI18n();
-  const { f, groups, competitions } = page;
-  // The header's menu: « Paramètres » is #parametres, « Mon compte » the top.
-  useSectionHash(page.ready, (id) => {
-    if (id) document.getElementById(id)?.scrollIntoView({ block: "start" });
-    else window.scrollTo({ top: 0 });
-  });
-  const empty = !groups.length;
+  const { activeTab, selectTab } = useAccountTabs(page.ready);
+  const tabRefs = useRef({});
+  const monogram = accountInitial(page.user);
+
+  function handleTabKeyDown(event, index) {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
+      return;
+    }
+    event.preventDefault();
+    const count = ACCOUNT_TABS.length;
+    const nextIndex =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? count - 1
+          : event.key === "ArrowRight"
+            ? (index + 1) % count
+            : (index - 1 + count) % count;
+    const nextTab = ACCOUNT_TABS[nextIndex];
+    selectTab(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  }
+
   return (
-    <div className="account account-lettre">
-      <header className="account-hero lettre-head">
-        <h1 className="lettre-title">
-          {t("account.title")}
-          <span className="brand-dot" aria-hidden="true" />
-        </h1>
-        <p className="lettre-who">
-          <span className="lettre-address">{page.email}</span>
-          <span className="lettre-plan">{page.plan}</span>
-          <SignOutButton page={page} className="lettre-signout" />
-        </p>
+    <div className="account account-lettre account-shell">
+      <header className="account-hero account-header">
+        <div className="account-header-top">
+          <div className="account-header-identity">
+            <span className="account-avatar" aria-hidden="true">
+              {monogram}
+            </span>
+            <div>
+              <h1 className="lettre-title account-heading">
+                {t("account.title")}
+                <span className="brand-dot" aria-hidden="true" />
+              </h1>
+              <p className="account-subtitle">{t("account.subtitle")}</p>
+            </div>
+          </div>
+          <div className="lettre-who account-header-meta">
+            <span className="lettre-address">{page.email}</span>
+            <span className="lettre-plan account-pill account-pill-muted">{page.plan}</span>
+            <SignOutButton page={page} className="lettre-signout" />
+          </div>
+        </div>
         <SyncNote page={page} />
         <UnsavedNotice page={page} />
       </header>
 
-      <section id="favoris" className="lettre-section" aria-labelledby="lettre-favoris">
-        <h2 id="lettre-favoris">{t("account.favourites")}</h2>
-        {groups.map((group) => {
-          const groupTitle =
-            group.kind === "clubs"
-              ? t("nav.clubs")
-              : group.kind === "players"
-                ? t("nav.players")
-                : group.kind === "nations"
-                  ? t("nav.nations")
-                  : group.label;
-          return (
-          <div className="lettre-group" key={group.kind}>
-            <h3>{groupTitle}</h3>
-            <ul className="account-favourites lettre-names">
-              {group.entries.map((entry) => (
-                <Favourite key={`${entry.kind}:${entry.id}`} entry={entry} href={f.href(PAGES[entry.kind], { id: entry.id })} />
-              ))}
-            </ul>
-            {group.more > 0 && (
-              <button className="account-link lettre-more" type="button" onClick={() => page.showAll(group.kind)}>
-                {t(pluralKey("account.showMore", group.more), { count: group.more })}
+      <div className="account-tabs-wrap">
+        <div className="account-tabs" role="tablist" aria-label={t("account.tabsAria")}>
+          {ACCOUNT_TABS.map((tab, index) => {
+            const { Icon, labelKey } = TAB_META[tab.id];
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el;
+                }}
+                id={`account-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`account-panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
+                className="account-tab"
+                onClick={() => selectTab(tab.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+              >
+                <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
+                <span>{t(labelKey)}</span>
               </button>
-            )}
-          </div>
-          );
-        })}
-        {empty && (
-          <p className="lettre-empty">
-            {t("account.noFavourites")}{" "}
-            <Link prefetch={false} className="account-link" href={f.href("/clubs/")}>
-              {t("nav.clubs")}
-            </Link>{" "}
-            ·{" "}
-            <Link prefetch={false} className="account-link" href={f.href("/joueurs/")}>
-              {t("nav.players")}
-            </Link>{" "}
-            ·{" "}
-            <Link prefetch={false} className="account-link" href={f.href("/nations/")}>
-              {t("nav.nations")}
-            </Link>
-          </p>
-        )}
-        <div className="lettre-group">
-          <h3>
-            {t("account.competitions")}
-            <CompetitionsChoice page={page} />
-          </h3>
-          {competitions.length ? (
-            <ul className="lettre-names">
-              {competitions.map((competition) => (
-                <li key={competition.id}>
-                  <span>
-                    <Media name={competition.name} url={competition.imageUrl} kind="club" size={28} />
-                    <span>{competition.name}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="lettre-quiet">{t("account.allCompetitions")}</p>
-          )}
+            );
+          })}
         </div>
-      </section>
+      </div>
 
-      <section id="parametres" className="lettre-section" aria-labelledby="lettre-parametres">
-        <h2 id="lettre-parametres">{t("account.settings")}</h2>
-        <dl className="lettre-rows">
-          <div>
-            <dt>{t("account.theme")}</dt>
-            <dd>
-              <ThemeChoice page={page} />
-            </dd>
-          </div>
-          <div>
-            <dt>{t("account.language")}</dt>
-            <dd className="account-language">
-              <LanguagePicker variant="account" id="account-language" />
-            </dd>
-          </div>
-          <div>
-            <dt>{t("account.country")}</dt>
-            <dd>
-              <CountryChoice page={page} />
-            </dd>
-          </div>
-        </dl>
-      </section>
-
-      <section id="securite" className="lettre-section" aria-labelledby="lettre-securite">
-        <h2 id="lettre-securite">{t("account.security")}</h2>
-        <div className="lettre-actions">
-          {page.password && <PasswordAction />}
-          {page.sync && (
-            <div className="account-data">
-              <ExportAction />
-              <DeleteAction page={page} />
-            </div>
-          )}
-        </div>
-      </section>
+      <div
+        id={`account-panel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`account-tab-${activeTab}`}
+        className="account-tabpanel"
+      >
+        {activeTab === "profile" && <AccountProfileTab page={page} onSelectTab={selectTab} />}
+        {activeTab === "security" && <AccountSecurityTab page={page} />}
+        {activeTab === "billing" && <AccountBillingTab page={page} />}
+        {activeTab === "notifications" && <AccountNotificationsTab page={page} />}
+        {activeTab === "assistants" && <AccountAssistantsTab />}
+      </div>
     </div>
   );
 }

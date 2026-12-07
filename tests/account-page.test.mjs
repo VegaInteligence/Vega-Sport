@@ -6,10 +6,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  ACCOUNT_TABS,
+  AI_CONNECTIONS,
+  AI_STARTER_PROMPT_KEYS,
+  AI_TOOLS_BY_PLAN,
   FAVOURITES_PER_KIND,
+  authProviders,
+  effectiveNotifications,
   favouriteGroups,
   hasPassword,
+  hashForTab,
   moreLabel,
+  normalizeSessions,
+  parseSessionAgent,
+  resolveAccountTarget,
+  resolveBillingView,
   syncNote,
 } from "../dashboard/frontend/src/services/account-page.js";
 
@@ -85,4 +96,160 @@ test("C4 the words of the rest", () => {
   assert.equal(moreLabel(1), "Afficher l’autre");
   assert.equal(moreLabel(2), "Afficher les 2 autres");
   assert.equal(moreLabel(12), "Afficher les 12 autres");
+});
+
+test("settings tabs and legacy/new hash anchors resolve cleanly", () => {
+  assert.deepEqual(
+    ACCOUNT_TABS.map((t) => t.id),
+    ["profile", "security", "billing", "notifications", "assistants"],
+  );
+  assert.deepEqual(resolveAccountTarget(""), { tab: "profile", anchor: null });
+  assert.deepEqual(resolveAccountTarget("#parametres"), { tab: "profile", anchor: "parametres" });
+  assert.deepEqual(resolveAccountTarget("favoris"), { tab: "profile", anchor: "favoris" });
+  assert.deepEqual(resolveAccountTarget("#fantasy"), { tab: "profile", anchor: "fantasy" });
+  assert.deepEqual(resolveAccountTarget("#securite"), { tab: "security", anchor: "securite" });
+  assert.deepEqual(resolveAccountTarget("security"), { tab: "security", anchor: "securite" });
+  assert.deepEqual(resolveAccountTarget("#abonnement"), { tab: "billing", anchor: "abonnement" });
+  assert.deepEqual(resolveAccountTarget("billing"), { tab: "billing", anchor: "abonnement" });
+  assert.deepEqual(resolveAccountTarget("#notifications"), { tab: "notifications", anchor: "notifications" });
+  assert.deepEqual(resolveAccountTarget("#assistants"), { tab: "assistants", anchor: "assistants" });
+  assert.deepEqual(resolveAccountTarget("ai"), { tab: "assistants", anchor: "assistants" });
+  assert.deepEqual(resolveAccountTarget("unknown"), { tab: "profile", anchor: null });
+  assert.equal(hashForTab("profile"), "");
+  assert.equal(hashForTab("security"), "#securite");
+  assert.equal(hashForTab("billing"), "#abonnement");
+  assert.equal(hashForTab("notifications"), "#notifications");
+  assert.equal(hashForTab("assistants"), "#assistants");
+});
+
+test("authProviders extracts deduplicated providers alongside password flag", () => {
+  assert.deepEqual(authProviders({ data: [{ providerId: "credential" }, { providerId: "Google" }, { providerId: "google" }] }), {
+    hasPassword: true,
+    providers: ["credential", "google"],
+  });
+  assert.deepEqual(authProviders({ data: [{ providerId: "google" }] }), {
+    hasPassword: false,
+    providers: ["google"],
+  });
+  assert.deepEqual(authProviders({ error: { status: 500 } }), {
+    hasPassword: null,
+    providers: [],
+  });
+});
+
+test("parseSessionAgent and normalizeSessions classify devices and sort active sessions", () => {
+  assert.deepEqual(
+    parseSessionAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+    { os: "macOS", browser: "Chrome", device: "desktop", label: "macOS, Chrome" },
+  );
+  assert.deepEqual(
+    parseSessionAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile/15E148 Safari/604.1"),
+    { os: "iOS", browser: "Safari", device: "mobile", label: "iOS, Safari" },
+  );
+  assert.deepEqual(
+    parseSessionAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"),
+    { os: "Windows", browser: "Edge", device: "desktop", label: "Windows, Edge" },
+  );
+  assert.deepEqual(parseSessionAgent(""), { os: "", browser: "", device: "desktop", label: "" });
+
+  const normalized = normalizeSessions(
+    {
+      data: [
+        { id: "s1", token: "tok-old", userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0", updatedAt: "2026-12-01T10:00:00Z" },
+        { id: "s2", token: "tok-cur", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36", updatedAt: "2026-12-07T08:00:00Z" },
+        { id: "s3", token: "tok-new", userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1", updatedAt: "2026-12-06T12:00:00Z" },
+      ],
+    },
+    { id: "s2", token: "tok-cur" },
+  );
+  assert.equal(normalized.error, false);
+  assert.equal(normalized.current.id, "s2");
+  assert.equal(normalized.current.parsed.label, "macOS, Chrome");
+  assert.deepEqual(
+    normalized.others.map((s) => s.id),
+    ["s3", "s1"],
+  );
+  assert.equal(normalizeSessions({ error: { status: 500 } }).error, true);
+});
+
+test("resolveBillingView derives plan, trial countdown, canceling banner, and founder grant states", () => {
+  const now = Date.parse("2026-12-07T10:00:00Z");
+
+  const free = resolveBillingView({ level: 1, billing: null, now });
+  assert.equal(free.planKey, "free");
+  assert.equal(free.status, "free");
+  assert.equal(free.hasActiveSubscription, false);
+  assert.equal(free.bannerKind, null);
+
+  const cancelingTrial = resolveBillingView({
+    level: 3,
+    now,
+    billing: {
+      level: 3,
+      hasStripeCustomer: true,
+      hasActiveSubscription: true,
+      portalAvailable: true,
+      grant: null,
+      subscription: {
+        subscriptionId: "sub_1",
+        level: 3,
+        status: "trialing",
+        currentPeriodEnd: "2026-12-14T10:00:00Z",
+        cancelAtPeriodEnd: true,
+      },
+    },
+  });
+  assert.equal(cancelingTrial.planKey, "pro");
+  assert.equal(cancelingTrial.status, "canceling");
+  assert.equal(cancelingTrial.bannerKind, "canceling");
+  assert.equal(cancelingTrial.trialDaysLeft, 7);
+  assert.equal(cancelingTrial.hasActiveSubscription, true);
+  assert.equal(cancelingTrial.portalAvailable, true);
+
+  const founder = resolveBillingView({
+    level: 4,
+    now,
+    billing: {
+      level: 4,
+      hasStripeCustomer: false,
+      hasActiveSubscription: false,
+      grant: { level: 4, reason: "fondateur (hugo)", grantedAt: "2026-11-25T00:00:00Z" },
+      subscription: null,
+      portalAvailable: false,
+    },
+  });
+  assert.equal(founder.planKey, "founder");
+  assert.equal(founder.status, "founder");
+  assert.equal(founder.isGranted, true);
+  assert.equal(founder.hasActiveSubscription, false);
+});
+
+test("effectiveNotifications computes accurate delivery summaries across combinations", () => {
+  assert.equal(
+    effectiveNotifications({ prefs: null, devicePushEnabled: false, followedClubsCount: 0 }).matchReports,
+    "no_teams",
+  );
+  assert.equal(
+    effectiveNotifications({ prefs: { matchReports: { push: true, email: false } }, devicePushEnabled: false, followedClubsCount: 2 }).matchReports,
+    "push_needs_device",
+  );
+  assert.equal(
+    effectiveNotifications({ prefs: { matchReports: { push: true, email: false } }, devicePushEnabled: true, followedClubsCount: 2 }).matchReports,
+    "push",
+  );
+  assert.equal(
+    effectiveNotifications({ prefs: { matchReports: { push: true, email: true } }, devicePushEnabled: true, followedClubsCount: 1 }).matchReports,
+    "push_and_email",
+  );
+  assert.equal(
+    effectiveNotifications({ prefs: { matchReports: { push: false, email: true } }, devicePushEnabled: false, followedClubsCount: 1 }).matchReports,
+    "email",
+  );
+  assert.equal(
+    effectiveNotifications({ prefs: { matchReports: { push: false, email: false }, newsletter: { email: true } }, devicePushEnabled: true, followedClubsCount: 1 }).newsletter,
+    "email",
+  );
+  assert.ok(AI_CONNECTIONS.length >= 2);
+  assert.ok(AI_TOOLS_BY_PLAN.length >= 10);
+  assert.equal(AI_STARTER_PROMPT_KEYS.length, 5);
 });

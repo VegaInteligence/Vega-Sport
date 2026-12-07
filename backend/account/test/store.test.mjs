@@ -207,6 +207,22 @@ test("export: every row the base holds for the account, nothing of another (X1, 
   assert.equal(granted.account.level, 3);
   assert.deepEqual({ ...granted.account.grant, grantedAt: undefined }, { level: 2, reason: "testeur", grantedAt: undefined });
   assert.ok(!Number.isNaN(Date.parse(granted.account.grant.grantedAt)));
+
+  const billing = await ok({ command: "getBilling", accountId: "xe" });
+  assert.equal(billing.level, 3);
+  assert.equal(billing.hasActiveSubscription, true);
+  assert.equal(billing.subscription.subscriptionId, "sub_xe");
+  assert.equal(billing.subscription.status, "active");
+  assert.equal(billing.grant.level, 2);
+  assert.equal(billing.grant.reason, "testeur");
+  const freeBilling = await ok({ command: "getBilling", accountId: "xe-unknown" });
+  assert.deepEqual(freeBilling, {
+    level: 1,
+    hasStripeCustomer: false,
+    hasActiveSubscription: false,
+    grant: null,
+    subscription: null,
+  });
 });
 
 test("D11: the seam refuses a payload beyond 6 MB either way, in both transports", { skip }, async () => {

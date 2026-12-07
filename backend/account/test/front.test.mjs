@@ -281,6 +281,32 @@ test("H18: POST /account/onboarding completes onboarding behind the session and 
   assert.deepEqual(calls, [{ command: "completeOnboarding", accountId: "acc-onb" }]);
 });
 
+test("GET /account/billing returns billing snapshot with portalAvailable behind session and method guards", async () => {
+  const billingRow = {
+    level: 3,
+    hasStripeCustomer: true,
+    hasActiveSubscription: true,
+    grant: null,
+    subscription: {
+      subscriptionId: "sub_99",
+      level: 3,
+      status: "active",
+      currentPeriodEnd: "2027-01-14T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      updatedAt: "2026-12-07T00:00:00.000Z",
+    },
+  };
+  const { handler, auth, calls } = setup({ answer: () => ({ ok: true, value: billingRow }) });
+  assert.equal(plain(await handler(event("GET", "/account/billing", { headers: { Origin: SITE } }))).statusCode, 401);
+  assert.equal(plain(await handler(event("POST", "/account/billing", { headers: auth() }))).statusCode, 405);
+  assert.equal(calls.length, 0);
+  const out = plain(await handler(event("GET", "/account/billing", { headers: auth({ sub: "acc-bill" }) })));
+  assert.equal(out.statusCode, 200);
+  assert.equal(out.headers["cache-control"], "no-store");
+  assert.deepEqual(json(out), { ...billingRow, portalAvailable: false });
+  assert.deepEqual(calls, [{ command: "getBilling", accountId: "acc-bill" }]);
+});
+
 test("H13: a failing store is 503 STORE_UNAVAILABLE without detail; a code fault is 500", async () => {
   const { handler, auth, lines } = setup({ throwing: true });
   const out = plain(await handler(event("GET", "/account/preferences", { headers: auth() })));

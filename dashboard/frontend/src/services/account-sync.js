@@ -59,6 +59,7 @@ export function createAccountApi({ fetch: fetchImpl = (...args) => globalThis.fe
   return {
     session: () => call("POST", "/session"),
     completeOnboarding: () => call("POST", "/onboarding"),
+    getBilling: () => call("GET", "/billing"),
     getPreferences: () => call("GET", "/preferences"),
     putPreferences: (contract, revision) => call("PUT", "/preferences", { body: contract, ifMatch: revision }),
     exportData: () => call("GET", "/export"),

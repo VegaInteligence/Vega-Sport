@@ -7,10 +7,18 @@ import {
   LANG_STORAGE_KEY,
   normalizeLanguage,
 } from "../i18n/config.js";
+import { cleanFantasyLinks } from "./fantasy-leagues.js";
+import { cleanNotificationPrefs } from "./user-preferences.js";
 
 export const THEME_KEY = "statarena.theme";
 /** Fired on window when the theme is set from elsewhere than the toggle (the account's contract). */
 export const THEME_EVENT = "vega:theme";
+export const FANTASY_KEY = "vega.fantasy.v1";
+export const FANTASY_EVENT = "vega:fantasy";
+export const NOTIFICATIONS_KEY = "vega.notifications.v1";
+export const NOTIFICATIONS_EVENT = "vega:notifications";
+export const DEVICE_PUSH_KEY = "vega.device.push.v1";
+export const DEVICE_PUSH_EVENT = "vega:device-push";
 export { LANG_COOKIE, LANG_EVENT, LANG_STORAGE_KEY };
 
 const CHOICES = ["light", "dark", "system"];
@@ -163,4 +171,69 @@ export function applyLanguage(lang, { emit = true } = {}) {
     window.dispatchEvent(new CustomEvent(LANG_EVENT, { detail: normalized }));
   }
   return normalized;
+}
+
+/** Synced fantasy league links ({ fpl: "21918", ... }) kept locally alongside other synced preferences, or null. */
+export function readFantasyLinks() {
+  try {
+    const raw = window.localStorage.getItem(FANTASY_KEY);
+    return raw ? cleanFantasyLinks(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeFantasyLinks(links, { emit = true } = {}) {
+  const clean = cleanFantasyLinks(links);
+  try {
+    if (clean) window.localStorage.setItem(FANTASY_KEY, JSON.stringify(clean));
+    else window.localStorage.removeItem(FANTASY_KEY);
+  } catch {}
+  if (emit && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(FANTASY_EVENT, { detail: clean }));
+  }
+  return clean;
+}
+
+/** Synced notification channel preferences, or null when not customised yet. */
+export function readNotificationPrefs() {
+  try {
+    const raw = window.localStorage.getItem(NOTIFICATIONS_KEY);
+    return raw ? cleanNotificationPrefs(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeNotificationPrefs(prefs, { emit = true } = {}) {
+  const clean = cleanNotificationPrefs(prefs);
+  try {
+    if (clean) window.localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(clean));
+    else window.localStorage.removeItem(NOTIFICATIONS_KEY);
+  } catch {}
+  if (emit && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(NOTIFICATIONS_EVENT, { detail: clean }));
+  }
+  return clean;
+}
+
+/** Device-local push toggle (never synced across devices). */
+export function readDevicePush() {
+  try {
+    return window.localStorage.getItem(DEVICE_PUSH_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeDevicePush(enabled, { emit = true } = {}) {
+  const next = Boolean(enabled);
+  try {
+    if (next) window.localStorage.setItem(DEVICE_PUSH_KEY, "1");
+    else window.localStorage.removeItem(DEVICE_PUSH_KEY);
+  } catch {}
+  if (emit && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(DEVICE_PUSH_EVENT, { detail: next }));
+  }
+  return next;
 }

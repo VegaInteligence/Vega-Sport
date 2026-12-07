@@ -8,10 +8,11 @@
 
 import { sessionTokenCoalescer } from "./session-jwt-cache.js";
 
-/** The six routes: path under /api/account → methods. "" is /api/account itself. */
+/** The account routes: path under /api/account → methods. "" is /api/account itself. */
 export const ACCOUNT_ROUTES = Object.freeze({
   session: ["POST"],
   onboarding: ["POST"],
+  billing: ["GET"],
   preferences: ["GET", "PUT"],
   export: ["GET"],
   "": ["DELETE"],

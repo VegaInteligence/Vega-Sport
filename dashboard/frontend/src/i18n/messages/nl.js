@@ -1189,4 +1189,206 @@ export default Object.freeze({
     "Te veel berichten in korte tijd verstuurd. Wacht een paar minuten.",
   "feedback.errorUnavailable":
     "Het verzenden van feedback per e-mail is tijdelijk niet beschikbaar.",
+  "account.subtitle":
+    "Beheer je profiel, beveiliging, abonnement en voorkeuren.",
+  "account.tabsAria": "Accountsecties",
+  "account.tab.profile": "Profiel",
+  "account.tab.security": "Beveiliging",
+  "account.tab.billing": "Facturering & abonnement",
+  "account.tab.notifications": "Meldingen",
+  "account.tab.assistants": "AI-assistenten",
+  "account.profile.sectionTitle": "Profielgegevens",
+  "account.profile.nameLabel": "Je naam",
+  "account.profile.nameHint":
+    "Voer een weergavenaam in waar je je prettig bij voelt.",
+  "account.profile.namePlaceholder": "Je weergavenaam",
+  "account.profile.emailLabel": "E-mailadres",
+  "account.profile.emailHint":
+    "Het e-mailadres dat aan je inlogaccount is gekoppeld.",
+  "account.profile.saveChanges": "Wijzigingen opslaan",
+  "account.profile.nameSaved": "Profiel bijgewerkt.",
+  "account.profile.nameSaveFailed":
+    "Je naam kon niet worden opgeslagen. Probeer het opnieuw.",
+  "account.profile.themeHint":
+    "Volg je apparaat of kies licht of donker.",
+  "account.profile.languageHint": "Taal voor interface en datumnotatie.",
+  "account.profile.countryHint":
+    "Zet competities uit jouw land vooraan op het overzicht.",
+  "account.profile.cookiesHint":
+    "Pas je voorkeuren voor analyse en privacy aan.",
+  "account.fantasy.sectionTitle": "Fantasy-competities",
+  "account.fantasy.fplTitle": "FPL-ID",
+  "account.fantasy.fplSubtitle":
+    "Koppel je Fantasy Premier League-team voor persoonlijke selecties.",
+  "account.fantasy.fplDescription":
+    "Plak je team-ID of FPL-URL. Je selectie wordt gemarkeerd in tabellen, programma's en wedstrijdpagina's zodra synchronisatie start.",
+  "account.fantasy.fplPlaceholder": "Team-ID, bijv. {example}",
+  "account.fantasy.fplInvalid":
+    "Voer een geldig numeriek FPL-ID in (of plak de URL van je team).",
+  "account.fantasy.fplSaved": "FPL-team #{id} opgeslagen in je account.",
+  "account.fantasy.syncAction": "Opslaan",
+  "account.fantasy.disconnect": "Verwijderen",
+  "account.fantasy.findIdQuestion": "Waar vind ik mijn team-ID?",
+  "account.fantasy.findIdAnswer":
+    "Log in op fantasy.premierleague.com, open het tabblad Points en kopieer het nummer in de URL (…/entry/21918/event/…), of plak de volledige URL hier.",
+  "account.fantasy.otherLeaguesTitle": "Andere landen & Fantasy-competities",
+  "account.fantasy.otherLeaguesHint":
+    "Eredivisie, Ligue 1, LaLiga, Bundesliga, Serie A, UCL…",
+  "account.fantasy.teamPlaceholder": "Team-ID, bijv. {example}",
+  "account.fantasy.invalidId":
+    "Ongeldig ID (gebruik letters, cijfers, punten of koppeltekens).",
+  "account.fantasy.savedStatus": "ID opgeslagen.",
+  "account.fantasy.linkedBadge": "Gekoppeld",
+  "account.fantasy.syncReadyBadge": "Sync klaar",
+  "account.fantasy.syncPlannedBadge": "Gepland",
+  "account.danger.sectionTitle": "Account verwijderen",
+  "account.danger.sectionSubtitle": "Gevarenzone — ga voorzichtig te werk.",
+  "account.danger.confirmHeading": "Weet je het zeker?",
+  "account.danger.activeSubscriptionBadge": "Actief abonnement",
+  "account.danger.description":
+    "Verwijdert je account en alle opgeslagen voorkeuren en favorieten definitief. Deze actie kan niet ongedaan worden gemaakt.",
+  "account.danger.activeSubscriptionCopy":
+    "Er is een actief abonnement. Zeg dit eerst op via Facturering & abonnement voordat je je account verwijdert.",
+  "account.danger.goToBilling": "Abonnement beheren",
+  "account.security.sectionTitle": "Accountbeveiliging",
+  "account.security.passwordTitle": "Wachtwoord",
+  "account.security.passwordSubtitle": "Wijzig je wachtwoord",
+  "account.security.oauthOnlyNote":
+    "Je logt in met Google; er is geen Vega-wachtwoord ingesteld.",
+  "account.security.passwordUnknown": "Inlogmethoden worden gecontroleerd…",
+  "account.security.methodsTitle": "Inlogmethoden",
+  "account.security.methodEmailPassword": "E-mail en wachtwoord",
+  "account.security.exportSubtitle":
+    "Download een JSON-kopie van alle Vega-gegevens van je account.",
+  "account.security.currentDeviceFallback": "Dit apparaat",
+  "account.sessions.sectionTitle": "Actieve sessies",
+  "account.sessions.thisDevice": "Huidige sessie",
+  "account.sessions.loading": "Sessies laden…",
+  "account.sessions.loadError": "Kon actieve sessies niet laden.",
+  "account.sessions.noOthers": "Geen andere actieve sessies",
+  "account.sessions.unknownDevice": "Ander apparaat",
+  "account.sessions.lastActive": "Actief op {date}",
+  "account.sessions.revoke": "Uitloggen",
+  "account.sessions.revokeOthers": "Andere apparaten uitloggen",
+  "account.sessions.revokeFailed":
+    "Kon deze sessie niet beëindigen. Probeer het opnieuw.",
+  "account.billing.currentSection": "Huidig abonnement",
+  "account.billing.managementSection": "Facturatiebeheer",
+  "account.billing.settingsTitle": "Abonnementsinstellingen",
+  "account.billing.settingsSubtitle":
+    "Beheer je abonnement, betaalmethode en facturen.",
+  "account.billing.manageAction": "Abonnement beheren",
+  "account.billing.portalReadyNote":
+    "Je wordt doorgestuurd naar het beveiligde Stripe-portaal om je plan te wijzigen of op te zeggen.",
+  "account.billing.notOpenYet":
+    "Betaalde abonnementen zijn nog niet geopend — de hele site is gratis toegankelijk. Het Stripe-portaal verschijnt hier bij de lancering.",
+  "account.billing.termsLink": "Verkoopvoorwaarden",
+  "account.billing.perMonth": "/ maand",
+  "account.billing.grantedNote":
+    "Toegang rechtstreeks aan je account toegekend buiten Stripe om.",
+  "account.billing.renewsOn": "Wordt verlengd op {date}.",
+  "account.billing.accessUntil": "Toegang actief tot {date}.",
+  "account.billing.trialDaysLeft_one": "Nog {count} proefdag over",
+  "account.billing.trialDaysLeft_other": "Nog {count} proefdagen over",
+  "account.billing.planDesc.free":
+    "Volledige toegang tot de site met gesynchroniseerde clubs, spelers en competities.",
+  "account.billing.planDesc.plus":
+    "Uitgebreide scoutingtools, diepere analysefilters en verbeterde opvolging.",
+  "account.billing.planDesc.pro":
+    "Elke competitie op volledige analytische diepte, plus geavanceerde tools.",
+  "account.billing.planDesc.founder":
+    "Volledige oprichterstoegang tot alle Vega Sport-analyses en toekomstige functies.",
+  "account.billing.status.free": "Gratis",
+  "account.billing.status.active": "Actief",
+  "account.billing.status.trialing": "Proefperiode",
+  "account.billing.status.canceling": "Wordt opgezegd",
+  "account.billing.status.past_due": "Betaling achterstallig",
+  "account.billing.status.canceled": "Opgezegd",
+  "account.billing.status.founder": "Oprichter",
+  "account.billing.status.granted": "Toegekend",
+  "account.billing.banner.canceling.title": "Abonnement wordt opgezegd",
+  "account.billing.banner.canceling.copy":
+    "Je abonnement wordt niet verlengd na de huidige periode.",
+  "account.billing.banner.canceling.copyWithDate":
+    "Je periode eindigt op {date}. Er wordt daarna niets meer afgeschreven.",
+  "account.billing.banner.past_due.title": "Betaling mislukt",
+  "account.billing.banner.past_due.copy":
+    "De laatste betaling is mislukt. Werk je betaalmethode bij om toegang te behouden.",
+  "account.billing.banner.past_due.copyWithDate":
+    "De laatste betaling is mislukt. Werk je kaart bij vóór {date}.",
+  "account.billing.banner.trialing.title": "Gratis proefperiode actief",
+  "account.billing.banner.trialing.copy":
+    "Je gebruikt momenteel je gratis proefperiode.",
+  "account.billing.banner.trialing.copyWithDate":
+    "Je proefperiode eindigt op {date}.",
+  "account.notif.rolloutNotice":
+    "Je meldingsvoorkeuren worden al opgeslagen en gesynchroniseerd met je account. Automatische push- en e-mailbezorging start bij de uitrol.",
+  "account.notif.devicePushTitle": "Push op dit apparaat",
+  "account.notif.devicePushSubtitle":
+    "Schakel in om meldingen in deze browser te ontvangen.",
+  "account.notif.matrixTitle": "Waarover je meldingen krijgt",
+  "account.notif.colPush": "Push",
+  "account.notif.colEmail": "E-mail",
+  "account.notif.matchReportsTitle": "Wedstrijdverslagen",
+  "account.notif.matchReportsDesc":
+    "Hoe je clubs echt speelden, de ochtend na elke wedstrijd. Via push indien ingeschakeld, anders per e-mail.",
+  "account.notif.followClubHint": "Volg een club om deze te ontvangen.",
+  "account.notif.followingClubs_one": "Je volgt {count} club.",
+  "account.notif.followingClubs_other": "Je volgt {count} clubs.",
+  "account.notif.newsletterTitle": "Wekelijks overzicht",
+  "account.notif.newsletterDesc":
+    "Wekelijkse updates, inzichten en hoogtepunten uit de voetbalanalyse.",
+  "account.notif.summaryTitle": "Wat je daadwerkelijk ontvangt",
+  "account.notif.receiveMatchNoTeams":
+    "Niets. Volg een club om deze meldingen te ontvangen.",
+  "account.notif.followClubLink": "Volg een club",
+  "account.notif.receiveMatchBoth":
+    "Via push op dit apparaat en per e-mail na elke wedstrijd.",
+  "account.notif.receiveMatchPush":
+    "Via push op dit apparaat de ochtend na elke wedstrijd.",
+  "account.notif.receiveMatchEmail":
+    "Per e-mail de ochtend na elke wedstrijd van je gevolgde clubs.",
+  "account.notif.receiveMatchPushNeedsDevice":
+    "Push staat aan maar is uitgeschakeld op dit apparaat. Zet push hierboven aan of schakel e-mail in.",
+  "account.notif.receiveMatchOff":
+    "Niets. Zowel push als e-mail staan uit.",
+  "account.notif.receiveNewsletterEmail": "Wekelijks per e-mail.",
+  "account.notif.receiveNewsletterOff": "Niets. E-mail staat uit.",
+  "account.notif.transactionalFootnote":
+    "Account-e-mails, wachtwoordresets, facturatie en beveiligingsmeldingen worden altijd verzonden en staan hier niet bij.",
+  "account.ai.connectionsTitle": "Koppelingen",
+  "account.ai.comingSoon": "Binnenkort",
+  "account.ai.notConnected": "Niet gekoppeld",
+  "account.ai.connectAction": "Koppelen",
+  "account.ai.connectionsNote":
+    "Koppel je Vega Sport-account aan je AI-assistent om live voetbaldata te bevragen zodra de connectoren beschikbaar zijn.",
+  "account.ai.toolsTitle": "Tools per abonnement",
+  "account.ai.colTool": "Tool",
+  "account.ai.included": "Inbegrepen",
+  "account.ai.notIncluded": "Niet inbegrepen",
+  "account.ai.promptsTitle": "Probeer deze eerst",
+  "account.ai.copyAria": "Prompt kopiëren",
+  "account.ai.copiedAria": "Gekopieerd naar klembord",
+  "account.ai.tool.playerStats": "Spelerstatistieken",
+  "account.ai.tool.clubStats": "Clubstatistieken",
+  "account.ai.tool.matchSummary": "Wedstrijdsamenvatting",
+  "account.ai.tool.leagueTable": "Stand",
+  "account.ai.tool.leaderboard": "Ranglijsten",
+  "account.ai.tool.findPlayers": "Spelers zoeken",
+  "account.ai.tool.comparePlayers": "Twee spelers vergelijken",
+  "account.ai.tool.fixtureRun": "Programma & voorspellingen",
+  "account.ai.tool.playingStyle": "Speelstijl van een team",
+  "account.ai.tool.formTrends": "Vormtrends",
+  "account.ai.tool.fantasySquad": "Fantasy-selectiebeoordeling",
+  "account.ai.tool.teamVulnerabilities": "Zwakke plekken van een team",
+  "account.ai.prompt1":
+    "Wie heeft de meeste xG in de Premier League over de laatste 5 speelronden?",
+  "account.ai.prompt2":
+    "Vergelijk Ousmane Dembélé en Bukayo Saka dit seizoen",
+  "account.ai.prompt3":
+    "Beoordeel mijn Fantasy-selectie voor deze speelronde",
+  "account.ai.prompt4":
+    "Verdiende Arsenal zijn laatste wedstrijd te winnen, en wie viel op?",
+  "account.ai.prompt5":
+    "Welke teams hebben de makkelijkste komende 5 wedstrijden?",
 });

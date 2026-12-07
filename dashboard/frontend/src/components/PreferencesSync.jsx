@@ -13,9 +13,13 @@ import {
 import {
   applyLanguage,
   applyTheme,
+  readFantasyLinks,
   readLanguage,
+  readNotificationPrefs,
   readPreferredCompetition,
   readTheme,
+  writeFantasyLinks,
+  writeNotificationPrefs,
   writePreferredCompetition,
 } from "../services/local-preferences.js";
 
@@ -36,6 +40,8 @@ export default function PreferencesSync() {
           theme: readTheme(),
           language: readLanguage(),
           competition: readPreferredCompetition(),
+          fantasy: readFantasyLinks(),
+          notifications: readNotificationPrefs(),
         }),
       // The account's contract, through the existing setters.
       write: (contract) => {
@@ -45,6 +51,8 @@ export default function PreferencesSync() {
         if (next.theme !== readTheme()) applyTheme(next.theme);
         if (next.language && next.language !== readLanguage()) applyLanguage(next.language);
         writePreferredCompetition(next.competition);
+        writeFantasyLinks(next.fantasy ?? null);
+        writeNotificationPrefs(next.notifications ?? null);
       },
     });
   }, [ready]);

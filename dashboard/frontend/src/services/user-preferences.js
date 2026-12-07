@@ -54,6 +54,12 @@
 import { cleanResearch } from "./research-storage.js";
 import { HOME_PRIORITIES } from "./home-priority.js";
 import { normalizeLanguage } from "../i18n/config.js";
+import { cleanFantasyLinks } from "./fantasy-leagues.js";
+
+export const DEFAULT_NOTIFICATION_PREFS = Object.freeze({
+  matchReports: Object.freeze({ push: true, email: false }),
+  newsletter: Object.freeze({ email: false }),
+});
 
 export const CONTRACT_VERSION = 1;
 /** sessionStorage keys holding a visit's memory of the preferences (usePreselect.js): forgotten at sign-out. */
@@ -89,6 +95,26 @@ function research(value) {
   }
 }
 
+/** Normalises account notification preferences, or null when not chosen. Never throws. */
+export function cleanNotificationPrefs(raw) {
+  if (!isObject(raw)) return null;
+  const mr = isObject(raw.matchReports) ? raw.matchReports : null;
+  const nl = isObject(raw.newsletter) ? raw.newsletter : null;
+  const hasAny =
+    (mr && (typeof mr.push === "boolean" || typeof mr.email === "boolean")) ||
+    (nl && typeof nl.email === "boolean");
+  if (!hasAny) return null;
+  return {
+    matchReports: {
+      push: typeof mr?.push === "boolean" ? mr.push : DEFAULT_NOTIFICATION_PREFS.matchReports.push,
+      email: typeof mr?.email === "boolean" ? mr.email : DEFAULT_NOTIFICATION_PREFS.matchReports.email,
+    },
+    newsletter: {
+      email: typeof nl?.email === "boolean" ? nl.email : DEFAULT_NOTIFICATION_PREFS.newsletter.email,
+    },
+  };
+}
+
 /** Any value → a version-1 contract with every key, invalid values at « not chosen ». Never throws. */
 function canonical(value) {
   const c = isObject(value) ? value : {};
@@ -111,6 +137,8 @@ function canonical(value) {
     defaultSeason: pick(c.defaultSeason, SEASON),
     onboarded: c.onboarded === true,
     competition: pick(c.competition, COMPETITION),
+    fantasy: cleanFantasyLinks(c.fantasy),
+    notifications: cleanNotificationPrefs(c.notifications),
     lists: r.lists,
     activeList: r.activeList,
     views: r.views,
@@ -128,7 +156,7 @@ export function validateContract(value) {
 }
 
 /** The site's stores → the contract. Never throws: a damaged store gives its « not chosen » values. */
-export function toContract({ preferences, research: stored, theme, language, competition } = {}) {
+export function toContract({ preferences, research: stored, theme, language, competition, fantasy, notifications } = {}) {
   const p = isObject(preferences) ? preferences : {};
   const r = isObject(stored) ? stored : {};
   return canonical({
@@ -141,6 +169,8 @@ export function toContract({ preferences, research: stored, theme, language, com
     defaultSeason: p.defaultSeason,
     onboarded: p.onboardingComplete,
     competition,
+    fantasy,
+    notifications,
     lists: r.lists,
     activeList: r.activeList,
     views: r.views,
@@ -173,6 +203,8 @@ export function fromContract(contract) {
     }),
     theme: c.theme,
     ...(c.language !== null ? { language: c.language } : {}),
+    ...(c.fantasy !== null ? { fantasy: c.fantasy } : {}),
+    ...(c.notifications !== null ? { notifications: c.notifications } : {}),
     competition: c.competition,
   };
 }

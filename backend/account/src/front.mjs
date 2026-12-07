@@ -22,6 +22,7 @@ export const MAX_BODY = 4 * 1024 * 1024;
 const ROUTES = {
   "/account/session": { POST: "session" },
   "/account/onboarding": { POST: "completeOnboarding" },
+  "/account/billing": { GET: "getBilling" },
   "/account/preferences": { GET: "getPreferences", PUT: "putPreferences" },
   "/account/export": { GET: "export" },
   "/account": { DELETE: "erase" },
@@ -89,6 +90,10 @@ export function createFront({ verifier, origins, keyring, store, neon = null, cl
       return reply(200, { accountId, level, created, isOnboarded, pass: signPass({ accountId, level, now }, keyring), passExpiresAt: now + DEFAULT_LIFETIME });
     },
     completeOnboarding: async (accountId) => reply(200, await store.call("completeOnboarding", { accountId })),
+    getBilling: async (accountId) => {
+      const held = await store.call("getBilling", { accountId });
+      return reply(200, { ...held, portalAvailable: false });
+    },
     getPreferences: async (accountId) => reply(200, await store.call("getPreferences", { accountId })),
     putPreferences: async (accountId, { preferences, ifMatch }) => reply(200, await store.call("putPreferences", { accountId, preferences, ...(ifMatch !== undefined && { ifMatch }) })),
     async export(accountId) {

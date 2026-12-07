@@ -1190,4 +1190,207 @@ export default Object.freeze({
     "Se han enviado demasiados mensajes recientemente. Espera unos minutos.",
   "feedback.errorUnavailable":
     "El envío de comentarios por correo no está disponible temporalmente.",
+  "account.subtitle":
+    "Gestiona tu perfil, seguridad, suscripción y preferencias.",
+  "account.tabsAria": "Secciones de la cuenta",
+  "account.tab.profile": "Perfil",
+  "account.tab.security": "Seguridad",
+  "account.tab.billing": "Facturación y suscripción",
+  "account.tab.notifications": "Notificaciones",
+  "account.tab.assistants": "Asistentes IA",
+  "account.profile.sectionTitle": "Información del perfil",
+  "account.profile.nameLabel": "Tu nombre",
+  "account.profile.nameHint":
+    "Introduce el nombre visible con el que te sientas cómodo.",
+  "account.profile.namePlaceholder": "Tu nombre visible",
+  "account.profile.emailLabel": "Correo electrónico",
+  "account.profile.emailHint":
+    "La dirección asociada a tu cuenta de inicio de sesión.",
+  "account.profile.saveChanges": "Guardar cambios",
+  "account.profile.nameSaved": "Perfil actualizado.",
+  "account.profile.nameSaveFailed":
+    "No se pudo guardar tu nombre. Inténtalo de nuevo.",
+  "account.profile.themeHint":
+    "Sigue la configuración del dispositivo o elige claro u oscuro.",
+  "account.profile.languageHint": "Idioma de la interfaz y de las fechas.",
+  "account.profile.countryHint":
+    "Destaca las competiciones de tu país en el inicio.",
+  "account.profile.cookiesHint":
+    "Actualiza tus opciones de analítica y privacidad.",
+  "account.fantasy.sectionTitle": "Ligas Fantasy",
+  "account.fantasy.fplTitle": "ID de FPL",
+  "account.fantasy.fplSubtitle":
+    "Vincula tu equipo de Fantasy Premier League para recomendaciones personalizadas.",
+  "account.fantasy.fplDescription":
+    "Pega tu ID de equipo o la URL de FPL. Tu plantilla se destacará en tablas, calendarios y partidos en cuanto se active la sincronización.",
+  "account.fantasy.fplPlaceholder": "ID de equipo, ej. {example}",
+  "account.fantasy.fplInvalid":
+    "Introduce un ID numérico válido de FPL (o pega la URL de tu equipo).",
+  "account.fantasy.fplSaved": "Equipo FPL #{id} guardado en tu cuenta.",
+  "account.fantasy.syncAction": "Guardar",
+  "account.fantasy.disconnect": "Quitar",
+  "account.fantasy.findIdQuestion": "¿Dónde encuentro mi ID de equipo?",
+  "account.fantasy.findIdAnswer":
+    "Inicia sesión en fantasy.premierleague.com, abre la pestaña Points y copia el número de la URL (…/entry/21918/event/…), o pega la URL completa aquí.",
+  "account.fantasy.otherLeaguesTitle": "Otros países y ligas Fantasy",
+  "account.fantasy.otherLeaguesHint":
+    "LaLiga, Ligue 1, Bundesliga, Serie A, UCL, Cartola…",
+  "account.fantasy.teamPlaceholder": "ID de equipo, ej. {example}",
+  "account.fantasy.invalidId":
+    "ID no válido (usa letras, números, puntos o guiones).",
+  "account.fantasy.savedStatus": "ID guardado.",
+  "account.fantasy.linkedBadge": "Vinculado",
+  "account.fantasy.syncReadyBadge": "Sincr. lista",
+  "account.fantasy.syncPlannedBadge": "Próximamente",
+  "account.danger.sectionTitle": "Eliminar cuenta",
+  "account.danger.sectionSubtitle": "Zona peligrosa — procede con precaución.",
+  "account.danger.confirmHeading": "¿Estás seguro?",
+  "account.danger.activeSubscriptionBadge": "Suscripción activa",
+  "account.danger.description":
+    "Elimina permanentemente tu cuenta junto con tus preferencias y favoritos guardados. Esta acción es irreversible.",
+  "account.danger.activeSubscriptionCopy":
+    "Existe una suscripción activa. Cancélala en Facturación antes de eliminar tu cuenta.",
+  "account.danger.goToBilling": "Gestionar suscripción",
+  "account.security.sectionTitle": "Seguridad de la cuenta",
+  "account.security.passwordTitle": "Contraseña",
+  "account.security.passwordSubtitle": "Cambia tu contraseña",
+  "account.security.oauthOnlyNote":
+    "Inicias sesión con Google; esta cuenta no tiene contraseña de Vega.",
+  "account.security.passwordUnknown":
+    "Comprobando tus métodos de acceso…",
+  "account.security.methodsTitle": "Métodos de acceso",
+  "account.security.methodEmailPassword": "Correo y contraseña",
+  "account.security.exportSubtitle":
+    "Descarga una copia JSON con todos los datos de Vega de tu cuenta.",
+  "account.security.currentDeviceFallback": "Este dispositivo",
+  "account.sessions.sectionTitle": "Sesiones activas",
+  "account.sessions.thisDevice": "Sesión actual",
+  "account.sessions.loading": "Cargando sesiones…",
+  "account.sessions.loadError": "No se pudieron cargar tus sesiones activas.",
+  "account.sessions.noOthers": "No hay otras sesiones activas",
+  "account.sessions.unknownDevice": "Otro dispositivo",
+  "account.sessions.lastActive": "Activo el {date}",
+  "account.sessions.revoke": "Cerrar",
+  "account.sessions.revokeOthers": "Cerrar otros dispositivos",
+  "account.sessions.revokeFailed":
+    "No se pudo cerrar esa sesión. Inténtalo de nuevo.",
+  "account.billing.currentSection": "Suscripción actual",
+  "account.billing.managementSection": "Gestión de facturación",
+  "account.billing.settingsTitle": "Ajustes de suscripción",
+  "account.billing.settingsSubtitle":
+    "Gestiona tu plan, método de pago y facturas.",
+  "account.billing.manageAction": "Gestionar suscripción",
+  "account.billing.portalReadyNote":
+    "Serás redirigido al portal seguro de Stripe para modificar o cancelar tu plan.",
+  "account.billing.notOpenYet":
+    "Las suscripciones de pago aún no están abiertas: todo el sitio es gratuito. El portal de Stripe aparecerá aquí al abrir los planes.",
+  "account.billing.termsLink": "Condiciones de venta",
+  "account.billing.perMonth": "/ mes",
+  "account.billing.grantedNote":
+    "Acceso concedido directamente a tu cuenta, fuera de Stripe.",
+  "account.billing.renewsOn": "Se renueva el {date}.",
+  "account.billing.accessUntil": "Acceso activo hasta el {date}.",
+  "account.billing.trialDaysLeft_one": "Queda {count} día de prueba",
+  "account.billing.trialDaysLeft_other": "Quedan {count} días de prueba",
+  "account.billing.planDesc.free":
+    "Acceso completo al sitio con clubes, jugadores y competiciones sincronizados.",
+  "account.billing.planDesc.plus":
+    "Herramientas avanzadas de scouting, filtros más profundos y seguimiento ampliado.",
+  "account.billing.planDesc.pro":
+    "Todas las ligas que cubrimos al máximo nivel analítico y herramientas avanzadas.",
+  "account.billing.planDesc.founder":
+    "Acceso completo de fundador a todos los análisis y futuras funciones de Vega Sport.",
+  "account.billing.status.free": "Gratis",
+  "account.billing.status.active": "Activa",
+  "account.billing.status.trialing": "Prueba",
+  "account.billing.status.canceling": "Cancelando",
+  "account.billing.status.past_due": "Pago pendiente",
+  "account.billing.status.canceled": "Cancelada",
+  "account.billing.status.founder": "Fundador",
+  "account.billing.status.granted": "Concedido",
+  "account.billing.banner.canceling.title": "Suscripción en cancelación",
+  "account.billing.banner.canceling.copy":
+    "Tu suscripción no se renovará al finalizar el período actual.",
+  "account.billing.banner.canceling.copyWithDate":
+    "Tu período termina el {date}. No se realizará ningún cargo adicional.",
+  "account.billing.banner.past_due.title": "Pago pendiente",
+  "account.billing.banner.past_due.copy":
+    "Falló el último cobro. Actualiza tu método de pago para mantener el acceso.",
+  "account.billing.banner.past_due.copyWithDate":
+    "Falló el último cobro. Actualiza tu tarjeta antes del {date} para evitar interrupciones.",
+  "account.billing.banner.trialing.title": "Prueba gratuita activa",
+  "account.billing.banner.trialing.copy":
+    "Actualmente disfrutas de tu período de prueba.",
+  "account.billing.banner.trialing.copyWithDate":
+    "Tu prueba termina el {date}.",
+  "account.notif.rolloutNotice":
+    "Tus preferencias de notificación ya se guardan y sincronizan en tu cuenta. El envío automático push y por correo se activará al lanzar las alertas.",
+  "account.notif.devicePushTitle": "Push en este dispositivo",
+  "account.notif.devicePushSubtitle":
+    "Actívalo para recibir notificaciones en este navegador.",
+  "account.notif.matrixTitle": "Qué notificaciones recibes",
+  "account.notif.colPush": "Push",
+  "account.notif.colEmail": "Correo",
+  "account.notif.matchReportsTitle": "Informes de partido",
+  "account.notif.matchReportsDesc":
+    "Cómo jugó realmente tu club, la mañana siguiente a cada partido. Por push si está activo, si no por correo.",
+  "account.notif.followClubHint": "Sigue a un club para recibirlos.",
+  "account.notif.followingClubs_one": "Sigues a {count} club.",
+  "account.notif.followingClubs_other": "Sigues a {count} clubes.",
+  "account.notif.newsletterTitle": "Boletín semanal",
+  "account.notif.newsletterDesc":
+    "Resumen semanal, análisis y novedades de fútbol.",
+  "account.notif.summaryTitle": "Lo que realmente recibirás",
+  "account.notif.receiveMatchNoTeams":
+    "Nada. Sigue a un club para activar estas alertas.",
+  "account.notif.followClubLink": "Seguir a un club",
+  "account.notif.receiveMatchBoth":
+    "Por push en este dispositivo y por correo tras cada partido.",
+  "account.notif.receiveMatchPush":
+    "Por push en este dispositivo la mañana siguiente a cada partido.",
+  "account.notif.receiveMatchEmail":
+    "Por correo la mañana siguiente a cada partido de tus clubes seguidos.",
+  "account.notif.receiveMatchPushNeedsDevice":
+    "El push está activo pero desactivado en este dispositivo. Activa el push arriba o activa el correo.",
+  "account.notif.receiveMatchOff":
+    "Nada. Tanto push como correo están desactivados.",
+  "account.notif.receiveNewsletterEmail": "Semanalmente por correo.",
+  "account.notif.receiveNewsletterOff": "Nada. El correo está desactivado.",
+  "account.notif.transactionalFootnote":
+    "Los correos de cuenta, restablecimiento de contraseña, facturación y seguridad se envían siempre y no aparecen aquí.",
+  "account.ai.connectionsTitle": "Conexiones",
+  "account.ai.comingSoon": "Próximamente",
+  "account.ai.notConnected": "No conectado",
+  "account.ai.connectAction": "Conectar",
+  "account.ai.connectionsNote":
+    "Conecta tu cuenta de Vega Sport a tu asistente de IA para consultar datos en directo en cuanto se lancen los conectores.",
+  "account.ai.toolsTitle": "Herramientas por plan",
+  "account.ai.colTool": "Herramienta",
+  "account.ai.included": "Incluido",
+  "account.ai.notIncluded": "No incluido",
+  "account.ai.promptsTitle": "Prueba primero con esto",
+  "account.ai.copyAria": "Copiar consulta",
+  "account.ai.copiedAria": "Copiado al portapapeles",
+  "account.ai.tool.playerStats": "Estadísticas de jugador",
+  "account.ai.tool.clubStats": "Estadísticas de club",
+  "account.ai.tool.matchSummary": "Resumen de partido",
+  "account.ai.tool.leagueTable": "Clasificación",
+  "account.ai.tool.leaderboard": "Rankings",
+  "account.ai.tool.findPlayers": "Buscar jugadores",
+  "account.ai.tool.comparePlayers": "Comparar dos jugadores",
+  "account.ai.tool.fixtureRun": "Calendario y previsiones",
+  "account.ai.tool.playingStyle": "Estilo de juego del equipo",
+  "account.ai.tool.formTrends": "Tendencias de forma",
+  "account.ai.tool.fantasySquad": "Revisión de plantilla Fantasy",
+  "account.ai.tool.teamVulnerabilities": "Vulnerabilidades del equipo",
+  "account.ai.prompt1":
+    "¿Quién acumula más xG en la Premier League en las últimas 5 jornadas?",
+  "account.ai.prompt2":
+    "Compara a Ousmane Dembélé y Bukayo Saka esta temporada",
+  "account.ai.prompt3":
+    "Revisa mi plantilla Fantasy para esta jornada",
+  "account.ai.prompt4":
+    "¿Mereció ganar el Arsenal su último partido y quién destacó?",
+  "account.ai.prompt5":
+    "¿Qué equipos tienen los 5 próximos partidos más asequibles?",
 });
