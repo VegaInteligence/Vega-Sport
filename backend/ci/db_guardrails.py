@@ -571,6 +571,50 @@ def _find_function_node(tree: ast.AST, func_name: str) -> ast.FunctionDef | None
 # ---------------------------------------------------------------------------
 
 
+def _extract_do_body(stmt: str) -> str | None:
+    """Extract the executable body from a PostgreSQL DO $$ ... $$ or DO '...' statement."""
+    m_dq = re.search(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$(.*)\$\1\$", stmt, re.S)
+    if m_dq:
+        return m_dq.group(2)
+    m_sq = re.search(r"'((?:[^']|'')*)'", stmt, re.S)
+    if m_sq:
+        return m_sq.group(1).replace("''", "'")
+    return None
+
+
+def _strip_plpgsql_control_prefix(inner: str) -> str:
+    """Strip leading PL/pgSQL block/control prefixes so inner executable DDL statements are start-anchored."""
+    cur = inner.strip()
+    while True:
+        nxt = re.sub(r"^<<[^>]+>>\s*", "", cur)
+        nxt = re.sub(r"^DECLARE\b.*?\bBEGIN\b\s*", "", nxt, flags=re.I | re.S)
+        nxt = re.sub(r"^(?:BEGIN|LOOP|ELSE|EXCEPTION)\b\s*", "", nxt, flags=re.I)
+        nxt = re.sub(r"^(?:IF|ELSIF|WHEN)\b.*?\bTHEN\b\s*", "", nxt, flags=re.I | re.S)
+        nxt = re.sub(r"^(?:WHILE|FOR|FOREACH)\b.*?\bLOOP\b\s*", "", nxt, flags=re.I | re.S)
+        if nxt == cur:
+            break
+        cur = nxt.strip()
+    return cur
+
+
+def _expand_online_m2_statements(stmts: list[str]) -> list[tuple[str, bool]]:
+    """Expand DO blocks into their immediately executed inner statements; mark each with allow_create_exempt."""
+    expanded: list[tuple[str, bool]] = []
+    for stmt in stmts:
+        if re.match(r"^\s*DO\b", stmt, re.I):
+            body = _extract_do_body(stmt)
+            if body is None:
+                expanded.append((stmt, False))
+                continue
+            for inner in split_sql_statements(strip_sql_comments(body)):
+                cleaned = _strip_plpgsql_control_prefix(inner)
+                if cleaned:
+                    expanded.append((cleaned, False))
+        else:
+            expanded.append((stmt, True))
+    return expanded
+
+
 def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
     violations: list[Violation] = []
     clean = strip_sql_comments(raw_sql)
@@ -612,7 +656,17 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 return f"{user_search_path[0]}.{norm}"
             return f"<no_user_schema>.{norm}"
 
-        for stmt in stmts:
+        for stmt, allow_create_exempt in _expand_online_m2_statements(stmts):
+            if not allow_create_exempt and re.match(r"^\s*(?:DO|EXECUTE)\b", stmt, re.I):
+                violations.append(
+                    Violation(
+                        "M2",
+                        path_label,
+                        "`-- vega:online` migration runs dynamic `EXECUTE` or unparseable `DO` block whose locking behavior cannot be verified statically. Omit `-- vega:online`.",
+                    )
+                )
+                continue
+
             if re.match(r"^\s*RESET\s+search_path\b", stmt, re.I):
                 user_search_path = ["public"]
                 continue
@@ -788,7 +842,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 f"`-- vega:online` migration adds a foreign key `REFERENCES {ref_target}` onto pre-existing table `{ref_target}` (acquires SHARE ROW EXCLUSIVE lock). Use triggers or omit `-- vega:online`.",
                             )
                         )
-            if new_tbl is not None:
+            if new_tbl is not None and allow_create_exempt:
                 created_tables.add(new_tbl)
 
     # M3: SECURITY DEFINER hygiene (safe SET search_path + statement-order effective ACL validation:

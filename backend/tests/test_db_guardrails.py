@@ -161,10 +161,26 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "do_block_alter_existing_table",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nDO $$ BEGIN ALTER TABLE core.matches ADD COLUMN bad int; END $$;\n",
             ),
+            (
+                "do_block_truncate_existing_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDO $$ BEGIN TRUNCATE core.matches; END $$;\n",
+            ),
+            (
+                "do_block_drop_existing_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDO $$ BEGIN IF true THEN DROP TABLE core.matches; END IF; END $$;\n",
+            ),
+            (
+                "do_block_dynamic_execute",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDO $$ BEGIN EXECUTE 'TRUNCATE core.matches'; END $$;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
                 self.assertIn("M2", rules, f"expected M2 violation for {label}")
+
+        # Benign DO block without DDL passes M2.
+        good_do_block = "-- vega:online\nSET LOCAL lock_timeout = '3s';\nDO $$ BEGIN PERFORM 1; END $$;\n"
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_good_do.sql", good_do_block), [])
 
         # Deferred function body containing ALTER TABLE is NOT executed during migration (online-safe).
         good_deferred_fn = """-- vega:online
