@@ -31,6 +31,8 @@ import {
 } from "../services/account-page.js";
 import { accountSummary } from "../services/account-summary.js";
 import { parseFantasyInput } from "../services/fantasy-leagues.js";
+import { syncFantasyProvider } from "../services/fantasy-client.js";
+import useFantasySquads from "../hooks/useFantasySquads.js";
 import { menuCountries } from "../services/home-country.js";
 import {
   applyTheme,
@@ -103,9 +105,12 @@ function useTheme() {
   return [theme, choose];
 }
 
-/** Synced fantasy league links ({ fpl: "21918", ... }) stored locally and synced through the preferences contract. */
-function useFantasyLinks() {
+/** Synced fantasy league links ({ fpl: "21918", ... }) + synced squads & ready-made watchlists. */
+function useFantasyLinks(season) {
+  const fantasySquads = useFantasySquads();
   const [links, setLinks] = useState(() => ({}));
+  const [syncingId, setSyncingId] = useState("");
+
   useEffect(() => {
     const syncLocal = () => setLinks(readFantasyLinks() || {});
     syncLocal();
@@ -123,15 +128,77 @@ function useFantasyLinks() {
     return { ok: true, id: parsed.id };
   }, []);
 
-  const removeLink = useCallback((providerId) => {
-    const current = { ...(readFantasyLinks() || {}) };
-    delete current[providerId];
-    const clean = writeFantasyLinks(current) || {};
-    setLinks(clean);
-    preferencesChanged();
-  }, []);
+  const syncLive = useCallback(
+    async (providerId, raw, { subTeamId = "" } = {}) => {
+      const parsed = parseFantasyInput(providerId, raw);
+      if (!parsed.ok) return { ok: false, code: "INVALID_ID", reason: parsed.reason };
+      setSyncingId(providerId);
+      try {
+        const result = await syncFantasyProvider({
+          providerId,
+          teamId: parsed.id,
+          subTeamId,
+          season: season || "",
+        });
+        if (!result.ok) return result;
+        if (result.needsTeamSelection) return result;
+        const storedId = result.teamId || parsed.id;
+        const next = { ...(readFantasyLinks() || {}), [providerId]: storedId };
+        const clean = writeFantasyLinks(next) || {};
+        setLinks(clean);
+        fantasySquads.saveSquad(providerId, result, season || "");
+        return { ...result, id: storedId };
+      } finally {
+        setSyncingId((current) => (current === providerId ? "" : current));
+      }
+    },
+    [fantasySquads, season],
+  );
 
-  return { links, saveLink, removeLink };
+  const saveManualSquad = useCallback(
+    (providerId, rawId, players, { teamName = "" } = {}) => {
+      const parsed = parseFantasyInput(providerId, rawId || teamName || providerId);
+      if (!parsed.ok) return parsed;
+      const next = { ...(readFantasyLinks() || {}), [providerId]: parsed.id };
+      const clean = writeFantasyLinks(next) || {};
+      setLinks(clean);
+      const saved = fantasySquads.saveSquad(
+        providerId,
+        {
+          providerId,
+          teamId: parsed.id,
+          teamName: teamName || parsed.id,
+          syncMode: "squad_import",
+          syncedAt: new Date().toISOString(),
+          players,
+        },
+        season || "",
+      );
+      return { ok: true, id: parsed.id, squad: saved };
+    },
+    [fantasySquads, season],
+  );
+
+  const removeLink = useCallback(
+    (providerId) => {
+      const current = { ...(readFantasyLinks() || {}) };
+      delete current[providerId];
+      const clean = writeFantasyLinks(current) || {};
+      setLinks(clean);
+      fantasySquads.removeSquad(providerId);
+    },
+    [fantasySquads],
+  );
+
+  return {
+    links,
+    squads: fantasySquads.squads,
+    syncingId,
+    saveLink,
+    syncLive,
+    saveManualSquad,
+    removeLink,
+  };
 }
 
 /** Synced notification channel preferences + device-local push toggle. */
@@ -359,7 +426,7 @@ export function useAccountPage() {
   const authMethods = useAuthMethods(ready);
   const sessions = useActiveSessions(ready, account.session);
   const { billing, billingLoading } = useAccountBilling(ready, sync, account.level);
-  const fantasy = useFantasyLinks();
+  const fantasy = useFantasyLinks(f.season);
   const notifications = useNotificationSettings(summary.counts.clubs);
 
   async function leave(force = false) {

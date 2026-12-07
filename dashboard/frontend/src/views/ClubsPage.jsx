@@ -28,8 +28,12 @@ import { Media, Pager, Empty, Skeleton } from "../components/UI.jsx";
 const ClubScoutProfile = lazy(
   () => import("../components/ClubScoutProfile.jsx"),
 );
+const FantasyClubDashboard = lazy(
+  () => import("../components/FantasyClubDashboard.jsx"),
+);
 import StandingsClubProfile from "../components/StandingsClubProfile.jsx";
 import { ResearchLists, useHasSaved } from "../components/ResearchUI.jsx";
+import useFantasySquads from "../hooks/useFantasySquads.js";
 import PageFeedback from "../components/PageFeedback.jsx";
 import usePreselect, { isPreselectCleared } from "../hooks/usePreselect.js";
 import { clubsCountry } from "../services/preference-effects.js";
@@ -59,13 +63,16 @@ const EMPTY_FIXTURES = [];
 // different size. Twenty-four cards fit both three- and four-column grids.
 const DIRECTORY_PAGE_SIZE = 24;
 
-function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
+function ClubsViewSwitch({ activeView = "explore", savedFirst = false, hasFantasy = false, href }) {
   const { t } = useI18n();
   const tabs = [
-    ["explore", t("clubs.explore"), !saved],
-    ["saved", t("clubs.myClubs"), saved],
+    ["explore", t("clubs.explore"), activeView === "explore"],
+    ["saved", t("clubs.myClubs"), activeView === "saved"],
   ];
   if (savedFirst) tabs.reverse();
+  if (hasFantasy) {
+    tabs.push(["fantasy", t("account.fantasy.filterMySquad"), activeView === "fantasy"]);
+  }
   return (
     <nav className="matches-view-switch" aria-label={t("clubs.viewAria")}>
       {tabs.map(([view, label, current]) => (
@@ -116,7 +123,8 @@ export default function ClubsPage() {
     [paging, setPaging] = useState({ key: "", page: 1 });
   const params = useStaticQuery(useSearchParams()),
     id = params.get("id") || f.entityId || null,
-    hasSavedClubs = useHasSaved("clubs");
+    hasSavedClubs = useHasSaved("clubs"),
+    hasFantasy = useFantasySquads().hasFantasyPlayers;
   const manifestCountries = useMemo(() => {
     const scopeIds = directoryScopeIds(f.manifest, f.season, f.focus);
     const scopeSet = scopeIds ? new Set(scopeIds) : null;
@@ -147,10 +155,12 @@ export default function ClubsPage() {
     summaryRef = useRef(null);
   const search = normalizeText(useDeferredValue(query)),
     remoteQuery = useDebouncedValue(search),
+    fantasyView = params.get("clubsView") === "fantasy",
     savedView =
-      params.get("clubsView") === "saved" ||
-      (!params.get("clubsView") && hasSavedClubs),
-    directoryView = !id && !savedView && !fromStandings,
+      !fantasyView &&
+      (params.get("clubsView") === "saved" ||
+        (!params.get("clubsView") && hasSavedClubs)),
+    directoryView = !id && !savedView && !fantasyView && !fromStandings,
     layout = { capacity: DIRECTORY_PAGE_SIZE, height: undefined },
     remoteKey = [
       f.season,
@@ -426,15 +436,21 @@ export default function ClubsPage() {
             cup={params.get("clubCup") === "1"}
           />
         )
-      ) : params.get("clubsView") === "saved" ||
-        (!params.get("clubsView") && hasSavedClubs) ? (
+      ) : fantasyView ? (
         <>
-          <ClubsViewSwitch saved savedFirst={hasSavedClubs} href={f.href} />
+          <ClubsViewSwitch activeView="fantasy" savedFirst={hasSavedClubs} hasFantasy href={f.href} />
+          <Suspense fallback={<Skeleton data-page-loading="" kind="table" lines={8} label={t("fantasyClub.loading")} />}>
+            <FantasyClubDashboard />
+          </Suspense>
+        </>
+      ) : savedView ? (
+        <>
+          <ClubsViewSwitch activeView="saved" savedFirst={hasSavedClubs} hasFantasy={hasFantasy} href={f.href} />
           <ResearchLists kind="clubs" />
         </>
       ) : (
         <>
-          <ClubsViewSwitch savedFirst={hasSavedClubs} href={f.href} />
+          <ClubsViewSwitch activeView="explore" savedFirst={hasSavedClubs} hasFantasy={hasFantasy} href={f.href} />
           <div className="clubs-toolbar club-directory-toolbar">
             <label className="home-settings-search club-directory-search">
               <Icon name="search" />

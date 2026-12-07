@@ -1387,12 +1387,14 @@ html:not([data-theme="light"]) .account-switch-thumb {
   animation: account-rise 0.22s var(--acc-ease) both;
 }
 .account-league-code {
-  display: inline-grid;
+  display: inline-flex;
   flex-shrink: 0;
-  place-items: center;
-  min-width: 40px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 44px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: 999px;
   background: var(--pill-quiet);
   color: var(--muted);
@@ -1400,6 +1402,13 @@ html:not([data-theme="light"]) .account-switch-thumb {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.06em;
+}
+.account-league-flag {
+  width: 14px;
+  height: 10px;
+  border-radius: 2px;
+  background-size: cover;
+  flex-shrink: 0;
 }
 .account-league-code.is-featured {
   background: var(--pill-fill);
@@ -1502,6 +1511,307 @@ html:not([data-theme="light"]) .account-switch-thumb {
 .account-league > .account-feedback {
   grid-column: 2 / -1;
   margin: 0;
+}
+.account-league-ext {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  opacity: 0.72;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+.account-league-ext:hover {
+  opacity: 1;
+  color: var(--ink-strong);
+}
+.account-league-extra {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--acc-line);
+}
+.account-leagues-hub {
+  display: grid;
+  gap: 12px;
+  padding: 4px 16px 16px;
+  animation: account-rise 0.24s var(--acc-ease) both;
+}
+.account-leagues-hub-open {
+  padding: 18px var(--acc-pad) 20px;
+}
+.account-leagues-hub .account-league-list {
+  padding: 0;
+  animation: none;
+}
+.account-leagues-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 2px 2px;
+}
+.account-region-tabs {
+  flex-wrap: wrap;
+}
+.account-leagues-search {
+  flex: 1 1 210px;
+  max-width: 280px;
+}
+:root .account .account-leagues-search .account-input-sm {
+  width: 100%;
+  padding-right: 32px;
+  background: var(--surface);
+}
+.account-leagues-empty {
+  padding: 18px 12px;
+  text-align: center;
+}
+.account-spin {
+  animation: account-spin 0.85s linear infinite;
+}
+@keyframes account-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Synced squad preview card & player chip strip */
+.account-squad-panel {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--acc-radius-in);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--acc-line);
+}
+.account-squad-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.account-squad-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.account-squad-name {
+  color: var(--ink-strong);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.account-squad-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.account-squad-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.account-squad-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.account-squad-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  background: var(--acc-foot);
+  box-shadow: inset 0 0 0 1px var(--acc-line);
+  font-size: 12px;
+  color: var(--ink);
+  transition: box-shadow 0.14s ease, background-color 0.14s ease;
+}
+.account-squad-chip > a,
+.account-squad-chip > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px 4px 6px;
+  color: inherit;
+  text-decoration: none;
+}
+.account-squad-chip > a:hover {
+  color: var(--ink-strong);
+}
+.account-squad-chip[data-matched="false"] {
+  opacity: 0.65;
+  box-shadow: inset 0 0 0 1px dashed var(--acc-line);
+}
+.account-squad-chip[data-bench="true"] {
+  opacity: 0.78;
+}
+.account-squad-chip.is-editable {
+  gap: 5px;
+  padding: 3px 6px 3px 4px;
+}
+.account-squad-avatar {
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.account-squad-player-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.account-squad-cap,
+.account-cap-toggle {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.account-cap-toggle {
+  background: var(--pill-quiet);
+  color: var(--muted);
+  cursor: pointer;
+}
+.account-cap-toggle.is-captain {
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+}
+.account-squad-bench {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+.account-chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.account-chip-remove:hover {
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
+}
+.account-squad-more {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Inline Squad Builder & Bulk Paste Importer */
+.account-builder {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--acc-radius-in);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--acc-line);
+}
+.account-builder-head,
+.account-builder-foot,
+.account-builder-paste-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.account-builder-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.account-builder-search,
+.account-builder-paste,
+.account-cartola-search {
+  display: grid;
+  gap: 8px;
+}
+:root .account .account-builder .account-input-sm,
+:root .account .account-cartola-search .account-input-sm,
+:root .account .account-fantrax-pick select.account-input-sm {
+  width: 100%;
+  background: var(--acc-foot);
+}
+:root .account .account-textarea {
+  width: 100%;
+  min-height: 88px;
+  padding: 10px 12px;
+  border: 1px solid var(--acc-line);
+  border-radius: var(--acc-radius-in);
+  background: var(--acc-foot);
+  color: var(--ink-strong);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.account-builder-results {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border-radius: var(--acc-radius-in);
+  background: var(--acc-foot);
+  box-shadow: inset 0 0 0 1px var(--acc-line);
+}
+.account-builder-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: calc(var(--acc-radius-in) - 2px);
+  background: transparent;
+  color: var(--ink-strong);
+  text-align: left;
+  cursor: pointer;
+}
+.account-builder-result:hover:not(:disabled) {
+  background: var(--surface);
+}
+.account-builder-result:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.account-builder-result-copy {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 13px;
+}
+.account-builder-result-copy small {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.account-builder-add {
+  color: var(--muted);
+  flex-shrink: 0;
 }
 
 /* ----------------------------------------------------------------- Profile: favourites & competitions */

@@ -20,6 +20,7 @@ const SAID = new Set(["failed", "stopped", "unavailable"]);
 /** Canonical settings tabs in display order. */
 export const ACCOUNT_TABS = Object.freeze([
   Object.freeze({ id: "profile", hash: "" }),
+  Object.freeze({ id: "fantasy", hash: "fantasy" }),
   Object.freeze({ id: "security", hash: "securite" }),
   Object.freeze({ id: "billing", hash: "abonnement" }),
   Object.freeze({ id: "notifications", hash: "notifications" }),
@@ -32,7 +33,7 @@ const HASH_TARGETS = Object.freeze({
   profile: { tab: "profile", anchor: null },
   favoris: { tab: "profile", anchor: "favoris" },
   parametres: { tab: "profile", anchor: "parametres" },
-  fantasy: { tab: "profile", anchor: "fantasy" },
+  fantasy: { tab: "fantasy", anchor: "fantasy" },
   securite: { tab: "security", anchor: "securite" },
   security: { tab: "security", anchor: "securite" },
   abonnement: { tab: "billing", anchor: "abonnement" },

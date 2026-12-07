@@ -22,6 +22,7 @@ import {
   writeNotificationPrefs,
   writePreferredCompetition,
 } from "../services/local-preferences.js";
+import { readFantasySquads, writeFantasySquads } from "../services/fantasy-squads.js";
 
 export default function PreferencesSync() {
   const f = useFootballData();
@@ -52,6 +53,15 @@ export default function PreferencesSync() {
         if (next.language && next.language !== readLanguage()) applyLanguage(next.language);
         writePreferredCompetition(next.competition);
         writeFantasyLinks(next.fantasy ?? null);
+        // Prune local squad caches for providers no longer linked (e.g. sign-out or remote disconnect).
+        const allowedLinks = next.fantasy || {};
+        const currentSquads = readFantasySquads();
+        const prunedSquads = Object.fromEntries(
+          Object.entries(currentSquads).filter(([id]) => Boolean(allowedLinks[id])),
+        );
+        if (Object.keys(prunedSquads).length !== Object.keys(currentSquads).length) {
+          writeFantasySquads(prunedSquads);
+        }
         writeNotificationPrefs(next.notifications ?? null);
       },
     });

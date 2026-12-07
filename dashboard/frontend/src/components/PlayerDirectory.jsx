@@ -6,6 +6,9 @@ import {
   useFootballFilters,
 } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
+import useFantasySquads from "../hooks/useFantasySquads.js";
+import { FantasyBadges } from "./FantasyBadge.jsx";
+import PageFeedback from "./PageFeedback.jsx";
 import { playerSelection } from "../services/research-storage.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
 import { number } from "../services/format.js";
@@ -54,6 +57,8 @@ export default function PlayerDirectory({
   onRanking,
   pagination,
   onPage,
+  fantasyOnly = false,
+  onFantasyOnly,
 }) {
   const f = useFootballData(),
     flt = useFootballFilters(),
@@ -62,9 +67,14 @@ export default function PlayerDirectory({
       [f.season, f.focus, flt.filters],
     ),
     r = useResearch(),
+    fantasy = useFantasySquads(),
     { t } = useI18n(),
     params = useSearchParams();
   const [page, setPage] = useState({ rows: null, value: 1 });
+  const [localFantasyOnly, setLocalFantasyOnly] = useState(false);
+  const activeFantasyOnly = onFantasyOnly ? fantasyOnly : localFantasyOnly;
+  const toggleFantasyOnly = () =>
+    onFantasyOnly ? onFantasyOnly(!fantasyOnly) : setLocalFantasyOnly((on) => !on);
   // « Forme » (VI-40): the rises, falls or rising playing time replace the table.
   const form = formFilter(params);
   const setForm = (value) => {
@@ -95,12 +105,16 @@ export default function PlayerDirectory({
       ? t(LABEL_KEYS[key])
       : localizeMetricLabel(key, t, SCOUT_METRICS[key]?.label),
   ]);
-  const total = pagination?.total ?? rows.length,
-    pages = pagination?.pages ?? Math.max(1, Math.ceil(rows.length / 20)),
+  const filteredRows =
+    activeFantasyOnly && !onFantasyOnly && fantasy.hasFantasyPlayers
+      ? rows.filter((row) => fantasy.playerIds.has(row.playerId))
+      : rows;
+  const total = pagination?.total ?? filteredRows.length,
+    pages = pagination?.pages ?? Math.max(1, Math.ceil(filteredRows.length / 20)),
     current =
       pagination?.page ??
-      (page.rows === rows ? Math.min(page.value, pages) : 1),
-    visible = pagination ? rows : rows.slice((current - 1) * 20, current * 20);
+      (page.rows === filteredRows ? Math.min(page.value, pages) : 1),
+    visible = pagination ? filteredRows : filteredRows.slice((current - 1) * 20, current * 20);
   const basisCaption =
     mode === "total"
       ? t("players.captionTotal")
@@ -110,6 +124,7 @@ export default function PlayerDirectory({
   return (
     // The tab above names the view: no title; ranking, calculation and the table's actions
     // share one row (one scrolling row of pills on a phone).
+    <>
     <Card className="player-directory-card">
       <div className="player-directory-toolbar">
         <div className="filter-rail">
@@ -168,6 +183,16 @@ export default function PlayerDirectory({
             </div>
           </div>
           <div className="card-actions player-directory-actions">
+            {fantasy.hasFantasyPlayers && (
+              <button
+                type="button"
+                className="fantasy-filter-pill"
+                aria-pressed={activeFantasyOnly}
+                onClick={toggleFantasyOnly}
+              >
+                {t("account.fantasy.filterMySquad")}
+              </button>
+            )}
             <SavedViews />
             <MetricPicker
               label={t("players.columns")}
@@ -182,7 +207,7 @@ export default function PlayerDirectory({
         <Suspense fallback={<Skeleton kind="table" lines={8} />}>
           <PlayerFormTrends trend={form} />
         </Suspense>
-      ) : rows.length ? (
+      ) : filteredRows.length ? (
         <div className="table-scroll">
           <table className="data-table player-directory-table">
             <caption className="sr-only">
@@ -282,7 +307,10 @@ export default function PlayerDirectory({
                           className="player-avatar"
                         />
                         <span className="player-copy">
-                          <strong className="player-name">{row.name}</strong>
+                          <strong className="player-name">
+                            {row.name}
+                            <FantasyBadges badges={fantasy.badgesForPlayer(row.playerId)} />
+                          </strong>
                           <span className="player-meta">
                             <PerformanceContext
                               position={row.position}
@@ -372,5 +400,18 @@ export default function PlayerDirectory({
         />
       )}
     </Card>
+    {activeFantasyOnly && fantasy.hasFantasyPlayers && (
+      <PageFeedback
+        entityType="fantasy"
+        entityName={
+          Object.values(fantasy.squads || {})
+            .map((s) => s?.teamName)
+            .filter(Boolean)
+            .join(", ") || "Fantasy"
+        }
+        fallbackPath="/joueurs"
+      />
+    )}
+    </>
   );
 }

@@ -214,6 +214,7 @@ const pageModule = load("views/PlayersPage.jsx", {
   "next/navigation": { useSearchParams: () => currentParams },
   "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, FootballContext: React.createContext(null), FootballDataContext: React.createContext(null), FootballFilterContext: React.createContext(null), useFootball: () => currentFootball },
   "../hooks/useCompactRead.js": { __esModule: true, default: () => ({ value: null, loading: false, error: null, retry() {} }) },
+  "../hooks/useFantasySquads.js": { __esModule: true, default: () => ({ hasFantasyPlayers: false, playerIds: new Set(), teamIds: [], leagueIds: [], hasSingleLeagueLive: false }) },
   "../services/compact-reads.js": { cohortGroupParams: () => ({}), compactGeneration: () => "g", compactQuery: (p) => JSON.stringify(p),
     playerReadParams: () => ({}) },
   "../components/Layout.jsx": { __esModule: true, default: ({ children }) => e("main", null, children) },
