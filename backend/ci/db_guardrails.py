@@ -440,14 +440,6 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                     r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-z_][a-z0-9_]*\s+)?ON\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
                     "blocking CREATE INDEX",
                 ),
-                (
-                    r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
-                    "DROP TABLE",
-                ),
-                (
-                    r"\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
-                    "TRUNCATE",
-                ),
             ):
                 for m in re.finditer(pattern, stmt, re.I):
                     target = m.group(1).lower()
@@ -459,6 +451,26 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 f"`-- vega:online` migration runs {desc} on pre-existing table `{target}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
                             )
                         )
+            # Multi-target DROP TABLE / TRUNCATE: check every target in the comma-separated list.
+            for pattern, desc in (
+                (r"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(.+?)(?:\s+(?:CASCADE|RESTRICT)\s*)?$", "DROP TABLE"),
+                (
+                    r"^\s*TRUNCATE\s+(?:TABLE\s+)?(.+?)(?:\s+(?:RESTART\s+IDENTITY|CONTINUE\s+IDENTITY|CASCADE|RESTRICT).*?)?$",
+                    "TRUNCATE",
+                ),
+            ):
+                mm = re.match(pattern, stmt, re.I | re.S)
+                if mm:
+                    for raw_target in _split_top_level_commas(mm.group(1)):
+                        tm = re.search(r"\b([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", raw_target, re.I)
+                        if tm and tm.group(1).lower() not in created_tables:
+                            violations.append(
+                                Violation(
+                                    "M2",
+                                    path_label,
+                                    f"`-- vega:online` migration runs {desc} on pre-existing table `{tm.group(1).lower()}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
+                                )
+                            )
             if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
                 for m in re.finditer(r"\bREFERENCES\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
                     ref_target = m.group(1).lower()
@@ -511,7 +523,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
             fn_name = fn_m.group(1)
             fn_key = fn_name.lower()
-            if not re.search(r"\bSET\s+search_path\s*=", stmt_outer, re.I):
+            if not re.search(r"\bSET\s+search_path\s*(?:=|\bTO\b)", stmt_outer, re.I):
                 violations.append(
                     Violation(
                         "M3",
@@ -631,8 +643,11 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 )
         # W3: Every partitioned core.* fact table read must constrain season_id in a predicate (not just SELECT projection).
         part_re = re.compile(
-            r"\b(?:FROM|JOIN)\s+core\.(match_actions|shots|opta_lineup_details|team_heatmaps|"
-            r"player_match_stats|lineup_players|player_match_advanced)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
+            r"\b(?:FROM|JOIN)\s+core\.(match_actions|match_events|match_momentum|shots|lineups|lineup_players|"
+            r"opta_lineup_details|opta_player_xmetrics|opta_player_match_extra|opta_shot_aggregates|"
+            r"team_heatmaps|team_match_stats|team_match_advanced|player_heatmaps|player_match_stats|"
+            r"player_match_advanced|player_match_half_stats|player_physical_match|"
+            r"pass_network_edges|pass_network_nodes|pass_network_teams)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
             re.I,
         )
         # Split multi-CTE queries roughly at CTE boundaries `), <cte_name> AS (` so one CTE's season_id cannot mask another.
@@ -739,29 +754,32 @@ def check_store_source(path_label: str, source: str) -> list[Violation]:
             and node.func.value.id == "self"
         )
 
-    def _walk(node: ast.AST, enclosing_if: ast.If | None = None) -> None:
+    def _walk(node: ast.AST, guards: tuple[str, ...] = ()) -> None:
         if _is_dirty_call(node):
-            guard = ast.unparse(enclosing_if.test) if enclosing_if is not None else ""
-            if not (
-                "moved" in guard
-                or (re.search(r"['\"]finished['\"]", guard) and re.search(r"['\"]awarded['\"]", guard))
-            ):
+            is_guarded = any(
+                "moved" in g
+                or (re.search(r"['\"]finished['\"]", g) and re.search(r"['\"]awarded['\"]", g))
+                for g in guards
+            )
+            if not is_guarded:
+                guard_desc = " and ".join(guards) if guards else "<none>"
                 violations.append(
                     Violation(
                         "W6",
                         path_label,
-                        f"`Store._save_matches_once()` calls `self._dirty(...)` under weak guard `{guard or '<none>'}`; must gate on moved/linked/finished/awarded so reschedules and live `in_play` updates do not flood `ops.dirty_scopes`.",
+                        f"`Store._save_matches_once()` calls `self._dirty(...)` under weak guard `{guard_desc}`; must gate on moved/linked/finished/awarded so reschedules and live `in_play` updates do not flood `ops.dirty_scopes`.",
                     )
                 )
             return
         if isinstance(node, ast.If):
+            inner_guards = (*guards, ast.unparse(node.test))
             for child in node.body:
-                _walk(child, node)
+                _walk(child, inner_guards)
             for child in node.orelse:
-                _walk(child, enclosing_if)
+                _walk(child, guards)
             return
         for child in ast.iter_child_nodes(node):
-            _walk(child, enclosing_if)
+            _walk(child, guards)
 
     _walk(fn)
     return violations

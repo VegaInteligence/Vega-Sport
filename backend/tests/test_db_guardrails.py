@@ -97,6 +97,14 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "alter_new_table_fk_to_existing",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_t (id int PRIMARY KEY, match_id int);\nALTER TABLE agg.new_t ADD FOREIGN KEY (match_id) REFERENCES core.matches(id);\n",
             ),
+            (
+                "multi_target_truncate",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_t (id int);\nTRUNCATE agg.new_t, core.matches;\n",
+            ),
+            (
+                "multi_target_drop",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_t (id int);\nDROP TABLE agg.new_t, core.matches;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -149,6 +157,16 @@ REVOKE ALL ON FUNCTION api.fn_good() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION api.fn_good() TO vega_read;
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn.sql", good), [])
+
+        # PostgreSQL also accepts `SET search_path TO ...` syntax.
+        good_to = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_good_to() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_good_to() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.fn_good_to() TO vega_read;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn_to.sql", good_to), [])
 
         # Two overloads: revoking only the integer overload MUST still flag the unrevoked text overload!
         two_overloads_bad = """-- vega:online
@@ -204,6 +222,8 @@ SELECT * FROM all_shots;
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_proj)})
         bad_w3_cte = 'SQL = "WITH a AS (SELECT id FROM core.matches WHERE season_id = %(sid)s), b AS (SELECT s.match_id FROM core.shots s WHERE s.match_id = 1) SELECT * FROM b"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_cte)})
+        bad_w3_lineups = 'SQL = "SELECT l.match_id, l.team_id, l.formation FROM core.lineups l WHERE l.match_id = ANY(%(mids)s)"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w3_lineups)})
         good_w3 = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3), [])
         good_w3_unaliased = 'SQL = "SELECT match_id FROM core.shots WHERE season_id = %(sid)s AND match_id = %(mid)s"'
@@ -226,7 +246,7 @@ def process_cohorts(conn):
         self.assertIn("W5", rules_w5)
         self.assertIn("W2", rules_w5)
 
-        # W6: unguarded self._dirty inside _save_matches_once
+        # W6: unguarded self._dirty inside _save_matches_once fails, while nested inner condition inside status guard passes
         bad_w6 = """
 class Store:
     def _save_matches_once(self):
@@ -234,6 +254,14 @@ class Store:
             self._dirty(mid, cs, teams)
 """
         self.assertIn("W6", {v.rule for v in db_guardrails.check_store_source("backend/vega/store.py", bad_w6)})
+        good_w6_nested = """
+class Store:
+    def _save_matches_once(self):
+        if status in ('finished', 'awarded'):
+            if changed:
+                self._dirty(mid, cs, teams)
+"""
+        self.assertEqual(db_guardrails.check_store_source("backend/vega/store.py", good_w6_nested), [])
 
     def test_08_read_api_rules_a1_to_a3_catch_regressions_without_comment_false_positives(self):
         # Comment mentioning EXISTS(SELECT 1 FROM api.match_shots) must NOT trigger A1!
