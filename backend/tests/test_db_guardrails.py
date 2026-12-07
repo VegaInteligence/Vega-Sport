@@ -149,6 +149,10 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "quoted_drop_existing_index",
                 '-- vega:online\nSET LOCAL lock_timeout=\'3s\';\nDROP INDEX "core"."shots_player_id";\n',
             ),
+            (
+                "cross_schema_bare_drop_index",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.guard_new (id int);\nCREATE INDEX shots_player_id ON agg.guard_new(id);\nSET LOCAL search_path = core, pg_catalog;\nDROP INDEX shots_player_id;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -325,6 +329,18 @@ REVOKE ALL ON FUNCTION api.fn_schema_late() FROM PUBLIC;
 """
         self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_schema_late.sql", bad_schema_grant_order)})
 
+        # Replacing an already-created SECURITY DEFINER function preserves its PostgreSQL ACLs.
+        good_replace_preserves_acl = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE FUNCTION api.fn_rep() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_rep() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.fn_rep() TO vega_read;
+CREATE OR REPLACE FUNCTION api.fn_rep() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 2 $$;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_rep_acl.sql", good_replace_preserves_acl), [])
+
     def test_06_m4_api_view_blocks_materialized_cte_and_m5_blocks_core_grant_to_vega_read(self):
         bad_view = """-- vega:online
 SET LOCAL lock_timeout = '3s';
@@ -447,6 +463,16 @@ def refresh_player_index(conn, season):
         self.assertIn("W5", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", mutated_pi_opta)})
         bad_w5_slot = 'SQL = "SELECT core.tactical_slot(lp.position_id, l.formation, 14) FROM opp_raw lp JOIN picked_lineups l ON l.match_id = lp.match_id"'
         self.assertIn("W5", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w5_slot)})
+        # Moving SELECT DISTINCT from the inner input subquery to the outer slot_map SELECT MUST fail W5!
+        mutated_pi_distinct = pi_src.replace(
+            "slot_map AS MATERIALIZED (\n  SELECT\n",
+            "slot_map AS MATERIALIZED (\n  SELECT DISTINCT\n",
+        ).replace(
+            "  FROM (\n    SELECT DISTINCT\n",
+            "  FROM (\n    SELECT\n",
+        )
+        self.assertNotEqual(mutated_pi_distinct, pi_src)
+        self.assertIn("W5", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", mutated_pi_distinct)})
 
         # W6: unguarded or inverted-polarity self._dirty inside _save_matches_once fails,
         # while nested inner condition inside positive status guard passes.

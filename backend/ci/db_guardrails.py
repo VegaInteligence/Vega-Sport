@@ -653,7 +653,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                             )
                         )
 
-            # Record indexes created on newly created tables so DROP INDEX on them stays allowed.
+            # Record schema-qualified indexes created on newly created tables so DROP INDEX on them stays allowed.
             idx_m = re.match(
                 rf"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({PG_IDENT})\s+ON\s+(?:ONLY\s+)?({PG_QUAL_NAME})(?![a-z0-9_\"])",
                 stmt,
@@ -664,7 +664,6 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 owner_tbl = _qualify_table(idx_m.group(2))
                 if owner_tbl in created_tables:
                     owner_schema = owner_tbl.split(".", 1)[0]
-                    created_indexes[idx_name] = owner_tbl
                     created_indexes[f"{owner_schema}.{idx_name}"] = owner_tbl
 
             # Non-concurrent DROP INDEX acquires ACCESS EXCLUSIVE on the owning table.
@@ -677,8 +676,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 for raw_target in _split_top_level_commas(drop_idx_m.group(1)):
                     im = re.match(rf"^\s*({PG_QUAL_NAME})(?![a-z0-9_\"])", raw_target, re.I)
                     if im:
-                        itgt = _normalize_pg_name(im.group(1))
-                        if itgt not in created_indexes and _qualify_table(itgt) not in created_indexes:
+                        itgt = _qualify_table(im.group(1))
+                        if itgt not in created_indexes:
                             violations.append(
                                 Violation(
                                     "M2",
@@ -687,12 +686,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 )
                             )
                         else:
-                            key_used = itgt if itgt in created_indexes else _qualify_table(itgt)
-                            owner = created_indexes.pop(key_used, None)
-                            if owner:
-                                bare = key_used.split(".", 1)[-1]
-                                created_indexes.pop(bare, None)
-                                created_indexes.pop(f"{owner.split('.', 1)[0]}.{bare}", None)
+                            created_indexes.pop(itgt, None)
 
             # Non-concurrent REINDEX / CLUSTER / VACUUM FULL / LOCK TABLE block live queries.
             reindex_m = re.match(
@@ -704,7 +698,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 rkind = reindex_m.group(1).upper()
                 rtgt = _normalize_pg_name(reindex_m.group(2))
                 is_new = (rkind == "TABLE" and _qualify_table(rtgt) in created_tables) or (
-                    rkind == "INDEX" and (rtgt in created_indexes or _qualify_table(rtgt) in created_indexes)
+                    rkind == "INDEX" and _qualify_table(rtgt) in created_indexes
                 )
                 if not is_new:
                     violations.append(
@@ -812,6 +806,16 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         return matched
 
     for stmt in stmts:
+        drop_fn_m = re.match(
+            r"^\s*DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?(.+?)(?:\s+(?:CASCADE|RESTRICT)\s*)?$",
+            stmt,
+            re.I | re.S,
+        )
+        if drop_fn_m:
+            for key in _matching_func_keys(drop_fn_m.group(1)):
+                secdef_state.pop(key, None)
+            continue
+
         fn_m = re.match(
             rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+({PG_QUAL_NAME})\s*\(",
             stmt,
@@ -820,10 +824,12 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         if fn_m:
             # Strip dollar-quoted body so comments/strings inside the body never spoof header attributes.
             stmt_outer = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$", " ", stmt, flags=re.S)
+            fn_name = _normalize_pg_name(fn_m.group(1))
+            fn_key = fn_name.lower()
+            fn_schema = fn_key.split(".", 1)[0] if "." in fn_key else ""
+            paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
+            arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
             if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
-                fn_name = _normalize_pg_name(fn_m.group(1))
-                fn_key = fn_name.lower()
-                fn_schema = fn_key.split(".", 1)[0] if "." in fn_key else ""
                 sp_matches = list(
                     re.finditer(
                         r"\bSET\s+search_path\s*(?:=|\bTO\b)\s*(.+?)(?=\s+(?:AS|SET|RESET|BEGIN|LANGUAGE|IMMUTABLE|STABLE|VOLATILE|STRICT|CALLED|RETURNS|SECURITY|PARALLEL|COST|ROWS|SUPPORT|LEAKPROOF|NOT|WINDOW|EXTERNAL)\b|$)",
@@ -839,16 +845,23 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                             f"SECURITY DEFINER function `{fn_name}` must declare a safe `SET search_path = pg_catalog` (or `pg_catalog, pg_temp` / `''`).",
                         )
                     )
-                paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
-                arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
                 is_trigger = bool(re.search(r"\bRETURNS\s+(?:EVENT_)?TRIGGER\b", stmt_outer, re.I))
-                secdef_state[(fn_key, arg_sig)] = {
-                    "name": fn_name,
-                    "schema": fn_schema,
-                    "is_trigger": is_trigger,
-                    "roles": {"public"},
-                    "revoked_public": False,
-                }
+                existing = secdef_state.get((fn_key, arg_sig))
+                if existing is not None:
+                    # PostgreSQL preserves ACLs on CREATE OR REPLACE FUNCTION for the same overload.
+                    existing["name"] = fn_name
+                    existing["schema"] = fn_schema
+                    existing["is_trigger"] = is_trigger
+                else:
+                    secdef_state[(fn_key, arg_sig)] = {
+                        "name": fn_name,
+                        "schema": fn_schema,
+                        "is_trigger": is_trigger,
+                        "roles": {"public"},
+                        "revoked_public": False,
+                    }
+            else:
+                secdef_state.pop((fn_key, arg_sig), None)
             continue
 
         rev_all_m = re.match(
@@ -1268,12 +1281,20 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
             if re.search(r"\bSELECT\b", scope, re.I) and re.search(
                 r"\bcore\.(?:tactical_slot|opta_position_id)\s*\(", scope, re.I
             ):
-                if not re.search(r"\bSELECT\s+DISTINCT\b|\bGROUP\s+BY\b", scope, re.I):
+                # Deduplication must happen BEFORE evaluating core.tactical_slot/opta_position_id
+                # (either via a FROM (SELECT DISTINCT ...) / FROM (... GROUP BY ...) input subquery
+                # or a top-level GROUP BY clause, never an outer SELECT DISTINCT evaluated afterward).
+                from_idx = _find_top_level_keyword(scope, "FROM")
+                from_tail = scope[from_idx:] if from_idx is not None else ""
+                deduped_before_eval = bool(
+                    re.search(r"\(\s*SELECT\s+DISTINCT\b|\bGROUP\s+BY\b", from_tail, re.I)
+                )
+                if not deduped_before_eval:
                     violations.append(
                         Violation(
                             "W5",
                             path_label,
-                            "Query evaluates `core.tactical_slot` / `core.opta_position_id` without deduplicating inputs via `SELECT DISTINCT` or `GROUP BY`.",
+                            "Query evaluates `core.tactical_slot` / `core.opta_position_id` before deduplicating inputs (`FROM (SELECT DISTINCT ...)` or `GROUP BY` required prior to function evaluation).",
                         )
                     )
         # W3: Every partitioned core.* fact table read must constrain season_id in its own query block
