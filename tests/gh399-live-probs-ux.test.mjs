@@ -370,6 +370,7 @@ test("LP-10: MatchNav merges currentLive onto active tile, links live tiles to t
     },
     "../services/live-client.js": liveClient,
     "../services/match-live.js": matchLive,
+    "../services/forecasts.js": forecasts,
     "../services/publication-change.js": await src("services/publication-change.js"),
     "../services/match-nav.js": await src("services/match-nav.js"),
     "../services/format.js": await src("services/format.js"),

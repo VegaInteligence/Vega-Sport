@@ -1,4 +1,4 @@
-// Inline xG in MatchNav strip (match page bandeau) and /api/fixtures/season?detail=nav API.
+// Inline xG & pre-match/live predictions in MatchNav strip (match page bandeau) and /api/fixtures/season?detail=nav API.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { React, compile, renderToStaticMarkup, src } from "./support/render-component.mjs";
@@ -47,6 +47,24 @@ test("navMatch extracts xg_home / xg_away and preserves genuine 0 while rejectin
   });
   assert.equal(fromNormalized.home.xg, 2.05);
   assert.equal(fromNormalized.away.xg, null);
+
+  const upcomingWithForecast = navMatch({
+    id: "m_000004",
+    date: "2026-12-13",
+    time_utc: "2026-12-13T14:00:00Z",
+    status: "not_started",
+    round_name: "15",
+    home_team: { id: "t_h", name: "Arsenal FC" },
+    away_team: { id: "t_a", name: "AFC Bournemouth" },
+    score_home: null,
+    score_away: null,
+    forecast: { home: 0.6124, draw: 0.2365, away: 0.1511 },
+    rates: { home: 1.7542, away: 0.7429 },
+  });
+  assert.deepEqual(upcomingWithForecast.forecast, { home: 0.6124, draw: 0.2365, away: 0.1511 });
+  assert.deepEqual(upcomingWithForecast.rates, { home: 1.7542, away: 0.7429 });
+  assert.equal(Object.hasOwn(fromApi, "forecast"), false);
+  assert.equal(Object.hasOwn(fromApi, "rates"), false);
 });
 
 test("loadMatchNav fetches detail=nav when cached API fixtures hold finished matches without xG", async (t) => {
@@ -118,7 +136,16 @@ test("loadMatchNav fetches detail=nav when cached API fixtures hold finished mat
   assert.equal(nav.matches[0].away.xg, 1.74);
 });
 
-test("MatchNav renders inline xG beside score on played tiles, syncs active match xG, and omits xG on upcoming/live/missing", async () => {
+test("MatchNav renders inline xG on played tiles, inline predictions on upcoming/live tiles, and omits them when absent/finished", async () => {
+  const INPLAY_MODEL = {
+    profile: [0.1347, 0.141, 0.1556, 0.1836, 0.1601, 0.1653, 0.0597],
+    down: 0.5642,
+    up: 1.5727,
+    ahead: 0.95,
+    behind: 1.05,
+    rho: -0.03,
+  };
+  const NOW = Date.parse("2026-11-30T15:30:00Z");
   const navRows = [
     navMatch({
       id: "m_played",
@@ -132,6 +159,8 @@ test("MatchNav renders inline xG beside score on played tiles, syncs active matc
       score_away: 2,
       xg_home: 1.17,
       xg_away: 1.74,
+      // Even if raw data somehow carries a stale forecast, a finished tile must never render probabilities.
+      forecast: { home: 0.4, draw: 0.3, away: 0.3 },
     }),
     navMatch({
       id: "m_current",
@@ -157,11 +186,50 @@ test("MatchNav renders inline xG beside score on played tiles, syncs active matc
       score_away: 1,
     }),
     navMatch({
-      id: "m_upcoming",
+      id: "m_liv001",
       date: "2026-11-30",
-      time_utc: "2026-11-30T20:00:00Z",
+      time_utc: "2026-11-30T15:00:00Z",
+      status: "in_play",
+      round_name: "14",
+      home_team: { id: "t_9", name: "Club I" },
+      away_team: { id: "t_10", name: "Club J" },
+      score_home: 1,
+      score_away: 0,
+      forecast: { home: 0.5, draw: 0.25, away: 0.25 },
+      rates: { home: 1.6, away: 1.0 },
+    }),
+    navMatch({
+      id: "m_ovr001",
+      date: "2026-11-30",
+      time_utc: "2026-11-30T13:00:00Z",
       status: "not_started",
       round_name: "14",
+      home_team: { id: "t_11", name: "Club K" },
+      away_team: { id: "t_12", name: "Club L" },
+      score_home: null,
+      score_away: null,
+      forecast: { home: 0.5, draw: 0.25, away: 0.25 },
+      rates: { home: 1.6, away: 1.0 },
+    }),
+    navMatch({
+      id: "m_upc001",
+      date: "2026-12-13",
+      time_utc: "2026-12-13T14:00:00Z",
+      status: "not_started",
+      round_name: "15",
+      home_team: { id: "t_13", name: "Arsenal FC" },
+      away_team: { id: "t_14", name: "AFC Bournemouth" },
+      score_home: null,
+      score_away: null,
+      forecast: { home: 0.6124, draw: 0.2365, away: 0.1511 },
+      rates: { home: 1.7542, away: 0.7429 },
+    }),
+    navMatch({
+      id: "m_upc002",
+      date: "2026-12-14",
+      time_utc: "2026-12-14T20:00:00Z",
+      status: "not_started",
+      round_name: "15",
       home_team: { id: "t_7", name: "Club G" },
       away_team: { id: "t_8", name: "Club H" },
       score_home: null,
@@ -175,41 +243,72 @@ test("MatchNav renders inline xG beside score on played tiles, syncs active matc
   };
   const hrefOf = (p, params = {}) =>
     p + "?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null)).toString();
-  const matchNavMod = await compile("components/MatchNav.jsx", {
-    "next/link": link,
-    "next/navigation": { useSearchParams: () => new URLSearchParams() },
-    "../hooks/FootballContext.jsx": {
-      useFootballData: () => ({ href: hrefOf, statusKnown: true, manifest: { publicationVersion: "1" } }),
-    },
-    "../hooks/useLiveScores.js": { __esModule: true, default: () => ({}) },
-    "../services/resources.js": { useResource: () => ({ value: { matches: navRows, rounds }, loading: false }) },
-    "../services/live-client.js": await src("services/live-client.js"),
-    "../services/match-live.js": await src("services/match-live.js"),
-    "../services/publication-change.js": await src("services/publication-change.js"),
-    "../services/match-nav.js": await src("services/match-nav.js"),
-    "../services/format.js": await src("services/format.js"),
-    "./UI.jsx": { ClubCrest: () => h("span", { className: "crest" }), Modal: () => null },
-    "./Icon.jsx": { __esModule: true, default: () => null },
-    "./MatchNav.module.css": { __esModule: true, default: new Proxy({}, { get: (_, k) => String(k) }) },
-  });
-  const MatchHead = matchNavMod.default;
-  const html = renderToStaticMarkup(
-    h(MatchHead, {
-      match: {
-        id: "m_current",
-        leagueId: "l_3FJFUl",
-        league: "Ligue 1",
-        season: "2026/2027",
-        status: "finished",
-        home: { id: "t_3", name: "Club C", score: 2, xg: 2.34 },
-        away: { id: "t_4", name: "Club D", score: 1, xg: 0.68 },
+  const origNow = Date.now;
+  Date.now = () => NOW;
+  let html;
+  try {
+    const matchNavMod = await compile("components/MatchNav.jsx", {
+      "next/link": link,
+      "next/navigation": { useSearchParams: () => new URLSearchParams() },
+      "../hooks/FootballContext.jsx": {
+        useFootballData: () => ({
+          href: hrefOf,
+          statusKnown: true,
+          manifest: { publicationVersion: "1", inplayModel: INPLAY_MODEL },
+        }),
       },
-      competition: { id: "l_3FJFUl", name: "Ligue 1" },
-      back: null,
-      logo: null,
-      actions: null,
-    }),
-  );
+      "../hooks/useLiveScores.js": {
+        __esModule: true,
+        default: () => ({
+          m_liv001: {
+            match: "m_liv001",
+            status: "in_play",
+            period: "first_half",
+            minute: 30,
+            score: { home: 1, away: 0 },
+            families: { score: "live" },
+          },
+          m_ovr001: {
+            match: "m_ovr001",
+            status: "finished",
+            provisional: true,
+            score: { home: 2, away: 1 },
+            families: { score: "live" },
+          },
+        }),
+      },
+      "../services/resources.js": { useResource: () => ({ value: { matches: navRows, rounds }, loading: false }) },
+      "../services/live-client.js": await src("services/live-client.js"),
+      "../services/match-live.js": await src("services/match-live.js"),
+      "../services/forecasts.js": await src("services/forecasts.js"),
+      "../services/publication-change.js": await src("services/publication-change.js"),
+      "../services/match-nav.js": await src("services/match-nav.js"),
+      "../services/format.js": await src("services/format.js"),
+      "./UI.jsx": { ClubCrest: () => h("span", { className: "crest" }), Modal: () => null },
+      "./Icon.jsx": { __esModule: true, default: () => null },
+      "./MatchNav.module.css": { __esModule: true, default: new Proxy({}, { get: (_, k) => String(k) }) },
+    });
+    const MatchHead = matchNavMod.default;
+    html = renderToStaticMarkup(
+      h(MatchHead, {
+        match: {
+          id: "m_current",
+          leagueId: "l_3FJFUl",
+          league: "Ligue 1",
+          season: "2026/2027",
+          status: "finished",
+          home: { id: "t_3", name: "Club C", score: 2, xg: 2.34 },
+          away: { id: "t_4", name: "Club D", score: 1, xg: 0.68 },
+        },
+        competition: { id: "l_3FJFUl", name: "Ligue 1" },
+        back: null,
+        logo: null,
+        actions: null,
+      }),
+    );
+  } finally {
+    Date.now = origNow;
+  }
 
   const tileOf = (id) => {
     const marker = `data-match-tile="${id}"`;
@@ -221,29 +320,51 @@ test("MatchNav renders inline xG beside score on played tiles, syncs active matc
   const playedTile = tileOf("m_played");
   assert.ok(playedTile.includes("<small>1,17 xG</small><strong>0</strong>"), playedTile);
   assert.ok(playedTile.includes("<small>1,74 xG</small><strong>2</strong>"), playedTile);
+  assert.ok(!playedTile.includes("data-side=") && !playedTile.includes("%"), playedTile);
 
   const currentTile = tileOf("m_current");
   assert.ok(currentTile.includes("<small>2,34 xG</small><strong>2</strong>"), currentTile);
   assert.ok(currentTile.includes("<small>0,68 xG</small><strong>1</strong>"), currentTile);
 
   const noXgTile = tileOf("m_noxg");
-  assert.ok(!noXgTile.includes("xG"), noXgTile);
+  assert.ok(!noXgTile.includes("xG") && !noXgTile.includes("%"), noXgTile);
   assert.ok(noXgTile.includes("<strong>1</strong>"), noXgTile);
 
-  const upcomingTile = tileOf("m_upcoming");
-  assert.ok(!upcomingTile.includes("xG") && !upcomingTile.includes("<strong>"), upcomingTile);
+  const upcomingPredTile = tileOf("m_upc001");
+  assert.ok(upcomingPredTile.includes("<span>Nul 24 %</span>"), upcomingPredTile);
+  assert.ok(upcomingPredTile.includes('<small data-side="home">61 %</small>'), upcomingPredTile);
+  assert.ok(upcomingPredTile.includes('<small data-side="away">15 %</small>'), upcomingPredTile);
+  assert.ok(!upcomingPredTile.includes("xG") && !upcomingPredTile.includes("<strong>"), upcomingPredTile);
+  assert.ok(upcomingPredTile.includes("61 %") && upcomingPredTile.includes("Arsenal FC"), upcomingPredTile);
+
+  const upcomingTile = tileOf("m_upc002");
+  assert.ok(!upcomingTile.includes("xG") && !upcomingTile.includes("<strong>") && !upcomingTile.includes("%"), upcomingTile);
+
+  const liveProbTile = tileOf("m_liv001");
+  // Live tile with coreScore=1-0 + live feed 30' must render live probabilities inline BEFORE <strong>score</strong>
+  assert.match(liveProbTile, /<span>Nul \d+ %<\/span>/, liveProbTile);
+  assert.match(liveProbTile, /<small data-side="home">\d+ %<\/small><strong>1<\/strong>/, liveProbTile);
+  assert.match(liveProbTile, /<small data-side="away">\d+ %<\/small><strong>0<\/strong>/, liveProbTile);
+  // Leading 1-0 at 30' shifts home win probability strictly above pre-match 50 %
+  const homeLivePct = Number(liveProbTile.match(/data-side="home">(\d+) %/)?.[1]);
+  assert.ok(homeLivePct > 50, `expected live home win % > 50 when 1-0 up at 30', got ${homeLivePct}`);
+
+  const liveOverTile = tileOf("m_ovr001");
+  assert.ok(!liveOverTile.includes("data-side=") && !liveOverTile.includes("%"), liveOverTile);
+  assert.ok(liveOverTile.includes("<strong>2</strong>") && liveOverTile.includes("<strong>1</strong>"), liveOverTile);
 });
 
-test("seasonFixtures detail=nav selects xg_home/xg_away for finished matches and omits them when null", async () => {
+test("seasonFixtures detail=nav selects xg_home/xg_away for finished matches and forecast/rates for upcoming/live matches", async () => {
   const seenSql = [];
   const mockRead = async (sql) => {
     seenSql.push(sql);
     if (sql.includes("FROM api.editions e")) {
-      return [{ editions: [[1, 1, null, 2, 1, 1, 20]], total_matches: 2 }];
+      return [{ editions: [[1, 1, null, 2, 1, 1, 20]], total_matches: 2, forecast_ver: [[10, "2026-12-06T12:00:00Z"], [0, null], [0, null]] }];
     }
     return [
       {
         version: "42",
+        forecast_ver: "|",
         rows: [
           {
             id: "m_fin001",
@@ -266,6 +387,7 @@ test("seasonFixtures detail=nav selects xg_home/xg_away for finished matches and
             score_penalty_away: null,
             xg_home: 1.17,
             xg_away: 0,
+            forecast: null,
           },
           {
             id: "m_upc001",
@@ -288,6 +410,13 @@ test("seasonFixtures detail=nav selects xg_home/xg_away for finished matches and
             score_penalty_away: null,
             xg_home: null,
             xg_away: null,
+            forecast: {
+              home_win: 0.6124,
+              draw: 0.2365,
+              away_win: 0.1511,
+              home_goals: 1.7542,
+              away_goals: 0.7429,
+            },
           },
         ],
       },
@@ -304,10 +433,24 @@ test("seasonFixtures detail=nav selects xg_home/xg_away for finished matches and
   const body = await response.json();
   assert.equal(body.data.matches[0].xg_home, 1.17);
   assert.equal(body.data.matches[0].xg_away, 0);
+  assert.equal(Object.hasOwn(body.data.matches[0], "forecast"), false);
+  assert.equal(Object.hasOwn(body.data.matches[0], "rates"), false);
   assert.equal(Object.hasOwn(body.data.matches[1], "xg_home"), false);
   assert.equal(Object.hasOwn(body.data.matches[1], "xg_away"), false);
+  assert.deepEqual(body.data.matches[1].forecast, { home: 0.6124, draw: 0.2365, away: 0.1511 });
+  assert.deepEqual(body.data.matches[1].rates, { home: 1.7542, away: 0.7429 });
+  const verSql = seenSql.find((s) => s.includes("FROM api.editions e"));
+  assert.ok(verSql?.includes("api.match_forecasts_meta"), "detail=nav 304 query must track api.match_forecasts_meta");
+  assert.ok(verSql?.includes("api.match_forecast_log_meta"), "detail=nav 304 query must track api.match_forecast_log_meta");
+  assert.doesNotMatch(verSql || "", /FROM api\.match_forecast_log\b/, "detail=nav 304 query must avoid 5-table api.match_forecast_log");
   assert.ok(
-    seenSql.some((s) => s.includes("api.match_team_stat_rows") && s.includes("xg_home") && s.includes("xg_away")),
-    "detail=nav SQL must query api.match_team_stat_rows for xg_home/xg_away",
+    seenSql.some(
+      (s) =>
+        s.includes("api.match_team_stat_rows") &&
+        s.includes("xg_home") &&
+        s.includes("xg_away") &&
+        s.includes("api.match_forecasts"),
+    ),
+    "detail=nav SQL must query api.match_team_stat_rows for xG and api.match_forecasts for forecasts",
   );
 });

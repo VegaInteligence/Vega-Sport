@@ -21,6 +21,7 @@ import {
   isProvisionalFallbackWindow,
 } from "../services/live-client.js";
 import { liveTickState } from "../services/match-live.js";
+import { liveForecast } from "../services/forecasts.js";
 import {
   PUBLICATION_UNAVAILABLE,
   isExplicitPublication,
@@ -138,7 +139,31 @@ const OFF_STATUS_KEYS = {
 const offStatusLabel = (match, t) =>
   OFF_STATUS_KEYS[match?.status] ? t(OFF_STATUS_KEYS[match.status]) : null;
 
-function Tile({ match, group, current, href, liveData = null, now = null }) {
+/** Whole-percentage home / draw / away shares summing to 100 (largest remainder, matching HomeTicker). */
+function tileOdds(forecast) {
+  if (!forecast || typeof forecast !== "object") return null;
+  const parts = [forecast.home, forecast.draw, forecast.away];
+  if (!parts.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1)) return null;
+  const total = parts[0] + parts[1] + parts[2];
+  if (total <= 0.98 || total >= 1.02) return null;
+  const exact = parts.map((v) => (v / total) * 100);
+  const whole = exact.map(Math.floor);
+  let left = 100 - (whole[0] + whole[1] + whole[2]);
+  for (const i of [0, 1, 2].sort((a, b) => exact[b] - whole[b] - (exact[a] - whole[a]) || a - b)) {
+    if (left-- > 0) whole[i] += 1;
+  }
+  return { home: whole[0], draw: whole[1], away: whole[2] };
+}
+
+function Tile({
+  match,
+  group,
+  current,
+  href,
+  liveData = null,
+  now = null,
+  inplayModel = null,
+}) {
   const { t, td, locale } = useI18n();
   const isFinished = finished(match);
   const coreScore = played(match);
@@ -170,17 +195,45 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
   const ax = Number.isFinite(match.away?.xg) ? match.away.xg : null;
   const showXg =
     coreScore && !showLive && hx != null && ax != null && hx + ax > 0;
+  const computedLiveForecast =
+    showLive && tick?.tone !== "over"
+      ? liveForecast(match.forecast, match.rates, liveData, inplayModel, { now })
+      : null;
+  const activeForecast = isFinished
+    ? null
+    : showLive
+      ? tick?.tone === "over"
+        ? null
+        : inplayModel && showScore
+          ? computedLiveForecast?.isLive
+            ? computedLiveForecast
+            : null
+          : computedLiveForecast
+      : coreScore || offLabel
+        ? null
+        : match.forecast || null;
+  const odds = activeForecast ? tileOdds(activeForecast) : null;
+  const isLiveOdds = Boolean(activeForecast?.isLive);
+  const oddsAriaSuffix = odds
+    ? `, ${t(isLiveOdds ? "home.liveForecastAria" : "home.preMatchForecastAria", {
+        home: match.home.name,
+        homePct: odds.home,
+        drawPct: odds.draw,
+        away: match.away.name,
+        awayPct: odds.away,
+      })}`
+    : "";
   const sideScore = (side, idx) =>
     hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null;
   const penSuffix = tick?.penalties
     ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})`
     : "";
   const tileAriaLabel =
-    showLive && tick
+    (showLive && tick
       ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${penSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
       : offLabel
         ? `${match.home.name} ${coreScore ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
-        : describe(match, td, locale);
+        : describe(match, td, locale)) + oddsAriaSuffix;
   const tag = roundTag(group, t, td, locale);
   const sep = tag ? " · " : "";
   return (
@@ -195,28 +248,35 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
         prefetch={false}
       >
         <small className={s.tileHead}>
-          {tag}
-          {showLive && tick?.tone ? (
-            <>
-              {sep}
-              <span className={s.tileLive} data-tone={tick.tone}>
-                {tick.showDot && <i aria-hidden="true" />}
-                {tick.clock}
-              </span>
-            </>
-          ) : offLabel ? (
-            <>
-              {sep}
-              <span>{offLabel}</span>
-            </>
-          ) : (
-            <>
-              {sep}
-              {day(match, locale)}
-              {!coreScore && instant(match) && match.timeUtc
-                ? ` · ${result(match, locale)}`
-                : ""}
-            </>
+          <span className={s.tileMeta}>
+            {tag}
+            {showLive && tick?.tone ? (
+              <>
+                {sep}
+                <span className={s.tileLive} data-tone={tick.tone}>
+                  {tick.showDot && <i aria-hidden="true" />}
+                  {tick.clock}
+                </span>
+              </>
+            ) : offLabel ? (
+              <>
+                {sep}
+                <span>{offLabel}</span>
+              </>
+            ) : (
+              <>
+                {sep}
+                {day(match, locale)}
+                {!coreScore && instant(match) && match.timeUtc
+                  ? ` · ${result(match, locale)}`
+                  : ""}
+              </>
+            )}
+          </span>
+          {odds && (
+            <span className={s.draw}>
+              {`${t("filters.result.draw")} ${odds.draw} %`}
+            </span>
           )}
         </small>
         {[match.home, match.away].map((side, i) => (
@@ -225,6 +285,14 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
             <span className={s.tileName}>{side.name}</span>
             {showXg && (
               <small className={s.xg}>{number(i ? ax : hx, 2)} xG</small>
+            )}
+            {!showXg && odds && (
+              <small
+                className={s.prob}
+                data-side={i === 0 ? "home" : "away"}
+              >
+                {`${i === 0 ? odds.home : odds.away} %`}
+              </small>
             )}
             {showScore && (
               <strong className={s.score}>
@@ -590,7 +658,7 @@ function windowOf(groups, id, around = 6) {
   return at < 0 ? [] : order.slice(Math.max(0, at - around), at + around + 1);
 }
 
-function Thread({ tiles, position, current, href, liveByMatch, now }) {
+function Thread({ tiles, position, current, href, liveByMatch, now, inplayModel }) {
   const { td } = useI18n();
   const strip = useRef(null);
   // The current tile in the middle of the strip, without moving the page.
@@ -614,6 +682,7 @@ function Thread({ tiles, position, current, href, liveByMatch, now }) {
             href={href}
             liveData={liveByMatch[match.id] || null}
             now={now}
+            inplayModel={inplayModel}
           />
         ))}
       </ol>
@@ -851,6 +920,7 @@ export default function MatchHead({
           href={href}
           liveByMatch={liveByMatch}
           now={now}
+          inplayModel={f.manifest?.inplayModel}
         />
       )}
       {open && position && (
