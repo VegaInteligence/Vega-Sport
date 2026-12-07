@@ -6,6 +6,7 @@ import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
+  auditBroadcastRights,
   BROADCAST_COUNTRIES,
   broadcastCountryFlag,
   broadcastTerritory,
@@ -14,7 +15,13 @@ import {
   normalizeBroadcastCountry,
   resolveCompetitionRightsKey,
   resolveMatchBroadcasters,
+  RIGHTS_CYCLES,
+  RIGHTS_REVIEWED_AT,
 } from "../dashboard/frontend/src/services/broadcasters.js";
+import {
+  buildBroadcastAuditReport,
+  detectReviewWindow,
+} from "../dashboard/scripts/broadcast-rights-audit.mjs";
 import { localizeCountry } from "../dashboard/frontend/src/i18n/countries.js";
 import { SUPPORTED_LANGUAGES } from "../dashboard/frontend/src/i18n/config.js";
 import { resolveI18nStub } from "./support/render-component.mjs";
@@ -393,4 +400,38 @@ test("MatchDetail, MatchPreview, and MatchLive compile cleanly with broadcaster 
     });
     assert.ok(out?.code?.length > 100, `Failed to compile ${rel}`);
   }
+});
+
+test("semi-annual broadcast rights audit flags upcoming expiries, staleness, and workflow schedules", async () => {
+  assert.match(RIGHTS_REVIEWED_AT, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(RIGHTS_CYCLES.length >= 20);
+
+  // Winter break run on Dec 26, 2026: flags Jan 2027 UEL/UECL France shift and June 2027 UEFA/Ligue 1 cycles
+  const winter = buildBroadcastAuditReport({ date: "2026-12-26" });
+  assert.equal(winter.windowKind, "winter");
+  assert.match(winter.title, /Trêve hivernale \(Noël\) 2026/);
+  assert.equal(winter.audit.expired.length, 0);
+  assert.equal(winter.audit.stale, false);
+  assert.ok(winter.audit.expiringSoon.some((c) => c.validThrough === "2027-01-01"));
+  assert.ok(winter.audit.expiringSoon.some((c) => c.competition === "Ligue 1" && c.country === "FRA"));
+  assert.match(winter.body, /LFP 2027–2032/);
+
+  // Pre-season run on Aug 1, 2027: > 180 days since Dec 7, 2026 -> stale=true and June 2027 contracts appear expired
+  const preseason = buildBroadcastAuditReport({ date: "2027-08-01" });
+  assert.equal(preseason.windowKind, "preseason");
+  assert.match(preseason.title, /Reprise de saison 2027/);
+  assert.equal(preseason.audit.stale, true);
+  assert.ok(preseason.audit.expired.length > 0);
+  assert.match(preseason.body, /Action immédiate — Droits expirés/);
+
+  assert.equal(detectReviewWindow("2026-04-15"), "manual");
+  const auditDirect = auditBroadcastRights("2026-12-26");
+  assert.equal(auditDirect.stats.countriesCount, BROADCAST_COUNTRIES.length);
+
+  // Verify GitHub Actions workflow has exact Dec 26 (09:00 CET = 08:00 UTC) and Aug 1 (09:00 CEST = 07:00 UTC) crons
+  const wf = await fs.readFile(path.join(root, ".github/workflows/broadcast-rights-review.yml"), "utf8");
+  assert.match(wf, /cron:\s*"0 8 26 12 \*"/);
+  assert.match(wf, /cron:\s*"0 7 1 8 \*"/);
+  assert.match(wf, /workflow_dispatch:/);
+  assert.match(wf, /issues:\s*write/);
 });

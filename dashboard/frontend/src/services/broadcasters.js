@@ -12,6 +12,7 @@
  */
 
 export const RIGHTS_SEASON = "2026/2027";
+export const RIGHTS_REVIEWED_AT = "2026-12-07";
 
 /** Canonical 3-letter country code aliases (ISO-2, ISO-3, and legacy variants -> Vega code). */
 const COUNTRY_ALIASES = Object.freeze({
@@ -1289,5 +1290,266 @@ export function resolveMatchBroadcasters(match, countryCode) {
     precision: resolved?.precision || null,
     channels: resolved?.channels || [],
     availableCountries,
+  };
+}
+
+/**
+ * Known TV/streaming rights contract expiry and transition dates.
+ * Used by the semi-annual GitHub Actions review workflow (Dec 26 & Aug 1)
+ * and tree-shaken out of client UI bundles.
+ */
+export const RIGHTS_CYCLES = Object.freeze([
+  Object.freeze({
+    competitionKey: "l_38d9HA",
+    competition: "UEFA Europa & Conference League",
+    country: "FRA",
+    holders: "Canal+ -> beIN Sports",
+    validThrough: "2027-01-01",
+    notes: "Canal+ sub-licenses UEL/UECL to beIN Sports from Jan 2027 (then Canal+ 2027–2031 cycle).",
+  }),
+  Object.freeze({
+    competitionKey: "l_3FJFUl",
+    competition: "Ligue 1",
+    country: "FRA",
+    holders: "Ligue 1+ / DAZN",
+    validThrough: "2027-06-30",
+    notes: "Verify LFP 2027–2032 domestic tender outcome (Ligue 1+, beIN Sports, Disney+, DAZN).",
+  }),
+  Object.freeze({
+    competitionKey: "l_3FJFUl",
+    competition: "Ligue 1",
+    country: "RUS",
+    holders: "Okko",
+    validThrough: "2027-06-30",
+    notes: "Okko Ligue 1 Russian deal runs through end of 2026/27.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Champions League",
+    country: "FRA",
+    holders: "Canal+ / M6 (Final)",
+    validThrough: "2027-06-30",
+    notes: "2024–2027 cycle ends; Canal+ renewed 2027–2031 for UCL/UEL/UECL (verify free-to-air Final holder).",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "RUS",
+    holders: "Okko",
+    validThrough: "2027-06-30",
+    notes: "Okko UEFA 2024–2027 cycle ends; verify 2027–2031 Russian rights renewal.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "GBR",
+    holders: "TNT Sports / Prime Video",
+    validThrough: "2027-06-30",
+    notes: "UEFA 2024–2027 UK cycle ends; verify 2027–2031 rights holders and Tuesday top-pick.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "GER",
+    holders: "DAZN / Prime Video / RTL",
+    validThrough: "2027-06-30",
+    notes: "UEFA 2024–2027 Germany cycle ends; verify 2027–2031 rights split.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "ITA",
+    holders: "Sky Sport / Prime Video",
+    validThrough: "2027-06-30",
+    notes: "UEFA 2024–2027 Italy cycle ends; verify 2027–2031 rights split.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "ESP",
+    holders: "Movistar Plus+",
+    validThrough: "2027-06-30",
+    notes: "UEFA 2024–2027 Spain cycle ends; verify 2027–2031 Telefónica/DAZN rights.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "NED",
+    holders: "Ziggo Sport",
+    validThrough: "2027-06-30",
+    notes: "UEFA 2024–2027 Netherlands cycle ends; verify 2027–2031 rights.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "CAN",
+    holders: "DAZN -> Paramount+",
+    validThrough: "2027-06-30",
+    notes: "Canadian UEFA club rights transition from DAZN to Paramount+ starting 2027/28.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ErfuF",
+    competition: "LaLiga",
+    country: "ESP",
+    holders: "Movistar Plus+ / DAZN",
+    validThrough: "2027-06-30",
+    notes: "2022–2027 domestic LaLiga rights cycle ends; verify 2027–2032 split.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ALvwF",
+    competition: "Serie A",
+    country: "USA",
+    holders: "Paramount+",
+    validThrough: "2027-06-30",
+    notes: "CBS/Paramount+ Serie A US deal runs through 2026/27.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ALvwF",
+    competition: "Serie A",
+    country: "ESP",
+    holders: "DAZN",
+    validThrough: "2027-06-30",
+    notes: "DAZN Serie A Spain deal runs through 2026/27.",
+  }),
+  Object.freeze({
+    competitionKey: "l_4WFCIZ",
+    competition: "Premier League",
+    country: "FRA",
+    holders: "Canal+",
+    validThrough: "2028-06-30",
+    notes: "Canal+ exclusive Premier League France deal runs through 2027/28.",
+  }),
+  Object.freeze({
+    competitionKey: "l_4WFCIZ",
+    competition: "Premier League",
+    country: "USA",
+    holders: "NBC / Peacock",
+    validThrough: "2028-06-30",
+    notes: "NBC Sports US Premier League deal runs through 2027/28.",
+  }),
+  Object.freeze({
+    competitionKey: "l_4WFCIZ",
+    competition: "Premier League",
+    country: "GBR",
+    holders: "Sky Sports / TNT Sports",
+    validThrough: "2029-06-30",
+    notes: "2025–2029 UK domestic Premier League cycle.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ErfuF",
+    competition: "LaLiga",
+    country: "FRA",
+    holders: "DAZN / Disney+",
+    validThrough: "2029-06-30",
+    notes: "2026–2029 LaLiga France co-broadcast deal.",
+  }),
+  Object.freeze({
+    competitionKey: "l_1Isor4",
+    competition: "Bundesliga",
+    country: "GER",
+    holders: "Sky Sport / DAZN",
+    validThrough: "2029-06-30",
+    notes: "2025–2029 DFL cycle (Fri/Sat singles Sky, Sat 15:30 Konferenz & Sun DAZN).",
+  }),
+  Object.freeze({
+    competitionKey: "l_1Isor4",
+    competition: "Bundesliga",
+    country: "RUS",
+    holders: "Okko",
+    validThrough: "2029-06-30",
+    notes: "Okko Bundesliga Russian deal runs through 2028/29.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ALvwF",
+    competition: "Serie A",
+    country: "FRA",
+    holders: "DAZN",
+    validThrough: "2029-06-30",
+    notes: "DAZN exclusive Serie A France & DACH deal runs through 2028/29.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ALvwF",
+    competition: "Serie A",
+    country: "ITA",
+    holders: "DAZN / Sky Sport",
+    validThrough: "2029-06-30",
+    notes: "2024–2029 domestic Serie A rights cycle.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0bfbkO",
+    competition: "UEFA Club Competitions",
+    country: "USA",
+    holders: "Paramount+ / TUDN",
+    validThrough: "2030-06-30",
+    notes: "CBS/Paramount+ US UEFA deal runs through 2029/30.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0ErfuF",
+    competition: "LaLiga",
+    country: "RUS",
+    holders: "Match TV",
+    validThrough: "2031-06-30",
+    notes: "Match TV LaLiga Russian deal runs through 2030/31.",
+  }),
+  Object.freeze({
+    competitionKey: "l_0eg6C9",
+    competition: "MLS",
+    country: "_global",
+    holders: "Apple TV",
+    validThrough: "2032-12-31",
+    notes: "Global Apple TV MLS Season Pass agreement.",
+  }),
+]);
+
+/**
+ * Audit broadcast rights freshness and upcoming expirations against a reference date.
+ * Used by `dashboard/scripts/broadcast-rights-audit.mjs` on the semi-annual review schedule.
+ */
+export function auditBroadcastRights(referenceDate = new Date(), { horizonDays = 240 } = {}) {
+  const ref =
+    referenceDate instanceof Date
+      ? referenceDate
+      : new Date(`${String(referenceDate).slice(0, 10)}T00:00:00Z`);
+  const refMs = Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate());
+  const refIso = new Date(refMs).toISOString().slice(0, 10);
+  const reviewedMs = Date.parse(`${RIGHTS_REVIEWED_AT}T00:00:00Z`);
+  const daysSinceReview = Number.isFinite(reviewedMs)
+    ? Math.max(0, Math.round((refMs - reviewedMs) / 86_400_000))
+    : null;
+  const horizonMs = refMs + horizonDays * 86_400_000;
+
+  const expired = [];
+  const expiringSoon = [];
+  const active = [];
+  for (const cycle of RIGHTS_CYCLES) {
+    const expMs = Date.parse(`${cycle.validThrough}T00:00:00Z`);
+    if (!Number.isFinite(expMs)) continue;
+    const daysRemaining = Math.round((expMs - refMs) / 86_400_000);
+    const entry = { ...cycle, daysRemaining };
+    if (expMs < refMs) expired.push(entry);
+    else if (expMs <= horizonMs) expiringSoon.push(entry);
+    else active.push(entry);
+  }
+  const byDate = (a, b) => a.validThrough.localeCompare(b.validThrough) || a.competition.localeCompare(b.competition);
+  expired.sort(byDate);
+  expiringSoon.sort(byDate);
+  active.sort(byDate);
+
+  return {
+    referenceDate: refIso,
+    season: RIGHTS_SEASON,
+    reviewedAt: RIGHTS_REVIEWED_AT,
+    daysSinceReview,
+    stale: daysSinceReview !== null && daysSinceReview >= 180,
+    horizonDays,
+    expired,
+    expiringSoon,
+    active,
+    stats: {
+      competitionsCount: Object.keys(COMPETITION_RIGHTS).length,
+      countriesCount: BROADCAST_COUNTRIES.length,
+      channelsCount: Object.keys(BROADCASTERS).length,
+      trackedCyclesCount: RIGHTS_CYCLES.length,
+    },
   };
 }
