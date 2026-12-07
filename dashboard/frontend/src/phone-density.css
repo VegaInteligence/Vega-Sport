@@ -59,8 +59,10 @@
   }
 
   /* ---------- Cards & full-bleed grand team hero (GH #457: keeps team-color radial tint) ---------- */
-  :root main.workspace .card {
-    border-radius: 14px;
+  /* Flat hairline-divided .card blocks keep border-radius: 0 so top borders never curve into corner arcs;
+     filled veil cards (.players-page, .team-page, .competitions-page) set their own radius. */
+  :root main.workspace .match-detail .card {
+    border-radius: 0;
   }
   :root main.workspace.team-page .team-hero {
     margin: calc(-1 * (var(--header-h) + 22px)) calc(-1 * var(--page-gutter)) 0;

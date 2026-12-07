@@ -676,7 +676,7 @@
 .match-detail .card {
   border-color: var(--border);
   background: none;
-  border-radius: var(--radius-lg);
+  border-radius: 0;
 }
 .match-detail .card-header {
   padding: 12px 0;

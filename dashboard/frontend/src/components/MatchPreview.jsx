@@ -1055,11 +1055,11 @@ export default function MatchPreview({ match }) {
             )}
           </Pair>
 
-          {/* Pair 3: L'enjeu au classement (+ xPos) + Confrontations précédentes */}
-          <Pair>
-            {hasStakes && <StakesCard match={match} table={table} xpos={insights?.xpos} />}
-            <MeetingsCard match={match} fixtures={clubs.value.fixtures} />
-          </Pair>
+          {/* Full-width: Confrontations précédentes (auto-hides if none) */}
+          <MeetingsCard match={match} fixtures={clubs.value.fixtures} />
+
+          {/* Full-width flagship: L'enjeu au classement (+ xPos & projections) */}
+          {hasStakes && <StakesCard match={match} table={table} xpos={insights?.xpos} />}
         </>
       ) : (
         <>
