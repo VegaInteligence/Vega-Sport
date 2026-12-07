@@ -118,8 +118,10 @@ BEGIN
           SELECT 1 FROM core.standings_official o
           WHERE o.competition_season_id = v_cs_id
             AND o.source = 'sportscore'
-            AND o.stage IS NULL
-            AND o.group_name IS NOT NULL
+            AND (
+              ((o.stage IS NULL OR o.stage = 'regular') AND o.group_name IS NOT NULL)
+              OR o.stage IN ('playoffs', 'apertura', 'clausura')
+            )
         )
       )
     )

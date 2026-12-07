@@ -170,6 +170,7 @@ class PreviewInsightsUnitTest(unittest.TestCase):
         self.assertIn("v_is_edition_league", fn_body)
         self.assertIn("v_comp_kind IS NULL", fn_body)
         self.assertIn("v_cup_key IS NULL", fn_body)
+        self.assertIn("o.stage IN ('playoffs', 'apertura', 'clausura')", fn_body)
         self.assertNotIn("core.match_actions", fn_body)
 
 
