@@ -196,10 +196,39 @@ def from_db(conn, min_minutes=450):
     }
 
 
+_V10_PSI_BY_POSITION = {
+    level.CENTRE_FORWARD: 8.0,
+    level.WINGER: 8.5,
+    level.ATTACKING_MIDFIELDER: 9.0,
+    level.WIDE_MIDFIELDER: 9.0,
+    level.CENTRAL_MIDFIELDER: 11.0,
+    level.FULL_BACK: 11.5,
+    level.DEFENSIVE_MIDFIELDER: 13.0,
+    level.GOALKEEPER: 13.0,
+    level.CENTRE_BACK: 13.5,
+}
+
+
+def _v10_predict(pos, own, lg_c, dom_c, start_share):
+    psi = _V10_PSI_BY_POSITION.get(pos, 10.0)
+    club = psi * (lg_c + 0.35 * dom_c)
+    clipped = max(0.05, min(0.95, float(start_share)))
+    z = level._NORMAL.inv_cdf(clipped)
+    gate = max(0.0, min(1.0, (lg_c + 0.75) / 1.5))
+    starts = 4.2 * z * (gate if z > 0.0 else 1.0)
+    return own + club + starts
+
+
+def _v11_predict(pos, own, lg_c, dom_c, start_share):
+    tau = level.league_translation(lg_c)
+    blocks = own * tau if own > 0.0 else own
+    return blocks + level.club_prior(pos, lg_c, dom_c) + level.start_share_prior(start_share, lg_c)
+
+
 def _score_models(players):
-    """Evaluate v9.1, v10 additive, and v10 scale-interaction challenger strictly walk-forward by season_id.
+    """Evaluate v9.1, legacy v10, v11, and v10 scale-interaction challenger strictly walk-forward by season_id.
     When only one season is present in the panel, beta_scale is kept at 0.0 (no same-season leakage)."""
-    v9_preds, v10_preds, v10_scale_preds, targets = [], [], [], []
+    v9_preds, v10_preds, v11_preds, v10_scale_preds, targets = [], [], [], [], []
     by_season = {}
     for p in players:
         sid = int(p.get("season_id", 0))
@@ -224,7 +253,7 @@ def _score_models(players):
                 s1 = p["s1"]
                 lg_c = (s1["league_elo"] - level.R_REF) / 400.0
                 dom_c = (s1["club_elo"] - s1["league_elo"]) / 400.0
-                pred10 = s1["own"] + level.club_prior(p["position"], lg_c, dom_c) + level.start_share_prior(s1["start_share"], lg_c)
+                pred10 = _v10_predict(p["position"], s1["own"], lg_c, dom_c, s1["start_share"])
                 base_res.append(p["s2"]["target_level"] - pred10)
                 inter_x.append(lg_c * s1["own"])
             _, beta_scale, _ = _ols_simple(inter_x, base_res)
@@ -239,10 +268,12 @@ def _score_models(players):
             club_c = (s1["club_elo"] - level.R_REF) / 400.0
             dom_c = (s1["club_elo"] - s1["league_elo"]) / 400.0
             p9 = s1["own"] + level.PSI * club_c + level.E_STARTS * (s1["start_share"] - 0.5)
-            p10 = s1["own"] + level.club_prior(p["position"], lg_c, dom_c) + level.start_share_prior(s1["start_share"], lg_c)
+            p10 = _v10_predict(p["position"], s1["own"], lg_c, dom_c, s1["start_share"])
+            p11 = _v11_predict(p["position"], s1["own"], lg_c, dom_c, s1["start_share"])
             p10_scale = p10 + beta_scale * lg_c * s1["own"]
             v9_preds.append(p9)
             v10_preds.append(p10)
+            v11_preds.append(p11)
             v10_scale_preds.append(p10_scale)
             targets.append(p["s2"]["target_level"])
 
@@ -258,6 +289,7 @@ def _score_models(players):
     return {
         "v9_1": metrics(v9_preds),
         "v10": metrics(v10_preds),
+        "v11": metrics(v11_preds),
         "v10_scale_challenger": {**metrics(v10_scale_preds), "beta_scale": round(reported_beta, 6)},
     }
 

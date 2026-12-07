@@ -48,7 +48,7 @@ DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
 
 class AwardV22TrophyWeightingTest(unittest.TestCase):
     def test_aw22_1_locked_competition_value_hierarchy_and_power_decoupling(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
         self.assertEqual(award.COLLECTIVE_SCALE_C, 1.00)
         self.assertEqual(award.LEAGUE_VALUE, 0.50)
         self.assertEqual(award.CUP_VALUE, 0.10)
@@ -403,10 +403,9 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
         self.assertEqual(s["competition_value"]["europa_league"], 0.42)
 
     def test_aw22_7_compatible_v21_upgrade_versions_and_migration_214(self):
-        self.assertIn("vega-award-v2.1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertIn("vega-award-v2.2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertNotIn("vega-award-v2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertNotIn("vega-award-v1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        self.assertIn(award.AWARD_VERSION, award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        for old in ("vega-award-v1", "vega-award-v2", "vega-award-v2.1", "vega-award-v2.2"):
+            self.assertNotIn(old, award.COMPATIBLE_INDIVIDUAL_VERSIONS)
 
         self.assertIn("214_award_v22_trophy_families.sql", open_matchday_restore.REVIEWED_SCHEMAS)
         sql = (ROOT / "sql" / "214_award_v22_trophy_families.sql").read_text(encoding="utf-8")
@@ -528,8 +527,8 @@ class AwardV22PostgresTest(unittest.TestCase):
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2024, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2024, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2024, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
@@ -541,8 +540,8 @@ class AwardV22PostgresTest(unittest.TestCase):
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2025, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar25 = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2025, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2025, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)

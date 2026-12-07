@@ -30,13 +30,16 @@ import re
 
 from . import level, power
 
-AWARD_VERSION = "vega-award-v2.2"  # a race of another version is computed again (stale)
-COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({"vega-award-v2.1", AWARD_VERSION})
+AWARD_VERSION = "vega-award-v3"  # a race of another version is computed again (stale)
+COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({AWARD_VERSION})
 WEIGHTS = {"individual": 0.6, "collective": 0.3, "fair_play": 0.1}
 Z_CAP = 4.0  # standard deviations, for z_F
 REPLACEMENT_RATE = -6.0  # fixed global replacement level in Elo points per 90 minutes (reduced from -12 to remove minutes subsidy)
 GK_VOR_SCALE_DEFAULT = 35.0  # fallback Elo-per-dampened-GP multiplier matched to outfield match-VOR SD
 GK_VOR_SCALE_BOUNDS = (15.0, 60.0)  # bounds on empirically matched goalkeeper match-VOR scale K_gk
+KEEPER_MATCH_GP_CAP = 3.0  # per-90 single-match goals-prevented cap against Opta xGOT glitches
+AWARD_MATCH_BLOCK_Z_CAP = 10.0  # single-match non-defence x/sd outlier guardrail
+AWARD_MATCH_DEFENCE_Z_CAP = 8.0  # single-match defence x/sd outlier guardrail
 MIN_BLOCK_WEIGHT_SHARE = 0.50  # minimum fraction of position price weight required to rescale partial match blocks
 COLLECTIVE_SCALE_C = 1.00  # concave saturation scale: C* = 1 - exp(-H / c) in [0, 1); 1 World Cup = 1 - 1/e = 0.632
 INDIVIDUAL_CENTER_Z = 1.5  # tail-calibrated logistic center so +3..+5 SD candidates stay clearly separated
@@ -174,6 +177,10 @@ _INDIVIDUAL_SETTINGS_KEYS = (
     "replacement_rate",
     "gk_vor_scale_default",
     "gk_vor_scale_bounds",
+    "keeper_match_gp_cap",
+    "match_block_z_cap",
+    "match_defence_z_cap",
+    "league_translation",
     "min_block_weight_share",
     "national_matches",
     "level_version",
@@ -201,6 +208,10 @@ def settings():
         "replacement_rate": REPLACEMENT_RATE,
         "gk_vor_scale_default": GK_VOR_SCALE_DEFAULT,
         "gk_vor_scale_bounds": list(GK_VOR_SCALE_BOUNDS),
+        "keeper_match_gp_cap": KEEPER_MATCH_GP_CAP,
+        "match_block_z_cap": AWARD_MATCH_BLOCK_Z_CAP,
+        "match_defence_z_cap": AWARD_MATCH_DEFENCE_Z_CAP,
+        "league_translation": True,
         "min_block_weight_share": MIN_BLOCK_WEIGHT_SHARE,
         "individual_center_z": INDIVIDUAL_CENTER_Z,
         "individual_scale_z": INDIVIDUAL_SCALE_Z,
@@ -392,30 +403,41 @@ def _gk_dampened_residual(goals_prevented, minutes, shots_faced=None, q0=None):
 
 
 def match_vor_value(*, position, minutes, block_elo, goals_prevented, env_elo, stakes=1.0,
-                    shots_faced=None, q0=None, gk_scale=None):
+                    shots_faced=None, q0=None, gk_scale=None, league_c=None):
     """Realized single-match Value Over Replacement (VOR) in common-scale Elo points, with
-    ZERO predictive shrinkage and stakes multiplying the ENTIRE centered difference:
+    ZERO predictive shrinkage, asymmetric league translation on positive match value, and
+    stakes multiplying the ENTIRE centered difference:
       w_m * (V_pm - (M_pm / 90) * r_rep)
-    Goalkeepers use bias-centered, shot-volume-dampened residuals scaled by K_gk (matched
-    to outfield match-VOR SD) rather than raw level.GOAL = 163.0.
+    Goalkeepers use bias-centered, glitch-capped, shot-volume-dampened residuals scaled by K_gk
+    (matched to outfield match-VOR SD) rather than raw level.GOAL = 163.0.
     Unobserved matches (block_elo is None for outfield, or goals_prevented is None for GK)
     return 0.0 so missing data never earns free replacement credit."""
     if not minutes or minutes <= 0.0:
         return 0.0
     env = level.R_REF if env_elo is None else float(env_elo)
+    env_c = (env - level.R_REF) / 400.0
+    trans_c = env_c if league_c is None else float(league_c)
+    tau = level.league_translation(trans_c)
     psi = level.PSI_BY_POSITION.get(position, level.PSI)
-    env_bonus = (minutes / 90.0) * psi * (env - level.R_REF) / 400.0
+    env_bonus = (minutes / 90.0) * psi * env_c
     rep_cost = (minutes / 90.0) * REPLACEMENT_RATE
     if position == level.GOALKEEPER:
-        u = _gk_dampened_residual(goals_prevented, minutes, shots_faced=shots_faced, q0=q0)
+        if goals_prevented is None:
+            return 0.0
+        gp_cap = KEEPER_MATCH_GP_CAP * max(float(minutes) / 90.0, 1.0)
+        gp_clamped = max(-gp_cap, min(gp_cap, float(goals_prevented)))
+        u = _gk_dampened_residual(gp_clamped, minutes, shots_faced=shots_faced, q0=q0)
         if u is None:
             return 0.0
         scale_gk = GK_VOR_SCALE_DEFAULT if gk_scale is None else float(gk_scale)
-        v_pm = scale_gk * u + env_bonus
+        ind_elo = scale_gk * u
     else:
         if block_elo is None:
             return 0.0
-        v_pm = float(block_elo) + env_bonus
+        ind_elo = float(block_elo)
+    if ind_elo > 0.0:
+        ind_elo *= tau
+    v_pm = ind_elo + env_bonus
     return float(stakes) * (v_pm - rep_cost)
 
 
@@ -518,7 +540,9 @@ def individual(cells, refs, people, award_matches=None):
                             continue
                         sd = refs["sd"].get((pos, b), level.DEFAULT_SD) or level.DEFAULT_SD
                         # x is per-match scaled residual (~ minutes/90 * rate); convert to realized Elo points
-                        raw_elo += prices[b] * (x / sd)
+                        z_cap = AWARD_MATCH_DEFENCE_Z_CAP if b == level.DEFENCE else AWARD_MATCH_BLOCK_Z_CAP
+                        z_match = max(-z_cap, min(z_cap, x / sd))
+                        raw_elo += prices[b] * z_match
                         weight_seen += prices[b]
                     if weight_total > 0.0 and weight_seen >= MIN_BLOCK_WEIGHT_SHARE * weight_total:
                         if weight_seen < weight_total:
@@ -566,12 +590,14 @@ def individual(cells, refs, people, award_matches=None):
                 vor_by_player[p] += match_vor_value(
                     position=pos, minutes=mins, block_elo=None, goals_prevented=gp, env_elo=env_elo,
                     stakes=stakes, shots_faced=m.get("shots_faced"), q0=m.get("q0"), gk_scale=k_gk,
+                    league_c=m.get("league_c"),
                 )
             else:
                 if block_elo is None:
                     continue
                 vor_by_player[p] += match_vor_value(
-                    position=pos, minutes=mins, block_elo=block_elo, goals_prevented=None, env_elo=env_elo, stakes=stakes,
+                    position=pos, minutes=mins, block_elo=block_elo, goals_prevented=None, env_elo=env_elo,
+                    stakes=stakes, league_c=m.get("league_c"),
                 )
         out = {}
         for p in sorted(vor_by_player):
@@ -595,7 +621,10 @@ def individual(cells, refs, people, award_matches=None):
             by_player[p].append((pos, team, c))
     for p, entries in by_player.items():
         person = people[p]
-        env_elo = level.R_REF + 400.0 * float(person.get("league_level", person.get("club", 0.0)))
+        lg_c = float(person.get("league_level", person.get("club", 0.0)))
+        dom_c = float(person.get("dominance", 0.0))
+        w_dom = level.dom_club_weight(lg_c) if dom_c >= 0.0 else level.DOM_WEIGHT_MAX
+        env_elo = level.R_REF + 400.0 * (lg_c + w_dom * dom_c)
         total_vor = 0.0
         total_mins = 0.0
         pos_m = defaultdict(float)
@@ -613,6 +642,7 @@ def individual(cells, refs, people, award_matches=None):
                     total_vor += match_vor_value(
                         position=pos, minutes=float(c[level.KEEPER_MINUTES]), block_elo=None,
                         goals_prevented=float(c[level.KEEPER_GOALS]), env_elo=env_elo, stakes=1.0,
+                        league_c=lg_c,
                     )
             else:
                 prices = refs["prices"].get(pos, [level.E * w for w in level.announced(pos)])
@@ -627,7 +657,7 @@ def individual(cells, refs, people, award_matches=None):
                 if measured_mins > 0:
                     total_vor += match_vor_value(
                         position=pos, minutes=measured_mins, block_elo=block_elo,
-                        goals_prevented=None, env_elo=env_elo, stakes=1.0,
+                        goals_prevented=None, env_elo=env_elo, stakes=1.0, league_c=lg_c,
                     )
         main_pos = max(sorted(pos_m), key=lambda r: pos_m[r])
         main_team = max(sorted(team_m, key=str), key=lambda t: team_m[t]) if team_m else None
