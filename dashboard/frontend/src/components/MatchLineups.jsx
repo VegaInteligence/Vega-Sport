@@ -454,10 +454,10 @@ export default function MatchLineups({ match, before, now, live = null }) {
         <SidesHead match={match} sides={sides} bubble={bubble} />
       ) : (
         <div className={s.lineupHead}>
-          <h3>
-            {match.home.name} <span className={s.muted}>{sides.home?.formation || ""}</span> · {match.away.name}{" "}
-            <span className={s.muted}>{sides.away?.formation || ""}</span>
-          </h3>
+          <div className={s.lineupSide} data-side="home">
+            <h3>{match.home.name}</h3>
+            {sides.home?.formation && <span className={s.sideFormation}>{sides.home.formation}</span>}
+          </div>
           {happened && (
             <div className={s.legend}>
               <span>⚽ {td("match.legendGoal")}</span>
@@ -467,6 +467,10 @@ export default function MatchLineups({ match, before, now, live = null }) {
               <span className={s.off}>▼ {td("match.legendSubOff")}</span>
             </div>
           )}
+          <div className={s.lineupSide} data-side="away">
+            <h3>{match.away.name}</h3>
+            {sides.away?.formation && <span className={s.sideFormation}>{sides.away.formation}</span>}
+          </div>
         </div>
       )}
       <div className={o.lineups}>
