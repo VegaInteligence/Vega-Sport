@@ -50,7 +50,7 @@ from .adapters import ADAPTERS, ReplayAdapter
 from .broadcast import AppSyncPublisher
 from .link import link, player, players_by_keys, public_id
 from .model import FAMILIES, GOAL_TYPES, TEAM_STATS, Fixture, LiveError
-from .pitchapi_adapter import AuthFailedError, PROVISIONAL_FINISH_WAIT
+from .pitchapi_adapter import AuthFailedError, PROVISIONAL_FINISH_WAIT, clean_player_name
 from .store import INGESTOR, DynamoStore, LeaseLostError, MatchFenceError, needs_staging, safe_log
 
 AHEAD = timedelta(minutes=30)  # a match is tracked from 30 minutes before kick-off
@@ -174,8 +174,9 @@ def _event_category(event_type):
 def _actor_key(player_id, player_name):
     if player_id:
         return ("id", player_id)
-    if player_name:
-        norm = normalize_name(player_name)
+    cleaned = clean_player_name(player_name)
+    if cleaned:
+        norm = normalize_name(cleaned)
         if norm:
             return ("name", norm)
     return None
@@ -184,8 +185,10 @@ def _actor_key(player_id, player_name):
 def _same_actor(a_pid, a_name, b_pid, b_name):
     if a_pid and b_pid:
         return a_pid == b_pid
-    a_norm = normalize_name(a_name) if a_name else ""
-    b_norm = normalize_name(b_name) if b_name else ""
+    a_clean = clean_player_name(a_name)
+    b_clean = clean_player_name(b_name)
+    a_norm = normalize_name(a_clean) if a_clean else ""
+    b_norm = normalize_name(b_clean) if b_clean else ""
     return bool(a_norm and b_norm and a_norm == b_norm)
 
 
@@ -2213,8 +2216,8 @@ class Ingestor:
                 "team_id": teams.get(event.side),
                 "player_id": resolved_players.get(event.player_key),
                 "related_player_id": resolved_players.get(event.related_player_key),
-                "player_name": event.player_name,
-                "related_player_name": getattr(event, "related_player_name", None),
+                "player_name": clean_player_name(event.player_name),
+                "related_player_name": clean_player_name(getattr(event, "related_player_name", None)),
                 "is_cancelled": event.is_cancelled,
             }
             known = stored.get(event.provider_event_id)
@@ -2291,8 +2294,8 @@ class Ingestor:
                     "team_id": teams.get(ev.side),
                     "player_id": resolved_players.get(ev.player_key),
                     "related_player_id": resolved_players.get(ev.related_player_key),
-                    "player_name": ev.player_name,
-                    "related_player_name": getattr(ev, "related_player_name", None),
+                    "player_name": clean_player_name(ev.player_name),
+                    "related_player_name": clean_player_name(getattr(ev, "related_player_name", None)),
                     "is_cancelled": False,
                     "unclassified_penalty": bool(getattr(ev, "unclassified_penalty", False)),
                 }
@@ -2512,13 +2515,16 @@ class Ingestor:
             if inc["_idx"] in matched_inc:
                 st = matched_inc[inc["_idx"]]
                 self._absence_frames.pop((match, st["seq"]), None)
-                # Astra P2-16 / R2-P2-14: preserve known player/assist identity & names when a partial replay omits them.
-                if values.get("player_name") is None and st.get("player_name") is not None and values.get("player_id") == st.get("player_id"):
-                    values["player_name"] = st["player_name"]
+                # Astra P2-16 / R2-P2-14: preserve known player/assist identity & names when a partial replay omits them
+                # (never preserve placeholder names such as "TBD").
+                st_player_name = clean_player_name(st.get("player_name"))
+                st_related_name = clean_player_name(st.get("related_player_name"))
+                if values.get("player_name") is None and st_player_name is not None and values.get("player_id") == st.get("player_id"):
+                    values["player_name"] = st_player_name
                 if values.get("related_player_id") is None and values.get("related_player_name") is None and st.get("related_player_id") is not None:
                     values["related_player_id"] = st["related_player_id"]
-                if values.get("related_player_name") is None and st.get("related_player_name") is not None and values.get("related_player_id") == st.get("related_player_id"):
-                    values["related_player_name"] = st["related_player_name"]
+                if values.get("related_player_name") is None and st_related_name is not None and values.get("related_player_id") == st.get("related_player_id"):
+                    values["related_player_name"] = st_related_name
                 if all(st.get(k) == v for k, v in values.items()) and st.get("expires_at") == state["expires_at"] and not st.get("removed"):
                     continue
                 seq = st["seq"]

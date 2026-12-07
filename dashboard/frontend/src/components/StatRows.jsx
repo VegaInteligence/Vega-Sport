@@ -86,9 +86,35 @@ export function StatRow({ match, stat: s }) {
     </div>
   );
 }
-export function StatRows({ match, stats }) {
+export function StatRows({ match, stats, possession = null, groups = null, wide = false }) {
+  const { td } = useI18n();
+  if (!groups) {
+    return (
+      <div className="comparison-stats">
+        <div className="comparison-teams">
+          <span>
+            <i className="team-dot home" />
+            {match.home.name}
+          </span>
+          <span>
+            <i className="team-dot away" />
+            {match.away.name}
+          </span>
+        </div>
+        <dl className="stat-rows">
+          {stats.map((s, i) => (
+            <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
+          ))}
+        </dl>
+      </div>
+    );
+  }
+  const multiCol = wide && groups.length > 1;
   return (
-    <div className="comparison-stats">
+    <div
+      className={`comparison-stats${multiCol ? " is-wide" : ""}`}
+      data-stats-layout={multiCol ? "two-col" : "single"}
+    >
       <div className="comparison-teams">
         <span>
           <i className="team-dot home" />
@@ -99,11 +125,27 @@ export function StatRows({ match, stats }) {
           {match.away.name}
         </span>
       </div>
-      <dl className="stat-rows">
-        {stats.map((s, i) => (
-          <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
-        ))}
-      </dl>
+      {possession && (
+        <dl className="stat-rows live-stats-possession">
+          <StatRow match={match} stat={possession} />
+        </dl>
+      )}
+      {groups.length > 0 && (
+        <div className={`live-stats-groups${multiCol ? " is-two-col" : ""}`}>
+          {groups.map((group) => (
+            <section className="live-stats-group" key={group.key}>
+              {groups.length > 1 && (
+                <h3 className="live-stats-group-title">{td(group.titleKey)}</h3>
+              )}
+              <dl className="stat-rows">
+                {group.rows.map((s, i) => (
+                  <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
+                ))}
+              </dl>
+            </section>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

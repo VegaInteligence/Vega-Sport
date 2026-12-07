@@ -22,6 +22,16 @@ const EVENT_LABELS = {
   var: "Décision vidéo",
 };
 
+const PLACEHOLDER_PLAYER_RE =
+  /^(?:t\.?b\.?[dca]\.?|to\s+be\s+(?:decided|confirmed|announced)|unknown(?:\s+player)?|(?:player|scorer)\s+t\.?b\.?[dca]\.?|inconnu|joueur\s+inconnu|n\/a|none|null|[-–—?.\s]+)$/i;
+
+/** Drop provider placeholder strings (e.g. "TBD", "TBC", "Unknown") so unnamed goals never show a fake scorer. */
+export function cleanLivePlayerName(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return !trimmed || PLACEHOLDER_PLAYER_RE.test(trimmed) ? null : trimmed;
+}
+
 export const STALE_FEED_MS = 180_000;
 
 export const liveMinute = (minute, added) => {
@@ -218,9 +228,12 @@ export function liveEvents(live, match, names = new Map()) {
       const side = sideOf(e.teamId, match);
       const goal = GOALS.has(e.type);
       if (goal && !e.cancelled && side) score[side]++;
-      const rawOther = e.relatedPlayerName || (e.relatedPlayer ? names.get(e.relatedPlayer) || null : null);
-      const other = typeof rawOther === "string" && e.type === "goal" ? rawOther.replace(/^\s*assist\s+by(?:\s+|$)/i, "").trim() || null : rawOther;
-      const name = e.playerName || (e.player ? names.get(e.player) : null) || null;
+      const stripAssist = (value) =>
+        typeof value === "string" && e.type === "goal"
+          ? cleanLivePlayerName(value.replace(/^\s*assist\s+by(?:\s+|$)/i, ""))
+          : cleanLivePlayerName(value);
+      const other = stripAssist(e.relatedPlayerName) || (e.relatedPlayer ? cleanLivePlayerName(names.get(e.relatedPlayer)) : null);
+      const name = cleanLivePlayerName(e.playerName) || (e.player ? cleanLivePlayerName(names.get(e.player)) : null);
       return {
         seq: e.seq,
         type: e.type,
@@ -332,7 +345,7 @@ export function liveShootout(live, match, names = new Map()) {
   const out = { home: [], away: [] };
   for (const e of kicks) {
     const side = sideOf(e.teamId, match);
-    if (side) out[side].push({ seq: e.seq, name: e.playerName || names.get(e.player) || null, scored: e.type === "penalty_goal" });
+    if (side) out[side].push({ seq: e.seq, name: cleanLivePlayerName(e.playerName) || (e.player ? cleanLivePlayerName(names.get(e.player)) : null), scored: e.type === "penalty_goal" });
   }
   const made = (list) => list.filter((k) => k.scored).length;
   const score = hasStatePens ? `${live.penalties.home}–${live.penalties.away}` : `${made(out.home)}–${made(out.away)}`;
@@ -367,6 +380,190 @@ export function liveStatRows(live, match) {
     key, label, home: home[field], away: away[field], ...(lowerIsBetter ? { lowerIsBetter: true } : {}),
   }));
   return rows.length ? rows : null;
+}
+
+const ATTACK_STAT_KEYS = new Set([
+  "expected_goals",
+  "totalShots",
+  "shotsOnTarget",
+  "ShotsOffTarget",
+  "blocked_shots",
+  "shots_inside_box",
+  "big_chance",
+]);
+
+/**
+ * Split live stat rows into an optional full-width Possession hero row plus two balanced
+ * groups (Attack & shots vs Play & discipline) for wide full-width presentation.
+ */
+export function liveStatGroups(rows) {
+  if (!Array.isArray(rows) || !rows.length) return { possession: null, groups: [] };
+  let possession = null;
+  const attack = [];
+  const play = [];
+  for (const row of rows) {
+    if (row.key === "BallPossesion") possession = row;
+    else if (ATTACK_STAT_KEYS.has(row.key)) attack.push(row);
+    else play.push(row);
+  }
+  const groups = [];
+  if (attack.length) groups.push({ key: "attack", titleKey: "match.live.statsGroupAttack", rows: attack });
+  if (play.length) groups.push({ key: "play", titleKey: "match.live.statsGroupPlay", rows: play });
+  return { possession, groups };
+}
+
+/**
+ * Derived live match insights for the 1/4 companion card beside Win Probability:
+ * - probability shift since kick-off & biggest turning-point goal (from `chart`);
+ * - derived efficiency ratios (xG/shot, Goals − xG, shot accuracy, pass accuracy, box shot share);
+ * - match management (substitutions made, yellow/red cards, tactical formations).
+ * Strictly zero fabrication: omits any item whose backing live data is absent.
+ */
+export function liveInsights(live, match, { chart = null, lineups = null } = {}) {
+  if (!live) return null;
+  const homeId = match?.home?.id;
+  const awayId = match?.away?.id;
+
+  // 1. Probability dynamics (directly complements the 3/4 Win Probability chart beside it).
+  let probShift = null;
+  let turningPoint = null;
+  if (chart?.start && chart?.end) {
+    const startH = Math.round(chart.start.home * 100);
+    const startA = Math.round(chart.start.away * 100);
+    const endH = Math.round(chart.end.home * 100);
+    const endA = Math.round(chart.end.away * 100);
+    if ([startH, startA, endH, endA].every(Number.isFinite)) {
+      probShift = { home: endH - startH, away: endA - startA };
+    }
+    const swung = (chart.goals || []).filter((g) => Number.isFinite(g.from) && Number.isFinite(g.to));
+    if (swung.length) {
+      let best = swung[0];
+      for (const g of swung) {
+        const curDiff = Math.abs(g.to - g.from);
+        const bestDiff = Math.abs(best.to - best.from);
+        if (curDiff > bestDiff || (curDiff === bestDiff && g.minute >= best.minute)) best = g;
+      }
+      turningPoint = {
+        minute: best.minute,
+        side: best.side,
+        label: best.label,
+        deltaPct: Math.round((best.to - best.from) * 100),
+      };
+    }
+  }
+
+  // 2. Derived efficiency metrics from live team stats (distinct from raw counts in StatRows).
+  const homeStats = (live.stats || []).find((s) => s.teamId === homeId) || null;
+  const awayStats = (live.stats || []).find((s) => s.teamId === awayId) || null;
+  const efficiency = [];
+  if (homeStats && awayStats) {
+    const fin = (v) => typeof v === "number" && Number.isFinite(v);
+    if (fin(homeStats.xg) && fin(awayStats.xg) && fin(homeStats.totalShots) && fin(awayStats.totalShots) && (homeStats.totalShots > 0 || awayStats.totalShots > 0)) {
+      efficiency.push({
+        key: "xgPerShot",
+        labelKey: "match.live.xgPerShot",
+        kind: "decimal",
+        home: homeStats.totalShots > 0 ? homeStats.xg / homeStats.totalShots : null,
+        away: awayStats.totalShots > 0 ? awayStats.xg / awayStats.totalShots : null,
+      });
+    }
+    if (
+      fin(homeStats.xg) &&
+      fin(awayStats.xg) &&
+      Number.isInteger(live.score?.home) &&
+      Number.isInteger(live.score?.away)
+    ) {
+      efficiency.push({
+        key: "finishing",
+        labelKey: "match.live.finishing",
+        kind: "signedDecimal",
+        home: live.score.home - homeStats.xg,
+        away: live.score.away - awayStats.xg,
+      });
+    }
+    if (
+      fin(homeStats.shotsOnTarget) &&
+      fin(awayStats.shotsOnTarget) &&
+      fin(homeStats.totalShots) &&
+      fin(awayStats.totalShots) &&
+      (homeStats.totalShots > 0 || awayStats.totalShots > 0)
+    ) {
+      efficiency.push({
+        key: "shotAccuracy",
+        labelKey: "match.live.shotAccuracy",
+        kind: "percent",
+        home: homeStats.totalShots > 0 ? Math.min(100, Math.round((homeStats.shotsOnTarget / homeStats.totalShots) * 100)) : null,
+        away: awayStats.totalShots > 0 ? Math.min(100, Math.round((awayStats.shotsOnTarget / awayStats.totalShots) * 100)) : null,
+      });
+    }
+    if (
+      fin(homeStats.accuratePasses) &&
+      fin(awayStats.accuratePasses) &&
+      fin(homeStats.passes) &&
+      fin(awayStats.passes) &&
+      (homeStats.passes > 0 || awayStats.passes > 0)
+    ) {
+      efficiency.push({
+        key: "passAccuracy",
+        labelKey: "match.live.passAccuracy",
+        kind: "percent",
+        home: homeStats.passes > 0 ? Math.min(100, Math.round((homeStats.accuratePasses / homeStats.passes) * 100)) : null,
+        away: awayStats.passes > 0 ? Math.min(100, Math.round((awayStats.accuratePasses / awayStats.passes) * 100)) : null,
+      });
+    }
+    if (
+      efficiency.length < 4 &&
+      fin(homeStats.shotsInsideBox) &&
+      fin(awayStats.shotsInsideBox) &&
+      fin(homeStats.totalShots) &&
+      fin(awayStats.totalShots) &&
+      (homeStats.totalShots > 0 || awayStats.totalShots > 0)
+    ) {
+      efficiency.push({
+        key: "boxShotShare",
+        labelKey: "match.live.boxShotShare",
+        kind: "percent",
+        home: homeStats.totalShots > 0 ? Math.min(100, Math.round((homeStats.shotsInsideBox / homeStats.totalShots) * 100)) : null,
+        away: awayStats.totalShots > 0 ? Math.min(100, Math.round((awayStats.shotsInsideBox / awayStats.totalShots) * 100)) : null,
+      });
+    }
+  }
+
+  // 3. Match management: substitutions, cards, tactical formations.
+  const subs = { home: 0, away: 0 };
+  const eventYellows = { home: 0, away: 0 };
+  const eventReds = { home: 0, away: 0 };
+  for (const e of live.events || []) {
+    if (!e || e.cancelled || e.period === "penalties") continue;
+    const side = sideOf(e.teamId, match);
+    if (!side) continue;
+    if (e.type === "substitution") subs[side] += 1;
+    else if (e.type === "yellow_card") eventYellows[side] += 1;
+    else if (e.type === "red_card") eventReds[side] += 1;
+  }
+  const intOr = (v) => (Number.isInteger(v) && v >= 0 ? v : 0);
+  const cards = {
+    home: {
+      yellow: Math.max(intOr(homeStats?.yellowCards), eventYellows.home),
+      red: Math.max(intOr(homeStats?.redCards), intOr(live.reds?.home), eventReds.home),
+    },
+    away: {
+      yellow: Math.max(intOr(awayStats?.yellowCards), eventYellows.away),
+      red: Math.max(intOr(awayStats?.redCards), intOr(live.reds?.away), eventReds.away),
+    },
+  };
+  const homeFormation = lineups?.home?.formation || match?.home?.formation || null;
+  const awayFormation = lineups?.away?.formation || match?.away?.formation || null;
+  const formations = homeFormation || awayFormation ? { home: homeFormation, away: awayFormation } : null;
+
+  return {
+    probShift,
+    turningPoint,
+    efficiency: efficiency.slice(0, 4),
+    subs,
+    cards,
+    formations,
+  };
 }
 
 /**
@@ -407,22 +604,24 @@ export function liveEventsToLineupEvents(live) {
         event_type: "goal",
         is_own_goal: e.type === "own_goal",
         minute: e.minute,
-        player: { id: e.player, name: e.playerName || null },
+        player: { id: e.player, name: cleanLivePlayerName(e.playerName) },
       });
     } else if (e.type === "yellow_card" || e.type === "red_card") {
       if (!e.player) continue;
       out.push({
         event_type: e.type === "yellow_card" ? "yellowcard" : "redcard",
         minute: e.minute,
-        player: { id: e.player, name: e.playerName || null },
+        player: { id: e.player, name: cleanLivePlayerName(e.playerName) },
       });
     } else if (e.type === "substitution") {
+      const outName = cleanLivePlayerName(e.relatedPlayerName);
+      const inName = cleanLivePlayerName(e.playerName);
       out.push({
         event_type: "substitution",
         minute: e.minute,
         // Core /events puts outgoing player in `player` and incoming substitute in `sub_in_player`.
-        player: e.relatedPlayer || e.relatedPlayerName ? { id: e.relatedPlayer || null, name: e.relatedPlayerName || null } : null,
-        sub_in_player: e.player || e.playerName ? { id: e.player || null, name: e.playerName || null } : null,
+        player: e.relatedPlayer || outName ? { id: e.relatedPlayer || null, name: outName } : null,
+        sub_in_player: e.player || inName ? { id: e.player || null, name: inName } : null,
       });
     }
   }

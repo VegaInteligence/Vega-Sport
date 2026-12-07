@@ -471,6 +471,13 @@ try {
     assert.ok(liveViewText.includes("Grosses occasions"), "Expanded live stat Grosses occasions must render");
     assert.ok(liveViewText.includes("Arrêts"), "Expanded live stat Arrêts must render");
 
+    // Redesigned Live layout: full-width stats first, TV broadcast card absent, 3/4 Win Prob + 1/4 Insights below, slide timeline toggle
+    assert.equal(await page.locator('[data-live-view] [data-match-broadcast="card"]').count(), 0, "TV broadcast card must be absent from MatchLive");
+    assert.equal(await page.locator('[data-live-view]').getAttribute("data-timeline-open"), "false", "Timeline must start collapsed");
+    assert.ok(await page.locator("[data-live-insights]").isVisible(), "1/4 live insights card must be visible beside Win Probability");
+    const statsCard = page.locator("[data-live-stage] > section.card").first();
+    const statsBefore = await statsCard.boundingBox();
+
     // PL-77: Win probability readout sums to exactly 100 %
     await page.locator("[data-readout] dd").first().waitFor({ timeout: 10_000 });
     const readoutPcts = await page.locator("[data-readout] dd").allTextContents();
@@ -484,6 +491,22 @@ try {
     assert.ok(formationLines.length === 2 && formationLines.every((n) => n === 1), `Formation wrapped: ${JSON.stringify(formationLines)}`);
 
     await page.screenshot({ path: join(out, `${label}-match-live.png`), fullPage: true });
+
+    // Click timeline toggle -> stats slide left on desktop and Fil du match reveals on the right
+    await page.locator("[data-live-timeline-toggle]").click();
+    assert.equal(await page.locator("[data-live-view]").getAttribute("data-timeline-open"), "true");
+    await page.waitForTimeout(420);
+    const timelineBox = await page.locator("[data-live-timeline]").boundingBox();
+    const statsAfter = await statsCard.boundingBox();
+    assert.ok(timelineBox && timelineBox.width > 240 && timelineBox.height > 120, `Timeline must open visibly on ${label}: ${JSON.stringify(timelineBox)}`);
+    if (label === "desktop") {
+      assert.ok(statsAfter.width < statsBefore.width - 150, `Desktop stats must slide narrower when timeline opens (${statsBefore.width} -> ${statsAfter.width})`);
+      assert.ok(timelineBox.x >= statsAfter.x + statsAfter.width - 2, "Desktop timeline must appear to the right of stats");
+    }
+    await page.screenshot({ path: join(out, `${label}-match-live-timeline.png`), fullPage: true });
+    await page.locator("[data-live-timeline-toggle]").click();
+    assert.equal(await page.locator("[data-live-view]").getAttribute("data-timeline-open"), "false");
+    await page.waitForTimeout(400);
 
     // PL-76: Click Compositions tab -> live goal/sub markers appear, ZERO core /events /players /grades /odds requests!
     await page.getByRole("tab", { name: "Compositions" }).click();

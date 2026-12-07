@@ -731,6 +731,85 @@ class LiveV2SchedulerAndEnrichmentTests(unittest.TestCase):
         finally:
             ad_et.close()
 
+    def test_tbd_placeholder_scorer_stripped_and_upgraded_on_confirmation(self):
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter, normalize_live_snapshot
+        from vega.live.store import MemoryStore
+
+        fx = Fixture("m_tbd001", KICKOFF, "Home", "Away", home_key="t_lyon01", away_key="t_psg001")
+        t1 = KICKOFF + timedelta(minutes=22)
+        t2 = KICKOFF + timedelta(minutes=23)
+
+        # Frame 1: provider reports goal with placeholder player "TBD" and "Assist by TBD".
+        snap1 = normalize_live_snapshot(
+            _snap_payload(
+                "m_tbd001",
+                score_home=1,
+                score_away=0,
+                clock={"minute": 22, "period": "1H"},
+                events=[
+                    {
+                        "type": "goal",
+                        "minute": 22,
+                        "team_id": "t_lyon01",
+                        "player": {"id": "TBD", "name": "TBD"},
+                        "assist": "Assist by TBD",
+                    }
+                ],
+                fetched_at=t1,
+            ),
+            fx,
+        )
+        self.assertEqual(len(snap1.events), 1)
+        self.assertIsNone(snap1.events[0].player_name, "TBD player name must normalize to None")
+        self.assertIsNone(snap1.events[0].player_key, "TBD player key must normalize to None")
+        self.assertIsNone(snap1.events[0].related_player_name, "'Assist by TBD' must normalize to None")
+
+        # Frame 2: real scorer and assist arrive one minute later -> updates the SAME seq in-place.
+        snap2 = normalize_live_snapshot(
+            _snap_payload(
+                "m_tbd001",
+                score_home=1,
+                score_away=0,
+                clock={"minute": 23, "period": "1H"},
+                events=[
+                    {
+                        "type": "goal",
+                        "minute": 22,
+                        "team_id": "t_lyon01",
+                        "player": {"id": "p_barcola", "name": "Bradley Barcola"},
+                        "assist": {"id": "p_dembele", "name": "Ousmane Dembélé"},
+                    }
+                ],
+                fetched_at=t2,
+            ),
+            fx,
+        )
+        store = MemoryStore()
+        store.put_state(_state("m_tbd001", status="in_play", minute=20, home_score=0, away_score=0))
+        ad = PitchApiLiveAdapter(client=object(), store=store, clock=lambda: t1, log=lambda _: None)
+        ing = Ingestor(None, ad, store, MemoryPublisher(), clock=lambda: t1, log=lambda _: None, owner="o-tbd")
+        try:
+            ing._renew_ingestor_lease(initial=True)
+            ing._lease_match("m_tbd001", t1)
+            ing._apply_snapshot(store.get_state("m_tbd001"), snap1, t1)
+            evs1 = store.events("m_tbd001")
+            self.assertEqual(len(evs1), 1)
+            self.assertIsNone(evs1[0].get("player_name"))
+            seq1 = evs1[0]["seq"]
+
+            ing.clock = lambda: t2
+            ing._apply_snapshot(store.get_state("m_tbd001"), snap2, t2)
+            evs2 = store.events("m_tbd001")
+            self.assertEqual(len(evs2), 1, "confirming scorer must update same goal seq rather than duplicating")
+            self.assertEqual(evs2[0]["seq"], seq1)
+            self.assertEqual(evs2[0]["player_name"], "Bradley Barcola")
+            self.assertEqual(evs2[0]["related_player_name"], "Ousmane Dembélé")
+        finally:
+            ad.close()
+
 
 if __name__ == "__main__":
     unittest.main()

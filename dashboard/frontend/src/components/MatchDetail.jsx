@@ -66,6 +66,7 @@ import MatchLive from "./MatchLive.jsx";
 import { MatchBroadcastStrip } from "./MatchBroadcast.jsx";
 import { isBroadcastEligibleMatch } from "../services/broadcasters.js";
 import {
+  cleanLivePlayerName,
   effectiveLiveMinute,
   liveMatchViews,
   liveRunning,
@@ -431,34 +432,43 @@ function LiveTimeline({ events, match }) {
       className="scoreboard-live-events"
       aria-label={td("match.liveEventsAria")}
     >
-      {shown.map((e) => (
-        <li
-          key={e.seq}
-          className={e.teamId === match.away.id ? "is-away" : "is-home"}
-        >
-          {e.type === "red_card" ? (
-            <i className="live-red" aria-hidden="true" />
-          ) : null}
-          <strong>
-            {e.playerName || localizeLiveLabel(LIVE_EVENTS[e.type], t, td)}
-          </strong>
-          <span>
-            {e.minute != null
-              ? `${e.minute}${e.minuteAdded ? `+${e.minuteAdded}` : ""}’`
-              : ""}
-            {e.type === "penalty_goal"
-              ? ` ${td("match.penAbbr")}`
-              : e.type === "own_goal"
-                ? ` ${td("match.ogAbbr")}`
-                : e.type === "missed_penalty"
-                  ? ` ${td("match.missedPenAbbr")}`
-                  : ""}
-          </span>
-          {e.type === "red_card" && (
-            <span className="sr-only">{td("match.redCard")}</span>
-          )}
-        </li>
-      ))}
+      {shown.map((e) => {
+        const playerName = cleanLivePlayerName(e.playerName);
+        return (
+          <li
+            key={e.seq}
+            className={e.teamId === match.away.id ? "is-away" : "is-home"}
+          >
+            {e.type === "red_card" ? (
+              <i className="live-red" aria-hidden="true" />
+            ) : null}
+            <strong>
+              {playerName || localizeLiveLabel(LIVE_EVENTS[e.type], t, td)}
+            </strong>
+            <span>
+              {e.minute != null
+                ? `${e.minute}${e.minuteAdded ? `+${e.minuteAdded}` : ""}’`
+                : ""}
+              {e.type === "penalty_goal"
+                ? playerName
+                  ? ` ${td("match.penAbbr")}`
+                  : ""
+                : e.type === "own_goal"
+                  ? playerName
+                    ? ` ${td("match.ogAbbr")}`
+                    : ""
+                  : e.type === "missed_penalty"
+                    ? playerName
+                      ? ` ${td("match.missedPenAbbr")}`
+                      : ""
+                    : ""}
+            </span>
+            {e.type === "red_card" && (
+              <span className="sr-only">{td("match.redCard")}</span>
+            )}
+          </li>
+        );
+      })}
     </ol>
   );
 }

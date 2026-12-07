@@ -355,10 +355,18 @@ const STATS = [
   "red_cards",
 ];
 
+const PLACEHOLDER_PLAYER_RE =
+  /^(?:t\.?b\.?[dca]\.?|to\s+be\s+(?:decided|confirmed|announced)|unknown(?:\s+player)?|(?:player|scorer)\s+t\.?b\.?[dca]\.?|inconnu|joueur\s+inconnu|n\/a|none|null|[-–—?.\s]+)$/i;
+const cleanPlayerName = (value) => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return !trimmed || PLACEHOLDER_PLAYER_RE.test(trimmed) ? null : trimmed;
+};
+
 const liveEvent = (e) => ({
   seq: e.seq, revision: e.revision, type: e.event_type, minute: e.minute ?? null, minuteAdded: e.minute_added ?? null,
   period: e.period ?? null, teamId: e.team_id ?? null, player: e.player_id ?? null, relatedPlayer: e.related_player_id ?? null,
-  playerName: e.player_name ?? null, relatedPlayerName: e.related_player_name ?? null, cancelled: Boolean(e.is_cancelled),
+  playerName: cleanPlayerName(e.player_name), relatedPlayerName: cleanPlayerName(e.related_player_name), cancelled: Boolean(e.is_cancelled),
 });
 const liveStats = (s) => ({
   teamId: s.team_id, revision: s.revision,

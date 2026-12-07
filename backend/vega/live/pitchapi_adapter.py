@@ -416,20 +416,35 @@ def _same_actor(a_key, a_name, b_key, b_name):
 
 
 _ASSIST_PREFIX_RE = re.compile(r"^\s*assist\s+by(?:\s+|$)", re.IGNORECASE)
+_PLACEHOLDER_PLAYER_RE = re.compile(
+    r"^(?:t\.?b\.?[dca]\.?|to\s+be\s+(?:decided|confirmed|announced)|unknown(?:\s+player)?|(?:player|scorer)\s+t\.?b\.?[dca]\.?|inconnu|joueur\s+inconnu|n/a|none|null|[-–—?.\s]+)$",
+    re.IGNORECASE,
+)
+
+
+def clean_player_name(value):
+    """Drop provider placeholder strings (e.g. 'TBD', 'TBC', 'Unknown') so anonymous goals stay unnamed until confirmed."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _PLACEHOLDER_PLAYER_RE.match(text):
+        return None
+    return text
 
 
 def _extract_player_ref(obj, *, strip_assist_prefix=False):
     if strip_assist_prefix and isinstance(obj, str):
         name = _ASSIST_PREFIX_RE.sub("", obj.strip()).strip()
-        return None, name or None
+        return None, clean_player_name(name)
     if not isinstance(obj, dict):
         return None, None
-    key = obj.get("player_id") or obj.get("id")
-    key = key.strip() if isinstance(key, str) and key.strip() else None
-    name = obj.get("name")
-    name = name.strip() if isinstance(name, str) and name.strip() else None
+    raw_key = obj.get("player_id") or obj.get("id")
+    key = clean_player_name(raw_key)
+    raw_name = obj.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
     if strip_assist_prefix and name:
         name = _ASSIST_PREFIX_RE.sub("", name).strip() or None
+    name = clean_player_name(name)
     return key, name
 
 

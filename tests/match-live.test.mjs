@@ -21,11 +21,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  cleanLivePlayerName,
   liveEvents,
+  liveEventsToLineupEvents,
   liveFeed,
+  liveInsights,
   liveRunning,
   liveScorers,
   liveShootout,
+  liveStatGroups,
   liveStatRows,
   liveStatus,
 } from "../dashboard/frontend/src/services/match-live.js";
@@ -255,4 +259,107 @@ test("M7: liveEvents() keeps exact backward-compatible 13-key shape and helpers 
   assert.equal(liveScorers(live, MATCH, NAMES).home.length, 1);
   assert.equal(liveScorers(live, MATCH, NAMES).away.length, 0);
   assert.equal(liveStatRows(live, MATCH)?.length, 5);
+});
+
+test("M8: TBD / placeholder scorer and assist names are stripped to null across live events, scorers, shootout and lineups", () => {
+  for (const bad of ["TBD", "tbd", "T.B.D.", "TBC", "TBA", "To be decided", "Unknown", "Unknown Player", "N/A", "—", "-", "?", "  "]) {
+    assert.equal(cleanLivePlayerName(bad), null, `expected placeholder ${JSON.stringify(bad)} -> null`);
+  }
+  for (const ok of ["Na", "Jo", "Son", "K. Mbappé", "T. Bakayoko", "Bradley Barcola"]) {
+    assert.equal(cleanLivePlayerName(ok), ok, `expected real name ${JSON.stringify(ok)} preserved`);
+  }
+
+  const live = baseLive({
+    period: "first_half",
+    minute: 31,
+    score: { home: 2, away: 0 },
+    events: [
+      ev(1, { minute: 18, period: "first_half", teamId: MATCH.home.id, playerName: "TBD", relatedPlayerName: "Assist by TBD" }),
+      ev(2, { minute: 27, period: "first_half", teamId: MATCH.home.id, player: "p_h1", playerName: "tbd", relatedPlayerName: "Ousmane Dembélé" }),
+      ev(3, { minute: 30, period: "penalties", type: "penalty_goal", teamId: MATCH.home.id, playerName: "TBD" }),
+    ],
+  });
+  const events = liveEvents(live, MATCH, NAMES);
+  assert.equal(events[0].name, null, "anonymous TBD goal has null name so UI shows 'But' only");
+  assert.equal(events[0].detail, null, "'Assist by TBD' must not produce 'Passe de TBD'");
+  assert.equal(events[1].name, "Buteur Home", "TBD playerName falls back to known lineup player name when player id exists");
+  assert.equal(events[1].detail, "Passe de Ousmane Dembélé");
+
+  const scorers = liveScorers(live, MATCH, NAMES);
+  assert.equal(scorers.home[0].name, "But", "liveScorers falls back to 'But' instead of 'TBD'");
+  assert.equal(scorers.home[1].name, "Buteur Home");
+
+  const shootout = liveShootout(live, MATCH, NAMES);
+  assert.equal(shootout.home[0].name, null, "shootout kick with TBD name becomes null");
+
+  const lineupEvents = liveEventsToLineupEvents(live);
+  assert.equal(lineupEvents.length, 1);
+  assert.equal(lineupEvents[0].player.name, null, "liveEventsToLineupEvents strips TBD playerName");
+});
+
+test("M9: liveStatGroups splits Possession hero + Attack vs Play groups, and liveInsights derives non-duplicate live metrics", () => {
+  const live = baseLive({
+    period: "second_half",
+    minute: 67,
+    score: { home: 2, away: 1 },
+    events: [
+      ev(1, { minute: 22, type: "goal", period: "first_half", teamId: MATCH.home.id, playerName: "Barcola" }),
+      ev(2, { minute: 64, type: "substitution", period: "second_half", teamId: MATCH.home.id, playerName: "Doué", relatedPlayerName: "Barcola" }),
+      ev(3, { minute: 65, type: "yellow_card", period: "second_half", teamId: MATCH.away.id, playerName: "Cherki" }),
+    ],
+    stats: [
+      {
+        teamId: MATCH.home.id,
+        possessionPct: 61, xg: 1.85, totalShots: 14, shotsOnTarget: 6, shotsInsideBox: 9,
+        bigChances: 3, keeperSaves: 2, corners: 6, passes: 412, accuratePasses: 365, fouls: 8, yellowCards: 1, redCards: 0,
+      },
+      {
+        teamId: MATCH.away.id,
+        possessionPct: 39, xg: 0.72, totalShots: 7, shotsOnTarget: 3, shotsInsideBox: 4,
+        bigChances: 1, keeperSaves: 4, corners: 3, passes: 268, accuratePasses: 215, fouls: 12, yellowCards: 2, redCards: 0,
+      },
+    ],
+  });
+  const rows = liveStatRows(live, MATCH);
+  const { possession, groups } = liveStatGroups(rows);
+  assert.equal(possession?.key, "BallPossesion");
+  assert.deepEqual(groups.map((g) => g.key), ["attack", "play"]);
+  assert.ok(groups[0].rows.some((r) => r.key === "expected_goals"));
+  assert.ok(groups[1].rows.some((r) => r.key === "passes"));
+
+  const chart = {
+    start: { home: 0.334, draw: 0.334, away: 0.332 },
+    end: { home: 0.664, draw: 0.168, away: 0.168 },
+    goals: [
+      { minute: 22, side: "home", label: "1–0", from: 0.33, to: 0.55 },
+      { minute: 60, side: "home", label: "2–1", from: 0.42, to: 0.66 },
+    ],
+  };
+  const lineups = { home: { formation: "4-2-3-1" }, away: { formation: "3-4-2-1" } };
+  const insights = liveInsights(live, MATCH, { chart, lineups });
+  assert.deepEqual(insights.probShift, { home: 33, away: -16 });
+  assert.deepEqual(insights.turningPoint, { minute: 60, side: "home", label: "2–1", deltaPct: 24 });
+  assert.deepEqual(insights.efficiency.map((e) => e.key), ["xgPerShot", "finishing", "shotAccuracy", "passAccuracy"]);
+  assert.equal(Math.round(insights.efficiency[0].home * 100) / 100, 0.13);
+  assert.equal(Math.round(insights.efficiency[1].home * 100) / 100, 0.15);
+  assert.equal(insights.efficiency[2].home, 43);
+  assert.equal(insights.efficiency[3].home, 89);
+  assert.deepEqual(insights.subs, { home: 1, away: 0 });
+  assert.deepEqual(insights.cards, { home: { yellow: 1, red: 0 }, away: { yellow: 2, red: 0 } });
+  assert.deepEqual(insights.formations, { home: "4-2-3-1", away: "3-4-2-1" });
+
+  // Zero-shots / empty stats safety: never divides by zero or emits NaN.
+  const emptyStatsInsights = liveInsights(
+    baseLive({
+      score: { home: 0, away: 0 },
+      events: [],
+      stats: [
+        { teamId: MATCH.home.id, totalShots: 0, shotsOnTarget: 0, xg: 0, passes: 0, accuratePasses: 0 },
+        { teamId: MATCH.away.id, totalShots: 0, shotsOnTarget: 0, xg: 0, passes: 0, accuratePasses: 0 },
+      ],
+    }),
+    MATCH,
+  );
+  assert.deepEqual(emptyStatsInsights.efficiency.map((e) => e.key), ["finishing"]);
+  assert.equal(emptyStatsInsights.efficiency[0].home, 0);
 });

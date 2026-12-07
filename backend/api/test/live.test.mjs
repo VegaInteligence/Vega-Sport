@@ -467,3 +467,36 @@ test("PL-71: GET /live/scores batches active scores without touching detail view
   assert.equal((await exclHandler(new Request("https://api.test/live/matches/m_alx01"))).status, 404);
   assert.deepEqual(exclTouches, [], "excluded final target must never be stamped as detail-viewed");
 });
+
+test("liveBody strips TBD/Unknown placeholder scorer and assist names while preserving real player names", async () => {
+  const placeholderTables = {
+    state: {
+      m_tbd001: {
+        match: "m_tbd001", revision: 2, provider: "pitchapi", status: "in_play", minute: 41, period: "first_half",
+        home_score: 1, away_score: 0, kickoff_at: "2025-09-20T19:00:00Z", home_team: "t_lyon01", away_team: "t_psg001",
+        updated_at: "2025-09-20T19:41:00Z", core_families: [], expires_at: later,
+      },
+    },
+    events: {
+      m_tbd001: [
+        { match: "m_tbd001", seq: 1, revision: 2, event_type: "goal", minute: 40, period: "first_half", team_id: "t_lyon01", player_name: "TBD", related_player_name: "Unknown", is_cancelled: false, expires_at: later },
+        { match: "m_tbd001", seq: 2, revision: 2, event_type: "yellow_card", minute: 41, period: "first_half", team_id: "t_psg001", player_name: "Na", is_cancelled: false, expires_at: later },
+      ],
+    },
+    stats: { m_tbd001: [] },
+  };
+  const tbdHandler = createLiveHandler(
+    {
+      state: async (id) => placeholderTables.state[id] ?? null,
+      events: async (id) => placeholderTables.events[id] ?? [],
+      stats: async (id) => placeholderTables.stats[id] ?? [],
+    },
+    { clock: () => NOW, config: PUBLIC_CONFIG },
+  );
+  const res = await tbdHandler(new Request("https://api.test/live/matches/m_tbd001"));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.events[0].playerName, null, "TBD player_name must be served as null");
+  assert.equal(body.events[0].relatedPlayerName, null, "Unknown related_player_name must be served as null");
+  assert.equal(body.events[1].playerName, "Na", "real short surname must be preserved");
+});
