@@ -1,0 +1,622 @@
+"""Static PostgreSQL 18 / RDS anti-slop guardrails (ci.yml, job « Static lint and repo hygiene »).
+
+Catches the exact classes of SQL, migration, worker, and Read API regressions that cause
+cache churn, EBS burst depletion, lock stalls, temp-file disk spills, or 42501 role errors
+on RDS db.t4g.medium (4 GB RAM, ~2 GB OS page cache) BEFORE tests or deploys run.
+
+Usage:
+  python3 backend/ci/db_guardrails.py          # exits 0 on pass, 1 with diagnostics on failure
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# Historical migrations up to these numbers are immutable (checksum-locked in ops.schema_migrations
+# / *.applied). New migrations above each baseline are strictly checked by M1..M5.
+MIGRATION_BASELINES = (
+    ("backend/sql", 225),
+    ("backend/account/sql", 5),
+    ("backend/panna/sql", 6),
+)
+
+ONLINE_MARKER_RE = re.compile(r"^-- vega:online[ \t]*$", re.M)
+DDL_RE = re.compile(r"\b(CREATE|ALTER|DROP|TRUNCATE|REINDEX)\b", re.I)
+LOCK_TIMEOUT_RE = re.compile(r"\bSET\s+(?:LOCAL\s+)?lock_timeout\s*=", re.I)
+
+UNSCOPED_AGG_VIEWS = (
+    "agg.team_match_stats_enriched",
+    "agg.match_zonal_ppda",
+)
+
+PARTITIONED_CORE_TABLES_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+core\.(match_actions|shots|opta_lineup_details|team_heatmaps|"
+    r"player_match_stats|lineup_players|player_match_advanced)\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class Violation:
+    rule: str
+    path: str
+    message: str
+
+    def format(self) -> str:
+        return f"[{self.rule}] {self.path}: {self.message}"
+
+
+# ---------------------------------------------------------------------------
+# Comment stripping & SQL splitting helpers
+# ---------------------------------------------------------------------------
+
+
+def strip_sql_comments(sql: str) -> str:
+    """Strip -- line comments and /* ... */ block comments while preserving quoted literals and dollar-quotes."""
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        # Single-quoted string
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(sql[i:j])
+            i = j
+        # Double-quoted identifier
+        elif ch == '"':
+            j = i + 1
+            while j < n:
+                if sql[j] == '"':
+                    if j + 1 < n and sql[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(sql[i:j])
+            i = j
+        # Dollar-quoted body ($tag$...$tag$) — strip comments INSIDE body too only when caller wants,
+        # here preserve quotes verbatim so string contents stay intact while stripping outer SQL comments.
+        elif ch == "$":
+            m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
+            if m:
+                tag = m.group(0)
+                end = sql.find(tag, i + len(tag))
+                if end != -1:
+                    out.append(sql[i : end + len(tag)])
+                    i = end + len(tag)
+                    continue
+            out.append(ch)
+            i += 1
+        # Line comment
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+        # Block comment (supports PG nesting)
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if sql[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif sql[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append(" ")
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def split_sql_statements(sql: str) -> list[str]:
+    """Split SQL text on top-level semicolons outside quotes and dollar-quoted blocks."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql[i:j])
+            i = j
+        elif ch == '"':
+            j = i + 1
+            while j < n:
+                if sql[j] == '"':
+                    if j + 1 < n and sql[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql[i:j])
+            i = j
+        elif ch == "$":
+            m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
+            if m:
+                tag = m.group(0)
+                end = sql.find(tag, i + len(tag))
+                if end != -1:
+                    buf.append(sql[i : end + len(tag)])
+                    i = end + len(tag)
+                    continue
+            buf.append(ch)
+            i += 1
+        elif ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                stmts.append(stmt)
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def strip_js_and_sql_comments(source: str) -> str:
+    """Strip JS // and /* */ comments plus SQL -- comments inside JS template literals."""
+    no_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
+    no_js_line = re.sub(r"(?<![:\\\"'])//[^\n]*", "", no_block)
+    no_sql_line = re.sub(r"(?m)^\s*--[^\n]*$", "", no_js_line)
+    return no_sql_line
+
+
+def _extract_python_sql_literals(node: ast.AST) -> list[str]:
+    """Collect string constants and JoinedStr (f-string) templates from a Python AST node."""
+    found: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.JoinedStr):
+            parts: list[str] = []
+            for v in sub.values:
+                if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                    parts.append(v.value)
+                else:
+                    parts.append("{" + ast.unparse(v) + "}")
+            found.append("".join(parts))
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            found.append(sub.value)
+    return found
+
+
+def _find_function_node(tree: ast.AST, func_name: str) -> ast.FunctionDef | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == func_name:
+            return node
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: New SQL migrations (M1..M5)
+# ---------------------------------------------------------------------------
+
+
+def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
+    violations: list[Violation] = []
+    clean = strip_sql_comments(raw_sql)
+    stmts = split_sql_statements(clean)
+
+    # M1: Lock timeout before first DDL statement.
+    ddl_match = DDL_RE.search(clean)
+    if ddl_match:
+        lt_match = LOCK_TIMEOUT_RE.search(clean)
+        if not lt_match or lt_match.start() > ddl_match.start():
+            violations.append(
+                Violation(
+                    "M1",
+                    path_label,
+                    "DDL migration must declare `SET LOCAL lock_timeout = '3s';` (or `SET lock_timeout`) before the first DDL statement.",
+                )
+            )
+
+    # M2: Strict -- vega:online contract (zero blocking locks on pre-existing tables).
+    if ONLINE_MARKER_RE.search(raw_sql):
+        created_tables = {
+            m.group(1).lower()
+            for m in re.finditer(
+                r"\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                clean,
+                re.I,
+            )
+        }
+        for stmt in stmts:
+            for pattern, desc in (
+                (
+                    r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                    "ALTER TABLE",
+                ),
+                (
+                    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-z_][a-z0-9_]*\s+)?ON\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                    "blocking CREATE INDEX",
+                ),
+                (
+                    r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                    "DROP TABLE",
+                ),
+                (
+                    r"\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                    "TRUNCATE",
+                ),
+            ):
+                for m in re.finditer(pattern, stmt, re.I):
+                    target = m.group(1).lower()
+                    if target not in created_tables:
+                        violations.append(
+                            Violation(
+                                "M2",
+                                path_label,
+                                f"`-- vega:online` migration runs {desc} on pre-existing table `{target}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
+                            )
+                        )
+            if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
+                for m in re.finditer(r"\bREFERENCES\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
+                    ref_target = m.group(1).lower()
+                    if ref_target not in created_tables:
+                        violations.append(
+                            Violation(
+                                "M2",
+                                path_label,
+                                f"`-- vega:online` migration adds a foreign key `REFERENCES {ref_target}` onto pre-existing table `{ref_target}` (acquires SHARE ROW EXCLUSIVE lock). Use triggers or omit `-- vega:online`.",
+                            )
+                        )
+
+    # M3: SECURITY DEFINER hygiene (SET search_path + REVOKE ALL FROM PUBLIC).
+    for stmt in stmts:
+        fn_m = re.match(
+            r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*\(",
+            stmt,
+            re.I,
+        )
+        if not fn_m:
+            continue
+        # Strip dollar-quoted body so comments/strings inside the body never spoof header attributes.
+        stmt_outer = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$", " ", stmt, flags=re.S)
+        if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
+            fn_name = fn_m.group(1)
+            if not re.search(r"\bSET\s+search_path\s*=", stmt_outer, re.I):
+                violations.append(
+                    Violation(
+                        "M3",
+                        path_label,
+                        f"SECURITY DEFINER function `{fn_name}` must declare `SET search_path = pg_catalog`.",
+                    )
+                )
+            revoke_pat = re.compile(
+                rf"\bREVOKE\s+ALL\s+ON\s+FUNCTION\s+{re.escape(fn_name)}\b[^;]*\bFROM\s+PUBLIC\b",
+                re.I | re.S,
+            )
+            if not revoke_pat.search(clean):
+                violations.append(
+                    Violation(
+                        "M3",
+                        path_label,
+                        f"SECURITY DEFINER function `{fn_name}` must include `REVOKE ALL ON FUNCTION {fn_name}(...) FROM PUBLIC;`.",
+                    )
+                )
+
+    # M4: No WITH ... AS MATERIALIZED fence inside api.* views (breaks season_id partition pruning).
+    for stmt in stmts:
+        view_m = re.match(
+            r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(api\.[a-z_][a-z0-9_]*)\b",
+            stmt,
+            re.I,
+        )
+        if view_m and re.search(r"\bAS\s+MATERIALIZED\b", stmt, re.I):
+            violations.append(
+                Violation(
+                    "M4",
+                    path_label,
+                    f"View `{view_m.group(1)}` uses `AS MATERIALIZED`, blocking caller `season_id` partition pruning (use an inline CTE or SECURITY DEFINER function taking season_id).",
+                )
+            )
+
+    # M5: Never grant direct SELECT on core.* tables to vega_read.
+    for stmt in stmts:
+        if re.search(r"\bGRANT\s+[^;]*\bON\s+(?:TABLE\s+)?core\.[a-z_][a-z0-9_]*[^;]*\bTO\s+[^;]*\bvega_read\b", stmt, re.I):
+            violations.append(
+                Violation(
+                    "M5",
+                    path_label,
+                    "Direct GRANT on `core.*` to `vega_read` violates split-role isolation; expose an `api.*` view or `SECURITY DEFINER` function instead.",
+                )
+            )
+
+    return violations
+
+
+def check_migrations(root: Path = ROOT) -> list[Violation]:
+    violations: list[Violation] = []
+    for rel_dir, min_num in MIGRATION_BASELINES:
+        folder = root / rel_dir
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("*.sql")):
+            m = re.match(r"^(\d{3})_", path.name)
+            if not m or int(m.group(1)) < min_num:
+                continue
+            violations.extend(check_migration_text(f"{rel_dir}/{path.name}", path.read_text()))
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Worker / Calculator / Models / Store hot paths (W1..W6)
+# ---------------------------------------------------------------------------
+
+
+def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
+    violations: list[Violation] = []
+    tree = ast.parse(source)
+    literals = _extract_python_sql_literals(tree)
+    for lit in literals:
+        clean = strip_sql_comments(lit)
+        # W1: No unscoped cross-season agg.* view joins inside calculator / preview_insights.
+        for bad_view in UNSCOPED_AGG_VIEWS:
+            if re.search(rf"\b(?:FROM|JOIN)\s+{re.escape(bad_view)}\b", clean, re.I):
+                violations.append(
+                    Violation(
+                        "W1",
+                        path_label,
+                        f"Query joins unscoped cross-season view `{bad_view}`. Scope to `picked_matches` with `season_id` + `match_id = ANY(...)` instead.",
+                    )
+                )
+        # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must guard with IS DISTINCT FROM.
+        if re.search(r"\bINSERT\s+INTO\s+agg\.[a-z_][a-z0-9_]*\b", clean, re.I) and re.search(
+            r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", clean, re.I | re.S
+        ):
+            after_update = re.split(r"\bDO\s+UPDATE\s+SET\b", clean, maxsplit=1, flags=re.I)[1]
+            if not re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", after_update, re.I):
+                violations.append(
+                    Violation(
+                        "W2",
+                        path_label,
+                        "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
+                    )
+                )
+        # W3: Any query touching partitioned core.* fact tables must filter season_id.
+        m_part = PARTITIONED_CORE_TABLES_RE.search(clean)
+        if m_part and not re.search(r"\bseason_id\b", clean, re.I):
+            violations.append(
+                Violation(
+                    "W3",
+                    path_label,
+                    f"Query reads partitioned table `core.{m_part.group(1)}` without a `season_id` predicate.",
+                )
+            )
+    return violations
+
+
+def check_probable_source(path_label: str, source: str) -> list[Violation]:
+    violations: list[Violation] = []
+    tree = ast.parse(source)
+    fn = _find_function_node(tree, "_refresh_watermarks")
+    if fn is None:
+        return violations
+    for lit in _extract_python_sql_literals(fn):
+        clean = strip_sql_comments(lit)
+        if re.search(r"\bGROUP\s+BY\b", clean, re.I):
+            violations.append(
+                Violation(
+                    "W4",
+                    path_label,
+                    "`_refresh_watermarks()` must not use `GROUP BY` (spills temp blocks to disk on 180k+ lineup groups); use streaming scalar aggregates (`count(*)`, `bit_xor(hashtext(...))`).",
+                )
+            )
+    return violations
+
+
+def check_models_source(path_label: str, source: str) -> list[Violation]:
+    violations: list[Violation] = []
+    tree = ast.parse(source)
+    fn_idx = _find_function_node(tree, "refresh_player_index")
+    if fn_idx is not None:
+        sql_blob = "\n".join(strip_sql_comments(lit) for lit in _extract_python_sql_literals(fn_idx))
+        if re.search(r"\bFROM\s+agg\.player_percentiles\b[^;]*\bGROUP\s+BY\b", sql_blob, re.I | re.S):
+            violations.append(
+                Violation(
+                    "W5",
+                    path_label,
+                    "`refresh_player_index()` must not run a full-season `GROUP BY` scan over `agg.player_percentiles`; keep tie-only lookup via `tied_pairs` / `tied_minutes`.",
+                )
+            )
+        if "ON CONFLICT" in sql_blob.upper() and not re.search(r"\bIS\s+DISTINCT\s+FROM\b", sql_blob, re.I):
+            violations.append(
+                Violation(
+                    "W2",
+                    path_label,
+                    "`refresh_player_index()` upsert must include `IS DISTINCT FROM` to prevent no-op row rewrites.",
+                )
+            )
+    fn_proc = _find_function_node(tree, "process_cohorts")
+    if fn_proc is not None:
+        proc_src = ast.unparse(fn_proc)
+        if "refresh_player_index" in proc_src and '"team"' not in proc_src and "'team'" not in proc_src:
+            violations.append(
+                Violation(
+                    "W5",
+                    path_label,
+                    "`process_cohorts()` must skip `refresh_player_index()` when only `team` cohorts were refreshed.",
+                )
+            )
+    return violations
+
+
+def check_store_source(path_label: str, source: str) -> list[Violation]:
+    violations: list[Violation] = []
+    tree = ast.parse(source)
+    fn = _find_function_node(tree, "_save_matches_once")
+    if fn is None:
+        return violations
+
+    def _is_dirty_call(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_dirty"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+        )
+
+    def _walk(node: ast.AST, enclosing_if: ast.If | None = None) -> None:
+        if _is_dirty_call(node):
+            guard = ast.unparse(enclosing_if.test) if enclosing_if is not None else ""
+            if not (
+                "moved" in guard
+                or (re.search(r"['\"]finished['\"]", guard) and re.search(r"['\"]awarded['\"]", guard))
+            ):
+                violations.append(
+                    Violation(
+                        "W6",
+                        path_label,
+                        f"`Store._save_matches_once()` calls `self._dirty(...)` under weak guard `{guard or '<none>'}`; must gate on moved/linked/finished/awarded so reschedules and live `in_play` updates do not flood `ops.dirty_scopes`.",
+                    )
+                )
+            return
+        if isinstance(node, ast.If):
+            for child in node.body:
+                _walk(child, node)
+            for child in node.orelse:
+                _walk(child, enclosing_if)
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk(child, enclosing_if)
+
+    _walk(fn)
+    return violations
+
+
+def check_worker_files(root: Path = ROOT) -> list[Violation]:
+    violations: list[Violation] = []
+    for rel in ("backend/vega/calculator.py", "backend/vega/preview_insights.py"):
+        p = root / rel
+        if p.is_file():
+            violations.extend(check_calc_sql_text(rel, p.read_text()))
+    p_prob = root / "backend/vega/probable.py"
+    if p_prob.is_file():
+        violations.extend(check_probable_source("backend/vega/probable.py", p_prob.read_text()))
+    p_mod = root / "backend/vega/models.py"
+    if p_mod.is_file():
+        violations.extend(check_models_source("backend/vega/models.py", p_mod.read_text()))
+    p_store = root / "backend/vega/store.py"
+    if p_store.is_file():
+        violations.extend(check_store_source("backend/vega/store.py", p_store.read_text()))
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Layer 3: Read API hot paths (A1..A3)
+# ---------------------------------------------------------------------------
+
+
+def check_api_route_source(path_label: str, source: str) -> list[Violation]:
+    violations: list[Violation] = []
+    clean = strip_js_and_sql_comments(source)
+
+    # A1: No bare EXISTS(SELECT 1 FROM api.match_shots|api.match_actions) — use JOIN LATERAL (... LIMIT 1).
+    m_ex = re.search(
+        r"\bEXISTS\s*\(\s*SELECT\s+1\s+FROM\s+api\.(match_shots|match_actions)\b",
+        clean,
+        re.I,
+    )
+    if m_ex:
+        violations.append(
+            Violation(
+                "A1",
+                path_label,
+                f"Bare `EXISTS(SELECT 1 FROM api.{m_ex.group(1)} ...)` can decorrelate into a full-partition scan; use `LEFT JOIN LATERAL (... LIMIT 1) ... ON true` instead.",
+            )
+        )
+
+    # A2: Strict split-role boundary — Read API must only query api.*, never core.* or agg.* directly.
+    m_raw = re.search(r"\b(?:FROM|JOIN)\s+(core|agg)\.[a-z_][a-z0-9_]*\b", clean, re.I)
+    if m_raw:
+        violations.append(
+            Violation(
+                "A2",
+                path_label,
+                f"Read API queries `{m_raw.group(0).strip()}` directly; use `api.*` views/functions to respect `vega_read` isolation.",
+            )
+        )
+
+    # A3: home.mjs must keep bound season pruning & returnMeta in homeVersion.
+    if path_label.endswith("/routes/home.mjs") or path_label == "backend/api/src/routes/home.mjs":
+        hv_idx = clean.find("function homeVersion(")
+        if hv_idx != -1:
+            hv_body = clean[hv_idx : hv_idx + 3500]
+            for token in ("peekEditions", "returnMeta", "$1::smallint"):
+                if token not in hv_body:
+                    violations.append(
+                        Violation(
+                            "A3",
+                            path_label,
+                            f"`homeVersion()` is missing `{token}` (required to avoid redundant `resolveEditions` round-trips and keep plan-time partition pruning).",
+                        )
+                    )
+    return violations
+
+
+def check_api_files(root: Path = ROOT) -> list[Violation]:
+    violations: list[Violation] = []
+    api_src = root / "backend/api/src"
+    if not api_src.is_dir():
+        return violations
+    for path in sorted(api_src.rglob("*.mjs")):
+        rel = path.relative_to(root).as_posix()
+        violations.extend(check_api_route_source(rel, path.read_text()))
+    return violations
+
+
+def run_all(root: Path = ROOT) -> list[Violation]:
+    return [
+        *check_migrations(root),
+        *check_worker_files(root),
+        *check_api_files(root),
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    root = Path(argv[1]) if argv and len(argv) > 1 else ROOT
+    violations = run_all(root)
+    if violations:
+        print(f"DB guardrails FAILED ({len(violations)} violation(s)):", file=sys.stderr)
+        for v in violations:
+            print("  " + v.format(), file=sys.stderr)
+        return 1
+    print("DB guardrails passed (migrations, worker SQL, Read API SQL).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

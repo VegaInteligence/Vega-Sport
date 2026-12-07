@@ -91,6 +91,7 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         params = resource_block(tpl("database.yaml"), "Parameters")
         self.assertIn("random_page_cost: '1.1'", params)
         self.assertIn("effective_io_concurrency: '200'", params)
+        self.assertIn("autovacuum_work_mem: '65536'", params)
         from vega import migrate
 
         self.assertEqual(
@@ -130,8 +131,30 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
 
         dash = resource_block(alerts, "Dashboard")
         self.assertIn("CPUCreditBalance", dash)
+        self.assertIn("EBSByteBalance%", dash)
+        self.assertIn("EBSIOBalance%", dash)
         self.assertIn("DatabaseCpuCreditBalanceAlarm.Arn", dash)
         self.assertIn("DatabaseCpuSurplusCreditsAlarm.Arn", dash)
+        self.assertIn("DatabaseEbsByteBalanceAlarm.Arn", dash)
+        self.assertIn("DatabaseEbsIoBalanceAlarm.Arn", dash)
+
+        for logical_id, alarm_name, metric in (
+            ("DatabaseEbsByteBalanceAlarm", "vega-v2-db-ebs-byte-balance", "EBSByteBalance%"),
+            ("DatabaseEbsIoBalanceAlarm", "vega-v2-db-ebs-io-balance", "EBSIOBalance%"),
+        ):
+            with self.subTest(alarm=logical_id):
+                blk = resource_block(alerts, logical_id)
+                self.assertIn(f"AlarmName: {alarm_name}", blk)
+                self.assertIn(f"MetricName: {metric}", blk)
+                self.assertIn("Statistic: Average", blk)
+                self.assertIn("Period: 900", blk)
+                self.assertIn("EvaluationPeriods: 1", blk)
+                self.assertIn("DatapointsToAlarm: 1", blk)
+                self.assertIn("Threshold: 20", blk)
+                self.assertIn("ComparisonOperator: LessThanThreshold", blk)
+                self.assertIn("TreatMissingData: notBreaching", blk)
+                self.assertIn("AlarmActions: [!Ref Topic]", blk)
+                self.assertIn("OKActions: [!Ref Topic]", blk)
 
     def test_VAGUE3_5_validators_isolated_to_home_favourites_only(self):
         api = tpl("api.yaml")

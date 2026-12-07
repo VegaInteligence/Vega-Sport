@@ -1,0 +1,335 @@
+"""Static and PostgreSQL 18 runtime anti-slop guardrails (AGENTS.md, backend/AGENTS.md, backend/ci/db_guardrails.py).
+
+Offline tests (StaticDbGuardrailsTest):
+  - Verify the real repository passes backend/ci/db_guardrails.py with zero violations.
+  - Verify ci.yml runs backend/ci/db_guardrails.py in the fast Static lint job and AGENTS.md / backend/AGENTS.md document it.
+  - Feed synthetic "slop code" fixtures for every rule (M1..M5, W1..W6, A1..A3) and assert each is rejected loudly.
+
+PG 18 live schema tests (LiveSchemaGuardrailsTest, skipped without VEGA_V2_AGG_TEST_DSN):
+  - Every SECURITY DEFINER function in api/agg/core/ops pins search_path in proconfig.
+  - Every api.* view is selectable under SET LOCAL ROLE vega_read (0 permission errors).
+  - Every non-IMMUTABLE function invoked by any api.* view that queries core/agg/ops tables is granted EXECUTE to
+    vega_read AND marked SECURITY DEFINER with search_path (automatically catches agg.match_xpts_v3-class 42501 bugs).
+  - Every partitioned core.* table with a match_id column has an index/PK starting with (season_id, match_id).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import sys
+import unittest
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+sys.path.insert(0, str(ROOT / "backend/ci"))
+
+import db_guardrails  # noqa: E402
+
+try:
+    import psycopg
+except ImportError:
+    psycopg = None
+
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN")
+
+
+class StaticDbGuardrailsTest(unittest.TestCase):
+    def test_01_live_repository_passes_all_static_guardrails(self):
+        violations = db_guardrails.run_all(ROOT)
+        self.assertEqual(
+            violations,
+            [],
+            "Live repo violated DB guardrails:\n" + "\n".join(v.format() for v in violations),
+        )
+
+    def test_02_ci_workflow_and_agent_docs_wire_db_guardrails(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("python3 backend/ci/db_guardrails.py", ci)
+        lint_section = ci.split("  lint:\n", 1)[1]
+        self.assertIn("backend/ci/db_guardrails.py", lint_section)
+
+        root_agents = (ROOT / "AGENTS.md").read_text()
+        backend_agents = (ROOT / "backend/AGENTS.md").read_text()
+        self.assertIn("backend/AGENTS.md", root_agents)
+        self.assertIn("backend/ci/db_guardrails.py", root_agents)
+        self.assertIn("backend/ci/db_guardrails.py", backend_agents)
+        self.assertIn("IS DISTINCT FROM", backend_agents)
+        self.assertIn("SECURITY DEFINER", backend_agents)
+
+    def test_03_m1_migration_requires_lock_timeout_before_ddl(self):
+        bad = "CREATE OR REPLACE VIEW api.v_bad AS SELECT 1;\n"
+        rules = {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_bad.sql", bad)}
+        self.assertIn("M1", rules)
+
+        late = "CREATE OR REPLACE VIEW api.v_bad AS SELECT 1;\nSET LOCAL lock_timeout = '3s';\n"
+        self.assertIn("M1", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_late.sql", late)})
+
+        good = "-- vega:online\nSET LOCAL lock_timeout = '3s';\nCREATE OR REPLACE VIEW api.v_good AS SELECT 1;\n"
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_good.sql", good), [])
+
+    def test_04_m2_online_migration_blocks_existing_table_ddl_but_allows_new_additive_tables(self):
+        for label, bad_sql in (
+            ("alter_existing", "-- vega:online\nSET LOCAL lock_timeout='3s';\nALTER TABLE core.matches ADD COLUMN x int;\n"),
+            ("index_existing", "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE INDEX idx_bad ON core.shots(season_id);\n"),
+            ("drop_existing", "-- vega:online\nSET LOCAL lock_timeout='3s';\nDROP TABLE agg.old_tbl;\n"),
+            ("truncate_existing", "-- vega:online\nSET LOCAL lock_timeout='3s';\nTRUNCATE agg.player_index;\n"),
+            (
+                "fk_to_existing",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_tbl (id int PRIMARY KEY, cs_id int REFERENCES core.competition_seasons(id));\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
+                self.assertIn("M2", rules, f"expected M2 violation for {label}")
+
+        # Additive new table + index on that newly created table is valid -- vega:online!
+        good_additive = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE TABLE agg.new_insights (
+  competition_season_id integer NOT NULL,
+  team_id integer NOT NULL,
+  PRIMARY KEY (competition_season_id, team_id)
+);
+CREATE INDEX new_insights_team ON agg.new_insights(team_id);
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_additive.sql", good_additive), [])
+
+        # Offline migration (no -- vega:online) may create indexes on existing tables.
+        good_offline = """-- Deliberately offline: takes SHARE lock on core.matches
+SET LOCAL lock_timeout = '3s';
+CREATE INDEX idx_matches_test ON core.matches(season_id, id);
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_offline.sql", good_offline), [])
+
+    def test_05_m3_security_definer_requires_search_path_and_revoke_public(self):
+        no_sp = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_bad() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER AS $$
+  -- SET search_path = pg_catalog (comment inside body must not spoof header!)
+  SELECT 1
+$$;
+REVOKE ALL ON FUNCTION api.fn_bad() FROM PUBLIC;
+"""
+        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_nosp.sql", no_sp)})
+
+        no_revoke = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_bad2() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+GRANT EXECUTE ON FUNCTION api.fn_bad2() TO vega_read;
+"""
+        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_norev.sql", no_revoke)})
+
+        good = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_good() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_good() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.fn_good() TO vega_read;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn.sql", good), [])
+
+    def test_06_m4_api_view_blocks_materialized_cte_and_m5_blocks_core_grant_to_vega_read(self):
+        bad_view = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE VIEW api.bad_shots AS
+WITH all_shots AS MATERIALIZED (SELECT season_id, match_id FROM core.shots)
+SELECT * FROM all_shots;
+"""
+        self.assertIn("M4", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_mat.sql", bad_view)})
+
+        bad_grant = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+GRANT SELECT ON core.shots TO vega_read;
+"""
+        self.assertIn("M5", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_grant.sql", bad_grant)})
+
+    def test_07_worker_sql_rules_w1_to_w6_catch_regressions(self):
+        # W1: unscoped agg view join
+        bad_w1 = 'TEAM_SQL = "SELECT * FROM core.matches m LEFT JOIN agg.team_match_stats_enriched e ON e.match_id = m.id"'
+        self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w1)})
+
+        # W2: upsert without IS DISTINCT FROM
+        bad_w2 = 'SQL = "INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts"'
+        self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2)})
+
+        # W3: partitioned core table without season_id
+        bad_w3 = 'SQL = "SELECT count(*) FROM core.match_actions WHERE match_id = 1"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w3)})
+
+        # W4: GROUP BY in probable._refresh_watermarks
+        bad_w4 = 'def _refresh_watermarks(conn, first):\n    return conn.execute("SELECT team_id, count(*) FROM core.lineup_players GROUP BY team_id")\n'
+        self.assertIn("W4", {v.rule for v in db_guardrails.check_probable_source("backend/vega/probable.py", bad_w4)})
+
+        # W5: full-season player_percentiles GROUP BY + missing team skip in process_cohorts
+        bad_w5 = """
+def refresh_player_index(conn, season):
+    conn.execute("WITH m AS (SELECT cohort_id, player_id, max(covered_minutes) FROM agg.player_percentiles GROUP BY 1, 2) INSERT INTO agg.player_index VALUES (1) ON CONFLICT (player_id, season_id) DO UPDATE SET vega_index = EXCLUDED.vega_index")
+
+def process_cohorts(conn):
+    seasons.add(c["season"])
+    refresh_player_index(conn, s)
+"""
+        rules_w5 = {v.rule for v in db_guardrails.check_models_source("backend/vega/models.py", bad_w5)}
+        self.assertIn("W5", rules_w5)
+        self.assertIn("W2", rules_w5)
+
+        # W6: unguarded self._dirty inside _save_matches_once
+        bad_w6 = """
+class Store:
+    def _save_matches_once(self):
+        if changed:
+            self._dirty(mid, cs, teams)
+"""
+        self.assertIn("W6", {v.rule for v in db_guardrails.check_store_source("backend/vega/store.py", bad_w6)})
+
+    def test_08_read_api_rules_a1_to_a3_catch_regressions_without_comment_false_positives(self):
+        # Comment mentioning EXISTS(SELECT 1 FROM api.match_shots) must NOT trigger A1!
+        comment_only = """
+// Replaced EXISTS(SELECT 1 FROM api.match_shots) with LATERAL
+const sql = `
+  -- avoids EXISTS(SELECT 1 FROM api.match_shots sh WHERE sh.match_id=w.match_id)
+  SELECT 1 FROM api.matches m LEFT JOIN LATERAL (SELECT 1 FROM api.match_shots sh WHERE sh.match_id=m.id LIMIT 1) s ON true
+`;
+"""
+        self.assertEqual(db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", comment_only), [])
+
+        # Live bare EXISTS MUST trigger A1!
+        bad_a1 = "const sql = `SELECT EXISTS(SELECT 1 FROM api.match_shots sh WHERE sh.match_id=w.match_id) FROM api.matches w`;"
+        self.assertIn("A1", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", bad_a1)})
+
+        # Direct core.* query MUST trigger A2!
+        bad_a2 = "const sql = `SELECT id FROM core.matches WHERE season_id = $1`;"
+        self.assertIn("A2", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", bad_a2)})
+
+        # Missing bound season / returnMeta in homeVersion MUST trigger A3!
+        bad_a3 = "async function homeVersion(read, filters, now) { return editionsVersion(read, [], 'SELECT 1', [filters.scope.season], now); }"
+        self.assertIn("A3", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/home.mjs", bad_a3)})
+
+
+@unittest.skipUnless(DSN and psycopg, "requires disposable local agg DB and psycopg")
+class LiveSchemaGuardrailsTest(unittest.TestCase):
+    """PG 18 catalog invariants over the full migrated schema (roles, SECURITY DEFINER, api.* views, partitioned indexes)."""
+
+    @classmethod
+    def setUpClass(cls):
+        target = urlparse(DSN)
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_agg_test":
+            raise RuntimeError("dedicated local agg DB required")
+        from template_base import fresh
+
+        cls.db = fresh(DSN)
+        cls.addClassCleanup(cls._drop, cls.db)
+
+    @staticmethod
+    def _drop(db):
+        db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        db.close()
+
+    def test_1_every_security_definer_function_pins_search_path(self):
+        bad = self.db.execute(
+            """SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+               FROM pg_proc p
+               JOIN pg_namespace n ON n.oid = p.pronamespace
+               WHERE n.nspname IN ('api', 'agg', 'core', 'ops')
+                 AND p.prosecdef IS TRUE
+                 AND NOT EXISTS (
+                   SELECT 1 FROM unnest(coalesce(p.proconfig, ARRAY[]::text[])) cfg
+                   WHERE cfg LIKE 'search_path=%'
+                 )
+               ORDER BY 1"""
+        ).fetchall()
+        self.assertEqual(bad, [], f"SECURITY DEFINER functions missing SET search_path: {bad}")
+
+    def test_2_every_api_view_is_readable_by_vega_read_and_definer_safe(self):
+        views = [
+            r[0]
+            for r in self.db.execute(
+                "SELECT viewname FROM pg_views WHERE schemaname = 'api' ORDER BY viewname"
+            ).fetchall()
+        ]
+        self.assertGreater(len(views), 100, "expected migrated api.* views")
+
+        # Every api.* view must execute cleanly under vega_read.
+        failures = []
+        with self.db.transaction():
+            self.db.execute("SET LOCAL ROLE vega_read")
+            for vname in views:
+                try:
+                    self.db.execute(f'SELECT * FROM api."{vname}" LIMIT 0').fetchall()
+                except Exception as exc:
+                    failures.append(f"api.{vname}: {exc}")
+        self.assertEqual(failures, [], "api.* views unreadable by vega_read:\n" + "\n".join(failures))
+
+        # Every non-IMMUTABLE function invoked by an api.* view that queries core/agg/ops tables
+        # must be executable by vega_read AND marked SECURITY DEFINER (prevents agg.match_xpts_v3 42501 bugs).
+        view_funcs = self.db.execute(
+            """SELECT DISTINCT
+                 pn.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS fn,
+                 p.provolatile::text,
+                 p.prosecdef,
+                 has_function_privilege('vega_read', p.oid, 'EXECUTE') AS can_exec,
+                 pg_get_functiondef(p.oid) AS def_sql
+               FROM pg_class c
+               JOIN pg_namespace cn ON cn.oid = c.relnamespace AND cn.nspname = 'api' AND c.relkind = 'v'
+               JOIN pg_rewrite rw ON rw.ev_class = c.oid
+               JOIN pg_depend d ON d.objid = rw.oid AND d.refclassid = 'pg_proc'::regclass
+               JOIN pg_proc p ON p.oid = d.refobjid AND p.prokind = 'f'
+               JOIN pg_namespace pn ON pn.oid = p.pronamespace AND pn.nspname IN ('api', 'agg', 'core', 'ops')
+               ORDER BY 1"""
+        ).fetchall()
+
+        missing_exec = []
+        unsafe_invoker = []
+        table_read_re = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE|DELETE\s+FROM)\s+(?:core|agg|ops)\.[a-z_][a-z0-9_]*\b", re.I)
+        for fn, provolatile, prosecdef, can_exec, def_sql in view_funcs:
+            if not can_exec:
+                missing_exec.append(fn)
+            if provolatile != "i" and not prosecdef:
+                body = def_sql.split("\nAS ", 1)[1] if "\nAS " in def_sql else def_sql
+                if table_read_re.search(db_guardrails.strip_sql_comments(body)):
+                    unsafe_invoker.append(fn)
+
+        self.assertEqual(missing_exec, [], f"Functions called by api.* views missing EXECUTE for vega_read: {missing_exec}")
+        self.assertEqual(
+            unsafe_invoker,
+            [],
+            f"Non-IMMUTABLE functions called by api.* views reading core/agg/ops without SECURITY DEFINER: {unsafe_invoker}",
+        )
+
+    def test_3_every_partitioned_core_match_table_has_season_match_index(self):
+        rows = self.db.execute(
+            """SELECT c.relname
+               FROM pg_partitioned_table pt
+               JOIN pg_class c ON c.oid = pt.partrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'core'
+               WHERE EXISTS (
+                 SELECT 1 FROM pg_attribute a
+                 WHERE a.attrelid = c.oid AND a.attname = 'match_id' AND NOT a.attisdropped
+               )
+               AND EXISTS (
+                 SELECT 1 FROM pg_attribute a
+                 WHERE a.attrelid = c.oid AND a.attname = 'season_id' AND NOT a.attisdropped
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM pg_index idx
+                 JOIN pg_attribute a1 ON a1.attrelid = c.oid AND a1.attnum = idx.indkey[0] AND a1.attname = 'season_id'
+                 JOIN pg_attribute a2 ON a2.attrelid = c.oid AND a2.attnum = idx.indkey[1] AND a2.attname = 'match_id'
+                 WHERE idx.indrelid = c.oid AND idx.indisvalid
+               )
+               ORDER BY c.relname"""
+        ).fetchall()
+        self.assertEqual(
+            rows,
+            [],
+            f"Partitioned core.* match tables missing leading (season_id, match_id) index: {[r[0] for r in rows]}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
