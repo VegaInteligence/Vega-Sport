@@ -15,7 +15,7 @@ Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs 
 | Centiles, rangs, indice Vega club et joueur, similarités, tags de style | **Calculés par Vega**, toujours relativement à un groupe de comparaison. |
 | Classements dérivés des résultats, zones européennes | **Calculés par Vega** quand aucun classement officiel n'est utilisé. |
 | Classements FIFA, coefficients UEFA | **Collectés** par le worker (`backend/vega/sources/fifa.py`, `uefa.py`), jamais recalculés. |
-| Classement Ballon d'Or Vega, niveaux des championnats, forces des clubs, note de chaque match | **Calculés par Vega** chaque jour (`backend/vega/power.py`), selon [METHODE_CLASSEMENT_BALLON_D_OR.md](../METHODE_CLASSEMENT_BALLON_D_OR.md). Toutes les formules et leurs raisons : [les notes Vega](08-notes-vega/01-formules-et-raisons.md) ; les essais et validations : [l'audit](05-joueurs/08-audit-classement-puissance.md). |
+| Score Vega, Ballon d'Or, Joueur de la saison, Note du match, Elo clubs/sélections et Elo championnats | **Calculés par Vega** (`backend/vega/level.py`, `award.py`, `rounds.py`, `power.py`, `arrival_grades.py`). Un seul document de référence par modèle dans **[Modèles Vega & Elo](08-modeles-vega/01-score-vega.md)**. |
 
 ## Sections
 
@@ -29,7 +29,6 @@ Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs 
 - [xG, xG hors penalty, xGOT](02-metriques-attendues/01-xg-npxg-xgot.md)
 - [xA — passes décisives attendues](02-metriques-attendues/02-xa.md)
 - [Buts évités (gardien)](02-metriques-attendues/03-buts-evites.md)
-- [Note du match](02-metriques-attendues/04-note-du-match.md) — la note Vega de chaque match, sur 100, et la note de saison qui en découle.
 - [Le xG de Vega](02-metriques-attendues/05-xg-vega.md)
 
 ### 3. Résultats et points attendus
@@ -52,11 +51,11 @@ Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs 
 - [Classements joueurs](05-joueurs/05-classements-joueurs.md) — meilleures notes, buteurs, efficaces, maladroits.
 - [Compatibilité par niveau](05-joueurs/06-compatibilite-par-niveau.md) — onglet Projection : le joueur face aux titulaires de chaque club.
 - [Carte « Lecture du scout »](05-joueurs/07-lecture-du-scout.md) — les quatre phrases de synthèse de la vue d'ensemble et d'où vient chaque chiffre.
-- [Audit du classement de puissance et version 2](05-joueurs/08-audit-classement-puissance.md) — ce que donnait la première version, l'échelle commune des championnats, le rôle par formation, le poids du niveau du club.
 - [Retour d'absence et forme](05-joueurs/09-retour-d-absence.md)
 - [Révélations](05-joueurs/10-revelations.md) — les joueurs sous le seuil de minutes du classement qui jouent déjà comme ses titulaires, et ce qu'ils deviennent un an après.
 - [Valeur des actions](05-joueurs/11-valeur-des-actions.md) — les VAEP, PV et xT du fournisseur, lues par 90 minutes du championnat du joueur et situées parmi son poste ; pourquoi le classement ne s'appuie pas dessus.
 - [Et si un joueur en remplaçait un autre ?](05-joueurs/12-et-si-un-joueur-en-remplacait-un-autre.md) — ce que les compositions de départ changent aux résultats au-delà de l'Elo, et l'estimation en points d'un remplacement.
+- [Blocs du profil lus dans la base](05-joueurs/14-blocs-du-profil.md) — effectif et âge pondéré, physique, profil de jeu (zones, pied, surface), contexte d'équipe et comparaison saison précédente.
 
 ### 6. Accueil et fiches de match
 - [Accueil](06-accueil-et-matchs/01-accueil.md) — semaine affichée, match de la semaine, joueur de la semaine, séries.
@@ -69,8 +68,13 @@ Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs 
 - [Non calculé ou fictif](07-limites/01-non-calcule-fictif-demo.md)
 - [Points d'attention relevés dans le code](07-limites/02-points-d-attention.md)
 
-### 8. Notes Vega des championnats, des clubs et des joueurs
-- [Toutes les formules et leurs raisons](08-notes-vega/01-formules-et-raisons.md) — l'enjeu d'un match, l'Elo des clubs, le niveau de chaque championnat (matchs entre championnats, joueurs qui en changent, a priori de division et de confédération), la note d'un joueur sur l'année et sa note de chaque match ; pour chaque réglage, s'il est mesuré sur la base ou choisi.
+### 8. Modèles Vega & Elo (un seul document de référence par modèle)
+- [Score Vega](08-modeles-vega/01-score-vega.md) — note globale de niveau par 90 minutes (`v11`, toutes compétitions clubs + sélections, fenêtre `1,0 + 0,3`, moteur hybride 9 postes, enjeux doux, filtre garbage time, a priori club léger `PSI = 5,0`).
+- [Ballon d'Or](08-modeles-vega/02-ballon-dor.md) — course rétrospective de la saison (`v3`, Article 4 `60 / 30 / 10`, même moteur 9 postes en volume cumulé, pleins enjeux + momentum, `env_bonus = 0`, parité P95 et trophées acquis uniquement).
+- [Joueur de la saison d'une compétition](08-modeles-vega/03-joueur-de-la-saison.md) — moteur Score Vega restreint aux seuls matchs d'une compétition-saison donnée (zéro autre compétition, zéro saison $N-1$, zéro a priori club, priors $c_E$ unifiés et padding KO).
+- [Note du match](08-modeles-vega/04-note-du-match.md) — note individuelle sur 100 sur un match seul (`v2`, moteur 9 postes centré/standardisé, alignement entrées en jeu, BLP sans inflation, discipline post-quantile, parité `arrival_grades.py` et Note moyenne).
+- [Elo des clubs et des sélections](08-modeles-vega/05-elo-clubs-et-selections.md) — force Elo continue (`agg.team_elo`), protocole `v2` (marge bornée normalisée, rappel conservatif, avantage domicile) et pont hybride Clubs ↔ Sélections par effectifs.
+- [Elo des championnats](08-modeles-vega/06-elo-championnats.md) — niveaux de ligues (`agg.league_levels` & `agg.league_level_seasons`), hotfix membres courants `v4.1`, filtre d'espace d'états `v5`, migration anti-circulaire `league_moves` `v11` et univers féminin.
 
 ### 9. Audit des calculs du 16 novembre 2026
 - [Modes de défaillance et contrats](09-audit-2026-11/FAILURE_MODES.md) — écrits avant les tests, puis avant le code (en anglais).
