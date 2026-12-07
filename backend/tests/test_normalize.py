@@ -163,7 +163,7 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual([home[k] for k in ("poss_won_att_3rd", "poss_won_mid_3rd", "poss_won_def_3rd", "recoveries")], [3, 19, 18, 47])
         self.assertEqual((home["ppda"], away["ppda"]), (7.6, 16.7))
         self.assertEqual([away[k] for k in ("final_third_entries", "final_third_entries_pct", "penalty_area_entries", "penalty_area_entries_pct")], [32, 55.0, 6, 25.0])
-        # A player's running distance comes with his distance covered; his walking distance and a keeper's shoot-out saves are kept.
+        # A player's walking, running and sprinting distances can carry his total distance covered.
         stat = lambda key, value: {"key": key, "stat": value}
         groups = [{"stats": {
             "Running": stat("physical_metrics_running", {"total": 12102, "type": "distanceWithPercentage", "value": 2865}),
@@ -174,12 +174,20 @@ class NormalizeTest(unittest.TestCase):
         from vega import normalize as module
 
         class Out:
-            unknown_paths = set()
+            def __init__(self):
+                self.unknown_paths = set()
 
         out, row = Out(), {}
         module._player_stats(out, row, groups)
         self.assertEqual(out.unknown_paths, set())
         self.assertEqual([row[k] for k in ("running_m", "sprinting_m", "distance_m", "walking_m", "shootout_penalties_saved")], [2865.0, 98.0, 12102.0, 4012.0, 2])
+        # Walking sent as distanceWithPercentage maps its .total to distance_m without logging unknown_fields.
+        out_walk, row_walk = Out(), {}
+        module._player_stats(out_walk, row_walk, [{"stats": {
+            "Walking": stat("physical_metrics_walking", {"total": 12102, "type": "distanceWithPercentage", "value": 4012}),
+        }}])
+        self.assertEqual(out_walk.unknown_paths, set())
+        self.assertEqual((row_walk["walking_m"], row_walk["distance_m"]), (4012.0, 12102.0))
 
     def test_official_shot_enums_and_both_team_stat_percentages(self):
         shot = {
@@ -459,6 +467,7 @@ class NormalizeTest(unittest.TestCase):
     def test_physical_metrics_keep_documented_units(self):
         metrics = {
             "physical_metrics_distance_covered": ("distance_m", "distance", 10324.5),
+            "physical_metrics_walking": ("walking_m", "distance", 4120.5),
             "physical_metrics_running": ("running_m", "distance", 3234.5),
             "physical_metrics_sprinting": ("sprinting_m", "distance", 523.5),
             "physical_metrics_topspeed": ("top_speed_kmh", "speed", 33.4),

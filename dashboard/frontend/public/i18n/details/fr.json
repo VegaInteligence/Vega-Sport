@@ -2323,5 +2323,14 @@
   "match.highlights.embedNotice": "Lecteur YouTube chargé uniquement au clic.",
   "match.highlights.externalOnly": "Ce diffuseur propose la lecture directement sur YouTube.",
   "match.highlights.broadcasterAria": "Choisir le diffuseur du résumé vidéo",
-  "match.highlights.officialChannel": "Chaîne officielle"
+  "match.highlights.officialChannel": "Chaîne officielle",
+  "match.group.physical": "Physique",
+  "club.metric.distance": "Distance parcourue / match",
+  "club.metric.running": "Distance en course / match",
+  "club.metric.sprinting": "Distance en sprint / match",
+  "club.metric.walking": "Distance en marche / match",
+  "club.metric.sprints": "Sprints / match",
+  "club.family.physical": "Physique",
+  "player.phys.row.walking": "Distance en marche",
+  "player.phys.zoneWalk": "Marche"
 }

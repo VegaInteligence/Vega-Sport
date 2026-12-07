@@ -276,7 +276,9 @@
     "score vega": "Nivel global del jugador sobre 100: combina su rendimiento en el campo y el nivel de las competiciones.",
     "force club": "Nivel global del club sobre 100 derivado de la clasificación Elo de partidos oficiales.",
     "profil tactique": "Perfil descriptivo del club en percentiles por fase de juego frente al grupo de referencia.",
-    "profil par rôle": "Posicionamiento descriptivo del jugador en percentiles en los ejes clave de su rol."
+    "profil par rôle": "Posicionamiento descriptivo del jugador en percentiles en los ejes clave de su rol.",
+    "distance en marche": "Distancia recorrida caminando.",
+    "physique": "Distancias recorridas por ritmo y número de esprints del seguimiento óptico."
   },
   "note vega": "Nota media sobre 10 en los partidos de la temporada (20 minutos o más): 5,0 es un partido medio.",
   "note": "Nota del partido sobre 10: 5,0 es una actuación media.",

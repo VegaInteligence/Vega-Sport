@@ -44,7 +44,7 @@ function formatPhysical(key, value, locale) {
   if (!row) return formatLocalizedNumber(value, 0, locale);
   const num = formatLocalizedNumber(value * row.scale, row.digits, locale);
   if (key === "distance") return `${num} km`;
-  if (key === "running" || key === "sprinting") return `${num} m`;
+  if (key === "running" || key === "sprinting" || key === "walking") return `${num} m`;
   if (key === "topSpeed") return `${num} km/h`;
   return num;
 }
@@ -68,7 +68,9 @@ function Metrics({ block }) {
         </p>
       </div>
       <div className={s.distRows}>
-        {block.metrics.map((metric) => {
+        {block.metrics
+          .filter((metric) => PHYSICAL_ROWS[metric.key] && (metric.key !== "walking" || metric.value != null))
+          .map((metric) => {
           const row = PHYSICAL_ROWS[metric.key];
           const loc = localizePhysicalRow(metric.key, td, row);
           const scaled = (v) => (v == null ? null : v * row.scale);

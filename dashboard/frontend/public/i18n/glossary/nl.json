@@ -276,7 +276,9 @@
     "score vega": "Algemeen spelersniveau op 100: combineert prestaties op het veld met de sterkte van de competities.",
     "force club": "Algemene clubsterkte op 100 op basis van de Elo-rating van officiële wedstrijden.",
     "profil tactique": "Beschrijvend clubprofiel in percentielen per spelfase vergeleken met de referentiegroep.",
-    "profil par rôle": "Beschrijvende percentielpositie van de speler op de belangrijkste assen van zijn rol."
+    "profil par rôle": "Beschrijvende percentielpositie van de speler op de belangrijkste assen van zijn rol.",
+    "distance en marche": "Afgelegde afstand tijdens het wandelen.",
+    "physique": "Afgelegde afstanden per tempozone en aantal sprints uit optische tracking."
   },
   "note vega": "Gemiddeld cijfer op 10 over de seizoensduels (20 minuten of meer): 5,0 is een gemiddelde wedstrijd.",
   "note": "Wedstrijdcijfer op 10: 5,0 is een gemiddelde prestatie.",

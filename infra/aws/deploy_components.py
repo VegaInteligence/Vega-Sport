@@ -34,6 +34,7 @@ FORCE_ALL_EXACT = {
     "backend/requirements.txt",
     "backend/certs/rds-us-east-2.pem",
     "backend/api/src/live.mjs",
+    "backend/api/src/webhooks.mjs",
     "backend/api/src/http.mjs",
     "backend/vega/sources/__init__.py",
     "backend/vega/pitchapi.py",

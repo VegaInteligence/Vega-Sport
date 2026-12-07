@@ -1058,15 +1058,24 @@ function UpcomingChances({
 
 export function Statistics({ dossier }) {
   const { td } = useI18n();
-  const families = Object.keys(FAMILIES);
+  const families = Object.keys(FAMILIES).filter(
+    (key) =>
+      key !== "physical" ||
+      Object.keys(METRICS).some(
+        (m) =>
+          METRICS[m].family === "physical" && dossier.self?.values?.[m] != null,
+      ),
+  );
   const [family, setFamily] = useState("all");
-  const shown = family === "all" ? families : [family];
+  const activeFamily =
+    family === "all" || families.includes(family) ? family : "all";
+  const shown = activeFamily === "all" ? families : [activeFamily];
   return (
     <div className={c.stack}>
       <div className={s.toolbar}>
         <Segments
           label={td("club.stats.familyAria")}
-          value={family}
+          value={activeFamily}
           onChange={setFamily}
           items={[
             ["all", td("club.stats.all")],
@@ -1080,13 +1089,18 @@ export function Statistics({ dossier }) {
       <div className={c.stack}>
         {shown.map((key) => {
           const title = localizeClubFamily(key, td, FAMILIES[key]);
+          const keys = Object.keys(METRICS).filter(
+            (m) =>
+              METRICS[m].family === key &&
+              (key !== "physical" ||
+                dossier.self?.values?.[m] != null ||
+                dossier.stats?.[m]?.median != null),
+          );
           return (
             <Card key={key} title={title} term={FAMILIES[key]}>
               <MetricTable
                 dossier={dossier}
-                keys={Object.keys(METRICS).filter(
-                  (m) => METRICS[m].family === key,
-                )}
+                keys={keys}
                 caption={title}
               />
             </Card>

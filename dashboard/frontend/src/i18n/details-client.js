@@ -139,6 +139,11 @@ const MATCH_STAT_TD_KEYS = Object.freeze({
   Fautes: "match.stat.foulsShort",
   "Tacles + interc.": "match.tacklesIntercShort",
   "Tacles et interceptions réunis.": "match.tacklesIntercHint",
+  "Distance parcourue": "player.phys.row.distance",
+  "Distance en course": "player.phys.row.running",
+  "Distance en sprint": "player.phys.row.sprinting",
+  "Distance en marche": "player.phys.row.walking",
+  Sprints: "player.phys.row.sprints",
 });
 
 export function localizeMatchStatLabel(raw, t, td) {
@@ -161,6 +166,7 @@ const MATCH_GROUP_TD_KEYS = Object.freeze({
   "Buts attendus": "match.group.expectedGoals",
   "Pressing et territoire": "match.group.pressing",
   Discipline: "match.discipline",
+  Physique: "match.group.physical",
   "Autres indicateurs": "match.group.other",
   Construction: "match.group.buildup",
   Progression: "match.group.progression",
@@ -1547,6 +1553,7 @@ const PHYSICAL_UNIT_KEYS = Object.freeze({
   distance: "player.phys.unit.km90",
   running: "player.phys.unit.m90",
   sprinting: "player.phys.unit.m90",
+  walking: "player.phys.unit.m90",
   sprints: "player.phys.unit.per90",
   topSpeed: "player.phys.unit.topSpeed",
 });
@@ -1561,6 +1568,7 @@ export function localizePhysicalRow(key, td, fallback) {
 const SPEED_ZONE_KEYS = Object.freeze({
   Sprint: "player.phys.zoneSprint",
   Course: "player.phys.zoneRun",
+  Marche: "player.phys.zoneWalk",
   "Reste de la distance": "player.phys.zoneRest",
 });
 

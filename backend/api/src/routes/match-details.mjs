@@ -379,7 +379,8 @@ export function createMatchDetailRoute(read, { versioned = createDataVersions(re
     if (!f) reject(404, "Match introuvable.");
     if (suffix && f[FAMILY[suffix]] !== "ok") missing();
     const url = new URL(req.url);
-    const etag = `W/"match-v1-${createHash("sha256").update(`${url.pathname}|${params.get("frame") ?? ""}|${f.revision}`).digest("hex")}"`;
+    const tagPrefix = suffix === "/stats" ? "match-stats-v2" : "match-v1";
+    const etag = `W/"${tagPrefix}-${createHash("sha256").update(`${url.pathname}|${params.get("frame") ?? ""}|${f.revision}`).digest("hex")}"`;
     const ttl = finishedMatchTtl(f.status, f.kickoff_at, f.day, clock());
     if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl });
     return send(req, { data: await body(read, f, suffix, params) }, 200, { etag, ttl, maxBytes: 2 * 1024 * 1024 });

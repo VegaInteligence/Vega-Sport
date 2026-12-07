@@ -276,7 +276,9 @@
     "score vega": "Overall player level out of 100: combines on-pitch production with the strength of the competitions played.",
     "force club": "Overall club strength out of 100 derived from the official-match Elo rating.",
     "profil tactique": "Descriptive club profile in percentiles by phase of play compared with peers in the reference pool.",
-    "profil par rôle": "Descriptive percentile breakdown across the main dimensions of the player's role."
+    "profil par rôle": "Descriptive percentile breakdown across the main dimensions of the player's role.",
+    "distance en marche": "Distance covered while walking.",
+    "physique": "Distances covered by pace zone and sprint count from optical tracking."
   },
   "note vega": "Average rating out of 10 across season matches (20 minutes or more): 5.0 is an average match.",
   "note": "Match rating out of 10: 5.0 is an average performance.",

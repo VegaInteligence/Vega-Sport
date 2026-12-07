@@ -156,7 +156,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Home, home-favourites & substitutions hotpath indexes, single-pass team_change_matches, and lean home views.
          "218_perf_home_and_substitutions.sql",
          # Official broadcaster/competition YouTube highlights for finished matches (core.highlight_channels, core.match_highlights, api.match_highlights).
-         "219_match_highlights.sql"]
+         "219_match_highlights.sql",
+         # Expose walking_m on api.player_physical_matches and api.competition_physical_peers (-- vega:online).
+         "220_physical_walking_read.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

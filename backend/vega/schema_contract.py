@@ -125,8 +125,8 @@ TEAM_STATS_COLUMNS["accurate_passes_pct"] = "real"
 # (ops.unknown_fields listed them): a team's physical figures under the players' own
 # spellings, its possession won by third of the pitch, its recoveries, its pressing
 # figure and its entries (074 adds their columns); a player's walking distance and the
-# penalties a keeper saved in a shoot-out. A player's running and sprinting distances come
-# with his total distance, which is his distance covered.
+# penalties a keeper saved in a shoot-out. A player's walking, running and sprinting
+# distances come with his total distance, which is his distance covered.
 PITCHAPI_TEAM_KEYS.update(
     {
         "physical_metrics_distance_covered": "distance_m",
@@ -146,4 +146,10 @@ PITCHAPI_TEAM_KEYS.update({name: name for name in SOURCE_ONLY_TEAM_COLUMNS if no
 SOURCE_ONLY_PLAYER_COLUMNS = {"walking_m": "real"}
 PLAYER_STATS_COLUMNS.update(SOURCE_ONLY_PLAYER_COLUMNS)
 PITCHAPI_PLAYER_KEYS.update({"physical_metrics_walking": "walking_m", "saved_penalties_in_shootout": "shootout_penalties_saved"})
-PLAYER_TOTAL_KEYS.update({"physical_metrics_running": "distance_m", "physical_metrics_sprinting": "distance_m"})
+PLAYER_TOTAL_KEYS.update(
+    {
+        "physical_metrics_running": "distance_m",
+        "physical_metrics_sprinting": "distance_m",
+        "physical_metrics_walking": "distance_m",
+    }
+)

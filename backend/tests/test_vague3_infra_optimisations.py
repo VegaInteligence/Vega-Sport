@@ -159,6 +159,7 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         for fname, logical in (
             ("api.yaml", "Backend"),
             ("live.yaml", "Read"),
+            ("live.yaml", "Webhook"),
             ("account.yaml", "Front"),
             ("account.yaml", "Store"),
         ):
@@ -180,7 +181,7 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         tag_targets = (
             ("api.yaml", ("Logs", "RuntimeRole", "Backend", "Distribution")),
             ("waf.yaml", ("WebAcl",)),
-            ("live.yaml", ("ReadLogs", "ReadRole", "Read", "IngestorLogs", "IngestorExecutionRole", "IngestorRole", "IngestorTask", "SchedulerRole")),
+            ("live.yaml", ("ReadLogs", "ReadRole", "Read", "WebhookTable", "WebhookLogs", "WebhookRole", "Webhook", "IngestorLogs", "IngestorExecutionRole", "IngestorRole", "IngestorTask", "SchedulerRole")),
             ("worker.yaml", ("Logs", "ExecutionRole", "TaskRole", "DailyTaskRole", "PannaTaskRole", "WorkerTask", "DailyTask", "BackfillTask", "MigrationTask", "PannaSyncTask")),
             ("account.yaml", ("FrontLogs", "StoreLogs", "StoreRole", "Store", "FrontRole", "Front")),
         )

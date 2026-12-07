@@ -41,6 +41,11 @@ export const EUROPE_STATS = {
   corners: "corners",
   offsides: "Offsides",
   saves: "keeper_saves",
+  distance: "physical_metrics_distance_covered",
+  running: "physical_metrics_running",
+  sprinting: "physical_metrics_sprinting",
+  walking: "physical_metrics_walking",
+  sprints: "physical_metrics_number_of_sprints",
 };
 
 const finite = (v) => typeof v === "number" && Number.isFinite(v);
@@ -256,9 +261,15 @@ export const POOL_METRICS = {
   cornersAgainst: { better: -1, ...meanOf(opp("corners")) },
   yellow: { better: -1, ...meanOf(own("yellow")) },
   red: { better: -1, ...totalOf(own("red")) },
+  distance: { better: 0, ...meanOf((x) => (finite(x.own?.distance) ? x.own.distance / 1000 : null)) },
+  running: { better: 0, ...meanOf((x) => (finite(x.own?.running) ? x.own.running / 1000 : null)) },
+  sprinting: { better: 0, ...meanOf(own("sprinting")) },
+  walking: { better: 0, ...meanOf((x) => (finite(x.own?.walking) ? x.own.walking / 1000 : null)) },
+  sprints: { better: 0, ...meanOf(own("sprints")) },
 };
 
 const SHOT_METRICS = ["xgPerShot", "finishing", "keeper", "conversion"];
+const PHYSICAL_METRICS = ["distance", "running", "sprinting", "walking", "sprints"];
 const MIN_MEASURED = 5;
 const POOL_PHASES = [
   { key: "attack", keys: ["xg", "bigChances", "touchesBox", "xgPerShot"] },
@@ -415,7 +426,8 @@ function rankCohort(clubs, { perMatch = false } = {}) {
       clubs.map((club) => club.values[key]).filter((v) => v != null),
     ]),
   );
-  const scarce = (key) => SHOT_METRICS.includes(key) && distributions[key].length < MIN_MEASURED;
+  const scarce = (key) =>
+    (SHOT_METRICS.includes(key) || PHYSICAL_METRICS.includes(key)) && distributions[key].length < MIN_MEASURED;
   for (const club of clubs) {
     club.centiles = Object.fromEntries(
       Object.entries(POOL_METRICS).map(([key, metric]) => [

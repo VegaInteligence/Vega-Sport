@@ -276,7 +276,9 @@
     "score vega": "Gesamtniveau des Spielers von 100: verbindet Leistung auf dem Platz mit dem Wettbewerbsniveau.",
     "force club": "Gesamtstärke des Klubs von 100 auf Basis der Elo-Wertung offizieller Spiele.",
     "profil tactique": "Deskriptives Klubprofil in Perzentilen nach Spielphase im Vergleich zur Referenzgruppe.",
-    "profil par rôle": "Deskriptive Perzentil-Einordnung des Spielers auf den Kernachsen seiner Rolle."
+    "profil par rôle": "Deskriptive Perzentil-Einordnung des Spielers auf den Kernachsen seiner Rolle.",
+    "distance en marche": "Im Gehen zurückgelegte Distanz.",
+    "physique": "Zurückgelegte Distanzen nach Tempozone und Anzahl der Sprints aus dem Tracking."
   },
   "note vega": "Durchschnittsnote von 10 über die Saisonspiele (ab 20 Minuten): 5,0 entspricht einem Durchschnittsspiel.",
   "note": "Spielnote von 10: 5,0 entspricht einer durchschnittlichen Leistung.",

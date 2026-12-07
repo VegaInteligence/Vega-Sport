@@ -276,7 +276,9 @@
     "score vega": "Nível geral do jogador de 100: combina a produção em campo com o nível das competições.",
     "force club": "Força geral do clube de 100 baseada na classificação Elo de partidas oficiais.",
     "profil tactique": "Perfil descritivo do clube em percentis por fase de jogo frente ao grupo de referência.",
-    "profil par rôle": "Posicionamento descritivo do jogador em percentis nos principais eixos da função."
+    "profil par rôle": "Posicionamento descritivo do jogador em percentis nos principais eixos da função.",
+    "distance en marche": "Distância percorrida caminhando.",
+    "physique": "Distâncias percorridas por ritmo e número de sprints do rastreamento óptico."
   },
   "note vega": "Nota média de 0 a 10 nos jogos da temporada (20 minutos ou mais): 5,0 é uma atuação média.",
   "note": "Nota da partida de 0 a 10: 5,0 é uma atuação média.",

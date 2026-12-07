@@ -227,7 +227,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "216_home_read_timeout_and_freshness.sql",
                     "217_perf_players_and_clubs.sql",
                     "218_perf_home_and_substitutions.sql",
-                    "219_match_highlights.sql")
+                    "219_match_highlights.sql",
+                    "220_physical_walking_read.sql")
 
 
 class Refusal(RuntimeError):

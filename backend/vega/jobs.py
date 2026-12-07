@@ -302,6 +302,31 @@ def enqueue_or_revive(conn, lane, family, **target):
     return row[0] if row else None
 
 
+def enqueue_or_accelerate(conn, lane, family, **target):
+    """enqueue_or_revive(), and if a pending job already exists for this target, pull its
+    run_after forward and raise its priority so webhook wakeups run immediately."""
+    job = enqueue_or_revive(conn, lane, family, **target)
+    if job is not None:
+        return job
+    instant = (
+        _aware(target["run_after"])
+        if target.get("run_after") is not None
+        else datetime.now(timezone.utc)
+    )
+    clause, values = target_clause(target)
+    row = conn.execute(
+        f"""UPDATE ops.fetch_jobs
+            SET lane=%s,
+                run_after=LEAST(run_after, %s),
+                priority=GREATEST(priority, %s),
+                updated_at=%s
+            WHERE family=%s AND {clause} AND state='pending'
+            RETURNING id""",
+        (lane, instant, target.get("priority", 0), instant, family, *values),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def h2h_already_collected(conn, match_id):
     """Whether pre-match h2h is already settled (ok or unavailable) for match_id (#169 B5)."""
     return bool(

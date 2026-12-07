@@ -24,6 +24,11 @@ Parameters:
   ApiKeyExpires: {Type: Number, Description: 'Epoch seconds of the browser key expiry, 1 to 365 days ahead (deploy.sh renews it)'}
   CollectUrlParameter: {Type: String, Default: /vega/v2/collect-database-url}
   PitchApiKeyParameter: {Type: String, Default: /vega/v2/pitchapi-key}
+  WebhookSecretParameter:
+    Type: String
+    Default: /vega/v2/pitchapi-webhook-secret
+    AllowedPattern: '^/[A-Za-z0-9/_.-]+$'
+    Description: 'SSM SecureString holding the PitchAPI webhook signing secret (whsec_...; comma-separated during rotation)'
   LivePollInterval: {Type: String, Default: '10', AllowedPattern: '^(1[0-9]|[2-9][0-9]|[12][0-9]{2}|300)$', ConstraintDescription: 'Whole integer 10 to 300', Description: 'Base polling interval in seconds for in-play matches (minimum 10 s; keep 15 s on Free REST-only to preserve 4000/day budget)'}
   LiveMaxRpm: {Type: String, Default: '50', AllowedPattern: '^([1-9]|[1-9][0-9]|[1-4][0-9]{2}|5[0-4][0-9]|550)$', ConstraintDescription: 'Whole integer 1 to 550', Description: 'Per-minute PitchAPI /live request cap (50 Free, set V2_LIVE_MAX_RPM=500 on Pro/Data)'}
   LiveDailyBudget: {Type: String, Default: '4000', AllowedPattern: '^(0|[1-9][0-9]{0,3}|1[0-4][0-9]{3}|15000)$', ConstraintDescription: 'Whole integer 0 to 15000', Description: 'Durable UTC-day PitchAPI /live call ceiling (4000 Free, set V2_LIVE_DAILY_BUDGET=0 for unlimited on Pro/Data)'}
@@ -70,6 +75,23 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: match, AttributeType: S}, {AttributeName: team_id, AttributeType: S}]
       KeySchema: [{AttributeName: match, KeyType: HASH}, {AttributeName: team_id, KeyType: RANGE}]
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      Tags: [{Key: project, Value: vega-v2}]
+  # Signed webhook intake queue: atomic dedup on event_id (7-day TTL), GSI by_state for O(pending) worker drain.
+  WebhookTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: vega-v2-live-webhooks
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: event_id, AttributeType: S}
+        - {AttributeName: state, AttributeType: S}
+        - {AttributeName: received_at, AttributeType: N}
+      KeySchema: [{AttributeName: event_id, KeyType: HASH}]
+      GlobalSecondaryIndexes:
+        - IndexName: by_state
+          KeySchema: [{AttributeName: state, KeyType: HASH}, {AttributeName: received_at, KeyType: RANGE}]
+          Projection: {ProjectionType: ALL}
       TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
       Tags: [{Key: project, Value: vega-v2}]
   EventsApi:
@@ -159,6 +181,67 @@ Resources:
   ReadUrl:
     Type: AWS::Lambda::Url
     Properties: {AuthType: AWS_IAM, TargetFunctionArn: !GetAtt Read.Arn, InvokeMode: BUFFERED}
+  WebhookLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/vega-v2-live-webhook, RetentionInDays: 14, Tags: [{Key: project, Value: vega-v2}]}
+  WebhookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
+      Policies:
+        - PolicyName: WebhookIngest
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt WebhookLogs.Arn
+              - Effect: Allow
+                Action: ['dynamodb:PutItem']
+                Resource: !GetAtt WebhookTable.Arn
+              - Effect: Allow
+                Action: ['ssm:GetParameter']
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${WebhookSecretParameter}'
+  Webhook:
+    Type: AWS::Lambda::Function
+    DependsOn: WebhookLogs
+    Properties:
+      FunctionName: vega-v2-live-webhook
+      Description: Signed PitchAPI webhook intake (HMAC-SHA256 verification + DynamoDB dedup queue; zero RDS access)
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: index.webhookHandler
+      MemorySize: 256
+      Timeout: 10
+      ReservedConcurrentExecutions: 4
+      Role: !GetAtt WebhookRole.Arn
+      Code: {S3Bucket: !Sub 'vega-v2-releases-${AWS::AccountId}-${AWS::Region}', S3Key: !Ref ReleaseKey}
+      Environment:
+        Variables:
+          V2_WEBHOOK_TABLE: !Ref WebhookTable
+          V2_WEBHOOK_SECRET_PARAM: !Ref WebhookSecretParameter
+      LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+      Tags: [{Key: project, Value: vega-v2}]
+  WebhookUrl:
+    Type: AWS::Lambda::Url
+    Properties: {AuthType: NONE, TargetFunctionArn: !GetAtt Webhook.Arn, InvokeMode: BUFFERED}
+  WebhookUrlPublic:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Webhook
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: NONE
+      Principal: '*'
+  WebhookUrlInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Webhook
+      Action: lambda:InvokeFunction
+      InvokedViaFunctionUrl: true
+      Principal: '*'
   IngestorLogs:
     Type: AWS::Logs::LogGroup
     Properties: {LogGroupName: /ecs/vega-v2-live, RetentionInDays: 30, Tags: [{Key: project, Value: vega-v2}]}
@@ -325,5 +408,7 @@ Outputs:
   EventsHttp: {Value: !GetAtt EventsApi.Dns.Http}
   EventsRealtime: {Value: !GetAtt EventsApi.Dns.Realtime}
   IngestorTaskDefinition: {Value: !Ref IngestorTask}
+  WebhookUrl: {Value: !GetAtt WebhookUrl.FunctionUrl}
+  WebhookTable: {Value: !Ref WebhookTable}
   # Public by design: it only lets a browser subscribe (GET /live/config gives it to the site once a provider is set and exposed).
   BrowserKey: {Value: !GetAtt BrowserKey.ApiKey}

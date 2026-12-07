@@ -25,7 +25,7 @@ import traceback
 
 import psycopg
 
-from . import calculator, media, models, planner, profiles, schedule, scope
+from . import calculator, media, models, planner, profiles, schedule, scope, webhooks
 from .jobs import LeaseLost, ack, claim, fail, release
 from .normalize import NormalizedFamily, NormalizationError, normalize_family
 from .pilot import DETAILS, safe_code
@@ -385,7 +385,7 @@ def publish(conn, now, *, force=False):
 
 
 class Worker:
-    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, calc_dsn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None, schedule_windows=False):
+    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, calc_dsn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None, schedule_windows=False, webhook_queue=None):
         unknown = set(lanes) - set(LANE_ORDER)
         if unknown or not lanes:
             raise ValueError("invalid lanes")
@@ -402,6 +402,7 @@ class Worker:
         self.cohort_delay = cohort_delay
         self.source_get = source_get  # sources other than PitchAPI; None disables them
         self.media_io = media_io  # (download, put) of the image copies; None disables them
+        self.webhook_queue = webhook_queue  # DynamoWebhookQueue (V2_WEBHOOK_TABLE); None disables webhook drain
         self.schedule_windows = bool(schedule_windows)
         # The backfill task plans history only (planner.plan_backfill keyword arguments).
         self.backfill = backfill if backfill is not None else ({} if self.lanes == ("backfill",) else None)
@@ -1194,12 +1195,29 @@ class Worker:
             except (NormalizationError, StoreError, psycopg.Error) as error:
                 self.results[("league", safe_code(error))] += 1
 
-    def run(self, *, max_jobs=None, until_idle=False, plan_every=60, calc_every=30, media_every=300, idle_sleep=5, stop=None):
+    def drain_webhooks(self, limit=50):
+        if self.webhook_queue is None or self.backfill is not None:
+            return Counter()
+        started = time.monotonic()
+        try:
+            counts = webhooks.drain(self.conn, self.webhook_queue, now=self.clock(), limit=limit)
+            total = sum(counts.values())
+            if total:
+                emit_metric("webhooks", (time.monotonic() - started) * 1000, outcome="ok", jobs_done=total)
+                parts = " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+                print(f"webhooks drained={total} {parts}", flush=True)
+            return counts
+        except Exception as error:
+            emit_metric("webhooks", (time.monotonic() - started) * 1000, outcome="error")
+            print(f"webhooks error={error_code(error)}", flush=True)
+            return Counter()
+
+    def run(self, *, max_jobs=None, until_idle=False, plan_every=60, calc_every=30, media_every=300, webhook_every=5, idle_sleep=5, stop=None):
         stop = stop or (lambda: False)
         done = 0
         if self.backfill is not None:
             self.backfill_references()
-        last_plan = last_calc = last_media = float("-inf")
+        last_plan = last_calc = last_media = last_webhooks = float("-inf")
         since_plan = 0  # jobs done since the last planning round
         while not stop():
             # The steps below report a database error and go on; without a database the
@@ -1207,6 +1225,9 @@ class Worker:
             if self.conn.closed or self.calc_conn.closed:
                 raise psycopg.OperationalError("connection lost")
             tick = time.monotonic()
+            if self.webhook_queue is not None and self.backfill is None and tick - last_webhooks >= webhook_every:
+                self.drain_webhooks()
+                last_webhooks = time.monotonic()
             if tick - last_plan >= plan_every:
                 since_plan = 0
                 plan_started = time.monotonic()
@@ -2509,6 +2530,7 @@ def main(argv=None):
         )
     calc_dsn = os.environ.get("V2_CALC_DATABASE_URL")
     bucket = os.environ.get("V2_MEDIA_BUCKET")
+    webhook_table = os.environ.get("V2_WEBHOOK_TABLE", "").strip()
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
     client = PitchClient(key, interval=args.interval, max_requests=args.max_requests, stop=lambda: bool(stopping)) if key else None
@@ -2609,6 +2631,11 @@ def main(argv=None):
                     else None
                 ),
                 schedule_windows=schedule_windows,
+                webhook_queue=(
+                    webhooks.DynamoWebhookQueue(webhook_table)
+                    if webhook_table and args.lanes != "backfill" and args.side_work not in ("only", "once", "media") and args.calc_work != "only"
+                    else None
+                ),
             )
             if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only" and args.side_work not in ("once", "ecs"):
                 worker.media_io = (media.downloader(), media.s3_writer(bucket))

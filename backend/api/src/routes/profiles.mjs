@@ -540,7 +540,7 @@ const quantile = (sorted, q) => {
 const round1 = (v) => (v == null ? null : Math.round(v * 10) / 10);
 
 // Tracked figures: per 90 minutes (distances in metres), and the median of match top speeds.
-export const PHYSICAL_METRICS = ["distance", "running", "sprinting", "sprints", "topSpeed"];
+export const PHYSICAL_METRICS = ["distance", "running", "sprinting", "walking", "sprints", "topSpeed"];
 export const PHYSICAL_MINUTES = 450;
 const PLACE_MIN = 10;
 
@@ -554,7 +554,7 @@ export function physicalTotals(games) {
   const speeds = games.map((g) => g.topSpeed).filter((v) => v != null).sort((a, b) => a - b);
   return {
     minutes: games.reduce((t, g) => t + g.minutes, 0),
-    distance: per90("distance"), running: per90("running"), sprinting: per90("sprinting"), sprints: per90("sprints"),
+    distance: per90("distance"), running: per90("running"), sprinting: per90("sprinting"), walking: per90("walking"), sprints: per90("sprints"),
     topSpeed: quantile(speeds, 0.5), maxSpeed: speeds.length ? speeds[speeds.length - 1] : null,
   };
 }
@@ -564,7 +564,7 @@ export function physicalBlock({ name, games, peers, role }) {
   const own = physicalTotals(games);
   const cohort = roleCohort(peers.filter((p) => p.minutes >= PHYSICAL_MINUTES), role);
   const placed = own.minutes >= PHYSICAL_MINUTES && cohort && cohort.rows.length >= PLACE_MIN;
-  const column = { distance: "distance_m", running: "running_m", sprinting: "sprinting_m", sprints: "sprints", topSpeed: "top_speed_kmh" };
+  const column = { distance: "distance_m", running: "running_m", sprinting: "sprinting_m", walking: "walking_m", sprints: "sprints", topSpeed: "top_speed_kmh" };
   const metrics = PHYSICAL_METRICS.map((key) => {
     const values = (cohort?.rows || []).map((r) => r[column[key]]).filter((v) => v != null).sort((a, b) => a - b);
     return {
@@ -581,7 +581,7 @@ export function physicalBlock({ name, games, peers, role }) {
     cohort: cohort && placed ? { scope: cohort.scope, key: cohort.key, label: cohort.label, players: cohort.rows.length } : null,
     metrics,
     games: games.map((g) => ({ date: g.date, opponent: g.opponent, minutes: g.minutes, distance: round1(g.distance),
-      sprints: g.sprints, topSpeed: round1(g.topSpeed) })),
+      walking: round1(g.walking), sprints: g.sprints, topSpeed: round1(g.topSpeed) })),
   };
 }
 
@@ -660,7 +660,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
          ),
          m AS MATERIALIZED (
            SELECT competition_id, competition_name, match_date, match_id, opponent_name, role, minutes,
-                  distance_m, running_m, sprinting_m, sprints, top_speed_kmh
+                  distance_m, running_m, sprinting_m, walking_m, sprints, top_speed_kmh
            FROM api.player_physical_matches((SELECT season_id FROM k), (SELECT player_id FROM k))
          ),
          comps AS (SELECT DISTINCT competition_id FROM m)
@@ -669,7 +669,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
              'competition_id', m.competition_id, 'competition_name', m.competition_name,
              'match_date', m.match_date::text, 'opponent_name', m.opponent_name, 'role', m.role,
              'minutes', m.minutes, 'distance_m', m.distance_m, 'running_m', m.running_m,
-             'sprinting_m', m.sprinting_m, 'sprints', m.sprints, 'top_speed_kmh', m.top_speed_kmh
+             'sprinting_m', m.sprinting_m, 'walking_m', m.walking_m, 'sprints', m.sprints, 'top_speed_kmh', m.top_speed_kmh
            ) ORDER BY m.match_date, m.match_id) FROM m), '[]'::json) AS rows,
            coalesce((SELECT json_agg(json_build_object(
              'competition_id', c.competition_id,
@@ -684,7 +684,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
       for (const r of rows) {
         if (!byCompetition.has(r.competition_id)) byCompetition.set(r.competition_id, { name: r.competition_name, games: [] });
         byCompetition.get(r.competition_id).games.push({ date: r.match_date, opponent: r.opponent_name, minutes: r.minutes,
-          distance: r.distance_m, running: r.running_m, sprinting: r.sprinting_m, sprints: r.sprints, topSpeed: r.top_speed_kmh });
+          distance: r.distance_m, running: r.running_m, sprinting: r.sprinting_m, walking: r.walking_m, sprints: r.sprints, topSpeed: r.top_speed_kmh });
       }
       const peersByCompetition = new Map((snap.peers_by_comp ?? []).map((entry) => [entry.competition_id, entry.peers ?? []]));
       const blocks = [...byCompetition].map(([key, { name, games }]) =>

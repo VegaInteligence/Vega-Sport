@@ -927,6 +927,11 @@ const STATS = {
   corners: "corners",
   offsides: "Offsides",
   saves: "keeper_saves",
+  distance: "physical_metrics_distance_covered",
+  running: "physical_metrics_running",
+  sprinting: "physical_metrics_sprinting",
+  walking: "physical_metrics_walking",
+  sprints: "physical_metrics_number_of_sprints",
 };
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
@@ -1578,6 +1583,45 @@ export const METRICS = {
     total: true,
     ...totalOf(own("red")),
   },
+  distance: {
+    label: "Distance parcourue / match",
+    family: "physical",
+    better: 0,
+    digits: 1,
+    unit: "km",
+    ...meanOf((x) => (finite(x.own?.distance) ? x.own.distance / 1000 : null)),
+  },
+  running: {
+    label: "Distance en course / match",
+    family: "physical",
+    better: 0,
+    digits: 1,
+    unit: "km",
+    ...meanOf((x) => (finite(x.own?.running) ? x.own.running / 1000 : null)),
+  },
+  sprinting: {
+    label: "Distance en sprint / match",
+    family: "physical",
+    better: 0,
+    digits: 0,
+    unit: "m",
+    ...meanOf(own("sprinting")),
+  },
+  walking: {
+    label: "Distance en marche / match",
+    family: "physical",
+    better: 0,
+    digits: 1,
+    unit: "km",
+    ...meanOf((x) => (finite(x.own?.walking) ? x.own.walking / 1000 : null)),
+  },
+  sprints: {
+    label: "Sprints / match",
+    family: "physical",
+    better: 0,
+    digits: 1,
+    ...meanOf(own("sprints")),
+  },
 };
 export const FAMILIES = {
   results: "Résultats",
@@ -1588,6 +1632,7 @@ export const FAMILIES = {
   pressing: "Pressing et duels",
   setpieces: "Coups de pied arrêtés",
   discipline: "Discipline",
+  physical: "Physique",
 };
 /** Twelve performance axes for the pizza: one good/bad reading each. */
 export const PERFORMANCE_KEYS = [
@@ -1820,6 +1865,7 @@ function record(rows) {
  * measured clubs (rankCohort). VI-23 stage 5, §14.1.
  */
 const SHOT_METRICS = ["xgPerShot", "finishing", "keeper", "conversion"];
+const PHYSICAL_METRICS = ["distance", "running", "sprinting", "walking", "sprints"];
 const MIN_MEASURED = 5;
 /**
  * The selected club as a reference's member, with its own shot-backed values and supports read on
@@ -1949,7 +1995,8 @@ function rankCohort(clubs, { perMatch = false } = {}) {
   // statistic (a summary cohort measures the selected club alone: never rank 1 of 1, nor its own
   // value as the league's median). Every other indicator keeps its rule (VI-23 stage 5, §14.1).
   const scarce = (key) =>
-    SHOT_METRICS.includes(key) && distributions[key].length < MIN_MEASURED;
+    (SHOT_METRICS.includes(key) || PHYSICAL_METRICS.includes(key)) &&
+    distributions[key].length < MIN_MEASURED;
   for (const club of clubs) {
     club.centiles = Object.fromEntries(
       Object.entries(METRICS).map(([key, metric]) => [
@@ -2285,5 +2332,5 @@ export const formatMetric = (key, value, { total = false } = {}) => {
     minimumFractionDigits: total ? 0 : metric.digits,
     maximumFractionDigits: total ? 0 : metric.digits,
   });
-  return `${metric.signed && value > 0 ? "+" : ""}${text}${metric.unit === "%" ? " %" : ""}`;
+  return `${metric.signed && value > 0 ? "+" : ""}${text}${metric.unit ? ` ${metric.unit}` : ""}`;
 };

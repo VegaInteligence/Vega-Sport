@@ -214,6 +214,15 @@ Resources:
                   - !GetAtt ExecutionRole.Arn
                   - !GetAtt DailyTaskRole.Arn
                 Condition: {StringEquals: {'iam:PassedToService': 'ecs-tasks.amazonaws.com'}}
+        - PolicyName: WebhookQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['dynamodb:Query', 'dynamodb:GetItem', 'dynamodb:UpdateItem']
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/vega-v2-live-webhooks'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/vega-v2-live-webhooks/index/by_state'
   # On-demand heavy daily pass (GH #167 / VI-107, W11): 1 vCPU / 4 GB ARM64 for ~2x faster season
   # rankings and models, launched by WorkerTask only when heavy daily work is due and exiting cleanly
   # once finished (zero idle 4 GB spend). Uses ImageTag so Step 4 online migrations never disturb it.
@@ -297,6 +306,8 @@ Resources:
             - {Name: VEGA_DAILY_TASK_DEFINITION, Value: !Ref DailyTask}
             - {Name: VEGA_DAILY_SUBNETS, Value: 'subnet-0233a9567335f56ce,subnet-04c9af303f55d9718,subnet-0e72516f361932c15'}
             - {Name: VEGA_DAILY_SECURITY_GROUPS, Value: !ImportValue vega-v2-worker-sg}
+            - {Name: V2_WEBHOOK_TABLE, Value: vega-v2-live-webhooks}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}

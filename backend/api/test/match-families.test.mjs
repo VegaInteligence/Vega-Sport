@@ -190,6 +190,29 @@ test("a shot carries Vega's own expected goals when the base has scored it", asy
   assert.equal("expected_goals_vega" in unscored, false);
 });
 
+test("team statistics emit the Physical group when tracked metrics are stored and omit it otherwise", async () => {
+  const { teamStatPeriods } = await import("../src/match-families.mjs");
+  const base = { period_name: "all", possession_pct: 52, total_shots: 10 };
+  const untracked = teamStatPeriods([base], [{ ...base, possession_pct: 48, total_shots: 8 }]);
+  assert.equal(untracked[0].groups.some((g) => g.group_name === "Physical"), false);
+  const tracked = teamStatPeriods(
+    [{ ...base, distance_m: 116276, running_m: 24904, sprinting_m: 1731, walking_m: 41200, sprints: 96 }],
+    [{ ...base, possession_pct: 48, total_shots: 8, distance_m: 108097, running_m: 22307, sprinting_m: 1702, walking_m: 39800, sprints: 97 }],
+  );
+  const physical = tracked[0].groups.find((g) => g.group_name === "Physical");
+  assert.ok(physical, "Physical group should be present when tracked team metrics exist");
+  assert.deepEqual(
+    physical.items.map((item) => [item.key, item.home, item.away, item.format_type]),
+    [
+      ["physical_metrics_distance_covered", "116276", "108097", "distance"],
+      ["physical_metrics_number_of_sprints", "96", "97", "integer"],
+      ["physical_metrics_running", "24904", "22307", "distance"],
+      ["physical_metrics_sprinting", "1731", "1702", "distance"],
+      ["physical_metrics_walking", "41200", "39800", "distance"],
+    ],
+  );
+});
+
 test("the match display restores confirmed zeros and keeps raw and half reads independent", { skip }, async () => {
   const refresh = spawnSync("python3", ["-c", [
     "import sys",

@@ -46,6 +46,11 @@ export const TEAM_STAT_KEYS = [
   ["yellow_cards", "yellow_cards", "integer"],
   ["red_cards", "red_cards", "integer"],
   ["Offsides", "offsides", "integer"],
+  ["physical_metrics_distance_covered", "distance_m", "distance"],
+  ["physical_metrics_running", "running_m", "distance"],
+  ["physical_metrics_sprinting", "sprinting_m", "distance"],
+  ["physical_metrics_walking", "walking_m", "distance"],
+  ["physical_metrics_number_of_sprints", "sprints", "integer"],
 ];
 
 /** [{key,label,home,away,homeRaw,awayRaw,format,reliable}] for the keys either side has. */

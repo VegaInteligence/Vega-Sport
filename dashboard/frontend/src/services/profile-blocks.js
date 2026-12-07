@@ -147,6 +147,7 @@ export const PHYSICAL_ROWS = {
   distance: { label: "Distance parcourue", unit: "km / 90 min", scale: 1 / 1000, digits: 1 },
   running: { label: "Distance en course", unit: "m / 90 min", scale: 1, digits: 0 },
   sprinting: { label: "Distance en sprint", unit: "m / 90 min", scale: 1, digits: 0 },
+  walking: { label: "Distance en marche", unit: "m / 90 min", scale: 1, digits: 0 },
   sprints: { label: "Sprints", unit: "/ 90 min", scale: 1, digits: 1 },
   topSpeed: { label: "Vitesse de pointe", unit: "km/h, médiane des matchs", scale: 1, digits: 1 },
 };
@@ -157,11 +158,21 @@ export function physicalValue(key, value) {
   return value == null ? "—" : number(value * row.scale, row.digits);
 }
 
-/** The distance per 90 minutes split into sprint, running and the rest, in metres. */
+/** The distance per 90 minutes split by pace, in metres (includes walking when tracked). */
 export function speedZones(metrics) {
   const get = (key) => metrics.find((m) => m.key === key)?.value ?? null;
-  const distance = get("distance"), running = get("running"), sprinting = get("sprinting");
+  const distance = get("distance"), running = get("running"), sprinting = get("sprinting"), walking = get("walking");
   if (distance == null || running == null || sprinting == null) return null;
+  if (walking != null) {
+    const rest = Math.max(0, distance - running - sprinting - walking);
+    const zones = [
+      { label: "Sprint", value: sprinting },
+      { label: "Course", value: running },
+      { label: "Marche", value: walking },
+    ];
+    if (rest > 0) zones.push({ label: "Reste de la distance", value: rest });
+    return zones;
+  }
   const rest = Math.max(0, distance - running - sprinting);
   return [
     { label: "Sprint", value: sprinting },

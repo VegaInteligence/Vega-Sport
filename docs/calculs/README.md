@@ -24,6 +24,7 @@ Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs 
 - [Valeurs absentes et fiabilité](01-sources-et-conventions/02-valeurs-absentes-et-fiabilite.md) — absent ≠ zéro, zéros suspects, couverture.
 - [Postes et groupes de comparaison](01-sources-et-conventions/03-postes-et-groupes.md) — du `positionId` au groupe G / D / M / O / F.
 - [PannaData et modèles recalculables](01-sources-et-conventions/04-pannadata-et-modeles-recalculables.md) — données Opta/FBref/Understat ingérées (blocs A–D) et inventaire complet des modèles dérivés Panna (bloc E) pour les recalculer ultérieurement depuis `core.*`.
+- [PitchAPI : couverture complète, physique et écarts](01-sources-et-conventions/05-pitchapi-couverture-et-ecarts.md) — audit des 45 opérations, 88 métriques, 22 champs de tir, métriques physiques (vitesse/distance) et données Live / Exports non encore exploitées.
 
 ### 2. Métriques « attendues »
 - [xG, xG hors penalty, xGOT](02-metriques-attendues/01-xg-npxg-xgot.md)

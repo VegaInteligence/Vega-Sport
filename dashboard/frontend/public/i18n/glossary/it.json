@@ -276,7 +276,9 @@
     "score vega": "Livello complessivo del giocatore su 100: combina rendimento in campo e livello delle competizioni.",
     "force club": "Livello complessivo del club su 100 basato sul rating Elo delle gare ufficiali.",
     "profil tactique": "Profilo descrittivo del club in percentili per fase di gioco rispetto al gruppo di riferimento.",
-    "profil par rôle": "Posizionamento descrittivo del giocatore in percentili sugli assi principali del suo ruolo."
+    "profil par rôle": "Posizionamento descrittivo del giocatore in percentili sugli assi principali del suo ruolo.",
+    "distance en marche": "Distanza percorsa camminando.",
+    "physique": "Distanze percorse per fascia di velocità e numero di sprint dal tracciamento ottico."
   },
   "note vega": "Voto medio su 10 nelle partite della stagione (20 minuti o più): 5,0 corrisponde a una gara nella media.",
   "note": "Voto della partita su 10: 5,0 corrisponde a una prestazione nella media.",

@@ -191,6 +191,12 @@ const TEAM_STATS = [
     ["long_balls_accurate", "Accurate long balls", "integerWithPercentage", "long_balls_accurate", "long_balls_pct"],
     ["opposition_half_passes", "Opposition half", ""], ["own_half_passes", "Own half", ""], ["passes", "Passes", "integer"],
     ["player_throws", "Throws", "integer", "throw_ins"], ["touches_opp_box", "Touches in opposition box", ""]]],
+  // Team physical tracking metrics (001/074): sent only for tracked competitions; omitted otherwise.
+  ["Physical", [["physical_metrics_distance_covered", "Distance covered", "distance", "distance_m"],
+    ["physical_metrics_number_of_sprints", "Number of sprints", "integer", "sprints"],
+    ["physical_metrics_running", "Running", "distance", "running_m"],
+    ["physical_metrics_sprinting", "Sprinting", "distance", "sprinting_m"],
+    ["physical_metrics_walking", "Walking", "distance", "walking_m"]]],
   // The source sends these for some competitions only (074): a match without them has no such group.
   ["Pressing", [["final_third_entries", "Final third entries", "integerWithPercentage", "final_third_entries", "final_third_entries_pct"],
     ["penalty_area_entries", "Penalty area entries", "integerWithPercentage", "penalty_area_entries", "penalty_area_entries_pct"],

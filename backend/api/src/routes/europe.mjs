@@ -36,9 +36,9 @@ export const POOL_CUPS = EUROPE_FOCUS.filter((c) => c.country === "UEFA");
 const SCOPE_IDS = EUROPE_FOCUS.map((c) => c.id).sort();
 const LEAGUE_IDS = POOL_LEAGUES.map((c) => c.id);
 // The form of a competition's pool matches (scopeVersion): to change with it.
-// 2: each side's scoring (VI-23 stage 8): a read cached before it would read as unknown.
-const MATCHES_SHAPE = "europe-matches-2";
-const SUMMARY_SHAPE = "europe-summary-1";
+// 3: team physical tracking stats (distance_m, running_m, sprinting_m, walking_m, sprints).
+const MATCHES_SHAPE = "europe-matches-3";
+const SUMMARY_SHAPE = "europe-summary-2";
 const SUMMARY_STALE = { revalidate: 3600, error: 86400 };
 
 // The team statistics the club profiles rank (scripts/demo-europe-clubs.mjs, KEEP).
@@ -49,6 +49,8 @@ const KEPT = new Set([
   "long_balls_accurate", "accurate_crosses", "touches_opp_box", "dribbles_succeeded", "duel_won", "ground_duels_won",
   "aerials_won", "matchstats.headers.tackles", "interceptions", "clearances", "shot_blocks", "fouls", "yellow_cards",
   "red_cards", "corners", "Offsides", "keeper_saves",
+  "physical_metrics_distance_covered", "physical_metrics_running", "physical_metrics_sprinting",
+  "physical_metrics_walking", "physical_metrics_number_of_sprints",
 ]);
 export const POOL_STAT_KEYS = TEAM_STAT_KEYS.filter(([key]) => KEPT.has(key));
 
