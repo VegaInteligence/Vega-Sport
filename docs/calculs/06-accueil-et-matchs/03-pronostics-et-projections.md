@@ -223,7 +223,7 @@ Cette projection n'a pas encore été rejouée sur des saisons passées (2024/20
 
 ## Les coupes nationales et les clubs sans Elo
 
-Il n'y a qu'**un seul Elo de club** : tous les matchs d'un club, coupes comprises, le corrigent (§ 1 et 3 des [formules](../08-notes-vega/01-formules-et-raisons.md)). Il n'y a pas d'Elo à part pour les coupes ; la décision du 16 novembre 2026 a écarté la proposition d'un « Elo de coupe » rangé à part.
+Il n'y a qu'**un seul Elo de club** : tous les matchs d'un club, coupes comprises, le corrigent ([Elo des clubs et des sélections](../08-modeles-vega/05-elo-clubs-et-selections.md)). Il n'y a pas d'Elo à part pour les coupes ; la décision du 16 novembre 2026 a écarté la proposition d'un « Elo de coupe » rangé à part.
 
 ### Ce qui a été fait le 17 novembre 2026 (VI-21)
 
@@ -233,7 +233,7 @@ Il n'y a qu'**un seul Elo de club** : tous les matchs d'un club, coupes comprise
    - du niveau de son championnat (pays et division lus dans le nom du dossier),
    - sinon du niveau des « clubs de coupe » de son pays, une division sous le plus bas championnat connu.
    
-   Ensuite, chaque résultat corrige sa force comme pour tout club ([formules § 3](../08-notes-vega/01-formules-et-raisons.md)).
+   Ensuite, chaque résultat corrige sa force comme pour tout club ([Elo des clubs et des sélections](../08-modeles-vega/05-elo-clubs-et-selections.md)).
 
 ### Niveaux mesurés (Elo ± erreur, 17 novembre 2026, en mémoire)
 

@@ -74,31 +74,7 @@ L'équipe n'est publiée que si au moins 80 % des matchs joués de la journée o
 
 ## Le joueur de la saison
 
-Pour chaque joueur, on prend ses matchs de 20 minutes ou plus dans les journées fermées de ce championnat :
+La spécification complète du classement **Joueur de la saison d'une compétition** (moteur unifié Score Vega v11 restreint aux seuls matchs de l'édition, priors $c_E$, padding KO et contrat d'instantanés `agg.round_season_race`) vit dans un document unique : **[Joueur de la saison](../08-modeles-vega/03-joueur-de-la-saison.md)**.
 
-$$
-\bar{z}^{*} = \frac{\sum_i m_i\, z_i}{\sum_i m_i + 450}, \qquad \text{note} = \frac{100}{1 + 10^{-\bar{z}^{*}/4}}
-$$
-
-- **Le 450 au dénominateur** rapproche de 0 (soit 50) un joueur qui a peu joué, comme le λ du classement Vega. Sans lui, un joueur qui a fait trois très bons matchs passerait devant un titulaire régulier.
-- **Ni niveau du club, ni enjeu, ni a priori de la saison passée.** Dans un même championnat, le niveau du club ne ferait que favoriser les grands clubs ; tous les matchs de championnat ont le même enjeu ; et la course ne récompense que cette saison.
-- **Conditions pour concourir** : au moins 3 matchs, et au moins la moitié des minutes que son club a pu jouer dans ces journées (matchs du club × 90).
-- La course entière est gardée pour chaque journée. La carte montre ses dix premiers (moins si la place manque) ; l'onglet « Joueurs » du championnat la montre entière, 20 par page, avec la même note. Les journées fermées avant ce changement (23 novembre 2026) n'avaient gardé que leurs dix premiers : le passage quotidien leur ajoute une fois le reste de la course après cette journée, classé à partir du 11e, sans toucher aux dix premiers déjà publiés (FAILURE_MODES § 83).
-- **Le joueur de la journée** est la meilleure note de l'équipe de la journée (une couronne sur sa photo) ; à égalité, la case la plus basse du terrain.
-
-**Choisi** : 450 minutes, 50 % des minutes, 3 matchs. **Mesuré** : les z, par la note de match.
-
-## Note de saison, score Vega et joueur de la saison
-
-Ce sont trois réponses à trois questions différentes.
-
-- **La note de saison**, dans les listes, est la qualité moyenne de ses matchs pour son poste. 50 est un match ordinaire. Le temps de jeu et le niveau du club n'y entrent pas.
-- **Le score Vega**, dans le classement, couvre toute sa saison : le volume de jeu (75 %), la qualité par match (25 %) et le niveau de son club, face à tous les joueurs de son poste des ligues mesurées.
-- **Le joueur de la saison** d'un championnat est la note de saison réduite vers 50 tant qu'il a peu joué, dans ce championnat seulement.
-
-**Exemple : Cristian Cásseres (Toulouse, 15 novembre 2026).**
-- Note de saison en Ligue 1 : 77,9, la première du championnat.
-- Score Vega : 84,6, 43ᵉ du classement.
-- Ses matchs sont notés de 67 à 92, y compris les défaites contre Lyon, Lille et Marseille. Un match se juge face à ce qu'on attend de son poste contre cet adversaire : une équipe qui perd n'est pas un joueur qui joue mal.
-- Au classement, il est juste au seuil de 900 minutes, et le volume compte pour 75 % : des titulaires qui ont plus joué passent devant lui.
-- Une application de notation indépendante le classe aussi premier de Ligue 1.
+- **Le joueur de la journée** reste la meilleure note de l'équipe de la journée (une couronne sur sa photo) ; à égalité, la case la plus basse du terrain.
+- Pour la distinction entre les trois indicateurs joueurs, voir **[Score Vega](../08-modeles-vega/01-score-vega.md)**, **[Joueur de la saison](../08-modeles-vega/03-joueur-de-la-saison.md)** et **[Note du match](../08-modeles-vega/04-note-du-match.md)**.

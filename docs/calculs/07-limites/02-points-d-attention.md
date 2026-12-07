@@ -40,7 +40,7 @@ Les centiles saison du xA et des grosses occasions créées exigent une observat
 
 **10. Deux définitions de la note saison (résolu le 15 novembre 2026).**
 La note du fournisseur avait deux moyennes de saison : une moyenne simple sur le profil et l'annuaire, une moyenne pondérée par les minutes sur l'accueil. La note Vega qui la remplace n'a qu'une définition, partout : la note du z moyen pondéré par les minutes, sur les matchs de 20 minutes ou plus.
-→ [Note du match](../02-metriques-attendues/04-note-du-match.md)
+→ [Note du match](../08-modeles-vega/04-note-du-match.md)
 
 **11. La cohorte d'une performance compte des performances, pas des joueurs.**
 Le centile d'un match compare à toutes les performances de 30 minutes ou plus du même poste : les titulaires indiscutables pèsent davantage dans la distribution que les joueurs peu utilisés. C'est cohérent avec la question posée (« ce match est-il bon pour un match de défenseur ? ») mais diffère du centile saison, qui compte chaque joueur une fois.

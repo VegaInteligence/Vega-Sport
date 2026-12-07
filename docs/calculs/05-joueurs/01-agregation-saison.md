@@ -71,7 +71,7 @@ La lecture AWS additionne les actions localisées dans les cellules des cartes P
 
 ## Note saison
 
-La note Vega de la saison : la note du z moyen des matchs de 20 minutes ou plus, pondéré par leurs minutes (`gradeZm / gradeMinutes`, [season-player.js](../../../dashboard/frontend/src/services/season-player.js)), la même partout sur le site (voir [Note du match](../02-metriques-attendues/04-note-du-match.md)). Cette page décrivait encore la moyenne simple des notes du fournisseur, retirée le 15 novembre 2026 (audit 17).
+La note Vega de la saison : la note du z moyen des matchs de 20 minutes ou plus, pondéré par leurs minutes (`gradeZm / gradeMinutes`, [season-player.js](../../../dashboard/frontend/src/services/season-player.js)), la même partout sur le site (voir [Note du match](../08-modeles-vega/04-note-du-match.md)). Cette page décrivait encore la moyenne simple des notes du fournisseur, retirée le 15 novembre 2026 (audit 17).
 
 ## Annuaire des joueurs
 
