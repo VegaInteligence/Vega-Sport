@@ -144,9 +144,33 @@ const LONG_RANKING_PATHS = new Set([
 export const RANKING_SPECS = Object.fromEntries(
   Object.entries(READS).map(([path, reads]) => [
     path,
-    { family: "catalog", reads, ttl: path === "/api/forecasts/live" ? 60 : LONG_RANKING_PATHS.has(path) ? 180 : 120 },
+    { family: "catalog", reads, ttl: path === "/api/forecasts/live" ? 60 : LONG_RANKING_PATHS.has(path) ? 600 : 120 },
   ]),
 );
+
+// Publication-keyed bounded LRU cache for levelRanking & awardRanking total counts (OPT-5C).
+// Every hit is validated against the page query's live (version, computedAt) tuple, so a new
+// publication invalidates the cached total atomically on the very first request.
+const RANKING_COUNT_CACHE_MAX = 512;
+const rankingCountCache = new Map();
+function getCachedTotal(key) {
+  const entry = rankingCountCache.get(key);
+  if (!entry) return null;
+  rankingCountCache.delete(key);
+  rankingCountCache.set(key, entry);
+  return entry;
+}
+function setCachedTotal(key, entry) {
+  if (!entry || !Number.isFinite(entry.total) || !entry.version || !entry.computedAt) return;
+  if (rankingCountCache.has(key)) rankingCountCache.delete(key);
+  else if (rankingCountCache.size >= RANKING_COUNT_CACHE_MAX) {
+    rankingCountCache.delete(rankingCountCache.keys().next().value);
+  }
+  rankingCountCache.set(key, entry);
+}
+export function __resetRankingCountCacheForTests() {
+  rankingCountCache.clear();
+}
 
 export const indexEdition = (e) => ({
   edition: e.edition,
@@ -1133,6 +1157,8 @@ async function levelRanking(read, params) {
   const limit = Number(limitRaw), page = Number(pageRaw);
   const keyWhere = `season_id=(SELECT season_id FROM sk) AND universe=$2${position ? " AND position=$3" : ""}`;
   const values = [season, universe, ...(position ? [position] : [])];
+  const cacheKey = `level|${season}|${universe}|${position || ""}`;
+  const cached = getCachedTotal(cacheKey);
   const rows = await read(
     `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
      page_keys AS MATERIALIZED (
@@ -1140,7 +1166,7 @@ async function levelRanking(read, params) {
        WHERE ${keyWhere}
        ORDER BY rank, player_key LIMIT $${values.length + 1} OFFSET $${values.length + 2}
      )
-     SELECT p.*, (SELECT count(*)::int FROM api.player_levels_keys WHERE ${keyWhere}) AS total
+     SELECT p.*${cached ? "" : `, (SELECT count(*)::int FROM api.player_levels_keys WHERE ${keyWhere}) AS total`}
      FROM api.player_levels p
      JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
      ORDER BY p.rank, p.player_key`,
@@ -1148,9 +1174,24 @@ async function levelRanking(read, params) {
   );
   let total, version, computedAt;
   if (rows.length) {
-    total = rows[0].total;
     version = rows[0].version;
     computedAt = iso(rows[0].computed_at);
+    if (cached) {
+      if (cached.version === version && cached.computedAt === computedAt) {
+        total = cached.total;
+      } else {
+        const [fresh] = await read(
+          `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+           SELECT count(*)::int AS total FROM api.player_levels_keys WHERE ${keyWhere}`,
+          values,
+        );
+        total = fresh?.total ?? rows.length;
+        setCachedTotal(cacheKey, { total, version, computedAt });
+      }
+    } else {
+      total = rows[0].total;
+      setCachedTotal(cacheKey, { total, version, computedAt });
+    }
   } else {
     if (page === 1) reject(404, "Donnée indisponible.");
     const [count] = await read(
@@ -1167,6 +1208,7 @@ async function levelRanking(read, params) {
     total = count.total;
     version = count.version;
     computedAt = iso(count.computed_at);
+    setCachedTotal(cacheKey, { total, version, computedAt });
   }
   return {
     season, universe, position: position ?? null, page, limit, total,
@@ -1337,6 +1379,8 @@ async function awardRanking(read, params) {
     reject(400, "Paramètre invalide.");
   const limit = Number(limitRaw), page = Number(pageRaw);
   const keyWhere = "season_id=(SELECT season_id FROM sk) AND rank IS NOT NULL";
+  const cacheKey = `award|${season}`;
+  const cached = getCachedTotal(cacheKey);
   const rows = await read(
     `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
      page_keys AS MATERIALIZED (
@@ -1344,7 +1388,7 @@ async function awardRanking(read, params) {
        WHERE ${keyWhere}
        ORDER BY rank, player_key LIMIT $2 OFFSET $3
      )
-     SELECT p.*, (SELECT count(*)::int FROM api.award_race_keys WHERE ${keyWhere}) AS total
+     SELECT p.*${cached ? "" : `, (SELECT count(*)::int FROM api.award_race_keys WHERE ${keyWhere}) AS total`}
      FROM api.award_race p
      JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
      ORDER BY p.rank, p.player_key`,
@@ -1352,9 +1396,24 @@ async function awardRanking(read, params) {
   );
   let total, version, computedAt;
   if (rows.length) {
-    total = rows[0].total;
     version = rows[0].version;
     computedAt = iso(rows[0].computed_at);
+    if (cached) {
+      if (cached.version === version && cached.computedAt === computedAt) {
+        total = cached.total;
+      } else {
+        const [fresh] = await read(
+          `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+           SELECT count(*)::int AS total FROM api.award_race_keys WHERE ${keyWhere}`,
+          [season],
+        );
+        total = fresh?.total ?? rows.length;
+        setCachedTotal(cacheKey, { total, version, computedAt });
+      }
+    } else {
+      total = rows[0].total;
+      setCachedTotal(cacheKey, { total, version, computedAt });
+    }
   } else {
     if (page === 1) reject(404, "Donnée indisponible.");
     const [count] = await read(
@@ -1371,6 +1430,7 @@ async function awardRanking(read, params) {
     total = count.total;
     version = count.version;
     computedAt = iso(count.computed_at);
+    setCachedTotal(cacheKey, { total, version, computedAt });
   }
   return {
     season, page, limit, total, method: { version, computedAt },

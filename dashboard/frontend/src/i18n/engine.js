@@ -2,24 +2,19 @@
 // Works identically in Next.js SSR, React client components, server routes, and raw Node ESM tests.
 // Non-French catalogs are loaded on demand via dynamic import() to keep the base JS bundle lean.
 import { DEFAULT_LANGUAGE, LANGUAGE_META, localeOf, normalizeLanguage } from "./config.js";
-import frMessages from "./messages/fr.js";
+import frCoreMessages from "./messages-core/fr.js";
+import { loadCorePack } from "#i18n-loader";
+import { getCachedExtra, loadExtraMessages } from "./extra-registry.js";
 import { regionName } from "./region-names.js";
 
-const LOADERS = {
-  fr: () => Promise.resolve(frMessages),
-  en: () => import("./messages/en.js").then((m) => m.default),
-  es: () => import("./messages/es.js").then((m) => m.default),
-  de: () => import("./messages/de.js").then((m) => m.default),
-  it: () => import("./messages/it.js").then((m) => m.default),
-  nl: () => import("./messages/nl.js").then((m) => m.default),
-  pt: () => import("./messages/pt.js").then((m) => m.default),
-  ru: () => import("./messages/ru.js").then((m) => m.default),
-};
-
-const cache = new Map([["fr", frMessages]]);
+const coreCache = new Map([["fr", frCoreMessages]]);
+const coreInflight = new Map();
+const mergedCache = new Map();
 let activeLanguage = DEFAULT_LANGUAGE;
-let activeMessages = frMessages;
+let activeMessages = frCoreMessages;
 const listeners = new Set();
+
+export { loadExtraMessages };
 
 export function getActiveLanguage() {
   return activeLanguage;
@@ -38,10 +33,10 @@ export function setActiveLocale(lang, messages) {
   const normalized = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
   activeLanguage = normalized;
   if (messages && typeof messages === "object") {
-    cache.set(normalized, messages);
+    coreCache.set(normalized, messages);
     activeMessages = messages;
   } else {
-    activeMessages = cache.get(normalized) || frMessages;
+    activeMessages = coreCache.get(normalized) || frCoreMessages;
   }
   for (const listener of listeners) {
     try {
@@ -55,17 +50,46 @@ export function subscribeActiveLanguage(listener) {
   return () => listeners.delete(listener);
 }
 
+/** Loads only the core global UI catalog for `lang` (0 client JS chunk bytes for non-FR locales). */
+export async function loadCoreMessages(lang) {
+  const normalized = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
+  if (coreCache.has(normalized)) return coreCache.get(normalized);
+  if (coreInflight.has(normalized)) return coreInflight.get(normalized);
+  const promise = Promise.resolve(loadCorePack(normalized))
+    .then((loaded) => {
+      const dict = loaded && typeof loaded === "object" ? loaded : frCoreMessages;
+      coreCache.set(normalized, dict);
+      return dict;
+    })
+    .catch(() => frCoreMessages)
+    .finally(() => {
+      coreInflight.delete(normalized);
+    });
+  coreInflight.set(normalized, promise);
+  return promise;
+}
+
+/** Loads the complete merged catalog (core + route-only extra) for `lang`. */
 export async function loadMessages(lang) {
   const normalized = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
-  if (cache.has(normalized)) return cache.get(normalized);
-  const loaded = await LOADERS[normalized]();
-  cache.set(normalized, loaded);
-  return loaded;
+  if (mergedCache.has(normalized)) return mergedCache.get(normalized);
+  const [core, extra] = await Promise.all([
+    loadCoreMessages(normalized),
+    loadExtraMessages(normalized),
+  ]);
+  const merged = Object.freeze({ ...core, ...extra });
+  mergedCache.set(normalized, merged);
+  return merged;
 }
 
 export function translate(messages, key, vars) {
-  const dict = messages || activeMessages || frMessages;
-  const raw = dict[key] ?? frMessages[key] ?? key;
+  const dict = messages || activeMessages || frCoreMessages;
+  const raw =
+    dict[key] ??
+    frCoreMessages[key] ??
+    getCachedExtra(activeLanguage)?.[key] ??
+    getCachedExtra(DEFAULT_LANGUAGE)?.[key] ??
+    key;
   if (!vars || typeof raw !== "string") return raw;
   return raw.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) =>
     vars[name] === undefined || vars[name] === null ? match : String(vars[name]),

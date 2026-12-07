@@ -1,3 +1,18 @@
+## Site Optimizations Lot 5 (`OPT-5A`..`OPT-5F`) | 7 décembre 2026 | branche `perf/site-optimizations-lot5`
+
+- **Objectif & portée** : suite à l'audit live de `vegasport.vercel.app` et `dngp6kh9jx2bl.cloudfront.net` sur `origin/main@3433d6d919`, implémenter 6 leviers d'optimisation sans régression visuelle ni contractuelle (SSR HTML, bundle JS, cold-path API rankings, rendu hors-écran CSS, cache/couverture SEO sitemap, RUM natif Core Web Vitals). Coordination Linear `Vega Inteligence` impossible via MCP (connecteur lié à un autre workspace).
+- **Décisions clés** :
+  - `OPT-5A` : projection SSR légère du manifeste (`slimBootstrapManifest`, `-74,7 %` brut / `-76,0 %` gz sur le manifeste live + catalogue) avec hydratation idle/on-demand dans `FootballContext` (désactivée sous `?acceptance=1`) et dérivation synchrone WeakMap de `compact-catalogue` dans `resources.js`.
+  - `OPT-5B` : extraction de `broadcaster-helpers.js` (`< 4 KiB`) hors de `broadcasters.js` (`55 KiB`), lazy-loading de `MatchBroadcastStrip`, `MatchLive` et `HomeSettings`, split `messages-core` / `messages-extra` sur les 8 langues servi en JSON statique via `#i18n-loader` (`public/i18n/{core,extra}/*.json`), et lazy-loading des imports lourds de `FootballContext` (`season_data`, `scouting-history`, `player-prefetch`, `player-directory`, `player-profile`).
+  - `OPT-5C` : cache LRU borné (`512`) du `total` sur `levelRanking` et `awardRanking` validé sur chaque hit par `(version, computedAt)` (0 staleness, 0 scan `count(*)` à chaud) + `LONG_RANKING_PATHS` TTL `180 → 600 s` (dans le `MaxTTL` CloudFront `31536000 s`, `/api/rankings/index` conservé à `120 s`).
+  - `OPT-5D` : `content-visibility: auto; contain-intrinsic-size` sur les cartes Home (`n + 4`), lignes `.data-table` (`n + 16`) et grille clubs (`n + 13`).
+  - `OPT-5E` : `Cache-Control` CDN sur `/sitemap.xml` (`s-maxage=3600`) et `/robots.txt` (`s-maxage=86400`) sans toucher aux en-têtes `/:path*`, couverture sitemap élargie à **1 084 URLs** dans les bornes API (`limit <= 200` / `<= 100`).
+  - `OPT-5F` : endpoint `POST /api/vitals` borné/rate-limité (`2 KiB`, `30/min`, `204 no-store`, zéro PII) + `WebVitalsReporter` natif `PerformanceObserver` + `sendBeacon` (CSP Report-Only préservé).
+- **Validation** ([EVIDENCE.md](docs/audits/2026-12-07/preuves/site-optimizations-lot5/EVIDENCE.md)) : RED (`0/6` + `0/1`) → GREEN **110/110** suites ciblées PASS, **24/24** routes `RANKING_SPECS` vs CloudFront `MaxTTL` PASS, build Next.js 16.4.6 (`206/206` pages) + **4/4 budgets CI PASS** (`max single JS gz`: `101,4 → 70,0 KiB`, `total JS gz`: `1 377,7 / 1 408 KiB`, `total CSS gz`: `158,9 / 160 KiB`, `max CSS gz`: `22,2 / 32 KiB`), E2E HTTP local `next start` (`/` `-36,7 %` gz, `/power-ranking` `-35,8 %` gz, `/joueurs` `-45,0 %` gz, `/sitemap.xml` `1 084` URLs, `/api/vitals` 5/5 codes HTTP).
+- **Prochaine action** : pousser `perf/site-optimizations-lot5` / ouvrir une PR à la demande de l'utilisateur et vérifier la CI complète (incluant `backend/api` PG18 et `bun` site tests).
+
+---
+
 ## CloudWatch alert severity tiering | 6–7 décembre 2026 | branche `feat/gh459-alerts-severity-tiering`
 
 - **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#459` / PR `#460` (suivi de `#450` / PR `#455` / `VI-232`). Coordination Linear `Vega Inteligence` non effectuée via MCP (connecteur lié à `Inception_technology1`), vérifiée via GitHub `#450` / `#455`.

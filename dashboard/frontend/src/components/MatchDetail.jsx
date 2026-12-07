@@ -62,9 +62,11 @@ import MatchKpis from "./MatchKpis.jsx";
 import MatchLineups from "./MatchLineups.jsx";
 import MatchPlayersBoard, { MatchLeaders } from "./MatchPlayersBoard.jsx";
 import MatchAnalyses from "./MatchAnalyses.jsx";
-import MatchLive from "./MatchLive.jsx";
-import { MatchBroadcastStrip } from "./MatchBroadcast.jsx";
-import { isBroadcastEligibleMatch } from "../services/broadcasters.js";
+const MatchLive = lazy(() => import("./MatchLive.jsx"));
+const MatchBroadcastStrip = lazy(() =>
+  import("./MatchBroadcast.jsx").then((m) => ({ default: m.MatchBroadcastStrip })),
+);
+import { isBroadcastEligibleMatch } from "../services/broadcaster-helpers.js";
 import {
   cleanLivePlayerName,
   effectiveLiveMinute,
@@ -1237,7 +1239,11 @@ export default function MatchDetail({ match: initialMatch }) {
             </div>
           </Link>
         </div>
-        {showBroadcast && <MatchBroadcastStrip match={match} />}
+        {showBroadcast && (
+          <Suspense fallback={null}>
+            <MatchBroadcastStrip match={match} />
+          </Suspense>
+        )}
         <LiveTimeline events={liveEvents} match={match} />
         {view === "live" ? null : liveStats ? (
           <div className="match-kpis" data-live="">
@@ -1282,12 +1288,14 @@ export default function MatchDetail({ match: initialMatch }) {
         aria-labelledby={`${panelId}-${view}`}
       >
         {view === "live" && (
-          <MatchLive
-            match={match}
-            live={live}
-            now={now}
-            minMinute={activeMinFloor}
-          />
+          <Suspense fallback={<Skeleton kind="block" lines={4} />}>
+            <MatchLive
+              match={match}
+              live={live}
+              now={now}
+              minMinute={activeMinFloor}
+            />
+          </Suspense>
         )}
         {view === "overview" &&
           (liveProbePending ? (

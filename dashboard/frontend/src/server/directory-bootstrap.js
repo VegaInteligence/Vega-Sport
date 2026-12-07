@@ -26,6 +26,7 @@ import {
   PLAYER_RANKINGS,
   playerDirectoryRanking,
 } from "../services/player-leaderboard.js";
+import { slimBootstrapManifest } from "../services/bootstrap-manifest.js";
 
 const servesCupWorkerIndex = (manifest) =>
   manifest?.capabilities?.cupWorkerIndex === true;
@@ -180,7 +181,12 @@ export async function prepareDirectoryBootstrap(
         const season = manifest.defaultSeason || optimisticSeason;
         const generation =
           manifest.publicationVersion || manifest.scouting?.sourceDigest || "";
-        const resources = { manifest };
+        const resources = {
+          manifest: slimBootstrapManifest(manifest, {
+            activeSeason: season,
+            keepClubCountries: kind === "clubs" || kind === "competitions",
+          }),
+        };
 
         if (kind === "power-ranking") {
           const [playersBody, clubsBody] =

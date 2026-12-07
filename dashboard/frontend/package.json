@@ -3,6 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#i18n-loader": {
+      "browser": "./src/i18n/messages-loader.browser.js",
+      "default": "./src/i18n/messages-loader.js"
+    }
+  },
   "scripts": {
     "build": "NEXT_TELEMETRY_DISABLED=1 node ../node_modules/next/dist/bin/next build",
     "dev": "node ../node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 3000"

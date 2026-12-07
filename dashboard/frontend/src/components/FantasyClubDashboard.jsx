@@ -58,6 +58,7 @@ import { countryFlag } from "../services/home-country.js";
 import { number } from "../services/format.js";
 import { localizeCountry } from "../i18n/countries.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useI18nExtra } from "../i18n/extra-client.js";
 import { Empty, Grade, Media, Skeleton } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import PageFeedback from "./PageFeedback.jsx";
@@ -166,6 +167,7 @@ function useAvailableFantasyTeams(squads, researchLists) {
 }
 
 export default function FantasyClubDashboard() {
+  useI18nExtra();
   const f = useFootballData();
   const research = useResearch();
   const fantasy = useFantasySquads();
