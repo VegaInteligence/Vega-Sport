@@ -142,7 +142,10 @@ async function overview({
       AlsoShone: () => null,
       YourPlayers: ({ players }) => h("section", { "data-yours": (players || []).map((p) => p.playerId).join(",") }),
       Finishing: () => null,
-      PlayerOfTheWeek: () => null,
+      PlayerOfTheWeek: ({ performance }) =>
+        performance
+          ? h("section", { "data-potw": performance.id }, performance.name)
+          : null,
       SeasonScorers: () => null,
     },
     "../components/HomeSeason.jsx": {
@@ -325,14 +328,95 @@ test("a new week keeps the latest played week until its first result", async () 
   // The last played week stands on its own: no note about the week in progress.
   assert.doesNotMatch(monday, /Aucun match terminé pour l’instant cette semaine/);
   assert.doesNotMatch(monday, /résultats provisoires/);
-  // Results more than 14 days old no longer stand in for the current week.
-  const stale = await overview({
+  // Results more than 14 days old still stand in as the latest played week of the season.
+  const later = await overview({
     context: context(),
     now: "2026-11-16T12:00:00Z",
   });
-  assert.match(stale, /data-empty/);
-  assert.match(stale, /cette semaine/);
-  assert.doesNotMatch(stale, /data-motw/);
+  assert.match(later, /Dernière semaine jouée/);
+  assert.match(later, /data-motw="arsenal-match"/);
+});
+
+test("legacy home switches Match of the Week and Player of the Week independently when worth showing", async () => {
+  const prevMatch = {
+    ...arsenal,
+    shots: [{ id: "s1", teamId: "t_1gkhxH", minute: 20, xg: 0.4, isGoal: true }],
+  };
+  const prevPotw = {
+    id: "arsenal-match:p_prev",
+    playerId: "p_prev",
+    matchId: "arsenal-match",
+    leagueId: PREMIER,
+    season: "2026/2027",
+    date: "2026-11-01",
+    name: "Prev Star",
+    minutes: 90,
+    grade: 84,
+    gradeZ: 2.9,
+    goals: 2,
+    assists: 0,
+  };
+  // Case 1: New week has a PL match WITHOUT shots yet, but a player already has a standout grade (>= 70):
+  // Match stays on last week's rich match; Player switches to the new week's player.
+  const monNoShots = match(
+    "mon-bare",
+    PREMIER,
+    "2026-11-02",
+    { id: "t_a", name: "Everton" },
+    { id: "t_b", name: "Wolves" },
+    2,
+    1,
+  );
+  const monStar = {
+    id: "mon-bare:p_mon",
+    playerId: "p_mon",
+    matchId: "mon-bare",
+    leagueId: PREMIER,
+    season: "2026/2027",
+    date: "2026-11-02",
+    name: "Monday Star",
+    minutes: 90,
+    grade: 78,
+    gradeZ: 2.2,
+    goals: 2,
+    assists: 0,
+  };
+  const htmlPlayerOnly = await overview({
+    context: context({
+      matches: [prevMatch, monNoShots],
+      rows: [prevPotw, monStar],
+    }),
+    now: "2026-11-02T22:00:00Z",
+  });
+  assert.match(htmlPlayerOnly, /data-motw="arsenal-match"/);
+  assert.match(htmlPlayerOnly, /data-potw="mon-bare:p_mon"/);
+
+  // Case 2: New week has a PL match WITH shots, but best player has an ordinary grade (< 70):
+  // Match switches to the new week's match; Player keeps last week's star.
+  const monRich = {
+    ...monNoShots,
+    id: "mon-rich",
+    shots: [{ id: "s2", teamId: "t_a", minute: 30, xg: 0.3, isGoal: false }],
+  };
+  const monOrdinary = {
+    ...monStar,
+    id: "mon-rich:p_ord",
+    playerId: "p_ord",
+    matchId: "mon-rich",
+    name: "Ordinary Mid",
+    grade: 63,
+    gradeZ: 0.9,
+    goals: 0,
+  };
+  const htmlMatchOnly = await overview({
+    context: context({
+      matches: [prevMatch, monRich],
+      rows: [prevPotw, monOrdinary],
+    }),
+    now: "2026-11-02T22:00:00Z",
+  });
+  assert.match(htmlMatchOnly, /data-motw="mon-rich"/);
+  assert.match(htmlMatchOnly, /data-potw="arsenal-match:p_prev"/);
 });
 
 test("an archive selection displays the historical week and season explicitly", async () => {
@@ -407,11 +491,33 @@ test("compact home renders every supplied summary without loading a season", asy
   assert.equal(requests[0][1].generation, "g1");
 });
 
-test("compact home expires a cached preceding week and keeps API failures visible", async () => {
+test("compact home carries over a cached Sunday week on Monday morning and keeps API failures visible", async () => {
   const f = context({ compactMode: true });
+  const sundaySummary = homeSummary();
+  sundaySummary.value.data.potw = {
+    id: "arsenal-match:p_1",
+    playerId: "p_1",
+    matchId: "arsenal-match",
+    name: "Bukayo Saka",
+    grade: 84,
+  };
+  // Cached Sunday response (latest omitted / false) viewed on Monday morning: keep MOTW & POTW as Dernière semaine jouée.
+  const monday = await overview({
+    context: f,
+    summary: sundaySummary,
+    now: "2026-11-02T00:01:00Z",
+  });
+  assert.match(monday, /data-motw="arsenal-match"/);
+  assert.match(monday, /data-potw="arsenal-match:p_1"/);
+  assert.match(monday, /Dernière semaine jouée/);
+  // An empty cached preceding week still falls back to the empty current week.
+  const emptySunday = homeSummary();
+  emptySunday.value.data.results = [];
+  emptySunday.value.data.featured = null;
+  emptySunday.value.data.potw = null;
   const expired = await overview({
     context: f,
-    summary: homeSummary(),
+    summary: emptySunday,
     now: "2026-11-02T00:01:00Z",
   });
   assert.doesNotMatch(expired, /data-motw/);

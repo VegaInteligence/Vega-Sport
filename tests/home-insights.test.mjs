@@ -8,10 +8,13 @@ import {
   bestWinStreak,
   biggestWin,
   finishedMatch,
+  isMatchWorthShowing,
+  isPlayerWorthShowing,
   leagueProgress,
   inWindow,
   matchdayWindow,
   playerOfTheWeek,
+  previousMatchdayWindow,
   seasonLeaders,
   seasonTotals,
   selectMatchOfTheWeek,
@@ -91,21 +94,73 @@ test("a live home keeps the latest played week until the current one has a resul
     ),
     current,
   );
-  // A result more than 14 days old no longer anchors the home.
-  assert.equal(
-    matchdayWindow([match("d", L1, "2026-10-21", "x", "y", 1, 1)], now).start,
-    "2026-10-19",
+  // Even beyond 14 days (e.g. UCL multi-week gaps, domestic cups, international breaks),
+  // the latest played week of the season stays visible until a new week has results.
+  assert.deepEqual(
+    matchdayWindow([match("d", L1, "2026-10-21", "x", "y", 1, 1)], now),
+    { ...current, start: "2026-10-19", end: "2026-10-25", latest: true },
   );
   assert.deepEqual(
     matchdayWindow([match("e", L1, "2026-10-20", "x", "y", 1, 1)], now),
-    current,
+    { ...current, start: "2026-10-19", end: "2026-10-25", latest: true },
   );
   const past = matchdayWindow(
     [match("c", L1, "2026-05-24", "x", "y", 2, 2)],
     now,
   );
-  assert.deepEqual(past, current);
+  assert.deepEqual(past, {
+    ...current,
+    start: "2026-05-18",
+    end: "2026-05-24",
+    latest: true,
+  });
   assert.deepEqual(matchdayWindow([], now), current);
+  // Previous played week lookup prefers Top 5 / UEFA when requested, falling back to any league.
+  const prevPrestige = previousMatchdayWindow(
+    [
+      match("old-l1", L1, "2026-10-18", "x", "y", 2, 1),
+      match("break-cup", "l_v0000292", "2026-10-28", "x", "y", 1, 0),
+      match("this-week", L1, "2026-11-02", "x", "y", 0, 0),
+    ],
+    "2026-11-02",
+    now,
+    { prestigeOnly: true },
+  );
+  assert.equal(prevPrestige.start, "2026-10-12");
+  assert.equal(prevPrestige.latest, true);
+  // Independent worth-showing guards for Match of the Week and Player of the Week.
+  assert.equal(
+    isMatchWorthShowing(match("bare", L1, "2026-11-02", "x", "y", 1, 0), { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isMatchWorthShowing({ ...match("rich", L1, "2026-11-02", "x", "y", 1, 0), shots: [{ xg: 0.2 }] }, { hasPrestigeScope: true }),
+    true,
+  );
+  assert.equal(
+    isMatchWorthShowing({ ...match("minor", "l_1xXulJ", "2026-11-02", "x", "y", 1, 0), shots: [{ xg: 0.2 }] }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isMatchWorthShowing({ ...match("minor", "l_1xXulJ", "2026-11-02", "x", "y", 1, 0), shots: [{ xg: 0.2 }] }, { hasPrestigeScope: false }),
+    true,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: L1, gradeZ: 1.0 }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: L1, gradeZ: 1.6 }, { hasPrestigeScope: true }),
+    true,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: "l_1xXulJ", gradeZ: 2.2 }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: "l_1xXulJ", gradeZ: 2.2 }, { hasPrestigeScope: false }),
+    true,
+  );
   const results = weekResults(
     [
       match("in", L1, "2026-11-02", "x", "y", 0, 0),

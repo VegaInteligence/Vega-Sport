@@ -61,6 +61,10 @@ export const UPCOMING_OFFERED = 12;
 // The common read: fresh for 120–300 s (dynamic from next_change), then served stale for 5 minutes while CloudFront
 // computes it again, and for 30 minutes if that fails (avoiding multi-hour/24h stale standings on matchdays).
 export const HOME_STALE = { revalidate: 300, error: 1800 };
+// Keep the latest played week of the season when the current week has no result yet (no 14-day blanking).
+const LATEST_WEEK_LOOKBACK_DAYS = 3650;
+// Vega grade >= 70 (GRADE_HIGH, top ~7% of full matches: 100 / (1 + 10^(-z/4)) >= 70).
+const WORTH_SHOWING_GRADE_Z = 1.4719;
 // The order of the offered upcoming matches: v1's editorial weight. Switching to v2 is
 // "weight2 DESC NULLS LAST,kickoff,id" (VI-48, after the user validates it).
 const HIGHLIGHT_ORDER = "editorial_weight DESC,kickoff,id";
@@ -225,12 +229,15 @@ scope_editions AS MATERIALIZED (
  FROM api.edition_keys ek
  WHERE ek.season_id=${season}::smallint AND ek.competition_season_id=ANY(${ids}::int[])
 ),
+prestige_scope AS MATERIALIZED (
+ SELECT EXISTS(SELECT 1 FROM scope_editions se WHERE se.league_id=ANY(${topFive}||${uefa})) has_prestige
+),
 last_finished AS (
  SELECT m.kickoff FROM api.season_finished_matches m
  WHERE ${inScope("m")}${fence} AND m.kickoff<=${instant}
  ORDER BY m.kickoff DESC,m.match_id LIMIT 1
 ), period AS MATERIALIZED (
- SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},(SELECT latest_week_days FROM rules)) p
+ SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},${LATEST_WEEK_LOOKBACK_DAYS}) p
 ), window_bounds AS MATERIALIZED (
  SELECT p.start_day-2 period_from,least(p.end_day,p.as_of_day)+2 period_to,
  ${parisToday(instant)}-1 upcoming_from,${parisToday(instant)}+r.upcoming_days+2 upcoming_to,
@@ -349,6 +356,7 @@ dirty AS MATERIALIZED (
  WHERE t.played>0 AND t.team_count>=4 ORDER BY ${tableOrder("t")} LIMIT 10
 ), weekly AS MATERIALIZED (
  SELECT m.match_id,m.season_id,m.competition_season_id,m.league_id,m.day,m.kickoff_at,m.kickoff,m.local_day,
+ m.home_club_id,m.away_club_id,
  m.score_home home_score,m.score_away away_score,
  ${weight("m", "home_club_id", "away_club_id")} editorial_weight,
  api.home_weight_v1('showcase',m.league_id,m.home_club_id,m.away_club_id,rh.rank,ra.rank,false,l.clubs,l.top_five) base_showcase_weight
@@ -365,17 +373,20 @@ dirty AS MATERIALIZED (
  FROM ticker_cand c WHERE c.day_number<=4 AND c.daily_rank<=8
 ), results AS MATERIALIZED (
  SELECT * FROM ticker_ordered WHERE daily_number<=8
-), featured AS MATERIALIZED (
- SELECT w.*,api.public_id('match',w.match_id) id,
+), featured_curr_worth AS MATERIALIZED (
+ SELECT w.season_id,w.match_id,api.public_id('match',w.match_id) id
+ FROM weekly w
+ WHERE NOT ${filters.archive}
+ AND (NOT (SELECT has_prestige FROM prestige_scope) OR w.league_id=ANY(${topFive}||${uefa}) OR w.home_club_id IS NOT NULL OR w.away_club_id IS NOT NULL)
+ AND EXISTS(SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id)
+ ORDER BY w.base_showcase_weight DESC,w.kickoff DESC,api.public_id('match',w.match_id) LIMIT 1
+), featured_curr_raw AS MATERIALIZED (
+ SELECT w.season_id,w.match_id,api.public_id('match',w.match_id) id,
  w.base_showcase_weight+coalesce(EXISTS(SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id)::int,0) showcase_weight
- FROM weekly w WHERE w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
+ FROM weekly w
+ WHERE (${filters.archive} OR NOT EXISTS(SELECT 1 FROM featured_curr_worth))
+ AND w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
  ORDER BY showcase_weight DESC,w.kickoff DESC,api.public_id('match',w.match_id) LIMIT 1
-), biggest_win AS MATERIALIZED (
- SELECT b.season_id,b.match_id,api.public_id('match',b.match_id) id,b.margin,b.goals FROM (
-  SELECT w.season_id,w.match_id,abs(home_score-away_score) margin,home_score+away_score goals,
-  rank() OVER(ORDER BY abs(home_score-away_score) DESC,home_score+away_score DESC,kickoff DESC) rk
-  FROM weekly w WHERE abs(home_score-away_score)>=3
- ) b WHERE b.rk=1 ORDER BY api.public_id('match',b.match_id) LIMIT 1
 ), finishing_stats AS MATERIALIZED (
  -- Paired goals & xG support (128): lean IOS directly on agg.player_list_editions (218).
  SELECT e.player_id,sum(e.finishing_goals)::float8 finishing_goals,sum(e.finishing_xg)::float8 finishing_xg,
@@ -427,16 +438,150 @@ grade_leaders AS (
  JOIN api.home_graded_appearances ga ON ga.season_id=r.season_id AND ga.match_id=r.match_id AND ga.player_id=r.player_id AND ga.minutes>=60
  JOIN api.home_player_names pn ON pn.player_id=r.player_id
  WHERE r.potw_rank=1 OR r.other_rank<=10
-), potw AS MATERIALIZED (
+), potw_curr_raw AS MATERIALIZED (
  SELECT * FROM weekly_shortlist ORDER BY (league_id=ANY(${topFive}||${uefa})) DESC,grade_z DESC,goals DESC,${normalizedSql("name")},name COLLATE "C",league_id,day NULLS LAST,kickoff_at NULLS LAST,match_id,player_id LIMIT 1
+), potw_curr_worth AS MATERIALIZED (
+ SELECT * FROM potw_curr_raw p
+ WHERE NOT ${filters.archive}
+ AND p.grade_z>=${WORTH_SHOWING_GRADE_Z}
+ AND (NOT (SELECT has_prestige FROM prestige_scope) OR p.league_id=ANY(${topFive}||${uefa}))
+), prev_need AS MATERIALIZED (
+ SELECT (NOT ${filters.archive} AND NOT EXISTS(SELECT 1 FROM featured_curr_worth)) need_featured,
+        (NOT ${filters.archive} AND NOT EXISTS(SELECT 1 FROM potw_curr_worth)) need_potw
+), prev_last_prestige AS (
+ SELECT m.kickoff FROM api.season_finished_matches m
+ WHERE ${seasonPin("m")}${fence}
+ AND ((SELECT need_featured FROM prev_need) OR (SELECT need_potw FROM prev_need))
+ AND (SELECT has_prestige FROM prestige_scope)
+ AND m.competition_season_id=ANY(ARRAY(SELECT se.competition_season_id FROM scope_editions se WHERE se.league_id=ANY(${topFive}||${uefa})))
+ AND (SELECT start_day FROM period) IS NOT NULL
+ AND m.kickoff<((SELECT start_day FROM period)::timestamp AT TIME ZONE 'Europe/Paris')
+ ORDER BY m.kickoff DESC,m.match_id LIMIT 1
+), prev_last_any AS (
+ SELECT m.kickoff FROM api.season_finished_matches m
+ WHERE ${inScope("m")}${fence}
+ AND ((SELECT need_featured FROM prev_need) OR (SELECT need_potw FROM prev_need))
+ AND NOT EXISTS(SELECT 1 FROM prev_last_prestige)
+ AND (SELECT start_day FROM period) IS NOT NULL
+ AND m.kickoff<((SELECT start_day FROM period)::timestamp AT TIME ZONE 'Europe/Paris')
+ ORDER BY m.kickoff DESC,m.match_id LIMIT 1
+), prev_last_finished AS MATERIALIZED (
+ SELECT kickoff FROM prev_last_prestige
+ UNION ALL
+ SELECT kickoff FROM prev_last_any
+), prev_period AS MATERIALIZED (
+ SELECT date_trunc('week',f.kickoff AT TIME ZONE 'Europe/Paris')::date start_day,
+        date_trunc('week',f.kickoff AT TIME ZONE 'Europe/Paris')::date+6 end_day
+ FROM prev_last_finished f
+), prev_window_raw AS MATERIALIZED (
+ SELECT m.match_id,m.season_id,m.competition_season_id,m.day,m.kickoff_at,m.status,m.home_internal_id,m.away_internal_id,m.score_home,m.score_away
+ FROM api.home_match_dates m
+ WHERE ${inScope("m")}${fence}
+ AND EXISTS(SELECT 1 FROM prev_period)
+ AND m.status='finished'
+ AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN (SELECT start_day FROM prev_period)-2 AND (SELECT end_day FROM prev_period)+2
+), prev_weekly AS MATERIALIZED (
+ SELECT m.match_id,m.season_id,m.competition_season_id,se.league_id,m.day,m.kickoff_at,
+ coalesce(m.kickoff_at,(m.day+time '12:00') AT TIME ZONE 'UTC') kickoff,
+ coalesce((m.kickoff_at AT TIME ZONE 'Europe/Paris')::date,m.day) local_day,
+ fch.team_id home_club_id,fca.team_id away_club_id,
+ m.score_home home_score,m.score_away away_score,
+ api.home_weight_v1('showcase',se.league_id,fch.team_id,fca.team_id,rh.rank,ra.rank,false,l.clubs,l.top_five) base_showcase_weight
+ FROM prev_window_raw m
+ JOIN scope_editions se ON se.competition_season_id=m.competition_season_id
+ CROSS JOIN prev_period p CROSS JOIN lists l
+ LEFT JOIN featured_club_keys fch ON fch.team_internal_id=m.home_internal_id
+ LEFT JOIN featured_club_keys fca ON fca.team_internal_id=m.away_internal_id
+ LEFT JOIN ranks rh ON rh.team_internal_id=m.home_internal_id
+ LEFT JOIN ranks ra ON ra.team_internal_id=m.away_internal_id
+ WHERE ${scoreSql("m.score_home")} AND ${scoreSql("m.score_away")}
+ AND coalesce((m.kickoff_at AT TIME ZONE 'Europe/Paris')::date,m.day) BETWEEN p.start_day AND p.end_day
+ AND (m.kickoff_at IS NULL OR m.kickoff_at<=${instant})
+), prev_featured AS MATERIALIZED (
+ SELECT w.season_id,w.match_id,api.public_id('match',w.match_id) id
+ FROM prev_weekly w
+ WHERE (SELECT need_featured FROM prev_need)
+ AND (
+  ((NOT (SELECT has_prestige FROM prestige_scope) OR w.league_id=ANY(${topFive}||${uefa}) OR w.home_club_id IS NOT NULL OR w.away_club_id IS NOT NULL)
+   AND EXISTS(SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id))
+  OR NOT EXISTS(SELECT 1 FROM featured_curr_raw)
+ )
+ ORDER BY w.base_showcase_weight DESC,w.kickoff DESC,api.public_id('match',w.match_id) LIMIT 1
+), featured AS MATERIALIZED (
+ SELECT season_id,match_id,id FROM featured_curr_worth
+ UNION ALL
+ SELECT season_id,match_id,id FROM prev_featured
+  WHERE NOT EXISTS(SELECT 1 FROM featured_curr_worth)
+ UNION ALL
+ SELECT season_id,match_id,id FROM featured_curr_raw
+  WHERE NOT EXISTS(SELECT 1 FROM featured_curr_worth) AND NOT EXISTS(SELECT 1 FROM prev_featured)
+), biggest_win_curr AS MATERIALIZED (
+ SELECT b.season_id,b.match_id,api.public_id('match',b.match_id) id,b.margin,b.goals FROM (
+  SELECT w.season_id,w.match_id,abs(home_score-away_score) margin,home_score+away_score goals,
+  rank() OVER(ORDER BY abs(home_score-away_score) DESC,home_score+away_score DESC,kickoff DESC) rk
+  FROM weekly w WHERE abs(home_score-away_score)>=3
+ ) b WHERE b.rk=1 ORDER BY api.public_id('match',b.match_id) LIMIT 1
+), biggest_win_prev AS MATERIALIZED (
+ SELECT b.season_id,b.match_id,api.public_id('match',b.match_id) id,b.margin,b.goals FROM (
+  SELECT w.season_id,w.match_id,abs(home_score-away_score) margin,home_score+away_score goals,
+  rank() OVER(ORDER BY abs(home_score-away_score) DESC,home_score+away_score DESC,kickoff DESC) rk
+  FROM prev_weekly w WHERE abs(home_score-away_score)>=3
+ ) b WHERE NOT EXISTS(SELECT 1 FROM biggest_win_curr)
+  AND NOT EXISTS(SELECT 1 FROM featured_curr_worth) AND EXISTS(SELECT 1 FROM prev_featured) AND b.rk=1
+ ORDER BY api.public_id('match',b.match_id) LIMIT 1
+), biggest_win AS MATERIALIZED (
+ SELECT * FROM biggest_win_curr UNION ALL SELECT * FROM biggest_win_prev
+), prev_week_apps AS MATERIALIZED (
+ SELECT g.season_id,g.match_id,g.player_id,w.league_id,w.day,w.kickoff_at,g.grade_z
+ FROM api.home_weekly_grades g JOIN prev_weekly w ON w.season_id=g.season_id AND w.match_id=g.match_id
+ WHERE (SELECT need_potw FROM prev_need)
+ AND ${seasonPin("g")} AND g.match_id=ANY(ARRAY(SELECT match_id FROM prev_weekly))
+), prev_weekly_performances AS (
+ SELECT DISTINCT ON(a.player_id) a.* FROM prev_week_apps a
+ ORDER BY a.player_id,a.grade_z DESC,a.league_id,a.day NULLS LAST,a.kickoff_at NULLS LAST,a.match_id
+), prev_weekly_shortlist AS MATERIALIZED (
+ SELECT r.season_id,r.match_id,r.player_id,api.public_id('match',r.match_id) match_key,r.league_id,r.day,r.kickoff_at,r.grade_z,coalesce(ga.goals,0) goals,pn.name
+ FROM (
+  SELECT w.*,
+  rank() OVER(ORDER BY (w.league_id=ANY(${topFive}||${uefa})) DESC,w.grade_z DESC) potw_rank,
+  rank() OVER(ORDER BY w.grade_z DESC) other_rank
+  FROM prev_weekly_performances w
+ ) r
+ JOIN api.home_graded_appearances ga ON ga.season_id=r.season_id AND ga.match_id=r.match_id AND ga.player_id=r.player_id AND ga.minutes>=60
+ JOIN api.home_player_names pn ON pn.player_id=r.player_id
+ WHERE r.potw_rank=1 OR r.other_rank<=10
+), prev_potw AS MATERIALIZED (
+ SELECT * FROM prev_weekly_shortlist
+ ORDER BY (league_id=ANY(${topFive}||${uefa})) DESC,grade_z DESC,goals DESC,${normalizedSql("name")},name COLLATE "C",league_id,day NULLS LAST,kickoff_at NULLS LAST,match_id,player_id LIMIT 1
+), use_prev_potw AS MATERIALIZED (
+ SELECT EXISTS(
+  SELECT 1 FROM prev_potw pp
+  WHERE NOT EXISTS(SELECT 1 FROM potw_curr_worth)
+  AND (NOT EXISTS(SELECT 1 FROM potw_curr_raw)
+   OR (pp.grade_z>=${WORTH_SHOWING_GRADE_Z} AND (NOT (SELECT has_prestige FROM prestige_scope) OR pp.league_id=ANY(${topFive}||${uefa})))
+   OR pp.grade_z>coalesce((SELECT grade_z FROM potw_curr_raw),-1e9))
+ ) active
+), potw AS MATERIALIZED (
+ SELECT * FROM potw_curr_worth
+ UNION ALL
+ SELECT * FROM prev_potw WHERE (SELECT active FROM use_prev_potw)
+ UNION ALL
+ SELECT * FROM potw_curr_raw WHERE NOT EXISTS(SELECT 1 FROM potw_curr_worth) AND NOT (SELECT active FROM use_prev_potw)
 ), other_performances AS MATERIALIZED (
- SELECT * FROM weekly_shortlist WHERE player_id IS DISTINCT FROM (SELECT player_id FROM potw)
- ORDER BY grade_z DESC,goals DESC,${normalizedSql("name")},name COLLATE "C",league_id,day NULLS LAST,kickoff_at NULLS LAST,match_id,player_id LIMIT 9
+ SELECT * FROM (
+  SELECT * FROM weekly_shortlist WHERE NOT (SELECT active FROM use_prev_potw)
+  UNION ALL
+  SELECT * FROM prev_weekly_shortlist WHERE (SELECT active FROM use_prev_potw)
+ ) s WHERE s.player_id IS DISTINCT FROM (SELECT player_id FROM potw)
+ ORDER BY s.grade_z DESC,s.goals DESC,${normalizedSql("s.name")},s.name COLLATE "C",s.league_id,s.day NULLS LAST,s.kickoff_at NULLS LAST,s.match_id,s.player_id LIMIT 9
 ), best_featured AS MATERIALIZED (
- SELECT a.* FROM week_apps a JOIN featured f ON f.season_id=a.season_id AND f.match_id=a.match_id
- JOIN api.home_graded_appearances ga ON ga.season_id=f.season_id AND ga.match_id=f.match_id AND ga.player_id=a.player_id AND ga.minutes>=60
- WHERE ${seasonPin("ga")} AND ga.match_id=(SELECT match_id FROM featured)
- ORDER BY a.grade_z DESC,a.league_id,a.day NULLS LAST,a.kickoff_at NULLS LAST,a.match_id,a.player_id LIMIT 1
+ SELECT g.season_id,g.match_id,g.player_id,g.grade_z
+ FROM api.home_weekly_grades g
+ JOIN featured f ON f.season_id=g.season_id AND f.match_id=g.match_id
+ JOIN api.home_graded_appearances ga ON ga.season_id=f.season_id AND ga.match_id=f.match_id AND ga.player_id=g.player_id AND ga.minutes>=60
+ WHERE ${seasonPin("g")} AND g.match_id=(SELECT match_id FROM featured)
+ AND ${seasonPin("ga")} AND ga.match_id=(SELECT match_id FROM featured)
+ ORDER BY g.grade_z DESC,g.player_id LIMIT 1
 ), leader_ids AS MATERIALIZED (
  ${BOARDS.filter(([name]) => name !== "grade")
    .map(([, predicate, order, limit]) => `(SELECT player_id FROM season_stats WHERE ${predicate} ORDER BY ${order} LIMIT ${limit})`)
@@ -845,7 +990,7 @@ last_finished AS (
  WHERE ${seasonPin("m")} AND m.competition_season_id=ANY(${ids}::int[])${fence} AND m.kickoff<=${instant}
  ORDER BY m.kickoff DESC,m.match_id LIMIT 1
 ), period AS MATERIALIZED (
- SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},(SELECT latest_week_days FROM rules)) p
+ SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},${LATEST_WEEK_LOOKBACK_DAYS}) p
 ),
 followed_players AS MATERIALIZED (
  SELECT DISTINCT ON (player_id) player_key, player_id

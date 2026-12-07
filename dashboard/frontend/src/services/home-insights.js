@@ -87,15 +87,17 @@ export const finishedMatch = (match) =>
   hasScore(match.home?.score) &&
   hasScore(match.away?.score);
 
-// Mirrors LATEST_WEEK_DAYS in backend/services/relational-home.js.
+// Legacy constant retained for backwards compatibility; live fallback keeps the latest played week of the season.
 export const LATEST_WEEK_DAYS = 14;
+// Vega grade >= 70 (GRADE_HIGH, top ~7 % of full matches: 100 / (1 + 10^(-z/4)) >= 70).
+export const WORTH_SHOWING_GRADE_Z = 1.4719;
 
 /**
  * Live widgets follow the current Monday–Sunday in Paris. While that week has
- * no result yet (Monday morning, international breaks), they keep the latest
- * week with results, flagged `latest`, if it is under LATEST_WEEK_DAYS old;
- * otherwise the empty current week. An archive uses its last played week.
- * Calendar days, rather than 7 × 24 hours, preserve the boundaries across DST.
+ * no result yet (Monday morning, international breaks, multi-week cup gaps),
+ * they keep the latest played week of the season, flagged `latest`; only a
+ * season with no finished matches yet shows the empty current week. An archive
+ * uses its last played week. Calendar days preserve the boundaries across DST.
  */
 export function matchdayWindow(matches, now, { archive = false } = {}) {
   let last = -Infinity;
@@ -110,8 +112,7 @@ export function matchdayWindow(matches, now, { archive = false } = {}) {
   const latest =
     !archive &&
     Boolean(lastDay) &&
-    lastDay < fixtureWeek(today).start &&
-    lastDay > shiftDay(today, -LATEST_WEEK_DAYS);
+    lastDay < fixtureWeek(today).start;
   return {
     ...fixtureWeek(archive || latest ? lastDay : today),
     current: !archive,
@@ -120,6 +121,45 @@ export function matchdayWindow(matches, now, { archive = false } = {}) {
     asOfDay: today,
   };
 }
+
+/**
+ * Latest played Monday–Sunday week strictly before `beforeDay` (Paris day).
+ * When `prestigeOnly` is true, prefers the latest Top 5 / UEFA played week and
+ * falls back to any finished match before `beforeDay` if none exist.
+ */
+export function previousMatchdayWindow(
+  matches,
+  beforeDay,
+  now,
+  { prestigeOnly = false } = {},
+) {
+  if (!validDay(beforeDay)) return null;
+  const findLast = (predicate) => {
+    let last = -Infinity;
+    for (const match of matches || []) {
+      if (!finishedMatch(match) || !predicate(match)) continue;
+      const time = kickoffTime(match);
+      if (!Number.isFinite(time) || time > now) continue;
+      const day = matchDay(match);
+      if (validDay(day) && day < beforeDay && time > last) last = time;
+    }
+    return Number.isFinite(last) ? parisDay(last) : "";
+  };
+  const lastDay =
+    (prestigeOnly && findLast((m) => PRESTIGE_IDS.has(leagueOf(m)))) ||
+    findLast(() => true);
+  if (!lastDay) return null;
+  return {
+    ...fixtureWeek(lastDay),
+    current: true,
+    latest: true,
+    asOf: now,
+    asOfDay: parisDay(now),
+  };
+}
+
+export const scopeHasPrestige = (scopeIds) =>
+  scopeIds == null || [...scopeIds].some((id) => PRESTIGE_IDS.has(id));
 
 /** A calendar-year season may still be active beside a split-year season. */
 export function archiveSeason(season, defaultSeason, now) {
@@ -368,6 +408,13 @@ export function tickForecast(m) {
   let left = 100 - whole.reduce((a, b) => a + b, 0);
   for (const i of [0, 1, 2].sort((a, b) => exact[b] - whole[b] - (exact[a] - whole[a]) || a - b)) if (left-- > 0) whole[i]++;
   return { home: whole[0], draw: whole[1], away: whole[2] };
+}
+
+/** Whether a match is rich and prominent enough to take over Match of the Week. */
+export function isMatchWorthShowing(match, { hasPrestigeScope = false } = {}) {
+  if (!match || !match.shots?.length) return false;
+  if (!hasPrestigeScope) return true;
+  return PRESTIGE_IDS.has(leagueOf(match)) || featuredCount(match) > 0;
 }
 
 /** The week's showcase: a meeting of big clubs, ideally near the top of the table. */
@@ -734,6 +781,14 @@ export function weekPerformances(
       String(a.name).localeCompare(String(b.name), "fr"),
   );
 }
+/** Whether a performance is strong and prominent enough to take over Player of the Week. */
+export function isPlayerWorthShowing(perf, { hasPrestigeScope = false } = {}) {
+  if (!perf || !Number.isFinite(perf.gradeZ) || perf.gradeZ < WORTH_SHOWING_GRADE_Z)
+    return false;
+  if (!hasPrestigeScope) return true;
+  return PRESTIGE_IDS.has(leagueOf(perf));
+}
+
 /** The player of the week comes from a Top 5 league or a European cup when the selection has one. */
 export function playerOfTheWeek(performances) {
   return (

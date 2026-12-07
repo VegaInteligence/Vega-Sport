@@ -129,10 +129,10 @@ test("home: the latest played week stays while the new week has no result", { sk
     const d = (await get(home)).body.data;
     assert.deepEqual([d.period.start, d.period.end, d.period.latest, d.period.asOfDay], ["2025-09-01", "2025-09-07", true, "2025-09-09"]);
     assert.equal(d.resultCount, 5);
-    // Over LATEST_WEEK_DAYS later, the current (empty) week is shown.
+    // Even over 14 days later, the latest played week of the season stays visible (no 14-day blanking).
     context.now = Date.parse("2025-09-24T12:00:00Z");
     const later = (await get(home)).body.data;
-    assert.deepEqual([later.period.start, later.period.latest, later.resultCount], ["2025-09-22", false, 0]);
+    assert.deepEqual([later.period.start, later.period.latest, later.resultCount], ["2025-09-01", true, 5]);
   } finally {
     context.now = saved;
   }

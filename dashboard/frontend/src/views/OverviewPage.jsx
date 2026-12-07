@@ -69,12 +69,16 @@ import {
   bestDefences,
   bestWinStreak,
   biggestWin,
+  isMatchWorthShowing,
+  isPlayerWorthShowing,
   leagueOf,
   leagueProgress,
   matchdayWindow,
   playerOfTheWeek,
   personalClubIds,
+  previousMatchdayWindow,
   recentGrades,
+  scopeHasPrestige,
   seasonLeaders,
   seasonProgress,
   seasonTotals,
@@ -196,19 +200,97 @@ function LegacyOverview() {
     [fixtures, scopeKey],
   );
   const ranks = useMemo(() => teamRanks(progress), [progress]);
-  const featured = useMemo(
-    () => selectMatchOfTheWeek(results, ranks),
-    [results, ranks],
-  );
+  const hasPrestigeScope = useMemo(() => scopeHasPrestige(scope.ids), [scopeKey]);
   const matchIndex = useMemo(
     () => new Map(scopedMatches.map((m) => [m.id, m])),
     [scopedMatches],
   );
-  const performances = useMemo(
+  const currentFeaturedRaw = useMemo(
+    () => selectMatchOfTheWeek(results, ranks),
+    [results, ranks],
+  );
+  const currentFeaturedWorth = useMemo(
+    () =>
+      archived
+        ? null
+        : selectMatchOfTheWeek(
+            results.filter((m) => isMatchWorthShowing(m, { hasPrestigeScope })),
+            ranks,
+          ),
+    [archived, results, hasPrestigeScope, ranks],
+  );
+  const currentPerformances = useMemo(
     () => weekPerformances(scopedRows, matchWeek, 60, matchIndex),
     [scopedRows, matchWeek, matchIndex],
   );
-  const potw = playerOfTheWeek(performances);
+  const currentPotw = playerOfTheWeek(currentPerformances);
+  const currentPotwWorth =
+    !archived && isPlayerWorthShowing(currentPotw, { hasPrestigeScope })
+      ? currentPotw
+      : null;
+  const prevWeek = useMemo(
+    () =>
+      !archived &&
+      matchWeek?.start &&
+      (!currentFeaturedWorth || !currentPotwWorth)
+        ? previousMatchdayWindow(scopedMatches, matchWeek.start, now, {
+            prestigeOnly: hasPrestigeScope,
+          })
+        : null,
+    [
+      archived,
+      matchWeek,
+      currentFeaturedWorth,
+      currentPotwWorth,
+      scopedMatches,
+      now,
+      hasPrestigeScope,
+    ],
+  );
+  const prevResults = useMemo(
+    () => (prevWeek ? weekResults(scopedMatches, prevWeek) : []),
+    [scopedMatches, prevWeek],
+  );
+  const prevFeaturedWorth = useMemo(
+    () =>
+      !archived && !currentFeaturedWorth && prevResults.length
+        ? selectMatchOfTheWeek(
+            prevResults.filter((m) =>
+              isMatchWorthShowing(m, { hasPrestigeScope }),
+            ),
+            ranks,
+          ) ||
+          (!currentFeaturedRaw ? selectMatchOfTheWeek(prevResults, ranks) : null)
+        : null,
+    [
+      archived,
+      currentFeaturedWorth,
+      prevResults,
+      hasPrestigeScope,
+      ranks,
+      currentFeaturedRaw,
+    ],
+  );
+  const featured = archived
+    ? currentFeaturedRaw
+    : currentFeaturedWorth || prevFeaturedWorth || currentFeaturedRaw;
+  const prevPerformances = useMemo(
+    () =>
+      !archived && !currentPotwWorth && prevWeek
+        ? weekPerformances(scopedRows, prevWeek, 60, matchIndex)
+        : [],
+    [archived, currentPotwWorth, prevWeek, scopedRows, matchIndex],
+  );
+  const prevPotw = playerOfTheWeek(prevPerformances);
+  const usePrevPotw =
+    !archived &&
+    !currentPotwWorth &&
+    Boolean(prevPotw) &&
+    (!currentPotw ||
+      isPlayerWorthShowing(prevPotw, { hasPrestigeScope }) ||
+      prevPotw.gradeZ > currentPotw.gradeZ);
+  const performances = usePrevPotw ? prevPerformances : currentPerformances;
+  const potw = usePrevPotw ? prevPotw : currentPotw;
   const totals = useMemo(
     () => seasonTotals(scopedRows, f.season),
     [scopedRows, f.season],
@@ -276,7 +358,11 @@ function LegacyOverview() {
             rounds: rounds.value || {},
           });
 
-  const win = biggestWin(results);
+  const win =
+    biggestWin(results) ||
+    (!archived && !currentFeaturedWorth && prevFeaturedWorth
+      ? biggestWin(prevResults)
+      : null);
   const streakNext =
     streak &&
     highlights
@@ -473,10 +559,24 @@ function CompactOverview() {
   const renderReady = (value) => {
     const data = value.data,
       currentWeek = fixtureWeek(parisDay(now)),
+      hasPeriodContent = Boolean(
+        data.results?.length ||
+          data.featured ||
+          data.potw ||
+          data.internationals?.length,
+      ),
+      pastPeriod = Boolean(
+        data.period?.end && data.period.end < currentWeek.start,
+      ),
       validPeriod =
         archived ||
         data.period?.start === currentWeek.start ||
-        Boolean(data.period?.latest && data.period.end < currentWeek.start),
+        (pastPeriod && (Boolean(data.period?.latest) || hasPeriodContent)),
+      matchWeek = !validPeriod
+        ? { ...currentWeek, current: true }
+        : !archived && pastPeriod && !data.period.latest
+          ? { ...data.period, latest: true }
+          : data.period,
       results = validPeriod ? data.results || [] : [],
       ranks = new Map(data.ranks || []),
       potw = validPeriod ? data.potw : null,
@@ -530,9 +630,7 @@ function CompactOverview() {
         countryLeagues={tickerLeagues}
         model={{
           ...data,
-          matchWeek: validPeriod
-            ? data.period
-            : { ...currentWeek, current: true },
+          matchWeek,
           results,
           internationals: validPeriod ? data.internationals || [] : [],
           ranks,
@@ -659,6 +757,8 @@ function OverviewContent({
   } = model;
   if (
     !results.length &&
+    !featured &&
+    !potw &&
     !tables.length &&
     !highlights.length &&
     !hasSeasonPlayers
@@ -750,7 +850,11 @@ function OverviewContent({
           <HomeSettings f={f} />
         </div>
       </div>
-      {!results.length && !internationals.length && !archived && (
+      {!results.length &&
+        !internationals.length &&
+        !featured &&
+        !potw &&
+        !archived && (
         <p className="home-meta" role="status">
           {t("home.noMatchesWeek")}
         </p>
