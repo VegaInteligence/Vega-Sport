@@ -470,6 +470,17 @@ html:has(.home-page) .modal-close:hover {
   justify-content: center;
   margin-top: 4px;
 }
+@media (min-width: 1181px) {
+  :root .home-page .home-span-6 .home-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root .home-page .home-span-6 .home-list > li:nth-child(-n + 2) {
+    border-top: 1px solid var(--border);
+  }
+  :root .home-page .home-span-6 .home-list > li:first-child {
+    border-top: 0;
+  }
+}
 @media (max-width: 900px) {
   :root .home-page .home-list {
     grid-template-columns: minmax(0, 1fr);

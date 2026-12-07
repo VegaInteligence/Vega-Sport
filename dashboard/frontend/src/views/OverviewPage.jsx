@@ -974,12 +974,12 @@ function OverviewContent({
           </div>
         )}
         {yourPlayers?.length > 0 && (
-          <div className="home-span-12">
+          <div className={others.length > 0 ? "home-span-6" : "home-span-12"}>
             <YourPlayers players={yourPlayers} period={matchWeek} now={now} />
           </div>
         )}
         {others.length > 0 && (
-          <div className="home-span-12">
+          <div className={yourPlayers?.length > 0 ? "home-span-6" : "home-span-12"}>
             <AlsoShone
               performances={others}
               matches={matchIndex}

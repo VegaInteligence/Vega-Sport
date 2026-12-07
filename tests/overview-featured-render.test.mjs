@@ -139,7 +139,7 @@ async function overview({
       NumberOfTheWeek: () => null,
     },
     "../components/HomePlayers.jsx": {
-      AlsoShone: () => null,
+      AlsoShone: ({ performances }) => h("section", { "data-also": (performances || []).length }),
       YourPlayers: ({ players }) => h("section", { "data-yours": (players || []).map((p) => p.playerId).join(",") }),
       Finishing: () => null,
       PlayerOfTheWeek: ({ performance }) =>
@@ -593,4 +593,38 @@ test("home: a common read without favourites, their own read, the five upcoming 
   assert.deepEqual([requests[1][1].personalTeams, requests[1][1].personalPlayers], ["t_mine01", "p_mine01"]);
   assert.match(html, /data-next="mine,big,small"/); // the favourite within 48 h is the big card
   assert.match(html, /data-yours="p_mine01"/);
+});
+
+test("home: YourPlayers and AlsoShone share a 50/50 row when both are present, else AlsoShone takes full width", async () => {
+  const f = context({
+    compactMode: true,
+    manifest: { defaultSeason: "2026/2027", publicationVersion: "g1", seasons: [], competitions: [] },
+    preferences: { favoriteLeagueIds: [PREMIER], onboardingComplete: true },
+  });
+  const summary = homeSummary();
+  summary.value.data.others = [{ playerId: "p_other1", name: "Other One", grade: 78 }];
+  const withPlayers = {
+    loading: false,
+    value: {
+      data: {
+        yourPlayers: [{ playerId: "p_mine01", matches: [], next: null }],
+      },
+    },
+  };
+  const bothHtml = await overview({
+    context: f,
+    summary,
+    personal: withPlayers,
+    lists: [{ entries: [{ kind: "players", id: "p_mine01" }] }],
+  });
+  assert.match(bothHtml, /<div class="home-span-6"><section data-yours="p_mine01"><\/section><\/div><div class="home-span-6"><section data-also="1"><\/section><\/div>/);
+
+  const withoutPlayersHtml = await overview({
+    context: f,
+    summary,
+    personal: { loading: false, value: { data: { yourPlayers: [] } } },
+    lists: [{ entries: [] }],
+  });
+  assert.doesNotMatch(withoutPlayersHtml, /data-yours=/);
+  assert.match(withoutPlayersHtml, /<div class="home-span-12"><section data-also="1"><\/section><\/div>/);
 });
