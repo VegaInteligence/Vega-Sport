@@ -10,11 +10,16 @@ import {
   parseFantasyInput,
 } from "../dashboard/frontend/src/services/fantasy-leagues.js";
 import {
+  FANTASY_AUTO_SYNC_RETRY_MS,
+  FANTASY_AUTO_SYNC_TTL_MS,
   buildFantasyIndex,
   cleanFantasySquad,
   fantasyListId,
+  fantasyWatchlistChanged,
+  staleLiveFantasyTargets,
   syncSquadToResearchLists,
 } from "../dashboard/frontend/src/services/fantasy-squads.js";
+import { runFantasyAutoSync } from "../dashboard/frontend/src/services/fantasy-autosync.js";
 import {
   cleanNotificationPrefs,
   fromContract,
@@ -212,4 +217,151 @@ test("fantasy squad syncs to ready-made ResearchContext watchlist and builds O(1
   // Removing squad removes the dedicated watchlist cleanly.
   const removed = syncSquadToResearchLists(withList, "fpl", null);
   assert.equal(removed.lists.some((l) => l.id === fantasyListId("fpl")), false);
+});
+
+test("staleLiveFantasyTargets selects missing, changed, and expired live_api squads with retry backoff", () => {
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+  const freshIso = new Date(now - 2 * 60 * 60 * 1000).toISOString();
+  const staleIso = new Date(now - FANTASY_AUTO_SYNC_TTL_MS - 60_000).toISOString();
+
+  const links = {
+    fpl: "21918",
+    cartola: "meu-time",
+    fantrax: "lg_123",
+    liga_portugal_fantasy: "777",
+    mpg: "ligue-fr", // squad_import: must NEVER be auto-synced
+  };
+  const squads = {
+    fpl: { teamId: "21918", syncedAt: freshIso, players: [] },
+    cartola: { teamId: "meu-time", syncedAt: staleIso, players: [] },
+    fantrax: { teamId: "lg_123", subTeamId: "team_42", syncedAt: staleIso, players: [] },
+    // liga_portugal_fantasy missing locally -> new device hydration!
+  };
+
+  const targets = staleLiveFantasyTargets(links, squads, { now });
+  assert.deepEqual(
+    targets.map((t) => [t.providerId, t.teamId, t.subTeamId, t.reason]),
+    [
+      ["cartola", "meu-time", "", "stale"],
+      ["fantrax", "lg_123", "team_42", "stale"],
+      ["liga_portugal_fantasy", "777", "", "missing_or_changed"],
+    ],
+  );
+
+  // Changing teamId clears stale subTeamId and triggers sync even if old squad had fresh syncedAt.
+  const changed = staleLiveFantasyTargets(
+    { fantrax: "lg_999" },
+    { fantrax: { teamId: "lg_123", subTeamId: "team_42", syncedAt: freshIso } },
+    { now },
+  );
+  assert.deepEqual(changed, [{ providerId: "fantrax", teamId: "lg_999", subTeamId: "", reason: "missing_or_changed" }]);
+
+  // Per-(providerId, teamId) retry backoff suppresses immediate retry, expires after retryMs, and never blocks a new teamId.
+  const recentAttempt = { "cartola:meu-time": now - 5 * 60 * 1000 };
+  assert.equal(staleLiveFantasyTargets({ cartola: "meu-time" }, squads, { now, attemptedAt: recentAttempt }).length, 0);
+  assert.equal(
+    staleLiveFantasyTargets({ cartola: "meu-time" }, squads, {
+      now: now + FANTASY_AUTO_SYNC_RETRY_MS,
+      attemptedAt: recentAttempt,
+    }).length,
+    1,
+  );
+  assert.equal(staleLiveFantasyTargets({ cartola: "autre-time" }, squads, { now, attemptedAt: recentAttempt }).length, 1);
+});
+
+test("runFantasyAutoSync refreshes stale live squads, skips redundant AWS watchlist writes, and guards mid-flight disconnect", async () => {
+  const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
+  const staleIso = new Date(nowMs - FANTASY_AUTO_SYNC_TTL_MS - 10_000).toISOString();
+
+  const existingSquad = cleanFantasySquad("fpl", {
+    teamId: "21918",
+    teamName: "Mainoo XI",
+    syncedAt: staleIso,
+    totalPoints: 800,
+    players: [{ externalId: "1", name: "Bukayo Saka", vegaPlayerId: "p_402hSM", vegaPlayerName: "B. Saka" }],
+  });
+  let links = { fpl: "21918", cartola: "meu-time", fantrax: "lg_multi" };
+  let squads = { fpl: existingSquad };
+  let research = syncSquadToResearchLists(EMPTY_RESEARCH, "fpl", existingSquad, "2026/2027");
+  const attempts = {};
+  const calls = [];
+  const watchlistPushes = [];
+
+  // Same roster for FPL (only points/rank changed -> must NOT trigger watchlist update / AWS PUT).
+  // New player for Cartola -> MUST update watchlist and notify onWatchlistUpdated.
+  // Fantrax returns needsTeamSelection -> skipped gracefully without error.
+  const result = await runFantasyAutoSync({
+    season: "2026/2027",
+    now: () => nowMs,
+    readLinks: () => links,
+    readSquads: () => squads,
+    writeSquads: (next) => {
+      squads = next;
+    },
+    getResearchData: () => research,
+    updateResearch: (fn) => {
+      research = fn(research);
+    },
+    getAttempts: () => attempts,
+    setAttempt: (k, ts) => {
+      attempts[k] = ts;
+    },
+    onWatchlistUpdated: (pid) => watchlistPushes.push(pid),
+    syncFn: async ({ providerId, teamId }) => {
+      calls.push(`${providerId}:${teamId}`);
+      if (providerId === "fpl") {
+        return {
+          ok: true,
+          teamId,
+          teamName: "Mainoo XI",
+          totalPoints: 865,
+          overallRank: 45000,
+          syncedAt: new Date(nowMs).toISOString(),
+          players: [{ externalId: "1", name: "Bukayo Saka", vegaPlayerId: "p_402hSM", vegaPlayerName: "B. Saka" }],
+        };
+      }
+      if (providerId === "cartola") {
+        return {
+          ok: true,
+          teamId,
+          teamName: "Meu Time",
+          totalPoints: 120,
+          players: [{ externalId: "9", name: "Pedro", vegaPlayerId: "p_pedro1", vegaPlayerName: "Pedro" }],
+        };
+      }
+      return { ok: true, needsTeamSelection: true, teams: [{ id: "t1", name: "A" }, { id: "t2", name: "B" }] };
+    },
+  });
+
+  assert.deepEqual(calls, ["fpl:21918", "cartola:meu-time", "fantrax:lg_multi"]);
+  assert.deepEqual(result.synced, ["fpl", "cartola"]);
+  assert.deepEqual(result.skipped, ["fantrax"]);
+  assert.equal(squads.fpl.totalPoints, 865);
+  assert.equal(squads.fpl.overallRank, 45000);
+  assert.ok(squads.cartola.syncedAt);
+  // FPL roster did not change -> watchlist push only for Cartola!
+  assert.equal(fantasyWatchlistChanged(research, "fpl", squads.fpl, "2026/2027"), false);
+  assert.deepEqual(watchlistPushes, ["cartola"]);
+  assert.ok(research.lists.some((l) => l.id === fantasyListId("cartola")));
+
+  // Mid-flight disconnect guard: if link disappears while fetch is in flight, squad must NOT be written.
+  let links2 = { spl_fantasy: "99" };
+  let squads2 = {};
+  const res2 = await runFantasyAutoSync({
+    now: () => nowMs,
+    readLinks: () => links2,
+    readSquads: () => squads2,
+    writeSquads: (next) => {
+      squads2 = next;
+    },
+    getAttempts: () => ({}),
+    setAttempt: () => {},
+    syncFn: async () => {
+      links2 = {}; // user clicked Disconnect mid-flight
+      return { ok: true, teamId: "99", teamName: "Riyadh XI", players: [] };
+    },
+  });
+  assert.deepEqual(res2.synced, []);
+  assert.deepEqual(res2.skipped, ["spl_fantasy"]);
+  assert.equal(squads2.spl_fantasy, undefined);
 });

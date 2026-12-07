@@ -10,6 +10,8 @@ import { cleanEntry, cleanResearch } from "./research-storage.js";
 
 export const FANTASY_SQUADS_KEY = "vega.fantasy.squads.v1";
 export const FANTASY_SQUADS_EVENT = "vega:fantasy-squads";
+export const FANTASY_AUTO_SYNC_TTL_MS = 6 * 60 * 60 * 1000;
+export const FANTASY_AUTO_SYNC_RETRY_MS = 15 * 60 * 1000;
 
 const PLAYER_ID_RE = /^p_[A-Za-z0-9]+$/;
 const TEAM_ID_RE = /^t_[A-Za-z0-9]+$/;
@@ -206,6 +208,81 @@ export function syncSquadToResearchLists(researchData, providerId, squad, season
   if (!nextLists.length) nextLists = [{ id: "main", name: "Ma sélection", entries: [] }];
   const activeList = nextLists.some((l) => l.id === base.activeList) ? base.activeList : nextLists[0].id;
   return cleanResearch({ ...base, lists: nextLists, activeList });
+}
+
+/**
+ * Returns true if upserting `squad` would change the existing `fantasy-<providerId>`
+ * watchlist's name or matched player IDs (avoids redundant AWS Account API writes when
+ * an auto-refresh only updates points/ranks with an unchanged roster).
+ */
+export function fantasyWatchlistChanged(researchData, providerId, squad, season = "") {
+  const provider = FANTASY_BY_ID[providerId];
+  if (!provider || !squad) return false;
+  const entries = buildWatchlistEntries(squad, season);
+  if (!entries.length) return false;
+  const listId = fantasyListId(providerId);
+  const existing = (Array.isArray(researchData?.lists) ? researchData.lists : []).find(
+    (list) => list?.id === listId,
+  );
+  if (!existing) return true;
+  if (existing.name !== fantasyListName(provider, squad)) return true;
+  const prevEntries = (Array.isArray(existing.entries) ? existing.entries : []).filter(
+    (e) => e?.kind === "players" && e.id,
+  );
+  if (prevEntries.length !== entries.length) return true;
+  for (let i = 0; i < entries.length; i += 1) {
+    if (prevEntries[i].id !== entries[i].id || prevEntries[i].name !== entries[i].name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes which linked `live_api` fantasy leagues need a background refresh:
+ * - missing local squad cache (e.g. signed in on a new device)
+ * - linked teamId changed since the last local sync
+ * - missing or expired `syncedAt` timestamp (default TTL: 6 hours)
+ * Respects per-(providerId, teamId) retry backoff to avoid hammering unreachable upstreams.
+ */
+export function staleLiveFantasyTargets(
+  links,
+  squads,
+  {
+    now = Date.now(),
+    ttlMs = FANTASY_AUTO_SYNC_TTL_MS,
+    retryMs = FANTASY_AUTO_SYNC_RETRY_MS,
+    attemptedAt = {},
+  } = {},
+) {
+  if (!links || typeof links !== "object") return [];
+  const targets = [];
+  for (const [providerId, rawTeamId] of Object.entries(links)) {
+    const provider = FANTASY_BY_ID[providerId];
+    if (!provider || provider.syncMode !== "live_api") continue;
+    const teamId = typeof rawTeamId === "string" ? rawTeamId.trim() : "";
+    if (!teamId) continue;
+
+    const attemptKey = `${providerId}:${teamId}`;
+    const lastAttempt = attemptedAt?.[attemptKey];
+    if (typeof lastAttempt === "number" && Number.isFinite(lastAttempt) && now - lastAttempt < retryMs) {
+      continue;
+    }
+
+    const squad = squads?.[providerId];
+    const teamChanged = !squad || squad.teamId !== teamId;
+    const syncedMs = squad?.syncedAt ? Date.parse(squad.syncedAt) : NaN;
+    const expired = !Number.isFinite(syncedMs) || now - syncedMs >= ttlMs;
+    if (!teamChanged && !expired) continue;
+
+    targets.push({
+      providerId,
+      teamId,
+      subTeamId: !teamChanged && squad?.subTeamId ? squad.subTeamId : "",
+      reason: teamChanged ? "missing_or_changed" : "stale",
+    });
+  }
+  return targets;
 }
 
 /**
