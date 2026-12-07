@@ -1289,7 +1289,7 @@ class Lot3PerfAndParityTest(unittest.TestCase):
 
         k1 = datetime(2025, 12, 10, 18, 0, tzinfo=timezone.utc)
         k2 = datetime(2025, 12, 10, 20, 0, tzinfo=timezone.utc)
-        k3 = datetime(2025, 12, 12, 18, 0, tzinfo=timezone.utc)
+        k3 = datetime(2026, 4, 12, 18, 0, tzinfo=timezone.utc)
 
         # 1. Insert not_started match -> 0 dirty_scopes, versions bumped, dirty_editions populated
         v0 = versions()
@@ -1338,11 +1338,12 @@ class Lot3PerfAndParityTest(unittest.TestCase):
         save("m_l3_1", status="canceled", home_score=None, away_score=None, kickoff_at=k2)
         self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
 
-        # 8. Direct not_started -> awarded -> MUST enqueue dirty_scopes!
+        # 8. Direct not_started -> awarded on a distinct return fixture -> MUST enqueue dirty_scopes!
         x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
-        save("m_l3_2", status="not_started", match_date=date(2025, 12, 12), kickoff_at=k3)
+        mid2 = save("m_l3_2", home_team_id="t_l3_away", away_team_id="t_l3_home", status="not_started", match_date=date(2026, 4, 12), kickoff_at=k3)
+        self.assertNotEqual(mid2, mid)
         self.assertEqual(dirty_kinds(), [])
-        save("m_l3_2", status="awarded", home_score=3, away_score=0, match_date=date(2025, 12, 12), kickoff_at=k3)
+        save("m_l3_2", home_team_id="t_l3_away", away_team_id="t_l3_home", status="awarded", home_score=3, away_score=0, match_date=date(2026, 4, 12), kickoff_at=k3)
         self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
 
     def test_4_probable_watermarks_sensitivity_and_zero_spill(self):
