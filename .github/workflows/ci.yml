@@ -328,6 +328,8 @@ jobs:
         run: |
           pip install --quiet ruff==0.17.5
           ruff check --select E9,F63,F7,F82 backend/ infra/aws/*.py
+      - name: Database & SQL anti-slop guardrails
+        run: python3 backend/ci/db_guardrails.py
       - name: Detect changed frontend files for Prettier
         id: fmt
         if: github.event_name == 'pull_request'

@@ -404,6 +404,43 @@ Resources:
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
+  # Lot 3B: catch EBS burst throughput/IOPS credit depletion early (e.g. unscoped scan storms on db.t4g.medium).
+  # Single 15-minute rolling Average (< 20 %) avoids 5-min noise and modulo-5 flapping; notBreaching for non-burstable classes.
+  # Critical tier (email): EBS burst exhaustion caused multi-hour 503 outages when read throughput collapsed.
+  DatabaseEbsByteBalanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-ebs-byte-balance
+      AlarmDescription: Under 20 % 15-minute average EBS byte burst balance on vega-football-db-postgres (risk of severe read throttling)
+      Namespace: AWS/RDS
+      MetricName: EBSByteBalance%
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 20
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  DatabaseEbsIoBalanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-ebs-io-balance
+      AlarmDescription: Under 20 % 15-minute average EBS I/O burst balance on vega-football-db-postgres (risk of severe IOPS throttling)
+      Namespace: AWS/RDS
+      MetricName: EBSIOBalance%
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 20
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
 
   # --- The worker (worker.yaml: cluster vega-v2, service vega-v2-worker) ---------------
   # Without Container Insights (off in worker.yaml) ECS still sends the service's CPU each
@@ -926,12 +963,12 @@ Resources:
            {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"Worker and backfill: tasks running (CPU samples), abnormal stops","region":"${AWS::Region}","period":300,
             "metrics":[["AWS/ECS","CPUUtilization","ClusterName","vega-v2","ServiceName","vega-v2-worker",{"stat":"SampleCount"}],["...","vega-v2-backfill",{"stat":"SampleCount"}],
              ["AWS/Events","MatchedEvents","RuleName","vega-v2-worker-stops",{"stat":"Sum","yAxis":"right"}],["...","vega-v2-backfill-stops",{"stat":"Sum","yAxis":"right"}]]}},
-           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Base: CPU, credits, connections, memory, swap","region":"${AWS::Region}","period":300,
-            "metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","vega-football-db-postgres",{"stat":"Average"}],[".","CPUCreditBalance",".",".",{"stat":"Minimum","yAxis":"right"}],[".","DatabaseConnections",".",".",{"stat":"Maximum","yAxis":"right"}],[".","FreeableMemory",".",".",{"stat":"Minimum","yAxis":"right"}],[".","SwapUsage",".",".",{"stat":"Average","yAxis":"right"}]]}},
+           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Base: CPU, EBS balance, credits, connections, memory, swap","region":"${AWS::Region}","period":300,
+            "metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","vega-football-db-postgres",{"stat":"Average"}],[".","EBSByteBalance%",".",".",{"stat":"Minimum"}],[".","EBSIOBalance%",".",".",{"stat":"Minimum"}],[".","CPUCreditBalance",".",".",{"stat":"Minimum","yAxis":"right"}],[".","DatabaseConnections",".",".",{"stat":"Maximum","yAxis":"right"}],[".","FreeableMemory",".",".",{"stat":"Minimum","yAxis":"right"}],[".","SwapUsage",".",".",{"stat":"Average","yAxis":"right"}]]}},
            {"type":"metric","x":0,"y":18,"width":12,"height":6,"properties":{"title":"Distribution (us-east-1): requests and 5xx rate","region":"us-east-1","period":300,
             "metrics":[[{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"Requests\"', 'Sum', 300)","id":"requests"}],
              [{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"5xxErrorRate\"', 'Average', 300)","id":"errors","yAxis":"right"}]]}},
-           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Critical alarms (email)","alarms":["${Errors}","${Throttles}","${Slow}","${Five}","${Refused}","${Memory}","${Storage}","${Cpu}","${Connections}","${PannaLaunch}","${PannaCrash}"${WorkerCriticalAlarms}${BackfillAlarms}${PannaSyncAlarms}${LiveCriticalAlarms}]}},
+           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Critical alarms (email)","alarms":["${Errors}","${Throttles}","${Slow}","${Five}","${Refused}","${Memory}","${Storage}","${Cpu}","${Connections}","${EbsByte}","${EbsIo}","${PannaLaunch}","${PannaCrash}"${WorkerCriticalAlarms}${BackfillAlarms}${PannaSyncAlarms}${LiveCriticalAlarms}]}},
            {"type":"alarm","x":0,"y":24,"width":24,"height":4,"properties":{"title":"Warning alarms (dashboard only)","alarms":["${Copies}","${P95}","${Route}","${Swap}","${CpuCredits}","${CpuSurplus}"${WorkerWarningAlarms}${LiveWarningAlarms}]}}
           ]}
         - Errors: !GetAtt ApiErrorsAlarm.Arn
@@ -949,6 +986,8 @@ Resources:
           Connections: !GetAtt DatabaseConnectionsAlarm.Arn
           CpuCredits: !GetAtt DatabaseCpuCreditBalanceAlarm.Arn
           CpuSurplus: !GetAtt DatabaseCpuSurplusCreditsAlarm.Arn
+          EbsByte: !GetAtt DatabaseEbsByteBalanceAlarm.Arn
+          EbsIo: !GetAtt DatabaseEbsIoBalanceAlarm.Arn
           PannaLaunch: !GetAtt PannaSyncLaunchStopsAlarm.Arn
           PannaCrash: !GetAtt PannaSyncCrashStopsAlarm.Arn
           WorkerCriticalAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}","${DailyLaunchStopsAlarm.Arn}","${DailyCrashStopsAlarm.Arn}","${DailyMissingSuccessAlarm.Arn}"', '']
