@@ -179,13 +179,13 @@ class AwardYear2020ProductionOrderTest(unittest.TestCase):
 
     def test_48b_the_worker_s_pass_grades_2020_against_2021_and_ranks_nothing(self):
         self.assertNotIn("error=", self.log_first)
-        self.assertEqual(self.ranking_lines(self.log_first), ["player ranking season=2020 method=power-ranking-v8 players=0"])
+        self.assertEqual(self.ranking_lines(self.log_first), ["player ranking season=2020 method=power-ranking-v9 players=0"])
         self.assertEqual(self.db.execute("SELECT ref_season, count(*) FROM agg.player_match_grades WHERE award_season = 2020 GROUP BY 1").fetchall(),
                          [(2021, AWARD_2020)])
         for table in ("agg.player_power", "agg.player_power_roles", "agg.player_award_ranking"):
             self.assertEqual(self.one(f"SELECT count(*) FROM {table} WHERE season_id = 2020")[0], 0, table)
         published = [r for r in self.after_first["runs"] if r[1] == "published"]
-        self.assertEqual([(r[2], r[3]) for r in published], [("power-ranking-v8", 0)])
+        self.assertEqual([(r[2], r[3]) for r in published], [("power-ranking-v9", 0)])
         self.assertEqual(len(self.after_first["runs"]), 3)
         for table in ("agg.match_grade_roles", "agg.match_grade_spreads", "agg.match_grade_quantiles"):
             self.assertEqual(self.one(f"SELECT count(*) FROM {table} WHERE ref_season = 2020")[0], 0, table)
@@ -211,7 +211,7 @@ class AwardYear2020ProductionOrderTest(unittest.TestCase):
         self.clock_at(NOW + timedelta(hours=2))
         log = self.daily()
         self.assertNotIn("error=", log)
-        self.assertEqual(self.ranking_lines(log), ["player ranking season=2020 method=power-ranking-v8 players=0"])
+        self.assertEqual(self.ranking_lines(log), ["player ranking season=2020 method=power-ranking-v9 players=0"])
         self.clock_at(NOW + timedelta(hours=3))
         self.assertEqual(self.ranking_lines(self.daily()), [])
         self.assertEqual(power.stale_rankings(self.calc), [])
