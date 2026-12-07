@@ -32,15 +32,16 @@ export default Object.freeze({
   "nav.championsLeague": "Champions League",
 
   "footer.aria": "Voettekst",
+  "footer.tagline": "Voetbalanalyse, elke speeldag.",
   "footer.explore": "Verkennen",
   "footer.players": "Spelers",
   "footer.performance": "Prestaties",
   "footer.info": "Informatie",
   "footer.wiki": "Wiki",
   "footer.privacy": "Privacy",
-  "footer.terms": "Gebruiksvoorwaarden",
+  "footer.terms": "Voorwaarden",
   "footer.sales": "Verkoopvoorwaarden",
-  "footer.cookies": "Cookies",
+  "footer.cookies": "Cookie-instellingen",
   "footer.language": "Taal",
 
   "consent.title": "Bezoekersmeting",

@@ -255,11 +255,6 @@
   .home-scorers-list > li:nth-child(n + 6) {
     display: none;
   }
-  /* Footer: the « Explorer » links are the tab bar's own, always on screen:
-     the footer keeps « Joueurs ». */
-  .site-footer-main > nav.site-footer-column:first-of-type {
-    display: none;
-  }
   /* Competitions: each match list shows its first three; « Voir tout » has
      the rest. */
   .competition-highlights-card

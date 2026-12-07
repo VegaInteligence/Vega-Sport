@@ -1575,51 +1575,68 @@ th[aria-sort="descending"] .sort-indicator {
 
 /* Footer */
 .site-footer {
-  margin-top: 64px;
+  margin-top: 56px;
   border-top: 1px solid var(--border);
   color: var(--muted);
-  background: var(--bg);
+  background: var(--surface);
 }
 .site-footer-inner {
-  padding: 36px var(--page-gutter) 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px 32px;
+  padding: 16px var(--page-gutter);
 }
-.site-footer-main {
-  display: grid;
-  grid-template-columns: minmax(210px, 1.4fr) repeat(4, minmax(0, 1fr));
-  gap: 32px;
-  padding-bottom: 36px;
+.site-footer-brand {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
 }
 .site-footer-home {
   display: inline-flex;
   align-items: center;
-  min-height: 40px;
+  flex-shrink: 0;
 }
 .site-footer-logo {
   display: block;
-  height: 56px;
+  width: calc(38px * 2138 / 1137);
+  height: 38px;
   max-width: 100%;
   aspect-ratio: 2138 / 1137;
 }
-.site-footer-column h2 {
-  margin: 4px 0 12px;
-  color: var(--ink-strong);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  line-height: 1.5;
+.site-footer-tagline {
+  color: var(--muted);
+  font-size: var(--text-md);
+  line-height: 1.4;
 }
-.site-footer-column ul {
-  display: grid;
-  gap: 8px;
+.site-footer-nav {
+  min-width: 0;
+}
+.site-footer-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.site-footer-column a {
-  display: inline-block;
-  max-width: 100%;
+.site-footer-links li {
+  display: inline-flex;
+  align-items: center;
+}
+.site-footer-links a {
+  display: inline-flex;
+  align-items: center;
   font-size: var(--text-md);
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+.site-footer-lang {
+  margin-left: 4px;
 }
 .site-footer a:hover,
 .site-footer a[aria-current="page"] {
@@ -1647,6 +1664,8 @@ th[aria-sort="descending"] .sort-indicator {
 .lang-trigger-footer {
   font-size: var(--text-md);
   font-weight: 500;
+  white-space: nowrap;
+  transition: color 0.15s ease;
 }
 .lang-trigger-account {
   gap: 8px;
@@ -1677,7 +1696,9 @@ th[aria-sort="descending"] .sort-indicator {
   box-shadow: var(--shadow-overlay);
 }
 .lang-popover-up {
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + 10px);
+  left: auto;
+  right: 0;
 }
 .lang-popover-down {
   top: calc(100% + 6px);
@@ -1718,11 +1739,11 @@ th[aria-sort="descending"] .sort-indicator {
 @media (max-width: 640px) {
   .lang-trigger-footer {
     min-height: 44px;
-    font-size: 15px;
+    font-size: var(--text-md);
   }
   .lang-popover-up {
-    left: auto;
-    right: 0;
+    left: 0;
+    right: auto;
   }
   .lang-option {
     min-height: 44px;
@@ -1775,15 +1796,6 @@ th[aria-sort="descending"] .sort-indicator {
   }
   .club-roster {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-@media (max-width: 1050px) {
-  .site-footer-main {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 28px;
-  }
-  .site-footer-identity {
-    grid-column: 1 / -1;
   }
 }
 @media (max-width: 900px) {
@@ -2085,14 +2097,6 @@ th[aria-sort="descending"] .sort-indicator {
     padding-top: 0;
     padding-bottom: 0;
   }
-  .site-footer-column ul {
-    gap: 0;
-  }
-  .site-footer-column a {
-    display: flex;
-    align-items: center;
-    min-height: 44px;
-  }
   :where(
     .inline-link,
     .metric-info,
@@ -2251,18 +2255,28 @@ th[aria-sort="descending"] .sort-indicator {
     font-size: 15px;
   }
   .site-footer {
-    margin-top: 48px;
+    margin-top: 36px;
   }
   .site-footer-inner {
-    padding-top: 28px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 20px var(--page-gutter);
   }
-  .site-footer-main {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 24px;
-    padding-bottom: 28px;
+  .site-footer-brand {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
-  .site-footer-column h2 {
-    margin-top: 0;
+  .site-footer-links {
+    gap: 0 18px;
+  }
+  .site-footer-links a {
+    min-height: 44px;
+  }
+  .site-footer-lang {
+    flex-basis: 100%;
+    margin-left: 0;
   }
 }
 @media (max-width: 380px) {

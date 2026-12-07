@@ -32,15 +32,16 @@ export default Object.freeze({
   "nav.championsLeague": "Champions League",
 
   "footer.aria": "Fußzeile",
+  "footer.tagline": "Fußballanalysen, jeden Spieltag.",
   "footer.explore": "Entdecken",
   "footer.players": "Spieler",
   "footer.performance": "Leistungen",
   "footer.info": "Informationen",
   "footer.wiki": "Wiki",
   "footer.privacy": "Datenschutz",
-  "footer.terms": "Nutzungsbedingungen",
+  "footer.terms": "Bedingungen",
   "footer.sales": "Verkaufsbedingungen",
-  "footer.cookies": "Cookies",
+  "footer.cookies": "Cookie-Einstellungen",
   "footer.language": "Sprache",
 
   "consent.title": "Reichweitenmessung",

@@ -32,15 +32,16 @@ export default Object.freeze({
   "nav.championsLeague": "Лига чемпионов",
 
   "footer.aria": "Подвал сайта",
+  "footer.tagline": "Футбольная аналитика в каждом туре.",
   "footer.explore": "Разделы",
   "footer.players": "Игроки",
   "footer.performance": "Статистика",
   "footer.info": "Информация",
   "footer.wiki": "Вики",
   "footer.privacy": "Конфиденциальность",
-  "footer.terms": "Условия использования",
+  "footer.terms": "Условия",
   "footer.sales": "Условия продажи",
-  "footer.cookies": "Файлы cookie",
+  "footer.cookies": "Настройки cookie",
   "footer.language": "Язык",
 
   "consent.title": "Аналитика посещаемости",

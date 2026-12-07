@@ -102,9 +102,10 @@ html[data-theme="light"] {
   background: currentColor;
 }
 
-/* The footer's « Cookies » (ConsentSettingsLink): a link of the footer's columns. */
+/* The footer's cookie settings control (ConsentSettingsLink): styled like the links beside it. */
 .consent-settings-link {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
   padding: 0;
   border: 0;
   background: none;
@@ -113,7 +114,9 @@ html[data-theme="light"] {
   font-size: var(--text-md);
   line-height: 1.5;
   text-align: left;
+  white-space: nowrap;
   cursor: pointer;
+  transition: color 0.15s ease;
 }
 .consent-settings-link:hover {
   color: var(--accent-dark);
@@ -121,8 +124,6 @@ html[data-theme="light"] {
 @media (max-width: 640px) {
   /* As the footer's links on a phone (styles.css): a 44 px row. */
   .consent-settings-link {
-    display: flex;
-    align-items: center;
     min-height: 44px;
   }
 }

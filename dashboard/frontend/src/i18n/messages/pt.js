@@ -32,15 +32,16 @@ export default Object.freeze({
   "nav.championsLeague": "Champions League",
 
   "footer.aria": "Rodapé",
+  "footer.tagline": "Análise de futebol, a cada rodada.",
   "footer.explore": "Explorar",
   "footer.players": "Jogadores",
   "footer.performance": "Desempenho",
   "footer.info": "Informações",
   "footer.wiki": "Wiki",
   "footer.privacy": "Privacidade",
-  "footer.terms": "Termos de uso",
+  "footer.terms": "Termos",
   "footer.sales": "Termos de venda",
-  "footer.cookies": "Cookies",
+  "footer.cookies": "Preferências de cookies",
   "footer.language": "Idioma",
 
   "consent.title": "Medição de audiência",

@@ -10,104 +10,57 @@ const plainHref = (page) => page;
 
 export default function SiteFooter({ href = plainHref, path }) {
   const { t } = useI18n();
-  const groups = [
-    {
-      key: "explore",
-      title: t("footer.explore"),
-      links: [
-        [t("nav.home"), "/"],
-        [t("nav.competitions"), "/competitions/"],
-        [t("nav.clubs"), "/clubs/"],
-        [t("nav.calendar"), "/matchs/"],
-      ],
-    },
-    {
-      key: "players",
-      title: t("footer.players"),
-      links: [
-        [t("footer.performance"), "/joueurs/"],
-        [t("nav.playerRanking"), "/classement-joueurs/"],
-        [t("nav.powerRanking"), "/power-ranking/"],
-      ],
-    },
-    {
-      // Static public pages (Wiki + LegalPage): one address each, never carrying
-      // the season or focus parameters that football pages keep in their links.
-      key: "info",
-      title: t("footer.info"),
-      plain: true,
-      links: [
-        [t("footer.wiki"), "/wiki/"],
-        [t("footer.privacy"), "/confidentialite/"],
-        [t("footer.terms"), "/conditions-utilisation/"],
-        [t("footer.sales"), "/conditions-generales-de-vente/"],
-      ],
-      // Reopens the consent banner (Consent.jsx) and opens the site-wide language switcher (#111).
-      after: [
-        <ConsentSettingsLink key="cookies" />,
-        <LanguagePicker key="language" variant="footer" />,
-      ],
-    },
+  const currentPath = path?.replace(/\/$/, "");
+  const links = [
+    [t("footer.wiki"), "/wiki/"],
+    [t("footer.terms"), "/conditions-utilisation/"],
+    [t("footer.privacy"), "/confidentialite/"],
   ];
+
   return (
     <footer className="site-footer" aria-label={t("footer.aria")}>
       <div className="site-footer-inner">
-        <div className="site-footer-main">
-          <div className="site-footer-identity">
-            <Link
-              className="site-footer-home"
-              href={href("/")}
-              prefetch={false}
-              aria-label={t("nav.brandAria")}
-            >
-              <StatarenaLogo
-                className="site-footer-logo"
-                width={105}
-                height={56}
-                loading="lazy"
-              />
-            </Link>
-          </div>
-          {groups.map((group) => (
-            <nav
-              className="site-footer-column"
-              aria-label={group.title}
-              key={group.key}
-            >
-              <h2>{group.title}</h2>
-              <ul>
-                {group.links.map(([label, destination]) => {
-                  const external = destination.startsWith("https:");
-                  const target =
-                    external || group.plain ? destination : href(destination);
-                  return (
-                    <li key={destination}>
-                      <Link
-                        href={target}
-                        prefetch={false}
-                        aria-current={
-                          !external &&
-                          path?.replace(/\/$/, "") ===
-                            destination.replace(/\/$/, "")
-                            ? "page"
-                            : undefined
-                        }
-                        {...(external
-                          ? { target: "_blank", rel: "noreferrer" }
-                          : {})}
-                      >
-                        {label}
-                      </Link>
-                    </li>
-                  );
-                })}
-                {group.after?.map((node) => (
-                  <li key={node.key}>{node}</li>
-                ))}
-              </ul>
-            </nav>
-          ))}
+        <div className="site-footer-brand">
+          <Link
+            className="site-footer-home"
+            href={href("/")}
+            prefetch={false}
+            aria-label={t("nav.brandAria")}
+          >
+            <StatarenaLogo
+              className="site-footer-logo"
+              width={72}
+              height={38}
+              loading="lazy"
+            />
+          </Link>
+          <p className="site-footer-tagline">{t("footer.tagline")}</p>
         </div>
+        <nav className="site-footer-nav" aria-label={t("footer.info")}>
+          <ul className="site-footer-links">
+            {links.map(([label, destination]) => (
+              <li key={destination}>
+                <Link
+                  href={destination}
+                  prefetch={false}
+                  aria-current={
+                    currentPath === destination.replace(/\/$/, "")
+                      ? "page"
+                      : undefined
+                  }
+                >
+                  {label}
+                </Link>
+              </li>
+            ))}
+            <li>
+              <ConsentSettingsLink />
+            </li>
+            <li className="site-footer-lang">
+              <LanguagePicker variant="footer" />
+            </li>
+          </ul>
+        </nav>
       </div>
     </footer>
   );
