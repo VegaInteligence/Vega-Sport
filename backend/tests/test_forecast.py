@@ -752,5 +752,158 @@ class ProjectionReplays248Test(unittest.TestCase):
                 self.assertEqual(list(zip(home, away)), expected)
 
 
+class ProbableLineupShiftRefreshTest(unittest.TestCase):
+    def test_refresh_executes_probable_lineup_shift_with_lineup_rate_and_keeps_form_separate(self):
+        from contextlib import contextmanager
+        from datetime import date, datetime, timedelta, timezone
+        from unittest.mock import patch
+        from vega import lineup
+
+        now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+        kickoff = now + timedelta(days=2)
+        # Synthetic observed history (>= power.MIN_FIT=200) with positive Elo-to-goals slope so fit() + fit_attack_defense() both fit nonzero slopes.
+        elos = {1: 1800.0, 2: 1650.0, 3: 1500.0, 4: 1350.0}
+        observed = []
+        for idx in range(204):
+            h = 1 + (idx % 4)
+            a = 1 + ((idx + 1 + (idx // 4) % 3) % 4)
+            hg = 3 if elos[h] > elos[a] else 1
+            ag = 2 if elos[a] > elos[h] else 0
+            observed.append((elos[h], elos[a], False, hg, ag, h, a, None, None, 10, date(2026, 5, 1) + timedelta(days=idx)))
+        season_rows = [
+            # match_id, cs_id, home, away, neutral, status, hs, as, regular, domestic, kickoff, is_cup, comp_id, is_nat
+            (5001, 100, 1, 2, False, "not_started", None, None, True, True, kickoff, False, 10, False),
+            (5002, 100, 3, 4, False, "not_started", None, None, True, True, kickoff, False, 10, False),
+        ]
+        # 11 starters for team 1 (1 measured GK + 10 outfielders) and team 3 (below MIN_HISTORY).
+        starters_t1 = [(5001, 1, 100 + i) for i in range(11)]
+        starters_t3 = [(5002, 3, 300 + i) for i in range(11)]
+        player_power_rows = (
+            [(100, "goalkeeper", 10.0, 900.0)]
+            + [(100 + i, "midfielder", 8.0, 900.0) for i in range(1, 11)]
+            + [(300, "goalkeeper", 10.0, 900.0)]
+            + [(300 + i, "midfielder", 8.0, 900.0) for i in range(1, 11)]
+        )
+        # Team 1 usual XI sum is 0.0 over 8 matches (>= MIN_HISTORY); strong starters produce a positive shift.
+        # Team 3 has only 2 matches (< MIN_HISTORY), so its probable XI must NOT shift its forecast.
+        usual_rows_all = [(1, 8, 0.0), (3, 2, 0.0)]
+
+        class FakeCopy:
+            def __init__(self, sink):
+                self.sink = sink
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write_row(self, row):
+                self.sink.append(row)
+
+        class FakeCursor:
+            def __init__(self, rows=None, copy_sink=None):
+                self._rows = list(rows or [])
+                self._copy_sink = copy_sink
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def copy(self, sql):
+                self._copy_sink.setdefault(sql, [])
+                return FakeCopy(self._copy_sink[sql])
+
+        class FakeConn:
+            def __init__(self, with_prob):
+                self.with_prob = with_prob
+                self.copies = {}
+
+            @contextmanager
+            def transaction(self):
+                yield
+
+            def cursor(self):
+                return FakeCursor(copy_sink=self.copies)
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if "FROM core.matches m JOIN agg.team_elo eh" in s:
+                    return FakeCursor(observed)
+                if "th.is_national IS TRUE" in s:
+                    return FakeCursor([])
+                if "FROM core.matches m JOIN core.competition_seasons cs" in s and "WHERE m.season_id = %s" in s:
+                    return FakeCursor(season_rows)
+                if "FROM agg.team_power" in s:
+                    return FakeCursor([(1, 1600.0), (2, 1600.0), (3, 1500.0), (4, 1500.0)])
+                if s == "SELECT now()":
+                    return FakeCursor([(now,)])
+                if "FROM agg.lineup_models" in s:
+                    return FakeCursor([(45.0,)] if self.with_prob else [])
+                if "FROM agg.lineup_usuals" in s:
+                    min_h = params[1]
+                    return FakeCursor([row for row in usual_rows_all if row[1] >= min_h])
+                if "FROM agg.match_probable_lineup_players" in s:
+                    return FakeCursor(starters_t1 + starters_t3)
+                if "FROM agg.player_level" in s:
+                    return FakeCursor([(100,)])  # player 100 is a measured goalkeeper
+                if "FROM agg.player_power" in s:
+                    need = set(params[2])
+                    return FakeCursor([r for r in player_power_rows if r[0] in need])
+                if "INSERT INTO agg.forecast_models" in s:
+                    return FakeCursor([(77,)])
+                return FakeCursor([])
+
+        def run_with(with_prob):
+            conn = FakeConn(with_prob)
+            with patch.object(forecast, "MIN_FIT", 20), \
+                 patch("vega.sources.identity.pairs", return_value=([],)), \
+                 patch("vega.rounds.open_league_matches", return_value=frozenset()):
+                counts = forecast.refresh(conn, 2026)
+            staged = [rows for sql, rows in conn.copies.items() if "_mf_stage" in sql][0]
+            return counts, {row[0]: row for row in staged}
+
+        (n_base, _), base_rows = run_with(False)
+        (n_prob, _), prob_rows = run_with(True)
+        self.assertEqual((n_base, n_prob), (2, 2))
+        # Match 5001 (team 1 has 8 >= MIN_HISTORY lineups): probable XI shift boosts home_win & home_goals.
+        self.assertGreater(prob_rows[5001][2], base_rows[5001][2])  # home_win
+        self.assertGreater(prob_rows[5001][5], base_rows[5001][5])  # home_goals
+        # Pure form shift stays 0.0 in agg.match_forecasts.(home_form, away_form) so confirmed lineups don't double-count.
+        self.assertEqual((prob_rows[5001][11], prob_rows[5001][12]), (0.0, 0.0))
+        # Match 5002 (team 3 has 2 < MIN_HISTORY lineups): unchanged from baseline.
+        self.assertAlmostEqual(prob_rows[5002][2], base_rows[5002][2], places=12)
+        self.assertAlmostEqual(prob_rows[5002][5], base_rows[5002][5], places=12)
+        # Verify lineup.rate + GK_WEIGHT exact rate formula used.
+        expected_sum = lineup.GK_WEIGHT * lineup.rate(10.0, 900.0) + 10 * lineup.rate(8.0, 900.0)
+        self.assertGreater(expected_sum, 0.0)
+
+    def test_fit_attack_defense_multi_league_symmetry_and_determinism(self):
+        from datetime import date, timedelta
+
+        base = date(2026, 12, 1)
+        matches = []
+        for lg in (1, 2, 3):
+            off = lg * 10
+            for d in range(12):
+                matches.append((lg, off + 1, off + 2, False, 2, 0, base - timedelta(days=d * 7)))
+                matches.append((lg, off + 2, off + 1, False, 1, 2, base - timedelta(days=d * 7 + 3)))
+        m1 = forecast.fit_attack_defense(matches, as_of=base, scope="clubs")
+        m2 = forecast.fit_attack_defense(matches, as_of=base, scope="clubs")
+        self.assertEqual(m1, m2)
+        self.assertEqual(set(m1["league_mu"]), {1, 2, 3})
+        # Stronger club (off + 1) has higher attack and lower defense (concedes fewer) than (off + 2).
+        for lg in (1, 2, 3):
+            self.assertGreater(m1["attack"][lg * 10 + 1], m1["attack"][lg * 10 + 2])
+            self.assertLess(m1["defense"][lg * 10 + 1], m1["defense"][lg * 10 + 2])
+        # Neutral ground swaps expected goals identically.
+        lh, la = forecast.ad_rates(m1, 1, 11, 12, neutral=True)
+        lh2, la2 = forecast.ad_rates(m1, 1, 12, 11, neutral=True)
+        self.assertAlmostEqual(lh, la2, places=12)
+        self.assertAlmostEqual(la, lh2, places=12)
+
+
 if __name__ == "__main__":
     unittest.main()

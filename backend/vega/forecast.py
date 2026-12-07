@@ -199,18 +199,19 @@ def fit_attack_defense(matches, *, as_of=None, half_life_days=365.0, ridge=0.05,
     dfn = {t: 0.0 for t in teams}
     home_adv = 0.25 if scope == "clubs" else 0.15
     weighted = []
+    by_league = defaultdict(list)
     for lg, h, a, neutral, hg, ag, day in matches:
         age = max(0.0, float((as_of - day).days))
         w = exp(-decay_xi * age)
-        weighted.append((lg, h, a, bool(neutral), float(hg), float(ag), w))
+        row = (lg, h, a, bool(neutral), float(hg), float(ag), w)
+        weighted.append(row)
+        by_league[lg].append(row)
     # Coordinate Newton-Raphson updates with L2 ridge and zero-sum centering
     for _ in range(iterations):
         # Update league intercepts
         for lg in leagues:
             num = den = 0.0
-            for m_lg, h, a, neutral, hg, ag, w in weighted:
-                if m_lg != lg:
-                    continue
+            for _, h, a, neutral, hg, ag, w in by_league[lg]:
                 lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
                 la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
                 num += w * ((hg - lh) + (ag - la))
@@ -1575,11 +1576,16 @@ def refresh(conn, season):
         strengths = dict(conn.execute("SELECT DISTINCT ON (team_id) team_id, elo FROM agg.team_power ORDER BY team_id, season_id DESC").fetchall())
         now = conn.execute("SELECT now()").fetchone()[0]
         # Probable-lineup inputs for pre-kickoff shrunk lineup shifts (when no confirmed line-ups exist yet).
+        from . import lineup as _lu
+
         lu_model = conn.execute("SELECT elo_per_unit FROM agg.lineup_models ORDER BY fitted_at DESC, id DESC LIMIT 1").fetchone()
         elo_per_unit = float(lu_model[0]) if lu_model and lu_model[0] is not None else None
         usual_sums = {
             t: float(tot) / int(n)
-            for t, n, tot in conn.execute("SELECT team_id, lineups, total FROM agg.lineup_usuals WHERE season_id = %s AND lineups > 0", (season,)).fetchall()
+            for t, n, tot in conn.execute(
+                "SELECT team_id, lineups, total FROM agg.lineup_usuals WHERE season_id = %s AND lineups >= %s",
+                (season, _lu.MIN_HISTORY),
+            ).fetchall()
         } if elo_per_unit is not None else {}
         prob_starters = defaultdict(list)
         if elo_per_unit is not None and usual_sums:
@@ -1593,13 +1599,20 @@ def refresh(conn, season):
                 prob_starters[(mid, tid)].append(pid)
         prob_rates = {}
         if prob_starters:
-            from . import lineup as _lu
             need_pids = sorted({pid for pids in prob_starters.values() for pid in pids})
+            measured_gks = {
+                pid
+                for (pid,) in conn.execute(
+                    "SELECT player_id FROM agg.player_level WHERE season_id = %s AND player_id = ANY(%s) AND measured IS TRUE",
+                    (season, need_pids),
+                ).fetchall()
+            }
             acc_p = defaultdict(lambda: [0.0, 0.0, None])
             for pid, role, own, mins in conn.execute(
                 """SELECT player_id, role, own_total, minutes
                    FROM agg.player_power
-                   WHERE season_id IN (%s, %s) AND player_id = ANY(%s) AND own_total IS NOT NULL""",
+                   WHERE season_id IN (%s, %s) AND player_id = ANY(%s) AND own_total IS NOT NULL
+                   ORDER BY season_id DESC""",
                 (season, season - 1, need_pids),
             ).fetchall():
                 acc_p[pid][0] += float(own)
@@ -1607,8 +1620,13 @@ def refresh(conn, season):
                 if acc_p[pid][2] is None:
                     acc_p[pid][2] = role
             for pid, (own, mins, role) in acc_p.items():
-                if role != "goalkeeper" and mins > 0:
-                    prob_rates[pid] = _lu.own_rate(own, mins)
+                if mins <= 0:
+                    continue
+                if role == "goalkeeper":
+                    if pid in measured_gks:
+                        prob_rates[pid] = _lu.GK_WEIGHT * _lu.rate(own, mins)
+                else:
+                    prob_rates[pid] = _lu.rate(own, mins)
     # A cup source's copy of a club plays at its club's strength before the identity pass merges it.
     from .sources import identity
 
@@ -1641,7 +1659,8 @@ def refresh(conn, season):
     for r in upcoming if model else []:
         # The form and shrunk probable-lineup shifts count for matches within FORM_HORIZON.
         near = r[10] is not None and r[10] <= now + FORM_HORIZON
-        shifts = [form_shift(weights, present.get(team)) if near else 0.0 for team in (r[2], r[3])]
+        form_shifts = [form_shift(weights, present.get(team)) if near else 0.0 for team in (r[2], r[3])]
+        shifts = list(form_shifts)
         if near and elo_per_unit is not None:
             for idx, team in enumerate((r[2], r[3])):
                 starters = prob_starters.get((r[0], team))
@@ -1654,14 +1673,16 @@ def refresh(conn, season):
         if ad_src is not None and ad_cnt[r[2]] >= 5 and ad_cnt[r[3]] >= 5:
             lh, la = ad_rates(ad_src, comp_id, r[2], r[3], neutral=bool(r[4]))
             shift_delta = (shifts[0] - shifts[1]) / 400.0
-            lh = max(0.05, min(6.0, lh * exp(model["home"][1] * shift_delta)))
-            la = max(0.05, min(6.0, la * exp(-model["away"][1] * shift_delta)))
+            lh = max(0.05, min(6.0, lh * exp(max(-5.0, min(5.0, model["home"][1] * shift_delta)))))
+            la = max(0.05, min(6.0, la * exp(max(-5.0, min(5.0, -model["away"][1] * shift_delta)))))
             grid = score_grid(lh, la, ad_src["rho"])
             h_p, d_p, a_p = outcome(grid)
             pred = {"home": h_p, "draw": d_p, "away": a_p, "home_goals": lh, "away_goals": la, "score": likely_score(grid)}
         else:
             pred = forecast(model, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], r[4])
-        forecasts.append((r[0], pred, strengths[r[2]], strengths[r[3]], shifts))
+        # Keep pure form shifts in agg.match_forecasts.(home_form, away_form) so confirmed lineups
+        # (lineup.forecast_matches) never double-count the pre-kickoff probable-lineup shift.
+        forecasts.append((r[0], pred, strengths[r[2]], strengths[r[3]], form_shifts))
     # A league's matches of a round still open wait for the round's close (rounds.py).
     from .rounds import open_league_matches
 

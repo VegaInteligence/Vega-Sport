@@ -807,6 +807,48 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(forecast.refresh(self.db, 2025), (0, 0))
         self.assertEqual(self.one("SELECT (SELECT count(*) FROM agg.match_forecasts), (SELECT count(*) FROM agg.season_projections)"), (0, 0))
 
+    def test_zzzz_probable_lineup_shift_is_applied_without_double_counting_form(self):
+        # Regression: forecast.refresh() used to call non-existent lineup.own_rate() whenever
+        # agg.match_probable_lineups had rows for the season, crashing 2026/2027 projections.
+        from vega import forecast, lineup, power
+
+        x = self.db.execute
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,kickoff_at)
+             VALUES (9109,1,2025,'pitchapi','not_started',1,2, now() + interval '2 days')""")
+        team1_players = [
+            pid for (pid,) in x("SELECT player_id FROM agg.player_power WHERE season_id = 2025 AND team_id = 1 AND own_total IS NOT NULL ORDER BY player_id LIMIT 11").fetchall()
+        ]
+        self.assertEqual(len(team1_players), 11)
+        x("INSERT INTO agg.lineup_models(version, matches, rated, elo_per_unit, elo_per_unit_error) VALUES (%s, 3000, 3000, 45.0, 3.0)", (lineup.MODEL_VERSION,))
+        x("INSERT INTO agg.lineup_usuals(season_id, team_id, lineups, total) VALUES (2025, 1, 8, -80.0)")
+        x("""INSERT INTO agg.match_probable_lineups(match_id, season_id, team_id, side, method, computed_at, basis_lineups, basis_from, basis_to, formation)
+             VALUES (9109, 2025, 1, 'home', 'probable-v1', now(), 8, '2025-09-01', '2025-11-01', '4-3-3')""")
+        for ord_i, pid in enumerate(team1_players, 1):
+            x("""INSERT INTO agg.match_probable_lineup_players(match_id, team_id, player_id, role, ord, share)
+                 VALUES (9109, 1, %s, 'starter', %s, 1.0)""", (pid, ord_i))
+        minimum, forecast.MIN_FIT = forecast.MIN_FIT, 20
+        p_minimum, power.MIN_FIT = power.MIN_FIT, 20
+        try:
+            self.assertGreaterEqual(forecast.refresh(self.db, 2025)[0], 1)
+            with_prob = self.one("SELECT home_win, home_goals, home_form, away_form FROM agg.match_forecasts WHERE match_id = 9109")
+            x("DELETE FROM agg.match_probable_lineups WHERE match_id = 9109")
+            forecast.refresh(self.db, 2025)
+            without_prob = self.one("SELECT home_win, home_goals, home_form, away_form FROM agg.match_forecasts WHERE match_id = 9109")
+            self.assertGreater(with_prob[0], without_prob[0])
+            self.assertGreater(with_prob[1], without_prob[1])
+            # Stored form shift must stay identical (probable-lineup shift is not folded into home_form).
+            self.assertAlmostEqual(with_prob[2], without_prob[2], places=6)
+            self.assertAlmostEqual(with_prob[3], without_prob[3], places=6)
+        finally:
+            forecast.MIN_FIT = minimum
+            power.MIN_FIT = p_minimum
+            x("DELETE FROM agg.match_probable_lineups WHERE match_id = 9109")
+            x("DELETE FROM agg.lineup_usuals WHERE season_id = 2025 AND team_id = 1")
+            x("DELETE FROM agg.lineup_models")
+            x("DELETE FROM core.matches WHERE id = 9109")
+            x("DELETE FROM agg.match_forecast_log WHERE match_id = 9109")
+            forecast.refresh(self.db, 2025)
+
     def test_zzzz_the_forecasts_published_are_kept(self):
         # 194 (FAILURE_MODES.md §89.1): the last forecast written before a match's kick-off stays once it is played.
         from vega import forecast
