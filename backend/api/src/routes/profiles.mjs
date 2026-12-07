@@ -1016,15 +1016,20 @@ async function profileAnswer(read, path, params, now = Date.now) {
       validateParams(params, ["season"]);
       const season = params.get("season");
       if (!/^\d{4}\/\d{4}$/.test(season || "")) reject(400, "Paramètre invalide.");
+      // core.seasons enforces id = start year (YYYY/YYYY+1), so binding $3 enables plan-time partition pruning
+      // across core.match_events, core.lineup_players, and core.player_match_stats while still verifying
+      // existence via api.season_keys in the same single data query (preserving strict 2-statement budget).
+      const seasonId = Number(season.slice(0, 4));
       const [{ matches, substitutes }] = await read(
         `WITH k AS MATERIALIZED (
-           SELECT (SELECT sk.season_id FROM api.season_keys sk WHERE sk.season=$2) AS season_id,
-                  api.internal_id('team',$1) AS team_key
+           SELECT sk.season_id, api.internal_id('team',$1) AS team_key
+           FROM api.season_keys sk WHERE sk.season=$2
          ),
          decisive AS MATERIALIZED (
            SELECT player_key, count(*) AS entries, sum(minutes) AS minutes, sum(goals) AS goals, sum(assists) AS assists
            FROM api.team_substitute_matches
-           WHERE season_id=(SELECT season_id FROM k) AND team_key=(SELECT team_key FROM k)
+           WHERE season_id=$3::smallint AND EXISTS (SELECT 1 FROM k WHERE k.season_id=$3::smallint)
+             AND team_key=(SELECT team_key FROM k)
            GROUP BY player_key
            HAVING sum(goals) + sum(assists) > 0
          )
@@ -1033,7 +1038,8 @@ async function profileAnswer(read, path, params, now = Date.now) {
              'change_minute', m.change_minute, 'goals_for_then', m.goals_for_then, 'goals_against_then', m.goals_against_then,
              'goals_for', m.goals_for, 'goals_against', m.goals_against, 'complete', m.complete
            )) FROM api.team_change_matches m
-              WHERE m.season_id=(SELECT season_id FROM k) AND m.team_key=(SELECT team_key FROM k)), '[]'::json) AS matches,
+              WHERE m.season_id=$3::smallint AND EXISTS (SELECT 1 FROM k WHERE k.season_id=$3::smallint)
+                AND m.team_key=(SELECT team_key FROM k)), '[]'::json) AS matches,
            coalesce((SELECT json_agg(json_build_object(
              'id', s.id, 'name', s.name, 'image_url', s.image_url, 'entries', s.entries,
              'minutes', s.minutes, 'goals', s.goals, 'assists', s.assists
@@ -1043,7 +1049,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
              ORDER BY d.goals + d.assists DESC, d.goals DESC, d.minutes, p.name, d.player_key
              LIMIT ${SUBSTITUTES_SHOWN}
            ) s), '[]'::json) AS substitutes`,
-        [changes[1], season],
+        [changes[1], season, seasonId],
       );
       const impact = changeImpact(matches);
       if (!impact.matches) reject(404, "Donnée indisponible.");

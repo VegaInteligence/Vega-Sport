@@ -8,16 +8,18 @@ import { fileURLToPath } from "node:url";
 import { createRankingRoute } from "../src/routes/rankings.mjs";
 import { createNationRoute, NATIONS_SPEC } from "../src/routes/nations.mjs";
 import { createMatchRoute } from "../src/routes/matches.mjs";
-import { createHomeReadRoute, createHomeLocalRoute } from "../src/routes/home.mjs";
+import { createHomeReadRoute, createHomeLocalRoute, homeReadQuery, homeFavouritesQuery } from "../src/routes/home.mjs";
 import { createPlayerReadRoute, playerRollupQuery, parsePlayerRead } from "../src/routes/players.mjs";
 import { actorQuery, createActorRoute } from "../src/routes/actors.mjs";
 import { clubReadQuery, parseClubRead } from "../src/routes/clubs.mjs";
+import { createProfileRoute } from "../src/routes/profiles.mjs";
 import { matchRecordColumns } from "../src/match-record.mjs";
 import { createDataVersions, VERSION_SQL } from "../src/data-versions.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SQL_215 = path.resolve(HERE, "../../sql/215_perf_read_api_hotpaths.sql");
 const SQL_217 = path.resolve(HERE, "../../sql/217_perf_players_and_clubs.sql");
+const SQL_218 = path.resolve(HERE, "../../sql/218_perf_home_and_substitutions.sql");
 const RESTORE_PY = path.resolve(HERE, "../../vega/open_matchday_restore.py");
 
 test("215_perf_read_api_hotpaths.sql declares lock_timeout, covering indexes, lean views, grants, and REVIEWED_SCHEMAS", () => {
@@ -329,4 +331,150 @@ test("match-record.mjs, clubs.mjs, and players.mjs use 217 lean views & HAVING p
   const minAvgParams = new URLSearchParams("season=2026/2027&leagues=all&minutes=60");
   const { sql: minAvgSql } = playerRollupQuery(parsePlayerRead(minAvgParams), minAvgParams, { seasonId: 2026, ids: [1] });
   assert.match(minAvgSql, /nullif\(sum\(r\.matches\)::int,0\)/, "minutes HAVING must guard against division by zero with nullif()");
+});
+
+test("218_perf_home_and_substitutions.sql declares lock_timeout, covering indexes, autovacuum, lean views, grants, and REVIEWED_SCHEMAS", () => {
+  const sql = fs.readFileSync(SQL_218, "utf8");
+  assert.match(sql, /SET LOCAL lock_timeout = '3s';/);
+  assert.doesNotMatch(sql, /^--\s*vega:online\b/m, "index migration on core.*/agg.* must not be marked vega:online");
+
+  for (const idx of [
+    "team_power_season_scope_run",
+    "player_level_season_run",
+    "player_power_season_run",
+    "player_match_stats_player_season_played_cover",
+    "matches_season_id_meta_cover",
+    "lineup_players_subs_cover",
+    "player_match_stats_played_goals_cover",
+    "match_events_change_cover",
+  ]) {
+    assert.ok(sql.includes(idx), `migration 218 must create index ${idx}`);
+  }
+
+  for (const tbl of ["agg.player_season_stats", "agg.player_grade_editions", "agg.player_list_editions"]) {
+    assert.ok(sql.includes(`ALTER TABLE ${tbl}`), `migration 218 must tune autovacuum reloptions on ${tbl}`);
+  }
+
+  for (const view of [
+    "api.team_change_matches",
+    "api.player_identities",
+    "api.team_identities",
+    "api.home_graded_appearances",
+    "api.home_leader_matches",
+    "api.home_finishing_stats",
+    "api.home_player_played",
+  ]) {
+    assert.ok(sql.includes(`CREATE OR REPLACE VIEW ${view}`), `migration 218 must define ${view}`);
+  }
+  assert.match(sql, /GRANT SELECT ON[\s\S]*api\.home_player_played[\s\S]*TO vega_read;/);
+  assert.match(sql, /SELECT ops\.track_data_changes\(\);/);
+
+  const restorePy = fs.readFileSync(RESTORE_PY, "utf8");
+  assert.ok(restorePy.includes('"218_perf_home_and_substitutions.sql"'), "open_matchday_restore.REVIEWED_SCHEMAS must list 218");
+});
+
+test("home.mjs, profiles.mjs, players.mjs, and actors.mjs use 218 lean views, LIMIT 1 freshness, and bound season pruning", async () => {
+  const now = Date.parse("2026-12-06T12:00:00Z");
+
+  // 1. homeReadQuery uses api.home_leader_matches, api.home_finishing_stats, api.home_match_dates for leader_apps, and drops week_apps source_order sort.
+  const homeQ = homeReadQuery(
+    { scope: { season: "2026/2027", leagueIds: null }, archive: false },
+    new URLSearchParams("season=2026/2027&leagues=all"),
+    now,
+    { seasonId: 2026, ids: [1, 2] },
+  );
+  assert.ok(homeQ.sql.includes("FROM api.home_finishing_stats"), "finishing_stats must read lean api.home_finishing_stats");
+  assert.ok(homeQ.sql.includes("FROM api.home_leader_matches"), "leader_raw must read covering IOS api.home_leader_matches");
+  assert.doesNotMatch(homeQ.sql, /FROM api\.home_player_matches\b/, "homeReadQuery must not scan api.home_player_matches across all leaders");
+  assert.doesNotMatch(homeQ.sql, /row_number\(\) OVER\(ORDER BY w\.league_id/, "week_apps must not run a global row_number sort");
+  assert.ok(homeQ.sql.includes("JOIN api.player_identities pi ON pi.player_key=l.player_id"), "identities must resolve names/photos once per leader via api.player_identities");
+
+  // 2. homeFavouritesQuery collapses 4 player_appearances scans into single followed_played on api.home_player_played + home_match_dates fixture pre-filtering.
+  const favQ = homeFavouritesQuery(
+    {
+      scope: { season: "2026/2027", leagueIds: null },
+      archive: false,
+      personalTeams: ["t_32jSEF"],
+      personalPlayers: ["p_2e0FPo"],
+    },
+    new URLSearchParams("season=2026/2027&leagues=all&personalTeams=t_32jSEF&personalPlayers=p_2e0FPo"),
+    now,
+    { seasonId: 2026, ids: [1, 2] },
+  );
+  assert.ok(favQ.sql.includes("followed_played AS MATERIALIZED"), "homeFavouritesQuery must materialize followed_played once");
+  assert.ok(favQ.sql.includes("JOIN api.home_player_played"), "followed_played must read single-branch api.home_player_played");
+  assert.doesNotMatch(favQ.sql, /\b(?:FROM|JOIN)\s+api\.player_appearances\b/, "homeFavouritesQuery must not scan 10-table api.player_appearances");
+  assert.ok(favQ.sql.includes("favourite_fixture_ids AS MATERIALIZED"), "favourite_fixtures must pre-filter match IDs on api.home_match_dates");
+  assert.ok(favQ.sql.includes("your_next_ids AS MATERIALIZED"), "your_next must pre-filter match IDs on api.home_match_dates");
+  assert.ok(favQ.sql.includes("your_matches AS MATERIALIZED"), "your_matches CTE name must stay intact for GH220-t");
+
+  // 3. homeVersion, players resolveDirectoryState, and actors clubScoresFreshness use ORDER BY r.finished_at DESC NULLS LAST LIMIT 1.
+  const homeQueries = [];
+  const homeRead = async (sql) => {
+    homeQueries.push(sql);
+    if (sql.includes("/*vega:v2:home*/")) return [{ generation: "1", published_at: "2026-12-06T00:00:00Z", records: {} }];
+    return [{ editions: [], extra: [], season_id: 2026, ids: [1] }];
+  };
+  await createHomeReadRoute(homeRead, () => now)(
+    new Request("https://api.test/api/read/home?season=2026/2027&leagues=l_3FJFUl"),
+    "/api/read/home",
+    new URLSearchParams("season=2026/2027&leagues=l_3FJFUl"),
+  );
+  assert.match(homeQueries[0], /ORDER BY r\.finished_at DESC NULLS LAST LIMIT 1/, "homeVersion must stop at newest power run");
+  assert.doesNotMatch(homeQueries[0], /SELECT max\(r\.finished_at\)/, "homeVersion must not scan all historical runs with max(r.finished_at)");
+
+  const playerQueries = [];
+  const playerRead = async (sql) => {
+    playerQueries.push(sql);
+    if (sql.includes("AS power_at")) return [{ season_id: 2026, ids: [1], pub_gen: "1", editions: [], list: [0, 0, 0, 0], power_at: null }];
+    return [{ generation: "1", published_at: "2026-12-06T00:00:00Z", total: 0, players: [], teams: [], power: [] }];
+  };
+  await createPlayerReadRoute(playerRead, () => now)(
+    new Request("https://api.test/api/read/players?season=2026/2027&leagues=all"),
+    "/api/read/players",
+    new URLSearchParams("season=2026/2027&leagues=all"),
+  );
+  const dirSql = playerQueries.find((q) => q.includes("AS power_at"));
+  assert.equal((dirSql.match(/ORDER BY r\.finished_at DESC NULLS LAST LIMIT 1/g) || []).length, 2, "players freshness must use LIMIT 1 for both power and level runs");
+  assert.doesNotMatch(dirSql, /SELECT max\(r\.finished_at\)/, "players freshness must not scan all historical runs");
+
+  const actorQueries = [];
+  const actorRead = async (sql) => {
+    actorQueries.push(sql);
+    if (sql.includes("api.internal_id")) return [{ season_id: 2026, ids: [1], actor: 42 }];
+    if (sql.includes("AS editions")) return [{ editions: [], extra: null }];
+    return [{ generation: "1", total: 0, fixtures: [], records: [], appearances: [], teams: [], competitions: [], player_scores: {} }];
+  };
+  await createActorRoute(actorRead, { clock: () => now })(
+    new Request("https://api.test/api/read/club?season=2026/2027&leagues=all&team=t_32jSEF&include=appearances"),
+    "/api/read/club",
+    new URLSearchParams("season=2026/2027&leagues=all&team=t_32jSEF&include=appearances"),
+  );
+  const clubVerSql = actorQueries.find((q) => q.includes("AS editions"));
+  assert.equal((clubVerSql.match(/ORDER BY r\.finished_at DESC NULLS LAST LIMIT 1/g) || []).length, 2, "club freshness must use LIMIT 1 for both level and power runs");
+  assert.doesNotMatch(clubVerSql, /SELECT max\(r\.finished_at\)/, "club freshness must not scan all historical runs");
+
+  // 4. profiles.mjs /api/teams/{id}/substitutions binds seasonId ($3::smallint) for plan-time partition pruning in 2 statements.
+  const subQueries = [];
+  const subRead = async (sql, values) => {
+    subQueries.push({ sql, values });
+    if (sql === VERSION_SQL) return [{ version: "v1" }];
+    return [{
+      matches: [{ change_minute: 62, goals_for_then: 1, goals_against_then: 1, goals_for: 2, goals_against: 1, complete: true }],
+      substitutes: [{ id: "p_2e0FPo", name: "Super Sub", image_url: null, entries: 5, minutes: 120, goals: 2, assists: 1 }],
+    }];
+  };
+  const versioned = createDataVersions(subRead, { strict: true });
+  const profileRoute = createProfileRoute(subRead, { versioned });
+  const subRes = await profileRoute(
+    new Request("https://api.test/api/teams/t_0tnX1I/substitutions?season=2026/2027"),
+    "/api/teams/t_0tnX1I/substitutions",
+    new URLSearchParams("season=2026/2027"),
+  );
+  assert.equal(subRes.status, 200);
+  assert.equal(subQueries.length, 2, "/api/teams/{id}/substitutions must stay strictly 2 SQL statements");
+  const subData = subQueries.find((q) => q.sql !== VERSION_SQL);
+  assert.deepEqual(subData.values, ["t_0tnX1I", "2026/2027", 2026], "substitutions must bind integer seasonId as $3");
+  assert.equal((subData.sql.match(/season_id=\$3::smallint/g) || []).length, 4, "substitutions must pin $3::smallint on both views and existence checks");
+  assert.doesNotMatch(subData.sql, /season_id=\(SELECT season_id FROM k\)/, "substitutions must not use InitPlan season_id pruning");
 });

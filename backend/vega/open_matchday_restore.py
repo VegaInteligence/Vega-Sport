@@ -190,6 +190,10 @@ REFS = {
 # 217 adds covering indexes on core.lineup_players, core.player_match_stats, agg.player_list_teams, and
 # agg.player_list_positions, appends inline public-ID columns to api.match_shots, and adds lean read-only views
 # api.match_player_summary and api.club_directory_sides; no new table, no column of core.matches or agg.power_runs.
+# 218 adds covering/run indexes on agg.team_power, agg.player_level, agg.player_power, core.player_match_stats,
+# core.matches, and core.lineup_players, optimizes api.team_change_matches/player_identities/team_identities/home_graded_appearances,
+# adds lean read-only views api.home_leader_matches, api.home_finishing_stats, and api.home_player_played, and tunes
+# autovacuum reloptions on agg.player_season_stats/player_grade_editions/player_list_editions; no new table, no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -217,7 +221,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "214_award_v22_trophy_families.sql",
                     "215_perf_read_api_hotpaths.sql",
                     "216_home_read_timeout_and_freshness.sql",
-                    "217_perf_players_and_clubs.sql")
+                    "217_perf_players_and_clubs.sql",
+                    "218_perf_home_and_substitutions.sql")
 
 
 class Refusal(RuntimeError):

@@ -1153,10 +1153,12 @@ export async function resolveDirectoryState(read, scope, now) {
        (SELECT json_build_array(count(*),sum(r.matches),sum(r.total_minutes),sum(r.unknown_matches)) FROM api.player_list_editions r
          WHERE r.season_id=ed.season_id AND r.competition_season_id=ANY(ed.ids)) AS list,
        greatest(
-         (SELECT max(r.finished_at) FROM api.power_run_times r WHERE r.season_id=ed.season_id AND r.kind='players'
-           AND EXISTS(SELECT 1 FROM api.power_players_keys w WHERE w.season_id=ed.season_id AND w.run_id=r.id)),
-         (SELECT max(r.finished_at) FROM api.level_run_times r WHERE r.season_id=ed.season_id
-           AND EXISTS(SELECT 1 FROM api.player_levels_keys l WHERE l.season_id=ed.season_id AND l.run_id=r.id))
+         (SELECT r.finished_at FROM api.power_run_times r WHERE r.season_id=ed.season_id AND r.kind='players'
+           AND EXISTS(SELECT 1 FROM api.power_players_keys w WHERE w.season_id=ed.season_id AND w.run_id=r.id)
+           ORDER BY r.finished_at DESC NULLS LAST LIMIT 1),
+         (SELECT r.finished_at FROM api.level_run_times r WHERE r.season_id=ed.season_id
+           AND EXISTS(SELECT 1 FROM api.player_levels_keys l WHERE l.season_id=ed.season_id AND l.run_id=r.id)
+           ORDER BY r.finished_at DESC NULLS LAST LIMIT 1)
        ) AS power_at
      FROM ed`,
     [scope.season, scope.leagueIds],

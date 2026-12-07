@@ -41,10 +41,12 @@ const ACTOR = { player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/, club: /^t_(?:[A-Za-z0-9
 
 const clubScoresFreshness = (season) =>
   `SELECT greatest(
-    (SELECT max(r.finished_at) FROM api.level_run_times r WHERE r.season_id=${season}
-      AND EXISTS(SELECT 1 FROM api.player_levels_keys l WHERE l.season_id=${season} AND l.run_id=r.id)),
-    (SELECT max(r.finished_at) FROM api.power_run_times r WHERE r.season_id=${season} AND r.kind='players'
-      AND EXISTS(SELECT 1 FROM api.power_players_keys w WHERE w.season_id=${season} AND w.run_id=r.id))
+    (SELECT r.finished_at FROM api.level_run_times r WHERE r.season_id=${season}
+      AND EXISTS(SELECT 1 FROM api.player_levels_keys l WHERE l.season_id=${season} AND l.run_id=r.id)
+      ORDER BY r.finished_at DESC NULLS LAST LIMIT 1),
+    (SELECT r.finished_at FROM api.power_run_times r WHERE r.season_id=${season} AND r.kind='players'
+      AND EXISTS(SELECT 1 FROM api.power_players_keys w WHERE w.season_id=${season} AND w.run_id=r.id)
+      ORDER BY r.finished_at DESC NULLS LAST LIMIT 1)
   )`;
 
 /** The club's matches to come in the scope and their forecasts, as one value. forecast.refresh
