@@ -1375,4 +1375,22 @@ export default Object.freeze({
     "Did Arsenal deserve to win their last match, and who stood out?",
   "account.ai.prompt5":
     "Which teams have the easiest next 5 fixtures?",
+  "account.profile.sectionLede":
+    "How you appear on Vega Sport and the address you sign in with.",
+  "account.settingsLede":
+    "Appearance, language and region across every page of the site.",
+  "account.fantasy.sectionLede":
+    "Link your fantasy teams so your players stand out across tables, fixtures and match pages.",
+  "account.favouritesLede":
+    "The clubs, players, nations and competitions you follow, synced across your devices.",
+  "account.security.sectionLede":
+    "Your password, sign-in methods and a copy of your data.",
+  "account.sessions.sectionLede":
+    "Devices currently signed in to your account.",
+  "account.notif.summaryLede":
+    "Updates live as you change the switches above.",
+  "account.ai.yourPlan":
+    "Your plan",
+  "account.ai.promptsLede":
+    "Copy a prompt, then paste it into your assistant.",
 });

@@ -1391,4 +1391,22 @@ export default Object.freeze({
     "Verdiende Arsenal zijn laatste wedstrijd te winnen, en wie viel op?",
   "account.ai.prompt5":
     "Welke teams hebben de makkelijkste komende 5 wedstrijden?",
+  "account.profile.sectionLede":
+    "Hoe je op Vega Sport verschijnt en het adres waarmee je inlogt.",
+  "account.settingsLede":
+    "Weergave, taal en regio op alle pagina’s van de site.",
+  "account.fantasy.sectionLede":
+    "Koppel je fantasyteams zodat je spelers opvallen in standen, het programma en wedstrijdpagina’s.",
+  "account.favouritesLede":
+    "De clubs, spelers, landenteams en competities die je volgt, gesynchroniseerd op al je apparaten.",
+  "account.security.sectionLede":
+    "Je wachtwoord, je inlogmethoden en een kopie van je gegevens.",
+  "account.sessions.sectionLede":
+    "Apparaten die op dit moment bij je account zijn ingelogd.",
+  "account.notif.summaryLede":
+    "Wordt live bijgewerkt zodra je de schakelaars hierboven wijzigt.",
+  "account.ai.yourPlan":
+    "Jouw abonnement",
+  "account.ai.promptsLede":
+    "Kopieer een vraag en plak die in je assistent.",
 });

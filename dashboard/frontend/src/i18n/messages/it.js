@@ -1388,4 +1388,22 @@ export default Object.freeze({
     "L'Arsenal meritava di vincere l'ultima partita e chi si è distinto?",
   "account.ai.prompt5":
     "Quali squadre hanno le prossime 5 partite più abbordabili?",
+  "account.profile.sectionLede":
+    "Come appari su Vega Sport e l’indirizzo con cui accedi.",
+  "account.settingsLede":
+    "Aspetto, lingua e regione su tutte le pagine del sito.",
+  "account.fantasy.sectionLede":
+    "Collega le tue squadre Fantasy per mettere in risalto i tuoi giocatori in classifiche, calendario e pagine partita.",
+  "account.favouritesLede":
+    "I club, i giocatori, le nazionali e le competizioni che segui, sincronizzati su tutti i tuoi dispositivi.",
+  "account.security.sectionLede":
+    "La tua password, i metodi di accesso e una copia dei tuoi dati.",
+  "account.sessions.sectionLede":
+    "I dispositivi attualmente connessi al tuo account.",
+  "account.notif.summaryLede":
+    "Si aggiorna in tempo reale quando modifichi gli interruttori qui sopra.",
+  "account.ai.yourPlan":
+    "Il tuo piano",
+  "account.ai.promptsLede":
+    "Copia una domanda, poi incollala nel tuo assistente.",
 });

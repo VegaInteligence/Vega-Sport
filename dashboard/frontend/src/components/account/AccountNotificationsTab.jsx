@@ -1,16 +1,52 @@
 "use client";
-// Notifications tab of /compte (#notifications): device push toggle, notification channel matrix
-// (Match reports, Weekly digest), live "What you'll actually receive" summary, and transactional note.
+// Notifications tab of /compte (#notifications): the rollout notice, push on this device, the Push / Email matrix
+// (match reports, weekly digest), the live « what you will actually receive » preview that follows the followed
+// clubs and every switch, and the transactional footnote.
 import Link from "next/link";
-import { Bell, Info } from "lucide-react";
+import { Bell, BellRing, Check, Info, Minus, ShieldCheck } from "lucide-react";
 import { ToggleSwitch } from "../AccountParts.jsx";
+import { IconTile } from "./AccountUI.jsx";
 import { useI18n } from "../../i18n/I18nProvider.jsx";
 import { pluralKey } from "../../i18n/engine.js";
+
+/** The channels a summary state delivers through, for its chips. */
+const MATCH_CHANNELS = Object.freeze({
+  push_and_email: ["push", "email"],
+  push: ["push"],
+  email: ["email"],
+});
+/** The states that deliver nothing, said with a dash; push_needs_device is a warning. */
+const MATCH_TONE = Object.freeze({ push_and_email: "on", push: "on", email: "on", push_needs_device: "warn" });
+
+function SummaryRow({ title, tone, channels, t, children }) {
+  return (
+    <li className="account-summary-row" data-tone={tone}>
+      <span className="account-summary-icon" aria-hidden="true">
+        {tone === "on" ? <Check size={13} strokeWidth={2.4} /> : tone === "warn" ? <Info size={13} strokeWidth={2.2} /> : <Minus size={13} strokeWidth={2.4} />}
+      </span>
+      <div className="account-summary-body">
+        <p className="account-row-title">{title}</p>
+        <p className="account-hint">{children}</p>
+      </div>
+      {channels.length > 0 && (
+        <span className="account-summary-channels">
+          {channels.map((channel) => (
+            <span key={channel} className="account-pill account-pill-quiet">
+              {t(channel === "push" ? "account.notif.colPush" : "account.notif.colEmail")}
+            </span>
+          ))}
+        </span>
+      )}
+    </li>
+  );
+}
 
 export default function AccountNotificationsTab({ page }) {
   const { t } = useI18n();
   const { f, notifications, followedClubsCount } = page;
   const { prefs, devicePush, effective, setChannel, setDevicePush } = notifications;
+  const pushLabel = t("account.notif.colPush");
+  const emailLabel = t("account.notif.colEmail");
 
   const matchReportSummary = () => {
     switch (effective.matchReports) {
@@ -38,91 +74,86 @@ export default function AccountNotificationsTab({ page }) {
 
   return (
     <section id="notifications" className="account-stack" aria-labelledby="account-sec-notif">
-      <div className="account-info-strip" role="note">
+      <div className="account-note" role="note">
         <Info size={15} strokeWidth={1.8} aria-hidden="true" />
         <p>{t("account.notif.rolloutNotice")}</p>
       </div>
 
       {/* PUSH ON THIS DEVICE */}
-      <div className="account-card account-notif-device">
-        <div className="account-row-lead">
-          <span className="account-row-icon" aria-hidden="true">
-            <Bell size={16} strokeWidth={1.7} />
-          </span>
-          <div>
+      <div className="account-card account-device-card" data-on={devicePush ? "true" : undefined}>
+        <div className="account-row">
+          <IconTile icon={devicePush ? BellRing : Bell} tone={devicePush ? "accent" : undefined} />
+          <div className="account-row-body">
             <h2 id="account-sec-notif" className="account-row-title">
               {t("account.notif.devicePushTitle")}
             </h2>
             <p className="account-hint">{t("account.notif.devicePushSubtitle")}</p>
           </div>
+          <ToggleSwitch
+            id="account-device-push"
+            checked={devicePush}
+            onChange={setDevicePush}
+            label={t("account.notif.devicePushTitle")}
+          />
         </div>
-        <ToggleSwitch
-          id="account-device-push"
-          checked={devicePush}
-          onChange={setDevicePush}
-          label={t("account.notif.devicePushTitle")}
-        />
       </div>
 
       {/* WHAT YOU GET NOTIFIED ABOUT */}
-      <div className="account-card account-notif-card">
-        <div className="account-card-titlebar">
-          <h3>{t("account.notif.matrixTitle")}</h3>
-        </div>
-        <div className="account-notif-table" role="table" aria-label={t("account.notif.matrixTitle")}>
-          <div className="account-notif-row account-notif-head" role="row">
-            <div role="columnheader" aria-hidden="true" />
-            <div role="columnheader" className="account-notif-col">
-              {t("account.notif.colPush")}
+      <div className="account-card">
+        <div className="account-matrix" role="table" aria-label={t("account.notif.matrixTitle")}>
+          <div className="account-matrix-row account-matrix-head" role="row">
+            <div role="columnheader" className="account-matrix-title">
+              <h3>{t("account.notif.matrixTitle")}</h3>
             </div>
-            <div role="columnheader" className="account-notif-col">
-              {t("account.notif.colEmail")}
+            <div role="columnheader" className="account-matrix-col">
+              {pushLabel}
+            </div>
+            <div role="columnheader" className="account-matrix-col">
+              {emailLabel}
             </div>
           </div>
 
-          <div className="account-notif-row" role="row">
-            <div role="cell" className="account-notif-desc">
+          <div className="account-matrix-row" role="row">
+            <div role="cell" className="account-matrix-desc">
               <p className="account-row-title">{t("account.notif.matchReportsTitle")}</p>
               <p className="account-hint">{t("account.notif.matchReportsDesc")}</p>
-              <p className="account-hint account-notif-teamcount">
+              <p className="account-matrix-meta" data-empty={followedClubsCount > 0 ? undefined : "true"}>
                 {followedClubsCount > 0
-                  ? t(pluralKey("account.notif.followingClubs", followedClubsCount), {
-                      count: followedClubsCount,
-                    })
+                  ? t(pluralKey("account.notif.followingClubs", followedClubsCount), { count: followedClubsCount })
                   : t("account.notif.followClubHint")}
               </p>
             </div>
-            <div role="cell" className="account-notif-col">
+            <div role="cell" className="account-matrix-col">
               <ToggleSwitch
                 checked={prefs.matchReports.push}
                 onChange={(value) => setChannel("matchReports", "push", value)}
-                label={`${t("account.notif.matchReportsTitle")} — ${t("account.notif.colPush")}`}
+                label={`${t("account.notif.matchReportsTitle")} — ${pushLabel}`}
               />
             </div>
-            <div role="cell" className="account-notif-col">
+            <div role="cell" className="account-matrix-col">
               <ToggleSwitch
                 checked={prefs.matchReports.email}
                 onChange={(value) => setChannel("matchReports", "email", value)}
-                label={`${t("account.notif.matchReportsTitle")} — ${t("account.notif.colEmail")}`}
+                label={`${t("account.notif.matchReportsTitle")} — ${emailLabel}`}
               />
             </div>
           </div>
 
-          <div className="account-notif-row" role="row">
-            <div role="cell" className="account-notif-desc">
+          <div className="account-matrix-row" role="row">
+            <div role="cell" className="account-matrix-desc">
               <p className="account-row-title">{t("account.notif.newsletterTitle")}</p>
               <p className="account-hint">{t("account.notif.newsletterDesc")}</p>
             </div>
-            <div role="cell" className="account-notif-col">
+            <div role="cell" className="account-matrix-col">
               <span className="account-dash" aria-hidden="true">
                 —
               </span>
             </div>
-            <div role="cell" className="account-notif-col">
+            <div role="cell" className="account-matrix-col">
               <ToggleSwitch
                 checked={prefs.newsletter.email}
                 onChange={(value) => setChannel("newsletter", "email", value)}
-                label={`${t("account.notif.newsletterTitle")} — ${t("account.notif.colEmail")}`}
+                label={`${t("account.notif.newsletterTitle")} — ${emailLabel}`}
               />
             </div>
           </div>
@@ -130,27 +161,40 @@ export default function AccountNotificationsTab({ page }) {
       </div>
 
       {/* WHAT YOU'LL ACTUALLY RECEIVE */}
-      <div className="account-card account-notif-card">
-        <div className="account-card-titlebar">
-          <h3>{t("account.notif.summaryTitle")}</h3>
-        </div>
-        <div className="account-summary-rows">
-          <div className="account-summary-row">
-            <p className="account-row-title">{t("account.notif.matchReportsTitle")}</p>
-            <p className="account-hint">{matchReportSummary()}</p>
+      <div className="account-card account-summary-card">
+        <div className="account-card-head">
+          <div>
+            <h3>{t("account.notif.summaryTitle")}</h3>
+            <p className="account-hint">{t("account.notif.summaryLede")}</p>
           </div>
-          <div className="account-summary-row">
-            <p className="account-row-title">{t("account.notif.newsletterTitle")}</p>
-            <p className="account-hint">
-              {effective.newsletter === "email"
-                ? t("account.notif.receiveNewsletterEmail")
-                : t("account.notif.receiveNewsletterOff")}
-            </p>
-          </div>
+          <span className="account-dot is-ok is-live" aria-hidden="true" />
         </div>
+        <ul className="account-summary" aria-live="polite">
+          <SummaryRow
+            t={t}
+            title={t("account.notif.matchReportsTitle")}
+            tone={MATCH_TONE[effective.matchReports] || "off"}
+            channels={MATCH_CHANNELS[effective.matchReports] || []}
+          >
+            {matchReportSummary()}
+          </SummaryRow>
+          <SummaryRow
+            t={t}
+            title={t("account.notif.newsletterTitle")}
+            tone={effective.newsletter === "email" ? "on" : "off"}
+            channels={effective.newsletter === "email" ? ["email"] : []}
+          >
+            {effective.newsletter === "email"
+              ? t("account.notif.receiveNewsletterEmail")
+              : t("account.notif.receiveNewsletterOff")}
+          </SummaryRow>
+        </ul>
       </div>
 
-      <p className="account-footnote">{t("account.notif.transactionalFootnote")}</p>
+      <p className="account-footnote">
+        <ShieldCheck size={14} strokeWidth={1.8} aria-hidden="true" />
+        <span>{t("account.notif.transactionalFootnote")}</span>
+      </p>
     </section>
   );
 }

@@ -1390,4 +1390,22 @@ export default Object.freeze({
     "Hat Arsenal sein letztes Spiel verdient gewonnen, und wer stach heraus?",
   "account.ai.prompt5":
     "Welche Teams haben die leichtesten nächsten 5 Spiele?",
+  "account.profile.sectionLede":
+    "So erscheinst du auf Vega Sport – und die Adresse, mit der du dich anmeldest.",
+  "account.settingsLede":
+    "Darstellung, Sprache und Region für alle Seiten der Website.",
+  "account.fantasy.sectionLede":
+    "Verknüpfe deine Fantasy-Teams, damit deine Spieler in Tabellen, Spielplänen und Spielseiten hervorstechen.",
+  "account.favouritesLede":
+    "Die Vereine, Spieler, Nationalteams und Wettbewerbe, denen du folgst – auf all deinen Geräten synchronisiert.",
+  "account.security.sectionLede":
+    "Dein Passwort, deine Anmeldemethoden und eine Kopie deiner Daten.",
+  "account.sessions.sectionLede":
+    "Geräte, die gerade bei deinem Konto angemeldet sind.",
+  "account.notif.summaryLede":
+    "Aktualisiert sich live, sobald du die Schalter oben änderst.",
+  "account.ai.yourPlan":
+    "Dein Tarif",
+  "account.ai.promptsLede":
+    "Kopiere eine Frage und füge sie in deinen Assistenten ein.",
 });

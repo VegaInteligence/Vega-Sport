@@ -4,6 +4,7 @@
 // deletion, sign-out, sync notices, and accessible toggle switches.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { Download, KeyRound, LogOut, Monitor, Moon, Sun, Trash2 } from "lucide-react";
 import HomeCountryMenu from "./HomeCountryMenu.jsx";
 import { FollowedCompetitionsPicker } from "./CompetitionPicker.jsx";
 import { useAccount } from "../hooks/useAccount.js";
@@ -406,7 +407,7 @@ export function useAccountPage() {
   };
 }
 
-/** Accessible on/off switch matching Vega's crisp design system. */
+/** Accessible on/off switch: the pill language's track (quiet off, filled on) and a round thumb. */
 export function ToggleSwitch({ checked, onChange, disabled = false, label, id }) {
   return (
     <button
@@ -461,7 +462,8 @@ export function SignOutButton({ page, className = "" }) {
   const { t } = useI18n();
   return (
     <button className={`account-signout ${className}`.trim()} type="button" onClick={() => page.leave(false)} disabled={page.leaving}>
-      {t("account.signOut")}
+      <LogOut size={14} strokeWidth={1.8} aria-hidden="true" />
+      <span>{t("account.signOut")}</span>
     </button>
   );
 }
@@ -472,11 +474,12 @@ export function ThemeChoice({ page }) {
   return (
     <div className="account-choice" role="group" aria-label={t("account.theme")}>
       {[
-        ["system", t("account.themeSystem")],
-        ["light", t("account.themeLight")],
-        ["dark", t("account.themeDark")],
-      ].map(([key, text]) => (
+        ["system", t("account.themeSystem"), Monitor],
+        ["light", t("account.themeLight"), Sun],
+        ["dark", t("account.themeDark"), Moon],
+      ].map(([key, text, Icon]) => (
         <button key={key} type="button" aria-pressed={page.theme === key} onClick={() => page.chooseTheme(key)}>
+          <Icon size={14} strokeWidth={1.8} aria-hidden="true" />
           {text}
         </button>
       ))}
@@ -527,7 +530,7 @@ export function CompetitionsChoice({ page, children }) {
 }
 
 /** « Changer le mot de passe » → the current one and a new one (Better Auth's changePassword, through /api/auth). */
-export function PasswordAction({ className = "", onChanged, buttonClassName = "account-btn-outline" }) {
+export function PasswordAction({ className = "", onChanged, buttonClassName = "account-btn-outline account-btn-sm" }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -567,28 +570,31 @@ export function PasswordAction({ className = "", onChanged, buttonClassName = "a
           </span>
         )}
         <button className={buttonClassName} type="button" onClick={() => (setOpen(true), setDone(false))}>
-          {t("account.changePassword")}
+          <KeyRound size={14} strokeWidth={1.8} aria-hidden="true" />
+          <span>{t("account.changePassword")}</span>
         </button>
       </div>
     );
 
   return (
-    <form className={`account-action account-form ${className}`.trim()} onSubmit={submit}>
-      <label className="signin-field">
-        <span>{t("account.currentPassword")}</span>
-        <input name="current" type="password" autoComplete="current-password" required autoFocus />
-      </label>
-      <label className="signin-field">
-        <span>{t("account.newPassword")}</span>
-        <input name="new" type="password" autoComplete="new-password" minLength={8} required />
-      </label>
+    <form className={`account-action account-form account-form-password ${className}`.trim()} onSubmit={submit}>
+      <div className="account-form-fields">
+        <label className="signin-field">
+          <span>{t("account.currentPassword")}</span>
+          <input name="current" type="password" autoComplete="current-password" required autoFocus />
+        </label>
+        <label className="signin-field">
+          <span>{t("account.newPassword")}</span>
+          <input name="new" type="password" autoComplete="new-password" minLength={8} required />
+        </label>
+      </div>
       {error && (
         <p className="account-error" role="alert">
           {error}
         </p>
       )}
       <span className="account-actions">
-        <button className="account-link" type="button" onClick={() => (setOpen(false), setError(""))}>
+        <button className="account-btn-ghost" type="button" onClick={() => (setOpen(false), setError(""))}>
           {t("account.cancel")}
         </button>
         <button className="account-button" type="submit" disabled={busy}>
@@ -600,7 +606,7 @@ export function PasswordAction({ className = "", onChanged, buttonClassName = "a
 }
 
 /** « Exporter mes données »: the account's JSON. */
-export function ExportAction({ className = "", buttonClassName = "account-btn-outline" }) {
+export function ExportAction({ className = "", buttonClassName = "account-btn-outline account-btn-sm" }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -617,7 +623,8 @@ export function ExportAction({ className = "", buttonClassName = "account-btn-ou
   return (
     <div className={`account-action ${className}`.trim()}>
       <button className={buttonClassName} type="button" onClick={run} disabled={busy}>
-        {t("account.exportData")}
+        <Download size={14} strokeWidth={1.8} aria-hidden="true" />
+        <span>{t("account.exportData")}</span>
       </button>
       {error && (
         <p className="account-error" role="alert">
@@ -657,13 +664,14 @@ export function DeleteAction({ page, className = "", buttonClassName = "account-
     return (
       <div className={`account-action ${className}`.trim()}>
         <button className={buttonClassName} type="button" onClick={() => setOpen(true)}>
-          {t("account.deleteAccount")}
+          <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
+          <span>{t("account.deleteAccount")}</span>
         </button>
       </div>
     );
 
   return (
-    <form className={`account-action account-form ${className}`.trim()} onSubmit={erase}>
+    <form className={`account-action account-form account-form-danger ${className}`.trim()} onSubmit={erase}>
       <label className="signin-field">
         <span>{t("account.deleteConfirmPrompt", { word: CONFIRM })}</span>
         <input
@@ -683,7 +691,7 @@ export function DeleteAction({ page, className = "", buttonClassName = "account-
       )}
       <span className="account-actions">
         <button
-          className="account-link"
+          className="account-btn-ghost"
           type="button"
           onClick={() => {
             setOpen(false);

@@ -1391,4 +1391,22 @@ export default Object.freeze({
     "Le PSG méritait-il de gagner son dernier match, et qui s'est démarqué ?",
   "account.ai.prompt5":
     "Quelles équipes ont les 5 prochains matchs les plus abordables ?",
+  "account.profile.sectionLede":
+    "Votre nom sur Vega Sport et l’adresse avec laquelle vous vous connectez.",
+  "account.settingsLede":
+    "Apparence, langue et région, sur toutes les pages du site.",
+  "account.fantasy.sectionLede":
+    "Liez vos équipes Fantasy pour repérer vos joueurs dans les classements, le calendrier et les pages de match.",
+  "account.favouritesLede":
+    "Les clubs, joueurs, sélections et compétitions que vous suivez, synchronisés sur vos appareils.",
+  "account.security.sectionLede":
+    "Votre mot de passe, vos moyens de connexion et une copie de vos données.",
+  "account.sessions.sectionLede":
+    "Les appareils actuellement connectés à votre compte.",
+  "account.notif.summaryLede":
+    "Se met à jour en direct quand vous changez les réglages ci-dessus.",
+  "account.ai.yourPlan":
+    "Votre offre",
+  "account.ai.promptsLede":
+    "Copiez une question, puis collez-la dans votre assistant.",
 });

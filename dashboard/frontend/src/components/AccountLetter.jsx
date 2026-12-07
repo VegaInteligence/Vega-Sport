@@ -1,9 +1,9 @@
 "use client";
-// /compte tabbed account settings shell: monogram hero header, horizontal tab bar
-// (Profile, Security, Billing & Subscription, Notifications, AI assistants) with full
-// keyboard & #hash anchor support, hosting the modular tab panels.
-import { useRef } from "react";
-import { Bell, Bot, CreditCard, Lock, User } from "lucide-react";
+// /compte tabbed account settings shell: the Garamond monogram hero (name, address, plan, sign-out), a sticky
+// pill tab bar (Profile, Security, Billing & Subscription, Notifications, AI assistants) whose filled pill slides
+// to the chosen tab, with full keyboard & #hash anchor support, hosting the modular tab panels.
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Bell, CreditCard, LockKeyhole, Sparkles, UserRound } from "lucide-react";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { accountInitial } from "../services/account-summary.js";
 import { ACCOUNT_TABS } from "../services/account-page.js";
@@ -15,18 +15,59 @@ import AccountNotificationsTab from "./account/AccountNotificationsTab.jsx";
 import AccountAssistantsTab from "./account/AccountAssistantsTab.jsx";
 
 const TAB_META = Object.freeze({
-  profile: { Icon: User, labelKey: "account.tab.profile" },
-  security: { Icon: Lock, labelKey: "account.tab.security" },
+  profile: { Icon: UserRound, labelKey: "account.tab.profile" },
+  security: { Icon: LockKeyhole, labelKey: "account.tab.security" },
   billing: { Icon: CreditCard, labelKey: "account.tab.billing" },
   notifications: { Icon: Bell, labelKey: "account.tab.notifications" },
-  assistants: { Icon: Bot, labelKey: "account.tab.assistants" },
+  assistants: { Icon: Sparkles, labelKey: "account.tab.assistants" },
 });
 
+const useIsoLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+
+/** The filled pill under the chosen tab: measured from the tab, kept in place when the bar resizes. */
+function useTabIndicator(listRef, tabRefs, activeTab, lang) {
+  const [box, setBox] = useState(null);
+
+  const measure = useCallback(() => {
+    const tab = tabRefs.current[activeTab];
+    if (!tab || !listRef.current) return;
+    setBox({ left: tab.offsetLeft, width: tab.offsetWidth });
+  }, [activeTab, listRef, tabRefs]);
+
+  useIsoLayoutEffect(() => {
+    measure();
+  }, [measure, lang]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver !== "function") return undefined;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(list);
+    document.fonts?.ready?.then(() => measure()).catch(() => {});
+    return () => observer.disconnect();
+  }, [listRef, measure]);
+
+  // On a phone the bar scrolls sideways: bring the chosen tab into view, centred.
+  useEffect(() => {
+    const list = listRef.current;
+    const tab = tabRefs.current[activeTab];
+    if (!list || !tab || list.scrollWidth <= list.clientWidth) return;
+    const left = Math.max(0, tab.offsetLeft - (list.clientWidth - tab.offsetWidth) / 2);
+    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    list.scrollTo({ left, behavior: still ? "auto" : "smooth" });
+  }, [activeTab, listRef, tabRefs]);
+
+  return box;
+}
+
 export default function AccountLetter({ page }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { activeTab, selectTab } = useAccountTabs(page.ready);
   const tabRefs = useRef({});
+  const listRef = useRef(null);
+  const indicator = useTabIndicator(listRef, tabRefs, activeTab, lang);
   const monogram = accountInitial(page.user);
+  const name = (page.name || "").trim();
 
   function handleTabKeyDown(event, index) {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
@@ -53,28 +94,44 @@ export default function AccountLetter({ page }) {
         <div className="account-header-top">
           <div className="account-header-identity">
             <span className="account-avatar" aria-hidden="true">
-              {monogram}
+              <span>{monogram}</span>
             </span>
-            <div>
+            <div className="account-header-copy">
               <h1 className="lettre-title account-heading">
                 {t("account.title")}
                 <span className="brand-dot" aria-hidden="true" />
               </h1>
               <p className="account-subtitle">{t("account.subtitle")}</p>
+              <div className="lettre-who account-header-meta">
+                {name && <span className="account-header-name">{name}</span>}
+                <span className="lettre-address">{page.email}</span>
+                <span className="lettre-plan account-pill account-pill-plan" data-level={page.billing.level}>
+                  {page.plan}
+                </span>
+              </div>
             </div>
           </div>
-          <div className="lettre-who account-header-meta">
-            <span className="lettre-address">{page.email}</span>
-            <span className="lettre-plan account-pill account-pill-muted">{page.plan}</span>
-            <SignOutButton page={page} className="lettre-signout" />
-          </div>
+          <SignOutButton page={page} className="lettre-signout" />
         </div>
         <SyncNote page={page} />
         <UnsavedNotice page={page} />
       </header>
 
       <div className="account-tabs-wrap">
-        <div className="account-tabs" role="tablist" aria-label={t("account.tabsAria")}>
+        <div
+          ref={listRef}
+          className="account-tabs"
+          role="tablist"
+          aria-label={t("account.tabsAria")}
+          data-indicator={indicator ? "on" : undefined}
+        >
+          {indicator && (
+            <span
+              className="account-tabs-indicator"
+              aria-hidden="true"
+              style={{ transform: `translateX(${indicator.left}px)`, width: `${indicator.width}px` }}
+            />
+          )}
           {ACCOUNT_TABS.map((tab, index) => {
             const { Icon, labelKey } = TAB_META[tab.id];
             const selected = activeTab === tab.id;
@@ -94,7 +151,7 @@ export default function AccountLetter({ page }) {
                 onClick={() => selectTab(tab.id)}
                 onKeyDown={(event) => handleTabKeyDown(event, index)}
               >
-                <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
+                <Icon size={15} strokeWidth={1.8} aria-hidden="true" />
                 <span>{t(labelKey)}</span>
               </button>
             );
@@ -103,6 +160,7 @@ export default function AccountLetter({ page }) {
       </div>
 
       <div
+        key={activeTab}
         id={`account-panel-${activeTab}`}
         role="tabpanel"
         aria-labelledby={`account-tab-${activeTab}`}
@@ -112,7 +170,7 @@ export default function AccountLetter({ page }) {
         {activeTab === "security" && <AccountSecurityTab page={page} />}
         {activeTab === "billing" && <AccountBillingTab page={page} />}
         {activeTab === "notifications" && <AccountNotificationsTab page={page} />}
-        {activeTab === "assistants" && <AccountAssistantsTab />}
+        {activeTab === "assistants" && <AccountAssistantsTab page={page} />}
       </div>
     </div>
   );

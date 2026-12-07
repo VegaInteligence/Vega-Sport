@@ -1393,4 +1393,22 @@ export default Object.freeze({
     "¿Mereció ganar el Arsenal su último partido y quién destacó?",
   "account.ai.prompt5":
     "¿Qué equipos tienen los 5 próximos partidos más asequibles?",
+  "account.profile.sectionLede":
+    "Cómo apareces en Vega Sport y la dirección con la que inicias sesión.",
+  "account.settingsLede":
+    "Apariencia, idioma y región en todas las páginas del sitio.",
+  "account.fantasy.sectionLede":
+    "Vincula tus equipos Fantasy para destacar a tus jugadores en clasificaciones, calendario y páginas de partido.",
+  "account.favouritesLede":
+    "Los clubes, jugadores, selecciones y competiciones que sigues, sincronizados en tus dispositivos.",
+  "account.security.sectionLede":
+    "Tu contraseña, tus métodos de inicio de sesión y una copia de tus datos.",
+  "account.sessions.sectionLede":
+    "Dispositivos con sesión iniciada en tu cuenta.",
+  "account.notif.summaryLede":
+    "Se actualiza en directo al cambiar los interruptores de arriba.",
+  "account.ai.yourPlan":
+    "Tu plan",
+  "account.ai.promptsLede":
+    "Copia una pregunta y pégala en tu asistente.",
 });
