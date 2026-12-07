@@ -527,8 +527,8 @@ class AwardV22PostgresTest(unittest.TestCase):
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2024, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2024, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2024, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
@@ -540,8 +540,8 @@ class AwardV22PostgresTest(unittest.TestCase):
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2025, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar25 = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2025, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2025, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
