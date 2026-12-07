@@ -69,6 +69,36 @@ def is_safe_search_path(raw_value: str) -> bool:
     parts = [p.strip().strip("'\"").lower() for p in cleaned.split(",")]
     return parts in (["pg_catalog"], ["pg_catalog", "pg_temp"], [""])
 
+PG_IDENT = r'(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_]*)'
+PG_QUAL_NAME = rf"(?:{PG_IDENT}\s*\.\s*)?{PG_IDENT}"
+_PG_IDENT_RE = re.compile(PG_IDENT, re.I)
+
+
+def _normalize_pg_ident(token: str) -> str:
+    tok = token.strip()
+    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+        return tok[1:-1].replace('""', '"')
+    return tok.lower()
+
+
+def _normalize_pg_name(raw: str) -> str:
+    parts = _PG_IDENT_RE.findall(raw)
+    return ".".join(_normalize_pg_ident(p) for p in parts) if parts else raw.strip().lower()
+
+
+def _parse_pg_roles(grantees_raw: str) -> set[str]:
+    cleaned = re.sub(r"\s+(?:WITH\s+GRANT\s+OPTION|CASCADE|RESTRICT)\s*$", "", grantees_raw, flags=re.I).strip()
+    roles: set[str] = set()
+    for item in _split_top_level_commas(cleaned):
+        part = re.sub(r"^\s*GROUP\s+", "", item, flags=re.I).strip()
+        if not part:
+            continue
+        norm = _normalize_pg_ident(part).lower()
+        if norm:
+            roles.add(norm)
+    return roles
+
+
 SQL_CLAUSE_KEYWORDS = frozenset({
     "where", "join", "left", "right", "inner", "outer", "full", "cross",
     "on", "using", "group", "order", "having", "limit", "offset", "union",
@@ -567,16 +597,15 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
     # M2: Strict -- vega:online contract (zero blocking locks on pre-existing tables).
     if ONLINE_MARKER_RE.search(raw_sql):
         # Track unconditional CREATE TABLE statements and indexes created on them strictly in
-        # statement order (resolving unqualified targets against the active search_path schema)
-        # so neither a later CREATE nor `SET LOCAL search_path = core; ALTER TABLE matches ...`
-        # can bypass the online deployment-safety check.
+        # statement order (normalizing quoted and unqualified targets against active search_path)
+        # so neither a later CREATE, search_path tricks, nor quoted identifiers can bypass M2.
         created_tables: set[str] = set()
         created_indexes: dict[str, str] = {}
         active_schema = "public"
 
         def _qualify_table(raw_name: str) -> str:
-            low = raw_name.strip().strip('"').lower()
-            return low if "." in low else f"{active_schema}.{low}"
+            norm = _normalize_pg_name(raw_name)
+            return norm if "." in norm else f"{active_schema}.{norm}"
 
         for stmt in stmts:
             sp_stmt_m = re.match(
@@ -586,18 +615,18 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             )
             if sp_stmt_m:
                 first_sch = [
-                    p.strip().strip("'\"").lower()
+                    _normalize_pg_ident(p.strip().strip("'"))
                     for p in sp_stmt_m.group(1).split(",")
                     if p.strip()
                 ]
-                if first_sch and first_sch[0] not in ("", "default", "pg_catalog", "pg_temp"):
+                if first_sch and first_sch[0].lower() not in ("", "default", "pg_catalog", "pg_temp"):
                     active_schema = first_sch[0]
-                elif first_sch and first_sch[0] == "default":
+                elif first_sch and first_sch[0].lower() == "default":
                     active_schema = "public"
                 continue
 
             create_m = re.match(
-                r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
+                rf"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)({PG_QUAL_NAME})(?![a-z0-9_\"])",
                 stmt,
                 re.I,
             )
@@ -605,11 +634,11 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
             for pattern, desc in (
                 (
-                    r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
+                    rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({PG_QUAL_NAME})(?![a-z0-9_\"])",
                     "ALTER TABLE",
                 ),
                 (
-                    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-z_][a-z0-9_]*\s+)?ON\s+(?:ONLY\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
+                    rf"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:{PG_IDENT}\s+)?ON\s+(?:ONLY\s+)?({PG_QUAL_NAME})(?![a-z0-9_\"])",
                     "blocking CREATE INDEX",
                 ),
             ):
@@ -626,12 +655,12 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
             # Record indexes created on newly created tables so DROP INDEX on them stays allowed.
             idx_m = re.match(
-                r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\s+ON\s+(?:ONLY\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b",
+                rf"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({PG_IDENT})\s+ON\s+(?:ONLY\s+)?({PG_QUAL_NAME})(?![a-z0-9_\"])",
                 stmt,
                 re.I,
             )
             if idx_m:
-                idx_name = idx_m.group(1).lower()
+                idx_name = _normalize_pg_ident(idx_m.group(1))
                 owner_tbl = _qualify_table(idx_m.group(2))
                 if owner_tbl in created_tables:
                     owner_schema = owner_tbl.split(".", 1)[0]
@@ -646,9 +675,9 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             )
             if drop_idx_m:
                 for raw_target in _split_top_level_commas(drop_idx_m.group(1)):
-                    im = re.search(r"\b((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", raw_target, re.I)
+                    im = re.match(rf"^\s*({PG_QUAL_NAME})(?![a-z0-9_\"])", raw_target, re.I)
                     if im:
-                        itgt = im.group(1).lower()
+                        itgt = _normalize_pg_name(im.group(1))
                         if itgt not in created_indexes and _qualify_table(itgt) not in created_indexes:
                             violations.append(
                                 Violation(
@@ -667,13 +696,13 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
             # Non-concurrent REINDEX / CLUSTER / VACUUM FULL / LOCK TABLE block live queries.
             reindex_m = re.match(
-                r"^\s*REINDEX\s+(?:\([^)]*\)\s+)?(INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+(?!CONCURRENTLY\b)([a-z_][a-z0-9_.]*)\b",
+                rf"^\s*REINDEX\s+(?:\([^)]*\)\s+)?(INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+(?!CONCURRENTLY\b)({PG_QUAL_NAME})(?![a-z0-9_\"])",
                 stmt,
                 re.I,
             )
             if reindex_m:
                 rkind = reindex_m.group(1).upper()
-                rtgt = reindex_m.group(2).lower()
+                rtgt = _normalize_pg_name(reindex_m.group(2))
                 is_new = (rkind == "TABLE" and _qualify_table(rtgt) in created_tables) or (
                     rkind == "INDEX" and (rtgt in created_indexes or _qualify_table(rtgt) in created_indexes)
                 )
@@ -686,7 +715,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         )
                     )
             if re.match(r"^\s*(?:CLUSTER\b|VACUUM\s+(?:\([^)]*\bFULL\b[^)]*\)|FULL\b)|LOCK\s+(?:TABLE\s+)?)", stmt, re.I):
-                cl_m = re.match(r"^\s*CLUSTER\s+(?:VERBOSE\s+)?((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", stmt, re.I)
+                cl_m = re.match(rf"^\s*CLUSTER\s+(?:VERBOSE\s+)?({PG_QUAL_NAME})(?![a-z0-9_\"])", stmt, re.I)
                 if not (cl_m and _qualify_table(cl_m.group(1)) in created_tables):
                     violations.append(
                         Violation(
@@ -708,7 +737,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 if mm:
                     for raw_target in _split_top_level_commas(mm.group(1)):
                         cleaned_target = re.sub(r"^\s*ONLY\s+", "", raw_target, flags=re.I)
-                        tm = re.search(r"\b((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", cleaned_target, re.I)
+                        tm = re.match(rf"^\s*({PG_QUAL_NAME})(?![a-z0-9_\"])", cleaned_target, re.I)
                         if tm:
                             tgt = _qualify_table(tm.group(1))
                             if tgt not in created_tables:
@@ -724,7 +753,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 for k in [k for k, v in created_indexes.items() if v == tgt]:
                                     del created_indexes[k]
             if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
-                for m in re.finditer(r"\bPARTITION\s+OF\s+((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", stmt, re.I):
+                for m in re.finditer(rf"\bPARTITION\s+OF\s+({PG_QUAL_NAME})(?![a-z0-9_\"])", stmt, re.I):
                     parent_target = _qualify_table(m.group(1))
                     if parent_target not in created_tables:
                         violations.append(
@@ -736,7 +765,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         )
             if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
                 allowed_refs = created_tables | ({new_tbl} if new_tbl else set())
-                for m in re.finditer(r"\bREFERENCES\s+((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)\b", stmt, re.I):
+                for m in re.finditer(rf"\bREFERENCES\s+({PG_QUAL_NAME})(?![a-z0-9_\"])", stmt, re.I):
                     ref_target = _qualify_table(m.group(1))
                     if ref_target not in allowed_refs:
                         violations.append(
@@ -749,41 +778,105 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             if new_tbl is not None:
                 created_tables.add(new_tbl)
 
-    # M3: SECURITY DEFINER hygiene (safe SET search_path + overload-exact REVOKE FROM PUBLIC + explicit GRANT EXECUTE).
-    revoked_exact: set[tuple[str, tuple[str, ...]]] = set()
-    revoked_bare: set[str] = set()
-    revoked_schema_at: dict[str, int] = {}
-    granted_exact: dict[tuple[str, tuple[str, ...]], set[str]] = {}
-    granted_bare: dict[str, set[str]] = {}
-    granted_schema_events: list[tuple[int, set[str], set[str]]] = []
-    for idx, stmt in enumerate(stmts):
+    # M3: SECURITY DEFINER hygiene (safe SET search_path + statement-order effective ACL validation:
+    # REVOKE FROM PUBLIC + surviving GRANT EXECUTE to an application role, incl. vega_read for api.*).
+    defined_overloads: dict[str, int] = {}
+    for stmt in stmts:
+        fm = re.match(
+            rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+({PG_QUAL_NAME})\s*\(",
+            stmt,
+            re.I,
+        )
+        if fm:
+            key = _normalize_pg_name(fm.group(1)).lower()
+            defined_overloads[key] = defined_overloads.get(key, 0) + 1
+
+    # Map (fn_key, arg_sig) -> live privilege state updated strictly in statement order.
+    secdef_state: dict[tuple[str, tuple[str, ...]], dict[str, object]] = {}
+
+    def _matching_func_keys(targets_raw: str) -> list[tuple[str, tuple[str, ...]]]:
+        matched: list[tuple[str, tuple[str, ...]]] = []
+        for entry in _split_top_level_commas(targets_raw):
+            nm = re.match(rf"^\s*({PG_QUAL_NAME})\s*(\(.*\))?\s*$", entry.strip(), re.I | re.S)
+            if not nm:
+                continue
+            name = _normalize_pg_name(nm.group(1)).lower()
+            if nm.group(2) is not None:
+                sig = _normalize_func_arg_types(nm.group(2)[1:-1])
+                if (name, sig) in secdef_state:
+                    matched.append((name, sig))
+            elif defined_overloads.get(name, 0) == 1:
+                for k in secdef_state:
+                    if k[0] == name:
+                        matched.append(k)
+        return matched
+
+    for stmt in stmts:
+        fn_m = re.match(
+            rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+({PG_QUAL_NAME})\s*\(",
+            stmt,
+            re.I,
+        )
+        if fn_m:
+            # Strip dollar-quoted body so comments/strings inside the body never spoof header attributes.
+            stmt_outer = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$", " ", stmt, flags=re.S)
+            if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
+                fn_name = _normalize_pg_name(fn_m.group(1))
+                fn_key = fn_name.lower()
+                fn_schema = fn_key.split(".", 1)[0] if "." in fn_key else ""
+                sp_matches = list(
+                    re.finditer(
+                        r"\bSET\s+search_path\s*(?:=|\bTO\b)\s*(.+?)(?=\s+(?:AS|SET|RESET|BEGIN|LANGUAGE|IMMUTABLE|STABLE|VOLATILE|STRICT|CALLED|RETURNS|SECURITY|PARALLEL|COST|ROWS|SUPPORT|LEAKPROOF|NOT|WINDOW|EXTERNAL)\b|$)",
+                        stmt_outer,
+                        re.I | re.S,
+                    )
+                )
+                if not sp_matches or not is_safe_search_path(sp_matches[-1].group(1)):
+                    violations.append(
+                        Violation(
+                            "M3",
+                            path_label,
+                            f"SECURITY DEFINER function `{fn_name}` must declare a safe `SET search_path = pg_catalog` (or `pg_catalog, pg_temp` / `''`).",
+                        )
+                    )
+                paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
+                arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
+                is_trigger = bool(re.search(r"\bRETURNS\s+(?:EVENT_)?TRIGGER\b", stmt_outer, re.I))
+                secdef_state[(fn_key, arg_sig)] = {
+                    "name": fn_name,
+                    "schema": fn_schema,
+                    "is_trigger": is_trigger,
+                    "roles": {"public"},
+                    "revoked_public": False,
+                }
+            continue
+
         rev_all_m = re.match(
-            r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+ALL\s+(?:FUNCTIONS|ROUTINES)\s+IN\s+SCHEMA\s+(.+?)\s+FROM\s+(?:[^;]*,\s*)?PUBLIC\b",
+            r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+ALL\s+(?:FUNCTIONS|ROUTINES)\s+IN\s+SCHEMA\s+(.+?)\s+FROM\s+(.+)$",
             stmt,
             re.I | re.S,
         )
         if rev_all_m:
-            for sch in _split_top_level_commas(rev_all_m.group(1)):
-                sname = sch.strip().strip('"').lower()
-                if sname:
-                    revoked_schema_at[sname] = idx
+            schemas = {_normalize_pg_ident(s).lower() for s in _split_top_level_commas(rev_all_m.group(1)) if s.strip()}
+            grantees = _parse_pg_roles(rev_all_m.group(2))
+            for info in secdef_state.values():
+                if info["schema"] in schemas:
+                    info["roles"] -= grantees
+                    if "public" in grantees:
+                        info["revoked_public"] = True
             continue
 
         rev_m = re.match(
-            r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(.+?)\s+FROM\s+(?:[^;]*,\s*)?PUBLIC\b",
+            r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(.+?)\s+FROM\s+(.+)$",
             stmt,
             re.I | re.S,
         )
         if rev_m:
-            for entry in _split_top_level_commas(rev_m.group(1)):
-                nm = re.match(r"^([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*(\(.*\))?$", entry.strip(), re.I | re.S)
-                if not nm:
-                    continue
-                rname = nm.group(1).lower()
-                if nm.group(2) is not None:
-                    revoked_exact.add((rname, _normalize_func_arg_types(nm.group(2)[1:-1])))
-                else:
-                    revoked_bare.add(rname)
+            grantees = _parse_pg_roles(rev_m.group(2))
+            for key in _matching_func_keys(rev_m.group(1)):
+                secdef_state[key]["roles"] -= grantees
+                if "public" in grantees:
+                    secdef_state[key]["revoked_public"] = True
             continue
 
         gr_all_m = re.match(
@@ -792,15 +885,11 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             re.I | re.S,
         )
         if gr_all_m:
-            schemas = {s.strip().strip('"').lower() for s in _split_top_level_commas(gr_all_m.group(1)) if s.strip()}
-            grantees_raw = re.sub(r"\s+WITH\s+GRANT\s+OPTION\s*$", "", gr_all_m.group(2), flags=re.I).strip()
-            grantees = {
-                re.sub(r"^\s*GROUP\s+", "", g, flags=re.I).strip().strip('"').lower()
-                for g in _split_top_level_commas(grantees_raw)
-                if g.strip()
-            }
-            if schemas and grantees:
-                granted_schema_events.append((idx, schemas, grantees))
+            schemas = {_normalize_pg_ident(s).lower() for s in _split_top_level_commas(gr_all_m.group(1)) if s.strip()}
+            grantees = _parse_pg_roles(gr_all_m.group(2))
+            for info in secdef_state.values():
+                if info["schema"] in schemas:
+                    info["roles"] |= grantees
             continue
 
         gr_m = re.match(
@@ -809,125 +898,68 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             re.I | re.S,
         )
         if gr_m:
-            grantees_raw = re.sub(r"\s+WITH\s+GRANT\s+OPTION\s*$", "", gr_m.group(2), flags=re.I).strip()
-            grantees = {
-                re.sub(r"^\s*GROUP\s+", "", g, flags=re.I).strip().strip('"').lower()
-                for g in _split_top_level_commas(grantees_raw)
-                if g.strip()
-            }
-            for entry in _split_top_level_commas(gr_m.group(1)):
-                nm = re.match(r"^([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*(\(.*\))?$", entry.strip(), re.I | re.S)
-                if not nm:
-                    continue
-                gname = nm.group(1).lower()
-                if nm.group(2) is not None:
-                    key = (gname, _normalize_func_arg_types(nm.group(2)[1:-1]))
-                    granted_exact.setdefault(key, set()).update(grantees)
-                else:
-                    granted_bare.setdefault(gname, set()).update(grantees)
+            grantees = _parse_pg_roles(gr_m.group(2))
+            for key in _matching_func_keys(gr_m.group(1)):
+                secdef_state[key]["roles"] |= grantees
 
-    defined_overloads: dict[str, int] = {}
-    for stmt in stmts:
-        fm = re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*\(", stmt, re.I)
-        if fm:
-            defined_overloads[fm.group(1).lower()] = defined_overloads.get(fm.group(1).lower(), 0) + 1
-
-    for fn_idx, stmt in enumerate(stmts):
-        fn_m = re.match(
-            r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*\(",
-            stmt,
-            re.I,
-        )
-        if not fn_m:
-            continue
-        # Strip dollar-quoted body so comments/strings inside the body never spoof header attributes.
-        stmt_outer = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$", " ", stmt, flags=re.S)
-        if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
-            fn_name = fn_m.group(1)
-            fn_key = fn_name.lower()
-            fn_schema = fn_key.split(".", 1)[0]
-            sp_matches = list(
-                re.finditer(
-                    r"\bSET\s+search_path\s*(?:=|\bTO\b)\s*(.+?)(?=\s+(?:AS|SET|RESET|BEGIN|LANGUAGE|IMMUTABLE|STABLE|VOLATILE|STRICT|CALLED|RETURNS|SECURITY|PARALLEL|COST|ROWS|SUPPORT|LEAKPROOF|NOT|WINDOW|EXTERNAL)\b|$)",
-                    stmt_outer,
-                    re.I | re.S,
+    for (fn_key, arg_sig), info in secdef_state.items():
+        fn_name = str(info["name"])
+        sig_str = ", ".join(arg_sig)
+        roles = info["roles"]
+        if not info["revoked_public"]:
+            violations.append(
+                Violation(
+                    "M3",
+                    path_label,
+                    f"SECURITY DEFINER function `{fn_name}({sig_str})` must include `REVOKE ALL ON FUNCTION {fn_name}({sig_str}) FROM PUBLIC;`.",
                 )
             )
-            if not sp_matches or not is_safe_search_path(sp_matches[-1].group(1)):
-                violations.append(
-                    Violation(
-                        "M3",
-                        path_label,
-                        f"SECURITY DEFINER function `{fn_name}` must declare a safe `SET search_path = pg_catalog` (or `pg_catalog, pg_temp` / `''`).",
-                    )
+        elif "public" in roles:
+            violations.append(
+                Violation(
+                    "M3",
+                    path_label,
+                    f"SECURITY DEFINER function `{fn_name}({sig_str})` must not leave `EXECUTE` granted to `PUBLIC`.",
                 )
-            paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
-            arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
-            sig_str = ", ".join(arg_sig)
-            has_revoke = (
-                (fn_key, arg_sig) in revoked_exact
-                or (fn_key in revoked_bare and defined_overloads.get(fn_key, 0) == 1)
-                or revoked_schema_at.get(fn_schema, -1) > fn_idx
             )
-            if not has_revoke:
+        if not info["is_trigger"]:
+            app_roles = roles - {"public"}
+            if not app_roles:
                 violations.append(
                     Violation(
                         "M3",
                         path_label,
-                        f"SECURITY DEFINER function `{fn_name}({sig_str})` must include `REVOKE ALL ON FUNCTION {fn_name}({sig_str}) FROM PUBLIC;`.",
+                        f"SECURITY DEFINER function `{fn_name}({sig_str})` must end with an effective `GRANT EXECUTE ON FUNCTION {fn_name}({sig_str}) TO <role>;`.",
                     )
                 )
-            roles = set(granted_exact.get((fn_key, arg_sig), ()))
-            if defined_overloads.get(fn_key, 0) == 1:
-                roles.update(granted_bare.get(fn_key, ()))
-            for ev_idx, ev_schemas, ev_grantees in granted_schema_events:
-                if ev_idx > fn_idx and fn_schema in ev_schemas:
-                    roles.update(ev_grantees)
-            if "public" in roles:
+            elif info["schema"] == "api" and "vega_read" not in app_roles:
                 violations.append(
                     Violation(
                         "M3",
                         path_label,
-                        f"SECURITY DEFINER function `{fn_name}({sig_str})` must not GRANT EXECUTE to `PUBLIC`.",
+                        f"SECURITY DEFINER API function `{fn_name}({sig_str})` must leave `EXECUTE` granted to `vega_read`.",
                     )
                 )
-            is_trigger = bool(re.search(r"\bRETURNS\s+(?:EVENT_)?TRIGGER\b", stmt_outer, re.I))
-            if not is_trigger:
-                app_roles = roles - {"public"}
-                if not app_roles:
-                    violations.append(
-                        Violation(
-                            "M3",
-                            path_label,
-                            f"SECURITY DEFINER function `{fn_name}({sig_str})` must include an explicit `GRANT EXECUTE ON FUNCTION {fn_name}({sig_str}) TO <role>;`.",
-                        )
-                    )
-                elif fn_key.startswith("api.") and "vega_read" not in app_roles:
-                    violations.append(
-                        Violation(
-                            "M3",
-                            path_label,
-                            f"SECURITY DEFINER API function `{fn_name}({sig_str})` must grant `EXECUTE` to `vega_read`.",
-                        )
-                    )
 
     # M4: No WITH ... AS MATERIALIZED fence inside api.* views (breaks season_id partition pruning).
     for stmt in stmts:
         view_m = re.match(
-            r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(api\.[a-z_][a-z0-9_]*)\b",
+            rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+({PG_QUAL_NAME})(?![a-z0-9_\"])",
             stmt,
             re.I,
         )
-        if view_m and re.search(r"\bAS\s+MATERIALIZED\b", stmt, re.I):
+        if view_m and _normalize_pg_name(view_m.group(1)).lower().startswith("api.") and re.search(
+            r"\bAS\s+MATERIALIZED\b", stmt, re.I
+        ):
             violations.append(
                 Violation(
                     "M4",
                     path_label,
-                    f"View `{view_m.group(1)}` uses `AS MATERIALIZED`, blocking caller `season_id` partition pruning (use an inline CTE or SECURITY DEFINER function taking season_id).",
+                    f"View `{_normalize_pg_name(view_m.group(1))}` uses `AS MATERIALIZED`, blocking caller `season_id` partition pruning (use an inline CTE or SECURITY DEFINER function taking season_id).",
                 )
             )
 
-    # M5: Never grant direct SELECT/table/schema access on core.* to vega_read (incl. multi-target lists & ALL TABLES IN SCHEMA core).
+    # M5: Never grant direct SELECT/table/schema access on core.* to vega_read (incl. multi-target lists, quoted names & ALL TABLES IN SCHEMA core).
     for stmt in stmts:
         grant_m = re.match(
             r"^\s*GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+(.+)$",
@@ -937,13 +969,13 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         if not grant_m:
             continue
         targets = grant_m.group(2)
-        grantees = grant_m.group(3)
-        if not re.search(r"\bvega_read\b", grantees, re.I):
+        grantees = _parse_pg_roles(grant_m.group(3))
+        if "vega_read" not in grantees:
             continue
         if re.match(r"^\s*(?:FUNCTION|FUNCTIONS|PROCEDURE|PROCEDURES|ROUTINE|ROUTINES|TYPE|DOMAIN)\b", targets, re.I):
             continue
         if re.search(
-            r"\b(?:ALL\s+TABLES\s+IN\s+SCHEMA\s+core|SCHEMA\s+core|core\.[a-z_][a-z0-9_]*)\b",
+            rf"(?:\bALL\s+TABLES\s+IN\s+SCHEMA\s+(?:\"core\"|core)(?![a-z0-9_\"])|\bSCHEMA\s+(?:\"core\"|core)(?![a-z0-9_\"])|(?:\"core\"|\bcore)\s*\.\s*{PG_IDENT})",
             targets,
             re.I,
         ):
@@ -1202,6 +1234,8 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
         # Isolate every SQL statement and CTE body so each upsert & read is checked independently.
         scopes = [sc for sql_stmt in split_sql_statements(clean) for sc in _split_sql_scopes(sql_stmt)]
         # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must guard in its top-level WHERE clause.
+        # W5: Provider-specific core.opta_lineup_details probes must gate on `match_source = 'opta'` (or `source = 'opta'`),
+        # and PL/pgSQL tactical slot functions must be evaluated over deduplicated inputs (`SELECT DISTINCT` / `GROUP BY`).
         for scope in scopes:
             if re.search(r"\bINSERT\s+INTO\s+agg\.[a-z_][a-z0-9_]*\b", scope, re.I) and re.search(
                 r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", scope, re.I | re.S
@@ -1212,6 +1246,34 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                             "W2",
                             path_label,
                             "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
+                        )
+                    )
+            if re.search(r"\b(?:FROM|JOIN)\s+core\.opta_lineup_details\b", scope, re.I):
+                has_opta_gate = bool(
+                    re.search(
+                        r"(?:\b(?:[a-z_][a-z0-9_]*\.)?(?:match_source|source)\s*(?:=\s*'opta'|\bIN\s*\(\s*'opta'\s*\))"
+                        r"|'opta'\s*=\s*(?:[a-z_][a-z0-9_]*\.)?(?:match_source|source)\b)",
+                        scope,
+                        re.I,
+                    )
+                )
+                if not has_opta_gate:
+                    violations.append(
+                        Violation(
+                            "W5",
+                            path_label,
+                            "Query probes `core.opta_lineup_details` without a positive `match_source = 'opta'` provider gate (causes wasted probes on PitchAPI-only editions).",
+                        )
+                    )
+            if re.search(r"\bSELECT\b", scope, re.I) and re.search(
+                r"\bcore\.(?:tactical_slot|opta_position_id)\s*\(", scope, re.I
+            ):
+                if not re.search(r"\bSELECT\s+DISTINCT\b|\bGROUP\s+BY\b", scope, re.I):
+                    violations.append(
+                        Violation(
+                            "W5",
+                            path_label,
+                            "Query evaluates `core.tactical_slot` / `core.opta_position_id` without deduplicating inputs via `SELECT DISTINCT` or `GROUP BY`.",
                         )
                     )
         # W3: Every partitioned core.* fact table read must constrain season_id in its own query block

@@ -141,6 +141,14 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "unqualified_drop_table",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nDROP TABLE matches;\n",
             ),
+            (
+                "quoted_alter_existing_table",
+                '-- vega:online\nSET LOCAL lock_timeout=\'3s\';\nALTER TABLE "core"."matches" ADD COLUMN guard_test int;\n',
+            ),
+            (
+                "quoted_drop_existing_index",
+                '-- vega:online\nSET LOCAL lock_timeout=\'3s\';\nDROP INDEX "core"."shots_player_id";\n',
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -275,6 +283,14 @@ GRANT EXECUTE ON FUNCTION api.ov(integer) TO vega_read;
             (
                 "api_missing_vega_read",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_calc_only() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_calc_only() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.fn_calc_only() TO vega_calc;\n",
+            ),
+            (
+                "grant_then_revoke_vega_read",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_revoked() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_revoked() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.fn_revoked() TO vega_read;\nREVOKE EXECUTE ON FUNCTION api.fn_revoked() FROM vega_read;\n",
+            ),
+            (
+                "grant_then_schema_revoke_vega_read",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_srev() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_srev() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.fn_srev() TO vega_read;\nREVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA api FROM vega_read;\n",
             ),
         ):
             with self.subTest(grant_case=label):
@@ -423,6 +439,14 @@ def refresh_player_index(conn, season):
         mutated_models = models_src.replace('if c.get("entity") != "team":', 'if c.get("entity") == "team":')
         self.assertNotEqual(mutated_models, models_src)
         self.assertIn("W5", {v.rule for v in db_guardrails.check_models_source("backend/vega/models.py", mutated_models)})
+
+        # W5: core.opta_lineup_details probe MUST gate on `match_source = 'opta'`, and tactical_slot MUST deduplicate inputs!
+        pi_src = (db_guardrails.ROOT / "backend/vega/preview_insights.py").read_text()
+        mutated_pi_opta = pi_src.replace(" WHERE match_source = 'opta'", "")
+        self.assertNotEqual(mutated_pi_opta, pi_src)
+        self.assertIn("W5", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", mutated_pi_opta)})
+        bad_w5_slot = 'SQL = "SELECT core.tactical_slot(lp.position_id, l.formation, 14) FROM opp_raw lp JOIN picked_lineups l ON l.match_id = lp.match_id"'
+        self.assertIn("W5", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w5_slot)})
 
         # W6: unguarded or inverted-polarity self._dirty inside _save_matches_once fails,
         # while nested inner condition inside positive status guard passes.
