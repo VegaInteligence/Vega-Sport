@@ -370,7 +370,7 @@ html[data-theme="dark"]
   gap: 6px 12px;
   padding: 10px 8px;
   border-top: 1px solid var(--veil-line);
-  border-radius: 14px;
+  border-radius: 0;
   color: var(--ink);
   text-decoration: none;
 }
@@ -380,6 +380,7 @@ html[data-theme="dark"]
   border-top-color: transparent;
 }
 :root .calendar-page .calendar-row:hover {
+  border-radius: 14px;
   background: var(--pill-quiet);
 }
 :root .calendar-page .calendar-team {

@@ -23,7 +23,7 @@
   padding: 8px 10px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .roster-player strong {

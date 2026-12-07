@@ -250,25 +250,31 @@ export function resolveBillingView({ level = 1, billing = null, now = Date.now()
 /**
  * Computes the effective notification delivery state ("What you'll actually receive").
  */
-export function effectiveNotifications({ prefs = null, devicePushEnabled = false, followedClubsCount = 0 } = {}) {
+export function effectiveNotifications({
+  prefs = null,
+  devicePushEnabled = false,
+  followedClubsCount = 0,
+  fantasyCount = 0,
+} = {}) {
   const active = cleanNotificationPrefs(prefs) ?? DEFAULT_NOTIFICATION_PREFS;
   const teams = Math.max(0, Number(followedClubsCount) || 0);
+  const fantasy = Math.max(0, Number(fantasyCount) || 0);
 
-  let matchReports = "off";
-  if (teams === 0) {
-    matchReports = "no_teams";
-  } else {
-    const pushOn = Boolean(active.matchReports.push);
-    const emailOn = Boolean(active.matchReports.email);
-    if (pushOn && devicePushEnabled && emailOn) matchReports = "push_and_email";
-    else if (pushOn && devicePushEnabled) matchReports = "push";
-    else if (emailOn) matchReports = "email";
-    else if (pushOn && !devicePushEnabled) matchReports = "push_needs_device";
-    else matchReports = "off";
-  }
+  const resolveChannels = (cfg, count, emptyState) => {
+    if (count === 0) return emptyState;
+    const pushOn = Boolean(cfg?.push);
+    const emailOn = Boolean(cfg?.email);
+    if (pushOn && devicePushEnabled && emailOn) return "push_and_email";
+    if (pushOn && devicePushEnabled) return "push";
+    if (emailOn) return "email";
+    if (pushOn && !devicePushEnabled) return "push_needs_device";
+    return "off";
+  };
 
+  const matchReports = resolveChannels(active.matchReports, teams, "no_teams");
+  const fantasyDeadline = resolveChannels(active.fantasyDeadline, fantasy, "no_fantasy");
   const newsletter = active.newsletter.email ? "email" : "off";
-  return { prefs: active, matchReports, newsletter };
+  return { prefs: active, matchReports, fantasyDeadline, newsletter };
 }
 
 /** Declarative AI assistant connectors ready for MCP / OAuth wiring. */

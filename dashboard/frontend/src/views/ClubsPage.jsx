@@ -402,7 +402,7 @@ export default function ClubsPage() {
       path="/clubs/"
       title={t("nav.clubs")}
       hideHeading={Boolean(selected)}
-      className={selected ? "team-page club-page" : ""}
+      className={selected || fantasyView ? "team-page club-page" : ""}
       loader={id ? <ClubSkeleton /> : undefined}
     >
       {selected ? (

@@ -65,6 +65,10 @@ export function cleanSquadPlayer(raw) {
     officialPoints: numOrNull(raw.officialPoints),
     officialForm: numOrNull(raw.officialForm),
     price: numOrNull(raw.price),
+    ownership: numOrNull(raw.ownership),
+    availability: ["a", "d", "i", "s", "u"].includes(raw.availability) ? raw.availability : "a",
+    chanceOfPlaying: numOrNull(raw.chanceOfPlaying),
+    news: shortText(raw.news, 140),
     vegaPlayerId,
     vegaPlayerName: shortText(raw.vegaPlayerName || name, 90),
     vegaImageUrl,
@@ -142,6 +146,8 @@ export function cleanFantasySquad(providerId, raw) {
     totalManagers: intOrNull(raw.totalManagers),
     eventPoints: numOrNull(raw.eventPoints),
     eventRank: intOrNull(raw.eventRank),
+    nextGameweek: intOrNull(raw.nextGameweek),
+    nextDeadline: typeof raw.nextDeadline === "string" ? raw.nextDeadline.slice(0, 40) : "",
     leagues,
     standings: standings?.length ? standings : null,
     syncMode: raw.syncMode === "live_api" ? "live_api" : provider.syncMode,
@@ -410,4 +416,25 @@ export function writeFantasySquads(squads, { emit = true } = {}) {
     window.dispatchEvent(new CustomEvent(FANTASY_SQUADS_EVENT, { detail: clean }));
   }
   return clean;
+}
+
+/** Lightweight zero-credential bookmarklet generator (avoids bundling analytics into /compte). */
+export function buildBookmarkletCode(origin, providerId = "mpg") {
+  const safeOrigin = String(origin || "https://vegasport.app").replace(/\/+$/, "");
+  const safeProvider = /^[a-z0-9_]+$/i.test(providerId) ? providerId : "mpg";
+  const script = `(function(){var s=(window.getSelection&&String(window.getSelection()).trim())||'';var out=[];if(s){out=s.split(/[\\r\\n,;]+/)}else{var sel='[class*="player-name"],[class*="playerName"],[class*="PlayerName"],[data-testid*="player"],.pitch .name,.lineup .name,td[class*="player"],.roster-player-name';document.querySelectorAll(sel).forEach(function(el){var t=(el.innerText||el.textContent||'').trim().split('\\n')[0];if(t&&t.length>=2&&t.length<=42&&!/^\\d+$/.test(t))out.push(t);});}var seen={},clean=[];out.forEach(function(n){var k=n.trim().toLowerCase();if(k.length>=2&&!seen[k]&&clean.length<25){seen[k]=1;clean.push(n.trim());}});if(!clean.length){alert('Select your squad names on the page first, then click Send to Vega Fantasy.');return;}window.open(${JSON.stringify(safeOrigin)}+'/compte?fantasyImport=${safeProvider}&roster='+encodeURIComponent(clean.join('\\n'))+'#fantasy','_blank');})();`;
+  return `javascript:${script}`;
+}
+
+/** Safely bounds & sanitises `?fantasyImport=<provider>&roster=<names>` URL query params. */
+export function parseImportedRosterParam(rawRoster) {
+  if (typeof rawRoster !== "string") return "";
+  return rawRoster
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f<>]/g, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 2 && line.length <= 72)
+    .slice(0, 30)
+    .join("\n")
+    .slice(0, 2000);
 }

@@ -58,6 +58,7 @@ import { cleanFantasyLinks } from "./fantasy-leagues.js";
 
 export const DEFAULT_NOTIFICATION_PREFS = Object.freeze({
   matchReports: Object.freeze({ push: true, email: false }),
+  fantasyDeadline: Object.freeze({ push: true, email: false }),
   newsletter: Object.freeze({ email: false }),
 });
 
@@ -99,15 +100,21 @@ function research(value) {
 export function cleanNotificationPrefs(raw) {
   if (!isObject(raw)) return null;
   const mr = isObject(raw.matchReports) ? raw.matchReports : null;
+  const fd = isObject(raw.fantasyDeadline) ? raw.fantasyDeadline : null;
   const nl = isObject(raw.newsletter) ? raw.newsletter : null;
   const hasAny =
     (mr && (typeof mr.push === "boolean" || typeof mr.email === "boolean")) ||
+    (fd && (typeof fd.push === "boolean" || typeof fd.email === "boolean")) ||
     (nl && typeof nl.email === "boolean");
   if (!hasAny) return null;
   return {
     matchReports: {
       push: typeof mr?.push === "boolean" ? mr.push : DEFAULT_NOTIFICATION_PREFS.matchReports.push,
       email: typeof mr?.email === "boolean" ? mr.email : DEFAULT_NOTIFICATION_PREFS.matchReports.email,
+    },
+    fantasyDeadline: {
+      push: typeof fd?.push === "boolean" ? fd.push : DEFAULT_NOTIFICATION_PREFS.fantasyDeadline.push,
+      email: typeof fd?.email === "boolean" ? fd.email : DEFAULT_NOTIFICATION_PREFS.fantasyDeadline.email,
     },
     newsletter: {
       email: typeof nl?.email === "boolean" ? nl.email : DEFAULT_NOTIFICATION_PREFS.newsletter.email,

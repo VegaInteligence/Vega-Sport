@@ -130,7 +130,7 @@ html[data-theme="light"] {
   overflow-x: auto;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   scrollbar-width: none;
 }

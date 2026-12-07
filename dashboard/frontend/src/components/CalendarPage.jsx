@@ -263,7 +263,7 @@ const OFF_KEYS = {
   abandoned: "calendar.abandoned",
   suspended: "calendar.suspended",
 };
-function Row({ entry, now, day, favourite, liveData = null, fantasyBadges = null }) {
+function Row({ entry, now, day, favourite, liveData = null, fantasyBadges = null, fantasyPlayerIds = null }) {
   const f = useFootball(),
     { t, locale } = useI18n(),
     timeZone = useVisitorTimeZone(),
@@ -446,7 +446,7 @@ function Row({ entry, now, day, favourite, liveData = null, fantasyBadges = null
           forecast={rowForecast}
         />
       )}
-      <FixtureFantasyBadges badges={fantasyBadges} />
+      <FixtureFantasyBadges badges={fantasyBadges} liveData={liveData} playerIds={fantasyPlayerIds} />
     </Link>
   );
 }
@@ -609,6 +609,7 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
                     entry.fixture.home_team?.id,
                     entry.fixture.away_team?.id,
                   )}
+                  fantasyPlayerIds={fantasy.playerIds}
                 />
               ))}
             </div>

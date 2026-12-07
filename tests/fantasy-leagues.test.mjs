@@ -96,6 +96,7 @@ test("fantasy links and notification preferences round-trip and merge cleanly in
   assert.deepEqual(base.fantasy, { fpl: "21918" });
   assert.deepEqual(base.notifications, {
     matchReports: { push: true, email: true },
+    fantasyDeadline: { push: true, email: false },
     newsletter: { email: false },
   });
   assert.deepEqual(fromContract(base).fantasy, { fpl: "21918" });

@@ -673,7 +673,7 @@ input[type="date"] {
   padding: 14px 18px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   margin-bottom: var(--section-gap);
   background: none;
 }
@@ -738,7 +738,7 @@ input[type="date"] {
   min-width: 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   overflow: hidden;
 }
@@ -1267,7 +1267,7 @@ input[type="date"] {
   padding: 10px 14px 10px 10px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   transition:
     border-color 0.15s,

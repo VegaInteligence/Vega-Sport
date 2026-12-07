@@ -8,22 +8,30 @@
 // - Interactive Squad Builder + Bulk Roster Paste Importer for private-API leagues
 //   (MLS Fantasy, MPG, LaLiga Fantasy, Biwenger, Bundesliga Fantasy, Kickbase,
 //   Fantacalcio, Scorito, UCL Fantasy, Gran DT, Liga MX, etc.)
+import "../../fantasy-club.css";
 import { useEffect, useId, useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  Bookmark,
   Check,
+  CircleCheck,
   CircleHelp,
   ClipboardPaste,
+  Copy,
   ExternalLink,
+  GripVertical,
   Loader2,
+  MousePointerClick,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
   Users,
   X,
 } from "lucide-react";
 import { Media } from "../UI.jsx";
+import NationalFlag from "../NationalFlag.jsx";
 import { SectionHead } from "./AccountUI.jsx";
 import {
   FANTASY_BY_ID,
@@ -31,6 +39,7 @@ import {
   filterFantasyProviders,
   orderedSecondaryFantasyProviders,
 } from "../../services/fantasy-leagues.js";
+import { buildBookmarkletCode, parseImportedRosterParam } from "../../services/fantasy-squads.js";
 import { resolveFantasyRoster, searchCartolaTeams } from "../../services/fantasy-client.js";
 import { searchIdentities } from "../../services/global-search-client.js";
 import { countryFlag } from "../../services/home-country.js";
@@ -66,7 +75,7 @@ function CountryBadge({ code, featured = false }) {
   const flag = countryFlag(code);
   return (
     <span className={`account-league-code${featured ? " is-featured" : ""}`} aria-hidden="true">
-      {flag && <span className={`fi fi-${flag} account-league-flag`} />}
+      {flag && <NationalFlag code={flag} name={code} className="account-league-flag" />}
       <span>{code}</span>
     </span>
   );
@@ -210,6 +219,11 @@ function SyncedSquadPanel({ provider, squad, f, syncing, onRefresh, onEdit, t })
 /** Inline Search + Paste Squad Builder for non-public-API countries (USA MLS, France MPG, Spain LaLiga, etc.). */
 function SquadImportBuilder({ provider, teamId, existingSquad, season, onSave, onClose, t }) {
   const [tab, setTab] = useState("search");
+  const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
+  const bookmarkletHref = useMemo(() => {
+    const origin = typeof window !== "undefined" ? window.location.origin : "https://vegasport.app";
+    return buildBookmarkletCode(origin, provider.id);
+  }, [provider.id]);
   const [players, setPlayers] = useState(() => existingSquad?.players || []);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
@@ -373,6 +387,16 @@ function SquadImportBuilder({ provider, teamId, existingSquad, season, onSave, o
             <ClipboardPaste size={13} strokeWidth={2} aria-hidden="true" />
             <span>{t("account.fantasy.tabPaste")}</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "bookmarklet"}
+            aria-pressed={tab === "bookmarklet"}
+            onClick={() => setTab("bookmarklet")}
+          >
+            <MousePointerClick size={13} strokeWidth={2} aria-hidden="true" />
+            <span>{t("account.fantasy.tabBookmarklet")}</span>
+          </button>
         </div>
         <button type="button" className="account-btn-ghost account-btn-sm" onClick={onClose}>
           <X size={14} strokeWidth={2} aria-hidden="true" />
@@ -419,7 +443,7 @@ function SquadImportBuilder({ provider, teamId, existingSquad, season, onSave, o
             </ul>
           )}
         </div>
-      ) : (
+      ) : tab === "paste" ? (
         <div className="account-builder-paste">
           <textarea
             className="account-textarea"
@@ -440,6 +464,51 @@ function SquadImportBuilder({ provider, teamId, existingSquad, season, onSave, o
               <span>{t("account.fantasy.importAction")}</span>
             </button>
           </div>
+        </div>
+      ) : (
+        <div className="fs-root fs-import">
+          <div className="fs-drag">
+            <a
+              className="fs-bm"
+              draggable="true"
+              href={bookmarkletHref}
+              onClick={(e) => e.preventDefault()}
+            >
+              <GripVertical size={14} aria-hidden="true" />
+              <Bookmark size={14} aria-hidden="true" />
+              <span>{t("account.fantasy.bookmarkletBtn")}</span>
+            </a>
+            <span className="fc-muted">{t("account.fantasy.bookmarkletTitle")}</span>
+            <button
+              type="button"
+              className="fc-btn fc-btn--sm fc-end"
+              onClick={() => {
+                navigator.clipboard?.writeText(bookmarkletHref).then(() => {
+                  setCopiedBookmarklet(true);
+                  window.setTimeout(() => setCopiedBookmarklet(false), 2200);
+                }).catch(() => {});
+              }}
+            >
+              <Copy size={12} aria-hidden="true" />
+              <span>
+                {copiedBookmarklet
+                  ? t("account.fantasy.bookmarkletCopied")
+                  : t("account.fantasy.bookmarkletCopy")}
+              </span>
+            </button>
+          </div>
+          <p className="account-hint">{t("account.fantasy.bookmarkletDesc")}</p>
+          <div className="fc-pills">
+            {["MPG", "LaLiga Fantasy", "Biwenger", "Kickbase", "Bundesliga", "Fantacalcio", "MLS", "UCL"].map((s) => (
+              <span key={s} className="fc-pill">
+                {s}
+              </span>
+            ))}
+          </div>
+          <p className="fs-note">
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>{t("account.fantasy.bookmarkletPrivacy")}</span>
+          </p>
         </div>
       )}
 
@@ -877,6 +946,43 @@ export default function AccountFantasySection({ page }) {
 
   const [region, setRegion] = useState("all");
   const [query, setQuery] = useState("");
+  const [importBanner, setImportBanner] = useState(null);
+
+  // Handle incoming 1-click bookmarklet imports (?fantasyImport=<providerId>&roster=<names>)
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const sp = new URLSearchParams(window.location.search);
+    const providerId = sp.get("fantasyImport") || "";
+    const rawRoster = parseImportedRosterParam(sp.get("roster") || "");
+    if (!providerId || !FANTASY_BY_ID[providerId] || !rawRoster) return undefined;
+    const lineCount = rawRoster.split("\n").filter(Boolean).length;
+    setImportBanner({ providerId, count: lineCount, done: false, matched: 0 });
+    // Clean URL params immediately so reloads do not re-trigger import
+    sp.delete("fantasyImport");
+    sp.delete("roster");
+    const nextSearch = sp.toString();
+    window.history.replaceState(null, "", window.location.pathname + (nextSearch ? `?${nextSearch}` : "") + "#fantasy");
+
+    let alive = true;
+    resolveFantasyRoster({ providerId, text: rawRoster, season: f.season || "2026/2027" }).then((res) => {
+      if (!alive) return;
+      if (res.ok && Array.isArray(res.players)) {
+        const matched = res.players.filter((p) => p.matched);
+        if (matched.length > 0) {
+          fantasy.saveManualSquad(providerId, FANTASY_BY_ID[providerId].shortName, matched, {
+            teamName: FANTASY_BY_ID[providerId].shortName,
+          });
+        }
+        setImportBanner({ providerId, count: lineCount, done: true, matched: matched.length });
+      } else {
+        setImportBanner(null);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     setFplDraft(linkedFpl);
@@ -930,6 +1036,32 @@ export default function AccountFantasySection({ page }) {
 
   return (
     <div id="fantasy" className="account-stack">
+      {importBanner && (
+        <div className="fc-strip" data-tone="pos" role="status">
+          <CircleCheck size={16} aria-hidden="true" />
+          <span>
+            {importBanner.done
+              ? `${FANTASY_BY_ID[importBanner.providerId]?.shortName} · ${t("account.fantasy.syncedSummary", {
+                  matched: importBanner.matched,
+                  total: importBanner.count,
+                })}`
+              : t("account.fantasy.importBanner", { count: importBanner.count })}
+          </span>
+          {importBanner.done && (
+            <Link prefetch={false} href={f.href("/clubs/", { clubsView: "fantasy" })} className="fc-btn fc-btn--sm fc-end">
+              <span>{t("fantasyClub.analyzeClub")}</span>
+            </Link>
+          )}
+          <button
+            type="button"
+            className="fc-btn fc-btn--icon"
+            aria-label={t("ui.close")}
+            onClick={() => setImportBanner(null)}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <section className="account-section" aria-labelledby="account-sec-fantasy">
         <SectionHead
           id="account-sec-fantasy"

@@ -16,7 +16,12 @@ const MATCH_CHANNELS = Object.freeze({
   email: ["email"],
 });
 /** The states that deliver nothing, said with a dash; push_needs_device is a warning. */
-const MATCH_TONE = Object.freeze({ push_and_email: "on", push: "on", email: "on", push_needs_device: "warn" });
+const MATCH_TONE = Object.freeze({
+  push_and_email: "on",
+  push: "on",
+  email: "on",
+  push_needs_device: "warn",
+});
 
 function SummaryRow({ title, tone, channels, t, children }) {
   return (
@@ -43,10 +48,34 @@ function SummaryRow({ title, tone, channels, t, children }) {
 
 export default function AccountNotificationsTab({ page }) {
   const { t } = useI18n();
-  const { f, notifications, followedClubsCount } = page;
+  const { f, notifications, followedClubsCount, fantasyCount = 0 } = page;
   const { prefs, devicePush, effective, setChannel, setDevicePush } = notifications;
   const pushLabel = t("account.notif.colPush");
   const emailLabel = t("account.notif.colEmail");
+
+  const fantasySummary = () => {
+    switch (effective.fantasyDeadline) {
+      case "no_fantasy":
+        return (
+          <>
+            {t("account.notif.receiveFantasyNoLeague")}{" "}
+            <a href="#fantasy" className="account-link-accent">
+              {t("account.notif.linkFantasyLink")}
+            </a>
+          </>
+        );
+      case "push_and_email":
+        return t("account.notif.receiveFantasyBoth");
+      case "push":
+        return t("account.notif.receiveFantasyPush");
+      case "email":
+        return t("account.notif.receiveFantasyEmail");
+      case "push_needs_device":
+        return t("account.notif.receiveFantasyPushNeedsDevice");
+      default:
+        return t("account.notif.receiveFantasyOff");
+    }
+  };
 
   const matchReportSummary = () => {
     switch (effective.matchReports) {
@@ -141,6 +170,32 @@ export default function AccountNotificationsTab({ page }) {
 
           <div className="account-matrix-row" role="row">
             <div role="cell" className="account-matrix-desc">
+              <p className="account-row-title">{t("account.notif.fantasyTitle")}</p>
+              <p className="account-hint">{t("account.notif.fantasyDesc")}</p>
+              <p className="account-matrix-meta" data-empty={fantasyCount > 0 ? undefined : "true"}>
+                {fantasyCount > 0
+                  ? t(pluralKey("account.notif.linkedFantasy", fantasyCount), { count: fantasyCount })
+                  : t("account.notif.linkFantasyHint")}
+              </p>
+            </div>
+            <div role="cell" className="account-matrix-col">
+              <ToggleSwitch
+                checked={Boolean(prefs.fantasyDeadline?.push)}
+                onChange={(value) => setChannel("fantasyDeadline", "push", value)}
+                label={`${t("account.notif.fantasyTitle")} — ${pushLabel}`}
+              />
+            </div>
+            <div role="cell" className="account-matrix-col">
+              <ToggleSwitch
+                checked={Boolean(prefs.fantasyDeadline?.email)}
+                onChange={(value) => setChannel("fantasyDeadline", "email", value)}
+                label={`${t("account.notif.fantasyTitle")} — ${emailLabel}`}
+              />
+            </div>
+          </div>
+
+          <div className="account-matrix-row" role="row">
+            <div role="cell" className="account-matrix-desc">
               <p className="account-row-title">{t("account.notif.newsletterTitle")}</p>
               <p className="account-hint">{t("account.notif.newsletterDesc")}</p>
             </div>
@@ -177,6 +232,14 @@ export default function AccountNotificationsTab({ page }) {
             channels={MATCH_CHANNELS[effective.matchReports] || []}
           >
             {matchReportSummary()}
+          </SummaryRow>
+          <SummaryRow
+            t={t}
+            title={t("account.notif.fantasyTitle")}
+            tone={MATCH_TONE[effective.fantasyDeadline] || "off"}
+            channels={MATCH_CHANNELS[effective.fantasyDeadline] || []}
+          >
+            {fantasySummary()}
           </SummaryRow>
           <SummaryRow
             t={t}

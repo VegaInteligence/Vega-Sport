@@ -250,6 +250,14 @@ test("effectiveNotifications computes accurate delivery summaries across combina
     effectiveNotifications({ prefs: { matchReports: { push: false, email: false }, newsletter: { email: true } }, devicePushEnabled: true, followedClubsCount: 1 }).newsletter,
     "email",
   );
+  assert.equal(
+    effectiveNotifications({ prefs: null, devicePushEnabled: true, followedClubsCount: 0, fantasyCount: 0 }).fantasyDeadline,
+    "no_fantasy",
+  );
+  assert.equal(
+    effectiveNotifications({ prefs: { fantasyDeadline: { push: true, email: true } }, devicePushEnabled: true, followedClubsCount: 0, fantasyCount: 1 }).fantasyDeadline,
+    "push_and_email",
+  );
   assert.ok(AI_CONNECTIONS.length >= 2);
   assert.ok(AI_TOOLS_BY_PLAN.length >= 10);
   assert.equal(AI_STARTER_PROMPT_KEYS.length, 5);

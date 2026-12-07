@@ -1019,6 +1019,7 @@ html:not([data-theme="light"]) .account-switch-thumb {
   gap: 2px;
   width: max-content;
   max-width: 100%;
+  margin: 0 auto;
   padding: 4px;
   border-radius: 999px;
   background: var(--pill-track);

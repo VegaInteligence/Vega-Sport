@@ -1044,7 +1044,7 @@
   margin: 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .club-overview-panel {

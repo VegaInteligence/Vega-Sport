@@ -202,7 +202,7 @@ function useFantasyLinks(season) {
 }
 
 /** Synced notification channel preferences + device-local push toggle. */
-function useNotificationSettings(followedClubsCount) {
+function useNotificationSettings(followedClubsCount, fantasyCount = 0) {
   const [prefs, setPrefs] = useState(null);
   const [devicePush, setDevicePushState] = useState(false);
 
@@ -222,6 +222,7 @@ function useNotificationSettings(followedClubsCount) {
   const setChannel = useCallback((category, channel, value) => {
     const base = readNotificationPrefs() ?? {
       matchReports: { ...DEFAULT_NOTIFICATION_PREFS.matchReports },
+      fantasyDeadline: { ...DEFAULT_NOTIFICATION_PREFS.fantasyDeadline },
       newsletter: { ...DEFAULT_NOTIFICATION_PREFS.newsletter },
     };
     const next = {
@@ -242,8 +243,8 @@ function useNotificationSettings(followedClubsCount) {
   }, []);
 
   const summary = useMemo(
-    () => effectiveNotifications({ prefs, devicePushEnabled: devicePush, followedClubsCount }),
-    [prefs, devicePush, followedClubsCount],
+    () => effectiveNotifications({ prefs, devicePushEnabled: devicePush, followedClubsCount, fantasyCount }),
+    [prefs, devicePush, followedClubsCount, fantasyCount],
   );
 
   return {
@@ -427,7 +428,8 @@ export function useAccountPage() {
   const sessions = useActiveSessions(ready, account.session);
   const { billing, billingLoading } = useAccountBilling(ready, sync, account.level);
   const fantasy = useFantasyLinks(f.season);
-  const notifications = useNotificationSettings(summary.counts.clubs);
+  const fantasyCount = Object.keys(fantasy.links || {}).length;
+  const notifications = useNotificationSettings(summary.counts.clubs, fantasyCount);
 
   async function leave(force = false) {
     setLeaving(true);
@@ -456,6 +458,7 @@ export function useAccountPage() {
     syncNote: localizeSyncNote(account.sync, sync, t),
     groups,
     followedClubsCount: summary.counts.clubs,
+    fantasyCount,
     competitions,
     showAll: (kind) => setOpened((now) => new Set(now).add(kind)),
     theme,

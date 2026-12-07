@@ -141,7 +141,7 @@
   padding: 0 0 4px;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .rank-head,
@@ -708,7 +708,7 @@ select optgroup {
   padding: 14px 0 16px;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .advanced-field {
@@ -1020,7 +1020,7 @@ select optgroup {
   padding: 12px 14px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .fixture-tile:hover {
@@ -1078,7 +1078,7 @@ select optgroup {
   overflow: hidden;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .fixture-day-list .fixture-link + .fixture-link {

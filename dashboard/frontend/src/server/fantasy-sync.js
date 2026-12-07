@@ -372,14 +372,27 @@ async function getPulseliveBootstrap(provider, deps) {
   if (!res.ok || !res.data || !Array.isArray(res.data.elements)) return null;
   const elements = new Map(res.data.elements.map((el) => [el.id, el]));
   const teams = new Map((res.data.teams || []).map((tm) => [tm.id, tm]));
-  const currentEvent =
-    res.data.events?.find((e) => e.is_current)?.id ||
-    res.data.events?.filter((e) => e.finished).slice(-1)[0]?.id ||
-    1;
+  const events = Array.isArray(res.data.events) ? res.data.events : [];
+  const currentEventObj =
+    events.find((e) => e.is_current) ||
+    events.filter((e) => e.finished).slice(-1)[0] ||
+    null;
+  const nextEventObj =
+    events.find((e) => e.is_next) ||
+    events.find((e) => !e.finished && e.deadline_time && Date.parse(e.deadline_time) > Date.now()) ||
+    null;
   const slim = {
     elements,
     teams,
-    currentEvent,
+    currentEvent: currentEventObj?.id || 1,
+    currentEventFinished: currentEventObj?.finished === true,
+    nextEvent: nextEventObj
+      ? {
+          id: Number(nextEventObj.id) || null,
+          name: String(nextEventObj.name || "").slice(0, 40),
+          deadlineTime: typeof nextEventObj.deadline_time === "string" ? nextEventObj.deadline_time : "",
+        }
+      : null,
     totalPlayers: Number(res.data.total_players) || null,
   };
   cacheSet(key, slim, CACHE_TTL_MS);
@@ -474,6 +487,15 @@ async function syncPulseliveProvider(provider, teamId, season, deps) {
         officialPoints: Number.isFinite(Number(el.total_points)) ? Number(el.total_points) : null,
         officialForm: Number.isFinite(Number(el.form)) ? Number(el.form) : null,
         price: Number.isFinite(Number(el.now_cost)) ? Number(el.now_cost) / 10 : null,
+        ownership: Number.isFinite(Number(el.selected_by_percent)) ? Number(el.selected_by_percent) : null,
+        availability: ["a", "d", "i", "s", "u"].includes(el.status) ? el.status : "a",
+        chanceOfPlaying:
+          el.chance_of_playing_next_round != null && Number.isFinite(Number(el.chance_of_playing_next_round))
+            ? Number(el.chance_of_playing_next_round)
+            : el.status === "a"
+              ? 100
+              : null,
+        news: typeof el.news === "string" ? el.news.trim().slice(0, 140) : "",
       };
     })
     .filter(Boolean);
@@ -499,6 +521,8 @@ async function syncPulseliveProvider(provider, teamId, season, deps) {
     totalManagers: boot.totalPlayers ?? overallLeague?.totalEntries ?? null,
     eventPoints: entry.summary_event_points ?? null,
     eventRank: entry.summary_event_rank ?? null,
+    nextGameweek: boot.nextEvent?.id ?? null,
+    nextDeadline: boot.nextEvent?.deadlineTime ?? "",
     leagues,
     standings: null,
     syncMode: "live_api",
@@ -528,9 +552,11 @@ async function getCartolaMeta(provider, deps) {
       if (club?.id && club?.nome) clubs.set(Number(club.id), club.nome);
     }
   }
+  const fechamentoTs = Number(statusRes.data.fechamento?.timestamp);
   const meta = {
     rodadaAtual: Number(statusRes.data.rodada_atual) || 1,
     statusMercado: Number(statusRes.data.status_mercado) || 1,
+    nextDeadline: Number.isFinite(fechamentoTs) && fechamentoTs > 0 ? new Date(fechamentoTs * 1000).toISOString() : "",
     clubs,
   };
   cacheSet(key, meta, CACHE_TTL_MS);
@@ -603,6 +629,26 @@ async function syncCartolaProvider(provider, teamId, season, deps) {
       officialPoints: Number.isFinite(Number(a.pontos_num)) ? Number(a.pontos_num) : null,
       officialForm: Number.isFinite(Number(a.media_num)) ? Number(a.media_num) : null,
       price: Number.isFinite(Number(a.preco_num)) ? Number(a.preco_num) : null,
+      availability:
+        Number(a.status_id) === 7
+          ? "a"
+          : Number(a.status_id) === 2
+            ? "d"
+            : Number(a.status_id) === 3
+              ? "s"
+              : Number(a.status_id) === 5
+                ? "i"
+                : Number(a.status_id) === 6
+                  ? "u"
+                  : "a",
+      chanceOfPlaying:
+        Number(a.status_id) === 7
+          ? 100
+          : Number(a.status_id) === 2
+            ? 50
+            : Number(a.status_id) === 3 || Number(a.status_id) === 5
+              ? 0
+              : null,
     };
   };
 
@@ -629,6 +675,8 @@ async function syncCartolaProvider(provider, teamId, season, deps) {
     totalManagers: null,
     eventPoints: Number.isFinite(eventPoints) ? Number(eventPoints.toFixed(1)) : null,
     eventRank: null,
+    nextGameweek: meta.rodadaAtual || null,
+    nextDeadline: meta.nextDeadline || "",
     leagues: [],
     standings: null,
     syncMode: "live_api",
@@ -848,6 +896,376 @@ export async function fetchFantasyLeagueStandings({ providerId, leagueId, kind =
     rows,
   };
   cacheSet(cacheKey, payload, 5 * 60 * 1000);
+  return payload;
+}
+
+/**
+ * Feature #1 — Rival Spy: fetches any rival manager's active gameweek XI from a Pulselive league
+ * and matches players to Vega IDs so we can compare shared players, differentials, and captaincy.
+ */
+export async function fetchFantasyRivalSquad({ providerId, rivalId, gameweek = null, season = DEFAULT_SEASON } = {}, deps = {}) {
+  const provider = FANTASY_BY_ID[providerId];
+  if (!provider || provider.engine !== "pulselive") {
+    return { ok: false, status: 400, code: "UNSUPPORTED_RIVAL", message: "Rival spy requires a live Pulselive league." };
+  }
+  const cleanId = String(rivalId || "").trim();
+  if (!/^\d{1,12}$/.test(cleanId)) {
+    return { ok: false, status: 400, code: "INVALID_ID", message: "Invalid rival team identifier." };
+  }
+  const safeSeason = resolveSeason(season);
+  const cacheKey = `pulselive:rival:${providerId}:${cleanId}:${gameweek || "cur"}:${safeSeason}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  const [boot, entryRes] = await Promise.all([
+    getPulseliveBootstrap(provider, deps),
+    fetchJson(`${provider.apiBase}/api/entry/${encodeURIComponent(cleanId)}/`, deps),
+  ]);
+  if (!boot || !entryRes.ok || !entryRes.data) {
+    return { ok: false, status: entryRes.status === 404 ? 404 : 502, code: "RIVAL_UNAVAILABLE", message: "Rival team unavailable." };
+  }
+  const entry = entryRes.data;
+  const reqGw = Number(gameweek);
+  let gw = Number.isInteger(reqGw) && reqGw > 0 ? reqGw : entry.current_event || boot.currentEvent || 1;
+  let picksRes = await fetchJson(`${provider.apiBase}/api/entry/${encodeURIComponent(cleanId)}/event/${gw}/picks/`, deps);
+  if (!picksRes.ok && gw > 1) {
+    gw -= 1;
+    picksRes = await fetchJson(`${provider.apiBase}/api/entry/${encodeURIComponent(cleanId)}/event/${gw}/picks/`, deps);
+  }
+  if (!picksRes.ok || !Array.isArray(picksRes.data?.picks)) {
+    return { ok: false, status: 404, code: "PICKS_UNAVAILABLE", message: "Rival squad unavailable for this round." };
+  }
+
+  const rawPlayers = picksRes.data.picks
+    .map((pick) => {
+      const el = boot.elements.get(pick.element);
+      if (!el) return null;
+      const club = boot.teams.get(el.team);
+      const fullName = `${el.first_name || ""} ${el.second_name || ""}`.trim() || el.web_name;
+      return {
+        externalId: String(el.id),
+        name: fullName,
+        webName: el.web_name || fullName,
+        firstName: el.first_name || "",
+        lastName: el.second_name || "",
+        clubName: club?.name || "",
+        position: PULSELIVE_POS[el.element_type] || "",
+        isCaptain: pick.is_captain === true,
+        isViceCaptain: pick.is_vice_captain === true,
+        isBench: Number(pick.position) > 11,
+        officialPoints: Number.isFinite(Number(el.total_points)) ? Number(el.total_points) : null,
+        officialForm: Number.isFinite(Number(el.form)) ? Number(el.form) : null,
+        price: Number.isFinite(Number(el.now_cost)) ? Number(el.now_cost) / 10 : null,
+        ownership: Number.isFinite(Number(el.selected_by_percent)) ? Number(el.selected_by_percent) : null,
+      };
+    })
+    .filter(Boolean);
+
+  const players = await matchPlayersToVega(rawPlayers, safeSeason, deps);
+  const payload = {
+    ok: true,
+    providerId,
+    teamId: String(entry.id ?? cleanId),
+    teamName: entry.name || `#${cleanId}`,
+    managerName: `${entry.player_first_name || ""} ${entry.player_last_name || ""}`.trim(),
+    gameweek: gw,
+    totalPoints: entry.summary_overall_points ?? null,
+    overallRank: entry.summary_overall_rank ?? null,
+    eventPoints: entry.summary_event_points ?? null,
+    activeChip: picksRes.data.active_chip || "",
+    players,
+  };
+  cacheSet(cacheKey, payload, 5 * 60 * 1000);
+  return payload;
+}
+
+/**
+ * Feature #2 — Season History & Bench Regret: fetches GW-by-GW rank trajectory, points left
+ * on the bench, transfer hit costs, and chip usage from Pulselive `entry/{id}/history/`.
+ */
+export async function fetchFantasyHistory({ providerId, teamId } = {}, deps = {}) {
+  const provider = FANTASY_BY_ID[providerId];
+  if (!provider || provider.engine !== "pulselive") {
+    return { ok: false, status: 400, code: "UNSUPPORTED_HISTORY", message: "Season history requires a live Pulselive league." };
+  }
+  const cleanId = String(teamId || "").trim();
+  if (!/^\d{1,12}$/.test(cleanId)) {
+    return { ok: false, status: 400, code: "INVALID_ID", message: "Invalid team identifier." };
+  }
+  const cacheKey = `pulselive:history:${providerId}:${cleanId}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  const res = await fetchJson(`${provider.apiBase}/api/entry/${encodeURIComponent(cleanId)}/history/`, deps);
+  if (!res.ok || !res.data || !Array.isArray(res.data.current)) {
+    return { ok: false, status: res.status === 404 ? 404 : 502, code: "HISTORY_UNAVAILABLE", message: "Season history unavailable." };
+  }
+
+  const rounds = res.data.current.map((r) => ({
+    gameweek: Number(r.event) || 0,
+    points: Number(r.points) || 0,
+    totalPoints: Number(r.total_points) || 0,
+    rank: Number(r.rank) > 0 ? Number(r.rank) : null,
+    overallRank: Number(r.overall_rank) > 0 ? Number(r.overall_rank) : null,
+    benchPoints: Number(r.points_on_bench) || 0,
+    transfers: Number(r.event_transfers) || 0,
+    transfersCost: Number(r.event_transfers_cost) || 0,
+    value: Number.isFinite(Number(r.value)) ? Number(r.value) / 10 : null,
+    bank: Number.isFinite(Number(r.bank)) ? Number(r.bank) / 10 : null,
+  }));
+
+  const chips = (Array.isArray(res.data.chips) ? res.data.chips : []).map((c) => ({
+    name: String(c.name || "").slice(0, 32),
+    gameweek: Number(c.event) || 0,
+    time: typeof c.time === "string" ? c.time.slice(0, 40) : "",
+  }));
+
+  const pastSeasons = (Array.isArray(res.data.past) ? res.data.past : []).slice(-5).map((p) => ({
+    season: String(p.season_name || "").slice(0, 16),
+    totalPoints: Number(p.total_points) || 0,
+    rank: Number(p.rank) > 0 ? Number(p.rank) : null,
+  }));
+
+  const payload = { ok: true, providerId, teamId: cleanId, rounds, chips, pastSeasons };
+  cacheSet(cacheKey, payload, 10 * 60 * 1000);
+  return payload;
+}
+
+/**
+ * Feature #5 — Live Matchday Fantasy Points: combines Pulselive `event/{gw}/live/`,
+ * `entry/{id}/event/{gw}/picks/`, and `fixtures/?event={gw}` into real-time per-player scoring.
+ */
+export async function fetchFantasyLiveGameweek({ providerId, teamId, gameweek = null } = {}, deps = {}) {
+  const provider = FANTASY_BY_ID[providerId];
+  if (!provider || provider.engine !== "pulselive") {
+    return { ok: false, status: 400, code: "UNSUPPORTED_LIVE", message: "Live gameweek scoring requires a Pulselive league." };
+  }
+  const cleanId = String(teamId || "").trim();
+  if (!/^\d{1,12}$/.test(cleanId)) {
+    return { ok: false, status: 400, code: "INVALID_ID", message: "Invalid team identifier." };
+  }
+  const boot = await getPulseliveBootstrap(provider, deps);
+  if (!boot) {
+    return { ok: false, status: 502, code: "UPSTREAM_UNAVAILABLE", message: "Fantasy service unavailable." };
+  }
+  const reqGw = Number(gameweek);
+  const gw = Number.isInteger(reqGw) && reqGw > 0 ? reqGw : boot.currentEvent || 1;
+
+  const liveCacheKey = `pulselive:live-ev:${providerId}:${gw}`;
+  const fixCacheKey = `pulselive:live-fx:${providerId}:${gw}`;
+  const picksCacheKey = `pulselive:live-pk:${providerId}:${cleanId}:${gw}`;
+
+  let liveData = cacheGet(liveCacheKey);
+  let fixData = cacheGet(fixCacheKey);
+  let picksData = cacheGet(picksCacheKey);
+
+  const tasks = [];
+  if (!liveData) {
+    tasks.push(
+      fetchJson(`${provider.apiBase}/api/event/${gw}/live/`, deps).then((r) => {
+        if (r.ok && r.data) {
+          liveData = r.data;
+          cacheSet(liveCacheKey, liveData, 45 * 1000);
+        }
+      }),
+    );
+  }
+  if (!fixData) {
+    tasks.push(
+      fetchJson(`${provider.apiBase}/api/fixtures/?event=${gw}`, deps).then((r) => {
+        if (r.ok && Array.isArray(r.data)) {
+          fixData = r.data;
+          cacheSet(fixCacheKey, fixData, 45 * 1000);
+        }
+      }),
+    );
+  }
+  if (!picksData) {
+    tasks.push(
+      fetchJson(`${provider.apiBase}/api/entry/${encodeURIComponent(cleanId)}/event/${gw}/picks/`, deps).then((r) => {
+        if (r.ok && r.data && Array.isArray(r.data.picks)) {
+          picksData = r.data;
+          cacheSet(picksCacheKey, picksData, 2 * 60 * 1000);
+        }
+      }),
+    );
+  }
+  await Promise.all(tasks);
+
+  if (!liveData || !Array.isArray(liveData.elements) || !picksData || !Array.isArray(picksData.picks)) {
+    return { ok: false, status: 404, code: "LIVE_UNAVAILABLE", message: "Live gameweek data unavailable." };
+  }
+
+  const liveByEl = new Map(liveData.elements.map((e) => [Number(e.id), e.stats || {}]));
+  const fixturesByTeam = new Map();
+  for (const fx of Array.isArray(fixData) ? fixData : []) {
+    const homeTeam = boot.teams.get(fx.team_h);
+    const awayTeam = boot.teams.get(fx.team_a);
+    const state = fx.finished || fx.finished_provisional ? "finished" : fx.started ? "live" : "upcoming";
+    const score = fx.started && fx.team_h_score != null && fx.team_a_score != null ? `${fx.team_h_score}–${fx.team_a_score}` : "";
+    const pushTeam = (teamIdNum, opp, isHome) => {
+      const list = fixturesByTeam.get(teamIdNum) || [];
+      list.push({
+        state,
+        score,
+        minute: Number(fx.minutes) || 0,
+        opponentShort: opp?.short_name || opp?.name?.slice(0, 3)?.toUpperCase() || "",
+        isHome,
+      });
+      fixturesByTeam.set(teamIdNum, list);
+    };
+    pushTeam(fx.team_h, awayTeam, true);
+    pushTeam(fx.team_a, homeTeam, false);
+  }
+
+  let liveTotal = 0;
+  let benchTotal = 0;
+  let playingCount = 0;
+  let finishedCount = 0;
+  let yetToPlayCount = 0;
+  let captainPoints = 0;
+  let anyLive = false;
+
+  const activeChip = picksData.active_chip || "";
+  const players = picksData.picks
+    .map((pick) => {
+      const el = boot.elements.get(pick.element);
+      if (!el) return null;
+      const club = boot.teams.get(el.team);
+      const st = liveByEl.get(Number(el.id)) || {};
+      const teamFx = fixturesByTeam.get(el.team) || [];
+      const primaryFx = teamFx.find((x) => x.state === "live") || teamFx[0] || null;
+      const state = teamFx.some((x) => x.state === "live")
+        ? "live"
+        : teamFx.length && teamFx.every((x) => x.state === "finished")
+          ? "finished"
+          : "upcoming";
+      if (state === "live") anyLive = true;
+
+      const isBench = Number(pick.position) > 11;
+      const multiplier = Number.isFinite(Number(pick.multiplier))
+        ? Number(pick.multiplier)
+        : isBench && activeChip !== "bboost"
+          ? 0
+          : pick.is_captain
+            ? 2
+            : 1;
+      const rawPoints = Number(st.total_points) || 0;
+      const effectivePoints = rawPoints * multiplier;
+
+      if (!isBench || activeChip === "bboost") {
+        liveTotal += effectivePoints;
+        if (state === "live") playingCount += 1;
+        else if (state === "finished") finishedCount += 1;
+        else yetToPlayCount += 1;
+      } else {
+        benchTotal += rawPoints;
+      }
+      if (pick.is_captain) captainPoints = effectivePoints;
+
+      return {
+        externalId: String(el.id),
+        name: `${el.first_name || ""} ${el.second_name || ""}`.trim() || el.web_name,
+        webName: el.web_name || "",
+        clubName: club?.name || "",
+        position: PULSELIVE_POS[el.element_type] || "",
+        isCaptain: pick.is_captain === true,
+        isViceCaptain: pick.is_vice_captain === true,
+        isBench,
+        multiplier,
+        livePoints: rawPoints,
+        effectivePoints,
+        minutes: Number(st.minutes) || 0,
+        goals: Number(st.goals_scored) || 0,
+        assists: Number(st.assists) || 0,
+        cleanSheets: Number(st.clean_sheets) || 0,
+        saves: Number(st.saves) || 0,
+        yellowCards: Number(st.yellow_cards) || 0,
+        redCards: Number(st.red_cards) || 0,
+        bonus: Number(st.bonus) || 0,
+        bps: Number(st.bps) || 0,
+        fixtureState: state,
+        fixtureScore: primaryFx?.score || "",
+        fixtureMinute: primaryFx?.minute || 0,
+        opponentShort: primaryFx?.opponentShort || "",
+        isHome: primaryFx?.isHome ?? true,
+      };
+    })
+    .filter(Boolean);
+
+  return {
+    ok: true,
+    providerId,
+    teamId: cleanId,
+    gameweek: gw,
+    activeChip,
+    isLive: anyLive,
+    liveTotal,
+    benchTotal,
+    playingCount,
+    finishedCount,
+    yetToPlayCount,
+    captainPoints,
+    updatedAt: new Date().toISOString(),
+    players,
+  };
+}
+
+/**
+ * Feature #3 & #4 — Pulselive Market Snapshot: returns slim price, ownership %, availability,
+ * and official points/form for the league's active player pool so Differentials & Transfer
+ * Upgrade Finder enrich Vega Read API cohorts with real fantasy market signals.
+ */
+export async function fetchFantasyMarket({ providerId } = {}, deps = {}) {
+  const provider = FANTASY_BY_ID[providerId];
+  if (!provider || provider.engine !== "pulselive") {
+    return { ok: false, status: 400, code: "UNSUPPORTED_MARKET", message: "Market data requires a live Pulselive league." };
+  }
+  const cacheKey = `pulselive:market:${providerId}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  const boot = await getPulseliveBootstrap(provider, deps);
+  if (!boot) {
+    return { ok: false, status: 502, code: "UPSTREAM_UNAVAILABLE", message: "Fantasy market unavailable." };
+  }
+
+  const players = [...boot.elements.values()]
+    .filter((el) => (Number(el.minutes) || 0) > 0 || (Number(el.total_points) || 0) > 0 || Number(el.selected_by_percent) >= 0.5)
+    .sort((a, b) => (Number(b.total_points) || 0) - (Number(a.total_points) || 0))
+    .slice(0, 450)
+    .map((el) => {
+      const club = boot.teams.get(el.team);
+      return {
+        externalId: String(el.id),
+        name: `${el.first_name || ""} ${el.second_name || ""}`.trim() || el.web_name,
+        webName: el.web_name || "",
+        clubName: club?.name || "",
+        clubShort: club?.short_name || "",
+        position: PULSELIVE_POS[el.element_type] || "",
+        price: Number.isFinite(Number(el.now_cost)) ? Number(el.now_cost) / 10 : null,
+        ownership: Number.isFinite(Number(el.selected_by_percent)) ? Number(el.selected_by_percent) : null,
+        officialPoints: Number.isFinite(Number(el.total_points)) ? Number(el.total_points) : null,
+        form: Number.isFinite(Number(el.form)) ? Number(el.form) : null,
+        availability: ["a", "d", "i", "s", "u"].includes(el.status) ? el.status : "a",
+        chanceOfPlaying:
+          el.chance_of_playing_next_round != null && Number.isFinite(Number(el.chance_of_playing_next_round))
+            ? Number(el.chance_of_playing_next_round)
+            : el.status === "a"
+              ? 100
+              : null,
+        news: typeof el.news === "string" ? el.news.trim().slice(0, 120) : "",
+      };
+    });
+
+  const payload = {
+    ok: true,
+    providerId,
+    currentEvent: boot.currentEvent,
+    nextEvent: boot.nextEvent,
+    players,
+  };
+  cacheSet(cacheKey, payload, CACHE_TTL_MS);
   return payload;
 }
 
