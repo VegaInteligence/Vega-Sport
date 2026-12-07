@@ -604,17 +604,56 @@ def refresh_player_index(conn, season):
         # 10 November 2026, each retried).
         conn.execute("SELECT pg_advisory_xact_lock(92011, %s)", (season,))
         run = _start_run(conn, "index", f"player:{season}")
-        conn.execute("DELETE FROM agg.player_index WHERE season_id=%s", (season,))
+        # Tie-only minutes lookup: Europe always beats league, and single-cohort players need
+        # zero agg.player_percentiles scans (avoids ~268 MiB full-season percentile scans).
         conn.execute(
-            """WITH minutes AS (
-                 SELECT cohort_id, player_id, max(covered_minutes) AS minutes FROM agg.player_percentiles
-                 WHERE cohort_id IN (SELECT id FROM agg.cohorts WHERE season_id = %(season)s) GROUP BY 1, 2)
-               INSERT INTO agg.player_index(player_id, season_id, vega_index, calc_run_id)
-               SELECT DISTINCT ON (r.player_id) r.player_id, r.season_id, r.score, %(run)s
-               FROM agg.player_role_scores r JOIN agg.cohorts c ON c.id = r.cohort_id
-               LEFT JOIN minutes m ON m.cohort_id = r.cohort_id AND m.player_id = r.player_id
-               WHERE r.season_id = %(season)s AND r.is_primary AND c.universe IN ('europe', 'league')
-               ORDER BY r.player_id, (c.universe = 'europe') DESC, m.minutes DESC NULLS LAST, r.cohort_id""",
+            """WITH candidates AS MATERIALIZED (
+                 SELECT r.player_id, r.season_id, r.cohort_id, r.score,
+                   (c.universe = 'europe') AS is_europe,
+                   bool_or(c.universe = 'europe') OVER (PARTITION BY r.player_id) AS has_europe
+                 FROM agg.player_role_scores r
+                 JOIN agg.cohorts c ON c.id = r.cohort_id
+                 WHERE r.season_id = %(season)s AND r.is_primary AND c.universe IN ('europe', 'league')
+               ),
+               top_tier AS MATERIALIZED (
+                 SELECT player_id, season_id, cohort_id, score,
+                   (min(cohort_id) OVER (PARTITION BY player_id) <> max(cohort_id) OVER (PARTITION BY player_id)) AS multi_cohort
+                 FROM candidates
+                 WHERE is_europe = has_europe
+               ),
+               tied_pairs AS MATERIALIZED (
+                 SELECT DISTINCT cohort_id, player_id
+                 FROM top_tier
+                 WHERE multi_cohort
+               ),
+               tied_minutes AS MATERIALIZED (
+                 SELECT tp.cohort_id, tp.player_id,
+                   (SELECT max(p.covered_minutes)
+                    FROM agg.player_percentiles p
+                    WHERE p.cohort_id = tp.cohort_id AND p.player_id = tp.player_id) AS minutes
+                 FROM tied_pairs tp
+               ),
+               winners AS MATERIALIZED (
+                 SELECT DISTINCT ON (t.player_id) t.player_id, t.season_id, t.score
+                 FROM top_tier t
+                 LEFT JOIN tied_minutes m ON m.cohort_id = t.cohort_id AND m.player_id = t.player_id
+                 ORDER BY t.player_id, m.minutes DESC NULLS LAST, t.cohort_id
+               ),
+               upserted AS (
+                 INSERT INTO agg.player_index(player_id, season_id, vega_index, calc_run_id)
+                 SELECT w.player_id, w.season_id, w.score, %(run)s
+                 FROM winners w
+                 ON CONFLICT (player_id, season_id) DO UPDATE SET
+                   vega_index = EXCLUDED.vega_index,
+                   potential = NULL,
+                   career_stage = NULL,
+                   calc_run_id = EXCLUDED.calc_run_id
+                 WHERE (agg.player_index.vega_index, agg.player_index.potential, agg.player_index.career_stage)
+                   IS DISTINCT FROM (EXCLUDED.vega_index, NULL::smallint, NULL::text)
+               )
+               DELETE FROM agg.player_index idx
+               WHERE idx.season_id = %(season)s
+                 AND NOT EXISTS (SELECT 1 FROM winners w WHERE w.player_id = idx.player_id)""",
             {"season": season, "run": run},
         )
         _publish(conn, run, "index", f"player:{season}")
@@ -774,7 +813,8 @@ def process_cohorts(conn, *, limit=50, min_age_seconds=600, max_wait_seconds=COH
     seasons = set()
     for ident, cohort, revision, claimed_at in claimed:
         c = refresh_cohort(conn, cohort)
-        seasons.add(c["season"])
+        if c.get("entity") != "team":
+            seasons.add(c["season"])
         if not conn.execute("DELETE FROM ops.dirty_scopes WHERE id=%s AND revision=%s", (ident, revision)).rowcount:
             # Marked again while it was recalculated: the recalculation read every change made
             # before the claim, so the wait starts again from there.

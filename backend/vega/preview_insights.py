@@ -119,24 +119,28 @@ def final_third_channels_from_heatmap(cells):
 
 
 ATTACKING_ZONES_SQL = """
-WITH scoped_teams AS MATERIALIZED (
-  SELECT DISTINCT team_id FROM (
-    SELECT m.home_team_id AS team_id FROM core.matches m
-    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.home_team_id IS NOT NULL
-    UNION
-    SELECT m.away_team_id AS team_id FROM core.matches m
-    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.away_team_id IS NOT NULL
-  ) t
-  WHERE %(all)s OR t.team_id = ANY(%(teams)s)
+WITH picked_matches AS MATERIALIZED (
+  SELECT m.id AS match_id, m.home_team_id, m.away_team_id
+  FROM core.matches m
+  WHERE m.season_id = %(sid)s
+    AND m.competition_season_id = %(cs)s
+    AND m.status = 'finished'
+    AND (
+      %(all)s
+      OR (m.home_team_id IS NOT NULL AND m.home_team_id = ANY(%(teams)s::integer[]))
+      OR (m.away_team_id IS NOT NULL AND m.away_team_id = ANY(%(teams)s::integer[]))
+    )
 ),
 team_matches AS MATERIALIZED (
-  SELECT st.team_id, m.id AS match_id
-  FROM scoped_teams st
-  JOIN core.matches m
-    ON m.season_id = %(sid)s
-   AND m.competition_season_id = %(cs)s
-   AND m.status = 'finished'
-   AND (m.home_team_id = st.team_id OR m.away_team_id = st.team_id)
+  SELECT side.team_id, m.match_id
+  FROM picked_matches m
+  CROSS JOIN LATERAL (
+    VALUES (m.home_team_id, true),
+           (m.away_team_id, false)
+  ) AS side(team_id, is_home)
+  WHERE side.team_id IS NOT NULL
+    AND (side.is_home OR m.home_team_id IS DISTINCT FROM m.away_team_id)
+    AND (%(all)s OR side.team_id = ANY(%(teams)s::integer[]))
 ),
 hm AS MATERIALIZED (
   SELECT
@@ -152,22 +156,31 @@ hm AS MATERIALIZED (
   JOIN core.team_heatmaps h
     ON h.season_id = %(sid)s AND h.match_id = tm.match_id AND h.team_id = tm.team_id AND h.actions > 0 AND h.cells IS NOT NULL
   CROSS JOIN LATERAL unnest(h.cells) WITH ORDINALITY u(v, i)
+  WHERE h.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))
   GROUP BY tm.team_id, tm.match_id
 ),
-act AS (
+need_action_teams AS MATERIALIZED (
+  SELECT tm.team_id, tm.match_id
+  FROM team_matches tm
+  WHERE NOT EXISTS (SELECT 1 FROM hm WHERE hm.match_id = tm.match_id AND hm.team_id = tm.team_id)
+),
+act_raw AS MATERIALIZED (
   SELECT
-    tm.team_id, tm.match_id,
+    a.match_id, a.team_id,
     count(*) FILTER (WHERE a.y >= 200.0 / 3.0)::double precision AS left_a,
     count(*) FILTER (WHERE a.y >= 100.0 / 3.0 AND a.y < 200.0 / 3.0)::double precision AS centre_a,
-    count(*) FILTER (WHERE a.y < 100.0 / 3.0)::double precision AS right_a,
-    'actions'::text AS src
-  FROM team_matches tm
-  JOIN core.match_actions a
-    ON a.season_id = %(sid)s AND a.match_id = tm.match_id AND a.team_id = tm.team_id
-   AND a.x >= 200.0 / 3.0 AND a.y IS NOT NULL
-   AND (a.type_code IS NULL OR a.type_code NOT IN (17, 43))
-  WHERE NOT EXISTS (SELECT 1 FROM hm WHERE hm.match_id = tm.match_id AND hm.team_id = tm.team_id)
-  GROUP BY tm.team_id, tm.match_id
+    count(*) FILTER (WHERE a.y < 100.0 / 3.0)::double precision AS right_a
+  FROM core.match_actions a
+  WHERE a.season_id = %(sid)s
+    AND a.match_id = ANY(ARRAY(SELECT DISTINCT match_id FROM need_action_teams))
+    AND a.x >= 200.0 / 3.0 AND a.y IS NOT NULL
+    AND (a.type_code IS NULL OR a.type_code NOT IN (17, 43))
+  GROUP BY a.match_id, a.team_id
+),
+act AS (
+  SELECT nat.team_id, nat.match_id, ar.left_a, ar.centre_a, ar.right_a, 'actions'::text AS src
+  FROM need_action_teams nat
+  JOIN act_raw ar ON ar.match_id = nat.match_id AND ar.team_id = nat.team_id
 ),
 combined AS (
   SELECT * FROM hm
@@ -180,10 +193,10 @@ agg_rows AS MATERIALIZED (
     %(sid)s::smallint AS season_id,
     team_id,
     count(DISTINCT match_id)::integer AS matches,
-    sum(left_a) AS left_actions,
-    sum(centre_a) AS centre_actions,
-    sum(right_a) AS right_actions,
-    sum(left_a + centre_a + right_a) AS total_actions,
+    sum(left_a ORDER BY match_id, src) AS left_actions,
+    sum(centre_a ORDER BY match_id, src) AS centre_actions,
+    sum(right_a ORDER BY match_id, src) AS right_actions,
+    sum(left_a + centre_a + right_a ORDER BY match_id, src) AS total_actions,
     CASE WHEN count(DISTINCT src) > 1 THEN 'mixed' ELSE min(src) END AS source
   FROM combined
   GROUP BY team_id
@@ -233,47 +246,84 @@ WHERE z.competition_season_id = %(cs)s
 
 
 CONCEDED_BY_POSITION_SQL = """
-WITH scoped_teams AS MATERIALIZED (
-  SELECT DISTINCT team_id FROM (
-    SELECT m.home_team_id AS team_id FROM core.matches m
-    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.home_team_id IS NOT NULL
-    UNION
-    SELECT m.away_team_id AS team_id FROM core.matches m
-    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.away_team_id IS NOT NULL
-  ) t
-  WHERE %(all)s OR t.team_id = ANY(%(teams)s)
+WITH picked_matches AS MATERIALIZED (
+  SELECT m.id AS match_id, m.source::text AS match_source, m.home_team_id, m.away_team_id
+  FROM core.matches m
+  WHERE m.season_id = %(sid)s
+    AND m.competition_season_id = %(cs)s
+    AND m.status = 'finished'
+    AND (
+      %(all)s
+      OR (m.home_team_id IS NOT NULL AND m.home_team_id = ANY(%(teams)s::integer[]))
+      OR (m.away_team_id IS NOT NULL AND m.away_team_id = ANY(%(teams)s::integer[]))
+    )
 ),
 team_matches AS MATERIALIZED (
-  SELECT
-    st.team_id, m.id AS match_id, m.source::text AS match_source,
-    CASE WHEN m.home_team_id = st.team_id THEN m.away_team_id ELSE m.home_team_id END AS opp_team_id
-  FROM scoped_teams st
-  JOIN core.matches m
-    ON m.season_id = %(sid)s
-   AND m.competition_season_id = %(cs)s
-   AND m.status = 'finished'
-   AND (m.home_team_id = st.team_id OR m.away_team_id = st.team_id)
+  SELECT side.team_id, m.match_id, m.match_source, side.opp_team_id
+  FROM picked_matches m
+  CROSS JOIN LATERAL (
+    VALUES (m.home_team_id, m.away_team_id, true),
+           (m.away_team_id, m.home_team_id, false)
+  ) AS side(team_id, opp_team_id, is_home)
+  WHERE side.team_id IS NOT NULL
+    AND (side.is_home OR m.home_team_id IS DISTINCT FROM m.away_team_id)
+    AND (%(all)s OR side.team_id = ANY(%(teams)s::integer[]))
+),
+needed_opp_matches AS MATERIALIZED (
+  SELECT DISTINCT match_id, match_source
+  FROM team_matches
+  WHERE opp_team_id IS NOT NULL
+),
+picked_pms AS MATERIALIZED (
+  SELECT ps.match_id, ps.team_id, ps.player_id, ps.position_id, ps.goals, ps.assists, ps.xg, ps.xa
+  FROM core.player_match_stats ps
+  WHERE ps.season_id = %(sid)s
+    AND ps.match_id = ANY(ARRAY(SELECT match_id FROM needed_opp_matches))
+    AND ps.minutes_played > 0
+),
+picked_lineups AS MATERIALIZED (
+  SELECT l.match_id, l.team_id, l.formation
+  FROM core.lineups l
+  WHERE l.season_id = %(sid)s
+    AND l.match_id = ANY(ARRAY(SELECT match_id FROM needed_opp_matches))
+),
+picked_lp AS MATERIALIZED (
+  SELECT lp.match_id, lp.team_id, lp.player_id, lp.position_id
+  FROM core.lineup_players lp
+  WHERE lp.season_id = %(sid)s
+    AND lp.match_id = ANY(ARRAY(SELECT match_id FROM needed_opp_matches))
 ),
 opp_top AS MATERIALIZED (
-  SELECT tm.match_id, tm.opp_team_id, max(lp.position_id)::smallint AS top_pos
-  FROM team_matches tm
-  JOIN core.lineup_players lp
-    ON lp.season_id = %(sid)s AND lp.match_id = tm.match_id AND lp.team_id = tm.opp_team_id AND lp.position_id > 11
-  GROUP BY tm.match_id, tm.opp_team_id
+  SELECT lp.match_id, lp.team_id AS opp_team_id, max(lp.position_id)::smallint AS top_pos
+  FROM picked_lp lp
+  WHERE lp.position_id > 11
+  GROUP BY lp.match_id, lp.team_id
 ),
-opp_players AS MATERIALIZED (
+picked_opta AS MATERIALIZED (
+  SELECT od.match_id, od.player_id, od.position, od.position_side, od.sub_position
+  FROM core.opta_lineup_details od
+  WHERE od.season_id = %(sid)s
+    AND od.match_id = ANY(ARRAY(SELECT match_id FROM needed_opp_matches WHERE match_source = 'opta'))
+),
+picked_adv AS MATERIALIZED (
+  SELECT pa.match_id, pa.player_id, pa.xt_total
+  FROM core.player_match_advanced pa
+  WHERE pa.season_id = %(sid)s
+    AND pa.match_id = ANY(ARRAY(SELECT match_id FROM needed_opp_matches))
+),
+opp_raw AS MATERIALIZED (
   SELECT
     tm.team_id,
     tm.match_id,
-    core.tactical_slot(
-      coalesce(
-        CASE WHEN tm.match_source = 'opta' THEN core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation) END,
-        nullif(lp.position_id, 0::smallint),
-        nullif(ps.position_id, 0::smallint)
-      ),
-      l.formation,
-      ot.top_pos
-    ) AS slot,
+    ps.player_id,
+    tm.match_source,
+    od.position AS od_position,
+    od.position_side AS od_side,
+    od.sub_position AS od_sub,
+    lp.position_id AS lp_pos,
+    ps.position_id AS ps_pos,
+    l.formation,
+    ot.top_pos,
     coalesce(ps.goals, 0)::integer AS goals,
     coalesce(ps.assists, 0)::integer AS assists,
     (ps.xg IS NOT NULL) AS has_xg,
@@ -282,18 +332,79 @@ opp_players AS MATERIALIZED (
     (pa.xt_total IS NOT NULL) AS has_xt,
     pa.xt_total::double precision AS xt_total
   FROM team_matches tm
-  JOIN core.player_match_stats ps
-    ON ps.season_id = %(sid)s AND ps.match_id = tm.match_id AND ps.team_id = tm.opp_team_id AND ps.minutes_played > 0
-  LEFT JOIN core.lineups l
-    ON l.season_id = %(sid)s AND l.match_id = tm.match_id AND l.team_id = tm.opp_team_id
-  LEFT JOIN core.lineup_players lp
-    ON lp.season_id = %(sid)s AND lp.match_id = tm.match_id AND lp.player_id = ps.player_id
-  LEFT JOIN core.opta_lineup_details od
-    ON od.season_id = %(sid)s AND od.match_id = tm.match_id AND od.player_id = ps.player_id
+  JOIN picked_pms ps
+    ON ps.match_id = tm.match_id AND ps.team_id = tm.opp_team_id
+  LEFT JOIN picked_lineups l
+    ON l.match_id = tm.match_id AND l.team_id = tm.opp_team_id
+  LEFT JOIN picked_lp lp
+    ON lp.match_id = tm.match_id AND lp.player_id = ps.player_id
+  LEFT JOIN picked_opta od
+    ON tm.match_source = 'opta' AND od.match_id = tm.match_id AND od.player_id = ps.player_id
   LEFT JOIN opp_top ot
     ON ot.match_id = tm.match_id AND ot.opp_team_id = tm.opp_team_id
-  LEFT JOIN core.player_match_advanced pa
-    ON pa.season_id = %(sid)s AND pa.match_id = tm.match_id AND pa.player_id = ps.player_id
+  LEFT JOIN picked_adv pa
+    ON pa.match_id = tm.match_id AND pa.player_id = ps.player_id
+),
+slot_map AS MATERIALIZED (
+  SELECT
+    d.match_source,
+    d.od_pos_null, d.od_pos_k,
+    d.od_side_null, d.od_side_k,
+    d.od_sub_null, d.od_sub_k,
+    d.lp_pos_k,
+    d.ps_pos_k,
+    d.form_null, d.form_k,
+    d.top_pos_k,
+    core.tactical_slot(
+      coalesce(
+        CASE WHEN d.match_source = 'opta' THEN core.opta_position_id(
+          CASE WHEN NOT d.od_pos_null THEN d.od_pos_k END,
+          CASE WHEN NOT d.od_side_null THEN d.od_side_k END,
+          CASE WHEN NOT d.od_sub_null THEN d.od_sub_k END,
+          CASE WHEN NOT d.form_null THEN d.form_k END
+        ) END,
+        nullif(d.lp_pos_k, 0::smallint),
+        nullif(d.ps_pos_k, 0::smallint)
+      ),
+      CASE WHEN NOT d.form_null THEN d.form_k END,
+      nullif(d.top_pos_k, -1::smallint)
+    ) AS slot
+  FROM (
+    SELECT DISTINCT
+      match_source,
+      (od_position IS NULL) AS od_pos_null, coalesce(od_position, '') AS od_pos_k,
+      (od_side IS NULL) AS od_side_null, coalesce(od_side, '') AS od_side_k,
+      (od_sub IS NULL) AS od_sub_null, coalesce(od_sub, '') AS od_sub_k,
+      coalesce(lp_pos, 0::smallint) AS lp_pos_k,
+      coalesce(ps_pos, 0::smallint) AS ps_pos_k,
+      (formation IS NULL) AS form_null, coalesce(formation, '') AS form_k,
+      coalesce(top_pos, -1::smallint) AS top_pos_k
+    FROM opp_raw
+  ) d
+),
+opp_players AS MATERIALIZED (
+  SELECT
+    r.team_id,
+    r.match_id,
+    r.player_id,
+    sm.slot,
+    r.goals,
+    r.assists,
+    r.has_xg,
+    r.xg,
+    r.xa,
+    r.has_xt,
+    r.xt_total
+  FROM opp_raw r
+  JOIN slot_map sm
+    ON sm.match_source = r.match_source
+   AND sm.od_pos_null = (r.od_position IS NULL) AND sm.od_pos_k = coalesce(r.od_position, '')
+   AND sm.od_side_null = (r.od_side IS NULL) AND sm.od_side_k = coalesce(r.od_side, '')
+   AND sm.od_sub_null = (r.od_sub IS NULL) AND sm.od_sub_k = coalesce(r.od_sub, '')
+   AND sm.lp_pos_k = coalesce(r.lp_pos, 0::smallint)
+   AND sm.ps_pos_k = coalesce(r.ps_pos, 0::smallint)
+   AND sm.form_null = (r.formation IS NULL) AND sm.form_k = coalesce(r.formation, '')
+   AND sm.top_pos_k = coalesce(r.top_pos, -1::smallint)
 ),
 team_counts AS MATERIALIZED (
   SELECT
@@ -315,10 +426,10 @@ agg_rows AS MATERIALIZED (
     coalesce(sum(p.goals), 0)::integer AS goals,
     coalesce(sum(p.assists), 0)::integer AS assists,
     coalesce(sum(p.goals + p.assists), 0)::integer AS gi,
-    coalesce(sum(p.xg) FILTER (WHERE p.has_xg), 0)::double precision AS xg,
-    coalesce(sum(p.xa) FILTER (WHERE p.has_xg), 0)::double precision AS xa,
+    coalesce(sum(p.xg ORDER BY p.match_id, p.player_id) FILTER (WHERE p.has_xg), 0)::double precision AS xg,
+    coalesce(sum(p.xa ORDER BY p.match_id, p.player_id) FILTER (WHERE p.has_xg), 0)::double precision AS xa,
     tc.xg_matches,
-    CASE WHEN tc.xt_matches > 0 THEN coalesce(sum(p.xt_total) FILTER (WHERE p.has_xt), 0)::double precision END AS xt,
+    CASE WHEN tc.xt_matches > 0 THEN coalesce(sum(p.xt_total ORDER BY p.match_id, p.player_id) FILTER (WHERE p.has_xt), 0)::double precision END AS xt,
     tc.xt_matches
   FROM team_counts tc
   CROSS JOIN (VALUES ('LW'), ('CF'), ('RW'), ('CAM'), ('CDM'), ('CM'), ('LB'), ('CB'), ('RB')) AS s(slot)

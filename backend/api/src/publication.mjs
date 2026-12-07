@@ -66,6 +66,15 @@ export function rememberEditions(read, scope, result, { now = Date.now } = {}) {
   cache.set(key, { value: { seasonId: result.seasonId, ids: [...result.ids] }, expires: now() + ID_CACHE_TTL_MS });
 }
 
+export function peekEditions(read, scope, { now = Date.now } = {}) {
+  const cache = EDITIONS_CACHE.get(read);
+  if (!cache) return null;
+  const key = `${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}`;
+  const hit = cache.get(key);
+  if (hit && hit.expires > now()) return { seasonId: hit.value.seasonId, ids: [...hit.value.ids] };
+  return null;
+}
+
 export async function resolveEditions(read, scope, { now = Date.now } = {}) {
   let cache = EDITIONS_CACHE.get(read);
   if (!cache) {
@@ -134,16 +143,17 @@ export function scopeVersion(read, shape, scope, now) {
  * more value the read is made from, with the same `values`, read in the same statement (a
  * club's forecasts, GH139); without it, the version is the one before it.
  */
-export async function editionsVersion(read, key, source, values, now, { extra = null } = {}) {
+export async function editionsVersion(read, key, source, values, now, { extra = null, returnMeta = null } = {}) {
   const [row] = await read(
     `SELECT coalesce(json_agg(json_build_array(e.id,coalesce(v.version,0),p.retrieved_at,p.match_count,
-        p.finished_count,p.collected_count,p.team_count) ORDER BY e.id),'[]'::json) AS editions${extra ? `,(${extra}) AS extra` : ""}
+        p.finished_count,p.collected_count,p.team_count) ORDER BY e.id),'[]'::json) AS editions${extra ? `,(${extra}) AS extra` : ""}${returnMeta ? `,${returnMeta}` : ""}
      FROM (${source}) e
      LEFT JOIN api.versions v ON v.resource_kind='competition_season' AND v.resource_id=e.id
      LEFT JOIN api.editions p ON p.competition_season_id=e.id`,
     values,
   );
-  return sha([...key, row?.editions ?? [], Math.floor(now / DAY), ...(extra ? [row?.extra ?? null] : [])]).slice(0, 16);
+  const version = sha([...key, row?.editions ?? [], Math.floor(now / DAY), ...(extra ? [row?.extra ?? null] : [])]).slice(0, 16);
+  return returnMeta ? { version, row } : version;
 }
 
 /**

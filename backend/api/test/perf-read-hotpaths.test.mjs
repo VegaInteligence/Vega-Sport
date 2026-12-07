@@ -410,18 +410,34 @@ test("home.mjs, profiles.mjs, players.mjs, and actors.mjs use 218 lean views, LI
 
   // 3. homeVersion, players resolveDirectoryState, and actors clubScoresFreshness use ORDER BY r.finished_at DESC NULLS LAST LIMIT 1.
   const homeQueries = [];
-  const homeRead = async (sql) => {
+  const homeParams = [];
+  const homeRead = async (sql, values) => {
     homeQueries.push(sql);
+    homeParams.push(values);
     if (sql.includes("/*vega:v2:home*/")) return [{ generation: "1", published_at: "2026-12-06T00:00:00Z", records: {} }];
     return [{ editions: [], extra: [], season_id: 2026, ids: [1] }];
   };
-  await createHomeReadRoute(homeRead, () => now)(
+  const homeRoute = createHomeReadRoute(homeRead, () => now);
+  const firstHome = await homeRoute(
     new Request("https://api.test/api/read/home?season=2026/2027&leagues=l_3FJFUl"),
     "/api/read/home",
     new URLSearchParams("season=2026/2027&leagues=l_3FJFUl"),
   );
+  assert.equal(homeQueries.length, 2, "cold /api/read/home must resolve editions inside homeVersion (2 queries total, never 3)");
   assert.match(homeQueries[0], /ORDER BY r\.finished_at DESC NULLS LAST LIMIT 1/, "homeVersion must stop at newest power run");
   assert.doesNotMatch(homeQueries[0], /SELECT max\(r\.finished_at\)/, "homeVersion must not scan all historical runs with max(r.finished_at)");
+  // Second request within 60s reuses cached seasonId as bound $1::smallint for plan-time partition pruning & matches ETag in 1 query.
+  const secondHome = await homeRoute(
+    new Request("https://api.test/api/read/home?season=2026/2027&leagues=l_3FJFUl", {
+      headers: { "if-none-match": firstHome.headers.get("etag") },
+    }),
+    "/api/read/home",
+    new URLSearchParams("season=2026/2027&leagues=l_3FJFUl"),
+  );
+  assert.equal(secondHome.status, 304, "warm bound homeVersion must preserve exact ETag hash");
+  assert.equal(homeQueries.length, 3, "conditional 304 must run exactly 1 query");
+  assert.match(homeQueries[2], /m\.season_id=\$1::smallint/, "warm homeVersion must bind season_id as $1::smallint for plan-time partition pruning");
+  assert.equal(homeParams[2][0], 2026);
 
   const playerQueries = [];
   const playerRead = async (sql) => {

@@ -136,7 +136,51 @@ class TestCodexPR415Wiring(unittest.TestCase):
             patch.object(models, "process_cohorts", return_value=0),
         ):
             w.calculate()
-        self.assertEqual(order[:2], ["drain_dirty_editions", "process_dirty"])
+        self.assertEqual(order, ["drain_dirty_editions", "process_dirty"])
+        # When process_dirty actually refreshes scopes, calculate() drains dirty_editions again afterward
+        # so resource_versions bumps from process_dirty do not leave /api/read/home on dirty_ranked.
+        order.clear()
+        with (
+            patch.object(calculator, "process_dirty", side_effect=lambda *a, **kw: order.append("process_dirty") or 3),
+            patch.object(models, "process_cohorts", return_value=0),
+        ):
+            w.calculate()
+        self.assertEqual(order, ["drain_dirty_editions", "process_dirty", "drain_dirty_editions"])
+
+    def test_lot3_process_cohorts_skips_player_index_for_team_only_cohorts(self):
+        from unittest.mock import MagicMock, patch
+        from vega import models
+
+        conn = MagicMock()
+        res_claim = MagicMock()
+        res_claim.fetchall.return_value = [(1, 10, 1, "2026-12-07T15:00:00Z")]
+        res_del = MagicMock()
+        res_del.rowcount = 1
+        conn.execute.side_effect = [res_claim, res_del, MagicMock()]
+        with (
+            patch.object(models, "refresh_cohort", return_value={"season": 2026, "entity": "team"}),
+            patch.object(models, "refresh_player_index") as mock_idx,
+        ):
+            self.assertEqual(models.process_cohorts(conn), 1)
+            mock_idx.assert_not_called()
+
+        conn2 = MagicMock()
+        conn2.execute.side_effect = [res_claim, res_del, MagicMock()]
+        with (
+            patch.object(models, "refresh_cohort", return_value={"season": 2026, "entity": "player"}),
+            patch.object(models, "refresh_player_index") as mock_idx2,
+        ):
+            self.assertEqual(models.process_cohorts(conn2), 1)
+            mock_idx2.assert_called_once_with(conn2, 2026)
+
+    def test_lot3_probable_watermarks_avoids_lineup_players_group_by_spill(self):
+        import inspect
+        from vega import probable
+
+        src = inspect.getsource(probable._refresh_watermarks)
+        self.assertNotIn("GROUP BY lp.season_id, lp.match_id, lp.team_id", src)
+        self.assertIn("l.season_id >= %(first)s", src)
+        self.assertIn("count(*) FILTER (WHERE lp.is_starter)", src)
 
     def test_probable_refresh_reuses_watermark_when_cached_tick_changes(self):
         from datetime import datetime, timezone

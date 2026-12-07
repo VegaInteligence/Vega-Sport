@@ -133,6 +133,15 @@ class PreviewInsightsUnitTest(unittest.TestCase):
             self.assertIn("IS DISTINCT FROM", stmt, f"{name} must guard unchanged rows with IS DISTINCT FROM")
             self.assertIn("DELETE FROM agg.", stmt, f"{name} must prune stale aggregate rows atomically")
             self.assertIn("%(all)s OR", stmt, f"{name} stale prune must handle both full and incremental team refreshes")
+            # Lot 3 A2: single-pass match selection via picked_matches + LATERAL expansion (no 3x core.matches scoped_teams scan)
+            self.assertIn("picked_matches AS MATERIALIZED", stmt, f"{name} must select finished matches once in picked_matches")
+            self.assertNotIn("scoped_teams AS MATERIALIZED", stmt, f"{name} must not use legacy 3x core.matches scoped_teams pattern")
+            self.assertIn("m.home_team_id IS DISTINCT FROM m.away_team_id", stmt, f"{name} must preserve degenerate home=away deduplication")
+        self.assertIn("need_action_teams AS MATERIALIZED", ATTACKING_ZONES_SQL)
+        self.assertIn("act_raw AS MATERIALIZED", ATTACKING_ZONES_SQL)
+        self.assertIn("slot_map AS MATERIALIZED", CONCEDED_BY_POSITION_SQL)
+        self.assertIn("WHERE match_source = 'opta'", CONCEDED_BY_POSITION_SQL)
+        self.assertIn("ORDER BY p.match_id, p.player_id", CONCEDED_BY_POSITION_SQL)
 
     def test_migration_223_perf_contract(self):
         perf = (ROOT / "sql" / "223_match_preview_bundle_perf.sql").read_text(encoding="utf-8")

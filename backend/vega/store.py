@@ -1725,6 +1725,8 @@ class Store:
                                 continue
                 changed = True
                 old_scopes = set()
+                moved = False
+                live_status = None
                 if mid:
                     current = self.conn.execute(
                         "SELECT competition_season_id,season_id,home_team_id,away_team_id,source::text,match_date,status::text FROM core.matches WHERE id=%s FOR UPDATE",
@@ -1922,15 +1924,28 @@ class Store:
                         if ins_ts:
                             split_check_teams.add(int(tid))
                 if changed:
-                    self._dirty(
-                        mid,
-                        competition_season_id,
-                        old_scopes
-                        | {
-                            (None, row.get("home_team_id")),
-                            (None, row.get("away_team_id")),
-                        },
-                    )
+                    effective_status = row.get("status") if row.get("status") is not None else live_status
+                    match_teams = old_scopes | {
+                        (None, row.get("home_team_id")),
+                        (None, row.get("away_team_id")),
+                    }
+                    # Only enqueue finished/awarded-match aggregate recalculations in ops.dirty_scopes.
+                    # Reschedules, postponements, and live in_play score updates still bump versions &
+                    # ops.dirty_editions immediately without triggering full-edition aggregate rebuilds.
+                    if (
+                        moved
+                        or linked_opta_match
+                        or live_status in ("finished", "awarded")
+                        or effective_status in ("finished", "awarded")
+                    ):
+                        self._dirty(mid, competition_season_id, match_teams)
+                    else:
+                        self._bump("match", mid)
+                        self._bump("competition_season", competition_season_id)
+                        self._bump("home", 1)
+                        for _, tid in match_teams:
+                            if tid:
+                                self._bump("team", tid)
                 if family == "summary":
                     fingerprint = digest(
                         NormalizedFamily(rows={"core.matches": [source]})

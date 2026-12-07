@@ -840,3 +840,573 @@ class TeamSqlScopedPerformanceAndParityTest(unittest.TestCase):
                 "SELECT team_id FROM agg.team_attacking_zones WHERE competition_season_id=1 AND team_id=10"
             ).fetchall()
             self.assertEqual(remaining, [], "incremental preview_insights refresh must delete stale team row when evidence disappears")
+
+
+@unittest.skipUnless(DSN and psycopg, "requires disposable local agg DB and psycopg")
+class Lot3PerfAndParityTest(unittest.TestCase):
+    """DB-backed PG 18 parity and performance contracts for Lot 3 (A1, A2, A4, A5):
+    - A1: refresh_player_index tie-only percentile lookup + IS DISTINCT FROM no-op + stale delete
+    - A2: preview_insights single-pass ATTACKING_ZONES_SQL & CONCEDED_BY_POSITION_SQL parity + Opta gating
+    - A4: Store.save_matches dirty_scopes gating preserving resource_versions & ops.dirty_editions
+    - A5: probable._refresh_watermarks sensitivity & zero-spill streaming scalar aggregate
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.db = _connect()
+        cls.addClassCleanup(_drop, cls.db)
+
+    def test_1_player_index_tie_only_parity_noop_and_stale_delete(self):
+        from vega import models
+
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            for pid in range(601, 607):
+                x("INSERT INTO core.players(id, name) VALUES (%s, %s)", (pid, f"Idx Player {pid}"))
+            run_id = x(
+                "INSERT INTO agg.calc_runs(kind, model_version, status) VALUES ('roles', 'lot3-test', 'published') RETURNING id"
+            ).fetchone()[0]
+            c_eu_1 = x(
+                """INSERT INTO agg.cohorts(key, entity_type, label, season_id, universe, stat_scope, position_group, min_minutes, calc_run_id)
+                   VALUES ('player:2025:europe:M', 'player', 'EU M', 2025, 'europe', 'league', 'M', 450, %s) RETURNING id""",
+                (run_id,),
+            ).fetchone()[0]
+            c_eu_2 = x(
+                """INSERT INTO agg.cohorts(key, entity_type, label, season_id, universe, stat_scope, position_group, min_minutes, calc_run_id)
+                   VALUES ('player:2025:europe:O', 'player', 'EU O', 2025, 'europe', 'league', 'O', 450, %s) RETURNING id""",
+                (run_id,),
+            ).fetchone()[0]
+            c_lg_1 = x(
+                """INSERT INTO agg.cohorts(key, entity_type, label, season_id, universe, stat_scope, position_group, min_minutes, calc_run_id)
+                   VALUES ('player:2025:cs:1:M', 'player', 'LG1 M', 2025, 'league', 'league', 'M', 450, %s) RETURNING id""",
+                (run_id,),
+            ).fetchone()[0]
+            c_lg_2 = x(
+                """INSERT INTO agg.cohorts(key, entity_type, label, season_id, universe, stat_scope, position_group, min_minutes, calc_run_id)
+                   VALUES ('player:2025:cs:2:M', 'player', 'LG2 M', 2025, 'league', 'league', 'M', 450, %s) RETURNING id""",
+                (run_id,),
+            ).fetchone()[0]
+            c_cup = x(
+                """INSERT INTO agg.cohorts(key, entity_type, label, season_id, universe, stat_scope, position_group, min_minutes, calc_run_id)
+                   VALUES ('player:2025:cup:M', 'player', 'Cup M', 2025, 'competition', 'league', 'M', 450, %s) RETURNING id""",
+                (run_id,),
+            ).fetchone()[0]
+
+            # p601: Europe beats league regardless of higher league minutes/score
+            # p602: Two Europe cohorts -> higher covered_minutes wins (c_eu_2)
+            # p603: Two League cohorts -> higher covered_minutes wins (c_lg_2)
+            # p604: Two League cohorts with NULL minutes -> smallest cohort_id wins (c_lg_1)
+            # p605: Single League cohort with zero player_percentiles rows -> still selected
+            # p606: Only competition cohort (ineligible) + stale row in agg.player_index -> deleted
+            role_rows = [
+                (601, 2025, c_eu_1, "creation", 88, 1, 10, True, run_id),
+                (601, 2025, c_lg_1, "creation", 95, 1, 10, True, run_id),
+                (602, 2025, c_eu_1, "creation", 81, 2, 10, True, run_id),
+                (602, 2025, c_eu_2, "creation", 74, 3, 10, True, run_id),
+                (603, 2025, c_lg_1, "creation", 62, 4, 10, True, run_id),
+                (603, 2025, c_lg_2, "creation", 79, 2, 10, True, run_id),
+                (604, 2025, c_lg_1, "creation", 55, 5, 10, True, run_id),
+                (604, 2025, c_lg_2, "creation", 71, 3, 10, True, run_id),
+                (605, 2025, c_lg_1, "creation", 67, 4, 10, True, run_id),
+                (606, 2025, c_cup, "creation", 90, 1, 10, True, run_id),
+            ]
+            for row in role_rows:
+                x(
+                    """INSERT INTO agg.player_role_scores(player_id, season_id, cohort_id, role_code, score, rank, cohort_size, is_primary, calc_run_id)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    row,
+                )
+            pct_rows = [
+                (c_lg_1, 601, "xg", 2000),
+                (c_eu_1, 601, "xg", 500),
+                (c_eu_1, 602, "xg", 900),
+                (c_eu_2, 602, "xg", 1400),
+                (c_lg_1, 603, "xg", 600),
+                (c_lg_2, 603, "xg", 1200),
+            ]
+            for cid, pid, mk, mins in pct_rows:
+                x(
+                    """INSERT INTO agg.player_percentiles(cohort_id, player_id, metric_key, value_p90, covered_minutes, percentile, rank)
+                       VALUES (%s,%s,%s,0.5,%s,50,1)""",
+                    (cid, pid, mk, mins),
+                )
+            # Pre-seed stale row for p606 and non-null potential for p605 to test stale delete + potential reset.
+            x(
+                "INSERT INTO agg.player_index(player_id, season_id, vega_index, potential, calc_run_id) VALUES (606, 2025, 50, NULL, %s), (605, 2025, 67, 80, %s)",
+                (run_id, run_id),
+            )
+
+            models.refresh_player_index(self.db, 2025)
+
+            legacy_sql = """
+                WITH minutes AS (
+                  SELECT p.cohort_id, p.player_id, max(p.covered_minutes) AS minutes
+                  FROM agg.player_percentiles p
+                  JOIN agg.cohorts c ON c.id = p.cohort_id
+                  WHERE c.season_id = %(season)s
+                  GROUP BY p.cohort_id, p.player_id
+                )
+                SELECT DISTINCT ON (r.player_id) r.player_id, r.season_id, r.score AS vega_index,
+                  NULL::smallint AS potential, NULL::text AS career_stage
+                FROM agg.player_role_scores r
+                JOIN agg.cohorts c ON c.id = r.cohort_id
+                LEFT JOIN minutes m ON m.cohort_id = r.cohort_id AND m.player_id = r.player_id
+                WHERE r.season_id = %(season)s AND r.is_primary AND c.universe IN ('europe', 'league')
+                ORDER BY r.player_id, (c.universe = 'europe') DESC, m.minutes DESC NULLS LAST, r.cohort_id
+            """
+            actual_sql = "SELECT player_id, season_id, vega_index, potential, career_stage FROM agg.player_index WHERE season_id = %(season)s"
+            self.assertEqual(x(f"({actual_sql}) EXCEPT ALL ({legacy_sql})", {"season": 2025}).fetchall(), [])
+            self.assertEqual(x(f"({legacy_sql}) EXCEPT ALL ({actual_sql})", {"season": 2025}).fetchall(), [])
+            got = x("SELECT player_id, vega_index, potential FROM agg.player_index WHERE season_id=2025 ORDER BY player_id").fetchall()
+            self.assertEqual(got, [(601, 88, None), (602, 74, None), (603, 79, None), (604, 55, None), (605, 67, None)])
+
+            # No-op refresh must preserve xmin and calc_run_id on every unchanged row.
+            before = x("SELECT player_id, xmin::text, calc_run_id FROM agg.player_index WHERE season_id=2025 ORDER BY player_id").fetchall()
+            models.refresh_player_index(self.db, 2025)
+            after = x("SELECT player_id, xmin::text, calc_run_id FROM agg.player_index WHERE season_id=2025 ORDER BY player_id").fetchall()
+            self.assertEqual(before, after, "no-op refresh_player_index must not rewrite unchanged rows")
+
+            # Mutating one player updates only that row.
+            x("UPDATE agg.player_role_scores SET score=72 WHERE player_id=605 AND cohort_id=%s", (c_lg_1,))
+            models.refresh_player_index(self.db, 2025)
+            after_mut = x("SELECT player_id, vega_index, xmin::text FROM agg.player_index WHERE season_id=2025 ORDER BY player_id").fetchall()
+            self.assertEqual([r[2] for r in after_mut[:4]], [r[1] for r in before[:4]])
+            self.assertEqual(after_mut[4][1], 72)
+            self.assertNotEqual(after_mut[4][2], before[4][1])
+
+    def test_2_preview_insights_bidirectional_parity_noop_and_opta_gating(self):
+        from vega import preview_insights
+
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            x("INSERT INTO core.competitions(id, name, kind, country_code) VALUES (20, 'PitchOnly', 'league', 'FRA')")
+            x("INSERT INTO core.competition_seasons(id, competition_id, season_id, native_label) VALUES (20, 20, 2025, '2025/2026')")
+            for tid in (701, 702, 703, 704, 710, 711):
+                x("INSERT INTO core.teams(id, name) VALUES (%s, %s)", (tid, f"PI Team {tid}"))
+            for pid in range(7001, 7012):
+                x("INSERT INTO core.players(id, name) VALUES (%s, %s)", (pid, f"PI Player {pid}"))
+
+            # cs=1 mixed edition:
+            # 1001: Opta finished (701 vs 702) -> actions fallback + opta_lineup_details + missing lp player + xT
+            # 1002: PitchAPI finished (701 vs 703) -> heatmap for 701 (makes 701 'mixed'), zero-final-third heatmap for 703
+            #       PLUS actions for 703 (heatmap must suppress actions!), and BOTH lp.position_id=0 and lp.position_id IS NULL
+            #       with identical (formation, top_pos, ps.position_id) to prove slot_map never duplicates!
+            # 1003: Opta finished degenerate home=away (704 vs 704)
+            # 1004: PitchAPI finished with NULL away_team_id (702 vs NULL)
+            # 1005: PitchAPI finished scoreless 0-0 (702 vs 703)
+            # cs=20 PitchAPI-only edition:
+            # 1006: PitchAPI finished (710 vs 711) -> EXPLAIN must read 0 rows from core.opta_lineup_details
+            x("""INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, home_score, away_score, match_date)
+                 VALUES (1001, 1, 2025, 'opta', 'finished', 701, 702, 2, 1, '2025-11-01'),
+                        (1002, 1, 2025, 'pitchapi', 'finished', 701, 703, 1, 1, '2025-11-08'),
+                        (1003, 1, 2025, 'opta', 'finished', 704, 704, 1, 1, '2025-11-15'),
+                        (1004, 1, 2025, 'pitchapi', 'finished', 702, NULL, 2, 0, '2025-11-22'),
+                        (1005, 1, 2025, 'pitchapi', 'finished', 702, 703, 0, 0, '2025-11-29'),
+                        (1006, 20, 2025, 'pitchapi', 'finished', 710, 711, 2, 0, '2025-11-10')""")
+
+            # Heatmaps: 192 cells (12 rows x 16 cols). Row 0..3=right, 4..7=centre, 8..11=left; col 10 split 1/3, col>=11 full.
+            cells_attack = [0] * 192
+            cells_attack[9 * 16 + 12] = 6   # left full
+            cells_attack[5 * 16 + 10] = 3   # centre split /3 -> 1.0
+            cells_attack[1 * 16 + 14] = 4   # right full
+            cells_own_half_only = [0] * 192
+            cells_own_half_only[2 * 16 + 2] = 15  # actions > 0, zero final-third cells!
+            x(
+                "INSERT INTO core.team_heatmaps(season_id, match_id, team_id, actions, cells) VALUES (2025, 1002, 701, 13, %s), (2025, 1002, 703, 15, %s)",
+                (cells_attack, cells_own_half_only),
+            )
+
+            # Match actions: m1001 (701 & 702, incl. type_code 17 & 43 excluded, NULL included, x<200/3 excluded),
+            # m1002 (703 actions MUST be ignored because 703 has a heatmap row with actions>0!), m1003 (704 degenerate).
+            x("""INSERT INTO core.match_actions(season_id, match_id, ordinal, team_id, type_code, x, y)
+                 VALUES (2025, 1001, 1, 701, 1, 75.0, 80.0),
+                        (2025, 1001, 2, 701, NULL, 80.0, 50.0),
+                        (2025, 1001, 3, 701, 17, 85.0, 10.0),
+                        (2025, 1001, 4, 701, 43, 85.0, 10.0),
+                        (2025, 1001, 5, 701, 1, 50.0, 50.0),
+                        (2025, 1001, 6, 702, 1, 70.0, 20.0),
+                        (2025, 1002, 1, 703, 1, 80.0, 80.0),
+                        (2025, 1003, 1, 704, 1, 75.0, 50.0)""")
+
+            # Lineups + lineup_players + opta_lineup_details + player_match_stats + player_match_advanced
+            x("""INSERT INTO core.lineups(season_id, match_id, team_id, side, formation, confirmed)
+                 VALUES (2025, 1001, 701, 'home', '4-3-3', true),
+                        (2025, 1001, 702, 'away', '4-2-3-1', true),
+                        (2025, 1002, 701, 'home', '4-3-3', true),
+                        (2025, 1002, 703, 'away', '4-4-2', true),
+                        (2025, 1003, 704, 'home', '4-3-3', true),
+                        (2025, 1006, 710, 'home', '4-3-3', true),
+                        (2025, 1006, 711, 'away', '4-4-2', true)""")
+            # m1001 away=702: p7001 has opta_lineup_details (Striker/Centre), p7002 has NO lineup_players row (sub) + ps.position_id=83,
+            # p7003 has lp.position_id=105 (sets top_pos=105 for team 702!).
+            # m1002 away=703: p7004 has lp.position_id=0 AND p7005 has lp.position_id IS NULL, BOTH with ps.position_id=35 (CB, slot_map dedup test!),
+            # p7006 has lp.position_id=105 (sets top_pos=105 for team 703!).
+            x("""INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, position_id)
+                 VALUES (2025, 1001, 701, 7007, true, 105),
+                        (2025, 1001, 702, 7001, true, 105),
+                        (2025, 1001, 702, 7003, true, 75),
+                        (2025, 1002, 703, 7004, true, 0),
+                        (2025, 1002, 703, 7006, true, 105),
+                        (2025, 1003, 704, 7008, true, 105),
+                        (2025, 1006, 711, 7009, true, 105),
+                        (2025, 1006, 710, 7010, true, 105)""")
+            # Seed opta_lineup_details on m1001 (opta) AND stray rows on m1006 (pitchapi) to verify Opta gating!
+            x("""INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, position, position_side, sub_position)
+                 VALUES (2025, 1001, 702, 7001, 'Striker', 'Centre', NULL),
+                        (2025, 1001, 702, 7003, 'Midfielder', 'Left', 'Attacking Midfielder'),
+                        (2025, 1006, 711, 7009, 'Defender', 'Left', NULL)""")
+            x("""INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, position_id, minutes_played, goals, assists, xg, xa)
+                 VALUES (2025, 1001, 701, 7007, 105, 90, 2, 0, 1.25, 0.10),
+                        (2025, 1001, 702, 7001, 105, 90, 1, 0, 0.70, 0.05),
+                        (2025, 1001, 702, 7002, 83, 30, 0, 1, 0.15, 0.35),
+                        (2025, 1001, 702, 7003, 75, 90, 0, 0, 0.10, 0.20),
+                        (2025, 1002, 703, 7004, 35, 90, 0, 0, 0.05, 0.02),
+                        (2025, 1002, 703, 7005, 35, 45, 1, 0, 0.40, 0.08),
+                        (2025, 1002, 703, 7006, 105, 90, 0, 1, 0.20, 0.25),
+                        (2025, 1003, 704, 7008, 105, 90, 1, 0, 0.50, 0.00),
+                        (2025, 1006, 711, 7009, 105, 90, 0, 0, 0.30, 0.10),
+                        (2025, 1006, 710, 7010, 105, 90, 2, 0, 1.10, 0.20)""")
+            x("""INSERT INTO core.player_match_advanced(season_id, match_id, team_id, player_id, xt_total)
+                 VALUES (2025, 1001, 702, 7001, 0.42),
+                        (2025, 1001, 702, 7002, 0.18),
+                        (2025, 1002, 703, 7005, 0.25)""")
+            x("ANALYZE core.matches, core.team_heatmaps, core.match_actions, core.lineups, core.lineup_players, core.opta_lineup_details, core.player_match_stats, core.player_match_advanced")
+
+            legacy_az = """
+                WITH scoped_teams AS MATERIALIZED (
+                  SELECT DISTINCT team_id FROM (
+                    SELECT m.home_team_id AS team_id FROM core.matches m
+                    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.home_team_id IS NOT NULL
+                    UNION
+                    SELECT m.away_team_id AS team_id FROM core.matches m
+                    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.away_team_id IS NOT NULL
+                  ) t WHERE %(all)s OR t.team_id = ANY(%(teams)s)
+                ),
+                team_matches AS MATERIALIZED (
+                  SELECT st.team_id, m.id AS match_id FROM scoped_teams st
+                  JOIN core.matches m ON m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished'
+                   AND (m.home_team_id = st.team_id OR m.away_team_id = st.team_id)
+                ),
+                hm AS MATERIALIZED (
+                  SELECT tm.team_id, tm.match_id,
+                    coalesce(sum(CASE WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
+                                      WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS left_a,
+                    coalesce(sum(CASE WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
+                                      WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS centre_a,
+                    coalesce(sum(CASE WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
+                                      WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS right_a,
+                    'heatmaps'::text AS src
+                  FROM team_matches tm
+                  JOIN core.team_heatmaps h ON h.season_id = %(sid)s AND h.match_id = tm.match_id AND h.team_id = tm.team_id AND h.actions > 0 AND h.cells IS NOT NULL
+                  CROSS JOIN LATERAL unnest(h.cells) WITH ORDINALITY u(v, i)
+                  GROUP BY tm.team_id, tm.match_id
+                ),
+                act AS (
+                  SELECT tm.team_id, tm.match_id,
+                    count(*) FILTER (WHERE a.y >= 200.0 / 3.0)::double precision AS left_a,
+                    count(*) FILTER (WHERE a.y >= 100.0 / 3.0 AND a.y < 200.0 / 3.0)::double precision AS centre_a,
+                    count(*) FILTER (WHERE a.y < 100.0 / 3.0)::double precision AS right_a,
+                    'actions'::text AS src
+                  FROM team_matches tm
+                  JOIN core.match_actions a ON a.season_id = %(sid)s AND a.match_id = tm.match_id AND a.team_id = tm.team_id
+                   AND a.x >= 200.0 / 3.0 AND a.y IS NOT NULL AND (a.type_code IS NULL OR a.type_code NOT IN (17, 43))
+                  WHERE NOT EXISTS (SELECT 1 FROM hm WHERE hm.match_id = tm.match_id AND hm.team_id = tm.team_id)
+                  GROUP BY tm.team_id, tm.match_id
+                ),
+                combined AS (SELECT * FROM hm UNION ALL SELECT * FROM act)
+                SELECT %(cs)s::integer AS competition_season_id, %(sid)s::smallint AS season_id, team_id,
+                  count(DISTINCT match_id)::integer AS matches, sum(left_a) AS left_actions,
+                  sum(centre_a) AS centre_actions, sum(right_a) AS right_actions,
+                  sum(left_a + centre_a + right_a) AS total_actions,
+                  CASE WHEN count(DISTINCT src) > 1 THEN 'mixed' ELSE min(src) END AS source
+                FROM combined GROUP BY team_id HAVING sum(left_a + centre_a + right_a) > 0
+            """
+            legacy_cbp = """
+                WITH scoped_teams AS MATERIALIZED (
+                  SELECT DISTINCT team_id FROM (
+                    SELECT m.home_team_id AS team_id FROM core.matches m
+                    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.home_team_id IS NOT NULL
+                    UNION
+                    SELECT m.away_team_id AS team_id FROM core.matches m
+                    WHERE m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished' AND m.away_team_id IS NOT NULL
+                  ) t WHERE %(all)s OR t.team_id = ANY(%(teams)s)
+                ),
+                team_matches AS MATERIALIZED (
+                  SELECT st.team_id, m.id AS match_id, m.source::text AS match_source,
+                    CASE WHEN m.home_team_id = st.team_id THEN m.away_team_id ELSE m.home_team_id END AS opp_team_id
+                  FROM scoped_teams st
+                  JOIN core.matches m ON m.season_id = %(sid)s AND m.competition_season_id = %(cs)s AND m.status = 'finished'
+                   AND (m.home_team_id = st.team_id OR m.away_team_id = st.team_id)
+                ),
+                opp_top AS MATERIALIZED (
+                  SELECT lp.match_id, lp.team_id AS opp_team_id, max(lp.position_id)::smallint AS top_pos
+                  FROM core.lineup_players lp
+                  WHERE lp.season_id = %(sid)s AND lp.position_id > 11
+                    AND EXISTS (SELECT 1 FROM team_matches tm WHERE tm.match_id = lp.match_id AND tm.opp_team_id = lp.team_id)
+                  GROUP BY lp.match_id, lp.team_id
+                ),
+                opp_players AS MATERIALIZED (
+                  SELECT tm.team_id, tm.match_id,
+                    core.tactical_slot(
+                      coalesce(
+                        CASE WHEN tm.match_source = 'opta' THEN core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation) END,
+                        nullif(lp.position_id, 0::smallint),
+                        nullif(ps.position_id, 0::smallint)
+                      ),
+                      l.formation, ot.top_pos
+                    ) AS slot,
+                    coalesce(ps.goals, 0)::integer AS goals,
+                    coalesce(ps.assists, 0)::integer AS assists,
+                    (ps.xg IS NOT NULL) AS has_xg,
+                    coalesce(ps.xg, 0)::double precision AS xg,
+                    coalesce(ps.xa, 0)::double precision AS xa,
+                    (pa.xt_total IS NOT NULL) AS has_xt,
+                    pa.xt_total::double precision AS xt_total
+                  FROM team_matches tm
+                  JOIN core.player_match_stats ps ON ps.season_id = %(sid)s AND ps.match_id = tm.match_id AND ps.team_id = tm.opp_team_id AND ps.minutes_played > 0
+                  LEFT JOIN core.lineups l ON l.season_id = %(sid)s AND l.match_id = tm.match_id AND l.team_id = tm.opp_team_id
+                  LEFT JOIN core.lineup_players lp ON lp.season_id = %(sid)s AND lp.match_id = tm.match_id AND lp.player_id = ps.player_id
+                  LEFT JOIN core.opta_lineup_details od ON od.season_id = %(sid)s AND od.match_id = tm.match_id AND od.player_id = ps.player_id
+                  LEFT JOIN opp_top ot ON ot.match_id = tm.match_id AND ot.opp_team_id = tm.opp_team_id
+                  LEFT JOIN core.player_match_advanced pa ON pa.season_id = %(sid)s AND pa.match_id = tm.match_id AND pa.player_id = ps.player_id
+                ),
+                team_counts AS MATERIALIZED (
+                  SELECT p.team_id, count(DISTINCT p.match_id)::integer AS matches,
+                    count(DISTINCT p.match_id) FILTER (WHERE p.has_xg)::integer AS xg_matches,
+                    count(DISTINCT p.match_id) FILTER (WHERE p.has_xt)::integer AS xt_matches
+                  FROM opp_players p WHERE p.slot IS NOT NULL GROUP BY p.team_id
+                )
+                SELECT %(cs)s::integer AS competition_season_id, %(sid)s::smallint AS season_id, tc.team_id, s.slot,
+                  tc.matches, coalesce(sum(p.goals), 0)::integer AS goals, coalesce(sum(p.assists), 0)::integer AS assists,
+                  coalesce(sum(p.goals + p.assists), 0)::integer AS gi,
+                  round(coalesce(sum(p.xg) FILTER (WHERE p.has_xg), 0)::numeric, 6) AS xg,
+                  round(coalesce(sum(p.xa) FILTER (WHERE p.has_xg), 0)::numeric, 6) AS xa,
+                  tc.xg_matches,
+                  CASE WHEN tc.xt_matches > 0 THEN round(coalesce(sum(p.xt_total) FILTER (WHERE p.has_xt), 0)::numeric, 6) END AS xt,
+                  tc.xt_matches
+                FROM team_counts tc
+                CROSS JOIN (VALUES ('LW'), ('CF'), ('RW'), ('CAM'), ('CDM'), ('CM'), ('LB'), ('CB'), ('RB')) AS s(slot)
+                LEFT JOIN opp_players p ON p.team_id = tc.team_id AND p.slot = s.slot
+                WHERE tc.matches > 0
+                GROUP BY tc.team_id, s.slot, tc.matches, tc.xg_matches, tc.xt_matches
+            """
+
+            new_az_select = preview_insights.ATTACKING_ZONES_SQL.split(",\nupserted AS (")[0] + "\nSELECT * FROM agg_rows"
+            new_cbp_select = (
+                preview_insights.CONCEDED_BY_POSITION_SQL.split(",\nupserted AS (")[0]
+                + """\nSELECT competition_season_id, season_id, team_id, slot, matches, goals, assists, gi,
+                  round(xg::numeric, 6) AS xg, round(xa::numeric, 6) AS xa, xg_matches,
+                  CASE WHEN xt IS NOT NULL THEN round(xt::numeric, 6) END AS xt, xt_matches
+                FROM agg_rows"""
+            )
+
+            for label, args in (
+                ("full_cs1", {"cs": 1, "sid": 2025, "all": True, "teams": []}),
+                ("mixed_team_701", {"cs": 1, "sid": 2025, "all": False, "teams": [701]}),
+                ("heatmap_suppresses_actions_703", {"cs": 1, "sid": 2025, "all": False, "teams": [703]}),
+                ("degenerate_704", {"cs": 1, "sid": 2025, "all": False, "teams": [704]}),
+                ("empty_scope", {"cs": 1, "sid": 2025, "all": False, "teams": [9999]}),
+                ("pitchapi_only_cs20", {"cs": 20, "sid": 2025, "all": True, "teams": []}),
+            ):
+                with self.subTest(scope=label):
+                    self.assertEqual(x(f"({new_az_select}) EXCEPT ALL ({legacy_az})", args).fetchall(), [])
+                    self.assertEqual(x(f"({legacy_az}) EXCEPT ALL ({new_az_select})", args).fetchall(), [])
+                    self.assertEqual(x(f"({new_cbp_select}) EXCEPT ALL ({legacy_cbp})", args).fetchall(), [])
+                    self.assertEqual(x(f"({legacy_cbp}) EXCEPT ALL ({new_cbp_select})", args).fetchall(), [])
+
+            # Verify team 701 is 'mixed', team 703 has NO row (zero-final-third heatmap suppressed actions!), and CB goals on 701 == 1 (no slot_map double-count!).
+            preview_insights.refresh_competition_season(self.db, 1, 2025)
+            az_rows = dict(x("SELECT team_id, source FROM agg.team_attacking_zones WHERE competition_season_id=1").fetchall())
+            self.assertEqual(az_rows.get(701), "mixed")
+            self.assertNotIn(703, az_rows)
+            cb_701 = x("SELECT goals, matches FROM agg.team_conceded_by_position WHERE competition_season_id=1 AND team_id=701 AND slot='CB'").fetchone()
+            self.assertEqual(cb_701, (1, 2))
+
+            # No-op second refresh preserves xmin and updated_at on BOTH tables.
+            az_before = x("SELECT team_id, xmin::text, updated_at FROM agg.team_attacking_zones WHERE competition_season_id=1 ORDER BY team_id").fetchall()
+            cbp_before = x("SELECT team_id, slot, xmin::text, updated_at FROM agg.team_conceded_by_position WHERE competition_season_id=1 ORDER BY team_id, slot").fetchall()
+            preview_insights.refresh_competition_season(self.db, 1, 2025)
+            self.assertEqual(
+                x("SELECT team_id, xmin::text, updated_at FROM agg.team_attacking_zones WHERE competition_season_id=1 ORDER BY team_id").fetchall(),
+                az_before,
+            )
+            self.assertEqual(
+                x("SELECT team_id, slot, xmin::text, updated_at FROM agg.team_conceded_by_position WHERE competition_season_id=1 ORDER BY team_id, slot").fetchall(),
+                cbp_before,
+            )
+
+            # PitchAPI-only edition cs=20 must scan ZERO rows from core.opta_lineup_details.
+            plan = x(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + new_cbp_select,
+                {"cs": 20, "sid": 2025, "all": True, "teams": []},
+            ).fetchone()[0][0]["Plan"]
+            nodes = []
+            _walk_plan(plan, nodes)
+            opta_nodes = [n for n in nodes if "opta_lineup_details" in str(n.get("Relation Name") or n.get("Index Name") or "")]
+            opta_rows = sum(n.get("Actual Rows", 0) * n.get("Actual Loops", 1) for n in opta_nodes)
+            self.assertEqual(opta_rows, 0, f"PitchAPI-only CONCEDED_BY_POSITION_SQL read {opta_rows} opta_lineup_details rows")
+
+    def test_3_save_matches_gates_dirty_scopes_without_dropping_versions_or_dirty_editions(self):
+        from datetime import datetime, timezone
+        from vega.normalize import NormalizedFamily
+        from vega.store import Store
+
+        x = self.db.execute
+        # Sync identity sequences past explicit seed IDs from _connect() before Store inserts.
+        for tbl in ("core.competitions", "core.competition_seasons", "core.teams", "core.players", "core.matches"):
+            x(f"SELECT setval(pg_get_serial_sequence('{tbl}', 'id'), GREATEST(coalesce((SELECT max(id) FROM {tbl}), 0) + 1, 100), false)")
+        store = Store(self.db)
+        with self.db.transaction():
+            comp = store.entity("competition", "l_lot3_gate", {"name": "Lot3 Gate League", "country_code": "FRA"})
+            cs, _ = store.edition(comp, "2025/2026")
+            th = store.entity("team", "t_l3_home", {"name": "L3 Home"})
+            ta = store.entity("team", "t_l3_away", {"name": "L3 Away"})
+        x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
+        x("DELETE FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,))
+
+        def versions(mid=None):
+            rows = dict(
+                x(
+                    """SELECT resource_kind::text || ':' || resource_id::text, version
+                       FROM ops.resource_versions
+                       WHERE (resource_kind='home' AND resource_id=1)
+                          OR (resource_kind='competition_season' AND resource_id=%s)
+                          OR (resource_kind='team' AND resource_id=ANY(%s))
+                          OR (%s::integer IS NOT NULL AND resource_kind='match' AND resource_id=%s::integer)""",
+                    (cs, [th, ta], mid, mid),
+                ).fetchall()
+            )
+            return rows
+
+        def save(mid_key, **fields):
+            row = {"id": mid_key, "home_team_id": "t_l3_home", "away_team_id": "t_l3_away", "match_date": date(2025, 12, 10), **fields}
+            return store.save_matches(NormalizedFamily(rows={"core.matches": [row]}), cs, family="summary")[0]
+
+        def dirty_kinds():
+            return sorted(
+                r[0] for r in x("SELECT scope_kind::text FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,)).fetchall()
+            )
+
+        k1 = datetime(2025, 12, 10, 18, 0, tzinfo=timezone.utc)
+        k2 = datetime(2025, 12, 10, 20, 0, tzinfo=timezone.utc)
+        k3 = datetime(2026, 4, 12, 18, 0, tzinfo=timezone.utc)
+
+        # 1. Insert not_started match -> 0 dirty_scopes, versions bumped, dirty_editions populated
+        v0 = versions()
+        mid = save("m_l3_1", status="not_started", kickoff_at=k1)
+        self.assertEqual(dirty_kinds(), [])
+        v1 = versions(mid)
+        self.assertGreater(v1[f"competition_season:{cs}"], v0.get(f"competition_season:{cs}", 0))
+        self.assertGreater(v1["home:1"], v0.get("home:1", 0))
+        self.assertIn(f"match:{mid}", v1)
+        self.assertIsNotNone(x("SELECT 1 FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,)).fetchone())
+
+        # 2. Reschedule kickoff_at -> 0 dirty_scopes, versions bumped
+        x("DELETE FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,))
+        save("m_l3_1", status="not_started", kickoff_at=k2)
+        self.assertEqual(dirty_kinds(), [])
+        v2 = versions(mid)
+        self.assertGreater(v2[f"match:{mid}"], v1[f"match:{mid}"])
+        self.assertIsNotNone(x("SELECT 1 FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,)).fetchone())
+
+        # 3. Postpone -> 0 dirty_scopes, versions bumped
+        save("m_l3_1", status="postponed", kickoff_at=k2)
+        self.assertEqual(dirty_kinds(), [])
+        v3 = versions(mid)
+        self.assertGreater(v3[f"match:{mid}"], v2[f"match:{mid}"])
+
+        # 4. Live in_play transitions & live score tick -> 0 dirty_scopes, versions bumped + dirty_editions populated
+        x("DELETE FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,))
+        save("m_l3_1", status="in_play", home_score=1, away_score=0, kickoff_at=k2)
+        save("m_l3_1", status="in_play", home_score=2, away_score=0, kickoff_at=k2)
+        self.assertEqual(dirty_kinds(), [])
+        v4 = versions(mid)
+        self.assertGreater(v4[f"match:{mid}"], v3[f"match:{mid}"])
+        self.assertIsNotNone(x("SELECT 1 FROM ops.dirty_editions WHERE competition_season_id=%s", (cs,)).fetchone())
+
+        # 5. Finish match -> MUST enqueue competition_season + both team_season dirty_scopes!
+        save("m_l3_1", status="finished", home_score=2, away_score=1, kickoff_at=k2)
+        self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
+
+        # 6. Post-match score correction on finished match -> MUST enqueue dirty_scopes!
+        x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
+        save("m_l3_1", status="finished", home_score=3, away_score=1, kickoff_at=k2)
+        self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
+
+        # 7. Transition finished -> canceled -> MUST enqueue dirty_scopes (live_status was finished)!
+        x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
+        save("m_l3_1", status="canceled", home_score=None, away_score=None, kickoff_at=k2)
+        self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
+
+        # 8. Direct not_started -> awarded on a distinct return fixture -> MUST enqueue dirty_scopes!
+        x("DELETE FROM ops.dirty_scopes WHERE competition_season_id=%s", (cs,))
+        mid2 = save("m_l3_2", home_team_id="t_l3_away", away_team_id="t_l3_home", status="not_started", match_date=date(2026, 4, 12), kickoff_at=k3)
+        self.assertNotEqual(mid2, mid)
+        self.assertEqual(dirty_kinds(), [])
+        save("m_l3_2", home_team_id="t_l3_away", away_team_id="t_l3_home", status="awarded", home_score=3, away_score=0, match_date=date(2026, 4, 12), kickoff_at=k3)
+        self.assertEqual(dirty_kinds(), ["competition_season", "team_season", "team_season"])
+
+    def test_4_probable_watermarks_sensitivity_and_zero_spill(self):
+        from vega import probable
+
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            for tid in (801, 802):
+                x("INSERT INTO core.teams(id, name) VALUES (%s, %s)", (tid, f"Prob Team {tid}"))
+            for pid in range(8001, 8014):
+                x("INSERT INTO core.players(id, name) VALUES (%s, %s)", (pid, f"Prob Player {pid}"))
+            x("""INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, home_score, away_score, match_date)
+                 VALUES (2001, 1, 2025, 'pitchapi', 'finished', 801, 802, 1, 0, '2025-11-20')""")
+            x("""INSERT INTO core.lineups(season_id, match_id, team_id, side, formation, confirmed)
+                 VALUES (2025, 2001, 801, 'home', '4-3-3', true),
+                        (2025, 2001, 802, 'away', '4-4-2', false)""")
+            for i in range(10):
+                x(
+                    "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter) VALUES (2025, 2001, 801, %s, true)",
+                    (8001 + i,),
+                )
+            x("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter) VALUES (2025, 2001, 801, 8011, false), (2025, 2001, 801, 8012, false), (2025, 2001, 802, 8013, true)")
+
+            wm0 = probable._refresh_watermarks(self.db, 2025)
+
+            # 1. Starter toggle 10 -> 11 changes watermark[2]
+            x("UPDATE core.lineup_players SET is_starter=true WHERE season_id=2025 AND match_id=2001 AND player_id=8011")
+            wm1 = probable._refresh_watermarks(self.db, 2025)
+            self.assertNotEqual(wm1[2], wm0[2], "is_starter 10->11 toggle must invalidate watermark")
+
+            # 2. Player swap keeping exact same starter count (11) still changes watermark[2] via bit_xor
+            x("UPDATE core.lineup_players SET is_starter=false WHERE season_id=2025 AND match_id=2001 AND player_id=8011")
+            x("UPDATE core.lineup_players SET is_starter=true WHERE season_id=2025 AND match_id=2001 AND player_id=8012")
+            wm2 = probable._refresh_watermarks(self.db, 2025)
+            self.assertNotEqual(wm2[2], wm1[2], "starter swap at constant count must invalidate watermark")
+
+            # 3. Lineup confirmed false -> true changes watermark[2]
+            x("UPDATE core.lineups SET confirmed=true WHERE season_id=2025 AND match_id=2001 AND team_id=802")
+            wm3 = probable._refresh_watermarks(self.db, 2025)
+            self.assertNotEqual(wm3[2], wm2[2], "confirmed=true toggle must invalidate watermark")
+
+            # 4. EXPLAIN of Subquery 3 must use streaming scalar Aggregate with zero HashAggregate and zero temp spill.
+            plan = x(
+                """EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+                   SELECT json_build_array(
+                     count(*),
+                     count(*) FILTER (WHERE lp.is_starter),
+                     coalesce(bit_xor(hashtext(lp.season_id::text || ':' || lp.match_id::text || ':'
+                       || lp.team_id::text || ':' || lp.player_id::text || ':' || coalesce(lp.is_starter::text, ''))), 0))
+                   FROM core.lineup_players lp
+                   JOIN core.lineups l
+                     ON l.season_id = lp.season_id AND l.match_id = lp.match_id AND l.team_id = lp.team_id
+                   WHERE lp.season_id >= %(first)s AND l.season_id >= %(first)s AND l.confirmed IS TRUE""",
+                {"first": 2025},
+            ).fetchone()[0][0]["Plan"]
+            nodes = []
+            _walk_plan(plan, nodes)
+            self.assertFalse(
+                any(n.get("Strategy") == "Hashed" or n.get("Node Type") == "HashAggregate" for n in nodes),
+                f"Subquery 3 must not use HashAggregate: {nodes}",
+            )
+            self.assertEqual(
+                sum(n.get("Temp Written Blocks", 0) for n in nodes),
+                0,
+                "Subquery 3 must not spill temp blocks to disk",
+            )
