@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT / "backend" / "ci"))
 
 import db_guardrails  # noqa: E402
@@ -19,7 +20,7 @@ try:
 except ImportError:  # pragma: no cover - offline runs without psycopg
     psycopg = None
 
-DSN = os.environ.get("VEGA_AGG_TEST_DSN") or os.environ.get("VEGA_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN")
 
 
 class StaticDbGuardrailsTest(unittest.TestCase):
