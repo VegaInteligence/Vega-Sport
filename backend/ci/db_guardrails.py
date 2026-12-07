@@ -434,17 +434,18 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
     # M2: Strict -- vega:online contract (zero blocking locks on pre-existing tables).
     if ONLINE_MARKER_RE.search(raw_sql):
-        # Only unconditional CREATE TABLE proves the table is newly created in this migration;
-        # CREATE TABLE IF NOT EXISTS could silently reference a pre-existing production table.
-        created_tables = {
-            m.group(1).lower()
-            for m in re.finditer(
-                r"\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
-                clean,
+        # Track unconditional CREATE TABLE statements strictly in statement order so a later
+        # CREATE TABLE cannot exempt an earlier DROP/ALTER/TRUNCATE on a pre-existing table;
+        # CREATE TABLE IF NOT EXISTS is excluded since it may target an existing table.
+        created_tables: set[str] = set()
+        for stmt in stmts:
+            create_m = re.match(
+                r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                stmt,
                 re.I,
             )
-        }
-        for stmt in stmts:
+            new_tbl = create_m.group(1).lower() if create_m else None
+
             for pattern, desc in (
                 (
                     r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
@@ -477,14 +478,18 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 if mm:
                     for raw_target in _split_top_level_commas(mm.group(1)):
                         tm = re.search(r"\b([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", raw_target, re.I)
-                        if tm and tm.group(1).lower() not in created_tables:
-                            violations.append(
-                                Violation(
-                                    "M2",
-                                    path_label,
-                                    f"`-- vega:online` migration runs {desc} on pre-existing table `{tm.group(1).lower()}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
+                        if tm:
+                            tgt = tm.group(1).lower()
+                            if tgt not in created_tables:
+                                violations.append(
+                                    Violation(
+                                        "M2",
+                                        path_label,
+                                        f"`-- vega:online` migration runs {desc} on pre-existing table `{tgt}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
+                                    )
                                 )
-                            )
+                            elif desc == "DROP TABLE":
+                                created_tables.discard(tgt)
             if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
                 for m in re.finditer(r"\bPARTITION\s+OF\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
                     parent_target = m.group(1).lower()
@@ -497,9 +502,10 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                             )
                         )
             if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
+                allowed_refs = created_tables | ({new_tbl} if new_tbl else set())
                 for m in re.finditer(r"\bREFERENCES\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
                     ref_target = m.group(1).lower()
-                    if ref_target not in created_tables:
+                    if ref_target not in allowed_refs:
                         violations.append(
                             Violation(
                                 "M2",
@@ -507,27 +513,54 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 f"`-- vega:online` migration adds a foreign key `REFERENCES {ref_target}` onto pre-existing table `{ref_target}` (acquires SHARE ROW EXCLUSIVE lock). Use triggers or omit `-- vega:online`.",
                             )
                         )
+            if new_tbl is not None:
+                created_tables.add(new_tbl)
 
-    # M3: SECURITY DEFINER hygiene (SET search_path + overload-exact REVOKE ALL FROM PUBLIC).
+    # M3: SECURITY DEFINER hygiene (safe SET search_path + overload-exact REVOKE FROM PUBLIC + explicit GRANT EXECUTE).
     revoked_exact: set[tuple[str, tuple[str, ...]]] = set()
     revoked_bare: set[str] = set()
+    granted_exact: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+    granted_bare: dict[str, set[str]] = {}
     for stmt in stmts:
         rev_m = re.match(
             r"^\s*REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(.+?)\s+FROM\s+(?:[^;]*,\s*)?PUBLIC\b",
             stmt,
             re.I | re.S,
         )
-        if not rev_m:
+        if rev_m:
+            for entry in _split_top_level_commas(rev_m.group(1)):
+                nm = re.match(r"^([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*(\(.*\))?$", entry.strip(), re.I | re.S)
+                if not nm:
+                    continue
+                rname = nm.group(1).lower()
+                if nm.group(2) is not None:
+                    revoked_exact.add((rname, _normalize_func_arg_types(nm.group(2)[1:-1])))
+                else:
+                    revoked_bare.add(rname)
             continue
-        for entry in _split_top_level_commas(rev_m.group(1)):
-            nm = re.match(r"^([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*(\(.*\))?$", entry.strip(), re.I | re.S)
-            if not nm:
-                continue
-            rname = nm.group(1).lower()
-            if nm.group(2) is not None:
-                revoked_exact.add((rname, _normalize_func_arg_types(nm.group(2)[1:-1])))
-            else:
-                revoked_bare.add(rname)
+
+        gr_m = re.match(
+            r"^\s*GRANT\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+(.+?)\s+TO\s+(.+)$",
+            stmt,
+            re.I | re.S,
+        )
+        if gr_m:
+            grantees_raw = re.sub(r"\s+WITH\s+GRANT\s+OPTION\s*$", "", gr_m.group(2), flags=re.I).strip()
+            grantees = {
+                re.sub(r"^\s*GROUP\s+", "", g, flags=re.I).strip().strip('"').lower()
+                for g in _split_top_level_commas(grantees_raw)
+                if g.strip()
+            }
+            for entry in _split_top_level_commas(gr_m.group(1)):
+                nm = re.match(r"^([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*(\(.*\))?$", entry.strip(), re.I | re.S)
+                if not nm:
+                    continue
+                gname = nm.group(1).lower()
+                if nm.group(2) is not None:
+                    key = (gname, _normalize_func_arg_types(nm.group(2)[1:-1]))
+                    granted_exact.setdefault(key, set()).update(grantees)
+                else:
+                    granted_bare.setdefault(gname, set()).update(grantees)
 
     defined_overloads: dict[str, int] = {}
     for stmt in stmts:
@@ -565,11 +598,11 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 )
             paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
             arg_sig = _normalize_func_arg_types(paren[0]) if paren else ()
+            sig_str = ", ".join(arg_sig)
             has_revoke = (fn_key, arg_sig) in revoked_exact or (
                 fn_key in revoked_bare and defined_overloads.get(fn_key, 0) == 1
             )
             if not has_revoke:
-                sig_str = ", ".join(arg_sig)
                 violations.append(
                     Violation(
                         "M3",
@@ -577,6 +610,36 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         f"SECURITY DEFINER function `{fn_name}({sig_str})` must include `REVOKE ALL ON FUNCTION {fn_name}({sig_str}) FROM PUBLIC;`.",
                     )
                 )
+            roles = set(granted_exact.get((fn_key, arg_sig), ()))
+            if defined_overloads.get(fn_key, 0) == 1:
+                roles.update(granted_bare.get(fn_key, ()))
+            if "public" in roles:
+                violations.append(
+                    Violation(
+                        "M3",
+                        path_label,
+                        f"SECURITY DEFINER function `{fn_name}({sig_str})` must not GRANT EXECUTE to `PUBLIC`.",
+                    )
+                )
+            is_trigger = bool(re.search(r"\bRETURNS\s+(?:EVENT_)?TRIGGER\b", stmt_outer, re.I))
+            if not is_trigger:
+                app_roles = roles - {"public"}
+                if not app_roles:
+                    violations.append(
+                        Violation(
+                            "M3",
+                            path_label,
+                            f"SECURITY DEFINER function `{fn_name}({sig_str})` must include an explicit `GRANT EXECUTE ON FUNCTION {fn_name}({sig_str}) TO <role>;`.",
+                        )
+                    )
+                elif fn_key.startswith("api.") and "vega_read" not in app_roles:
+                    violations.append(
+                        Violation(
+                            "M3",
+                            path_label,
+                            f"SECURITY DEFINER API function `{fn_name}({sig_str})` must grant `EXECUTE` to `vega_read`.",
+                        )
+                    )
 
     # M4: No WITH ... AS MATERIALIZED fence inside api.* views (breaks season_id partition pruning).
     for stmt in stmts:

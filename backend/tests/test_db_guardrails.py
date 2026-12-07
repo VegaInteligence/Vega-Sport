@@ -113,12 +113,20 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "partition_if_not_exists_of_existing_parent",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE IF NOT EXISTS core.shots_2099 PARTITION OF core.shots FOR VALUES IN (2099);\n",
             ),
+            (
+                "drop_before_recreate",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDROP TABLE agg.player_index;\nCREATE TABLE agg.player_index (id integer);\n",
+            ),
+            (
+                "alter_before_create",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nALTER TABLE agg.rebuilt ADD COLUMN x int;\nCREATE TABLE agg.rebuilt (id integer);\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
                 self.assertIn("M2", rules, f"expected M2 violation for {label}")
 
-        # Additive new table + partition/index on that newly created table is valid -- vega:online!
+        # Additive new table + partition/index/self-FK on that newly created table is valid -- vega:online!
         good_additive = """-- vega:online
 SET LOCAL lock_timeout = '3s';
 CREATE TABLE agg.new_insights (
@@ -128,6 +136,10 @@ CREATE TABLE agg.new_insights (
 ) PARTITION BY LIST (competition_season_id);
 CREATE TABLE agg.new_insights_2099 PARTITION OF agg.new_insights FOR VALUES IN (2099);
 CREATE INDEX new_insights_team ON agg.new_insights(team_id);
+CREATE TABLE agg.new_tree (
+  id integer PRIMARY KEY,
+  parent_id integer REFERENCES agg.new_tree(id)
+);
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_additive.sql", good_additive), [])
 
@@ -202,19 +214,58 @@ GRANT EXECUTE ON FUNCTION api.fn_good_pgtemp() TO vega_read;
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn_pgtemp.sql", good_pgtemp_last), [])
 
-        # Two overloads: revoking only the integer overload MUST still flag the unrevoked text overload!
-        two_overloads_bad = """-- vega:online
+        # Two overloads: revoking or granting only the integer overload MUST still flag the text overload!
+        two_overloads_bad_revoke = """-- vega:online
 SET LOCAL lock_timeout = '3s';
 CREATE OR REPLACE FUNCTION api.ov(p_id int) RETURNS integer
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT p_id $$;
 CREATE OR REPLACE FUNCTION api.ov(p_key text) RETURNS integer
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
 REVOKE ALL ON FUNCTION api.ov(integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.ov(integer), api.ov(text) TO vega_read;
 """
-        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_ov_bad.sql", two_overloads_bad)})
+        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_ov_bad_rev.sql", two_overloads_bad_revoke)})
 
-        two_overloads_good = two_overloads_bad + "REVOKE ALL ON FUNCTION api.ov(text) FROM PUBLIC;\n"
+        two_overloads_bad_grant = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.ov(p_id int) RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT p_id $$;
+CREATE OR REPLACE FUNCTION api.ov(p_key text) RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.ov(integer), api.ov(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.ov(integer) TO vega_read;
+"""
+        self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_ov_bad_gr.sql", two_overloads_bad_grant)})
+
+        two_overloads_good = two_overloads_bad_grant + "GRANT EXECUTE ON FUNCTION api.ov(text) TO vega_read;\n"
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_ov_good.sql", two_overloads_good), [])
+
+        # Missing GRANT EXECUTE, GRANT TO PUBLIC, or api.* granted without vega_read MUST fail M3!
+        for label, bad_sql in (
+            (
+                "missing_grant_execute",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_nogrant() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_nogrant() FROM PUBLIC;\n",
+            ),
+            (
+                "grant_to_public",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_pub() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_pub() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.fn_pub() TO vega_read, PUBLIC;\n",
+            ),
+            (
+                "api_missing_vega_read",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE OR REPLACE FUNCTION api.fn_calc_only() RETURNS integer LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.fn_calc_only() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.fn_calc_only() TO vega_calc;\n",
+            ),
+        ):
+            with self.subTest(grant_case=label):
+                self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)})
+
+        # Trigger SECURITY DEFINER functions are never called directly; REVOKE FROM PUBLIC without GRANT EXECUTE is valid.
+        good_trigger = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION ops.trg_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN NEW; END; $$;
+REVOKE ALL ON FUNCTION ops.trg_guard() FROM PUBLIC;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_trg.sql", good_trigger), [])
 
     def test_06_m4_api_view_blocks_materialized_cte_and_m5_blocks_core_grant_to_vega_read(self):
         bad_view = """-- vega:online
@@ -429,6 +480,28 @@ class LiveSchemaGuardrailsTest(unittest.TestCase):
             unsafe_invoker,
             [],
             f"Non-IMMUTABLE functions called by api.* views reading core/agg/ops without SECURITY DEFINER: {unsafe_invoker}",
+        )
+
+        # Every directly callable non-trigger api.* SECURITY DEFINER function must also grant EXECUTE to vega_read.
+        unexecutable_api_fns = [
+            r[0]
+            for r in self.db.execute(
+                """SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+                   FROM pg_proc p
+                   JOIN pg_namespace n ON n.oid = p.pronamespace
+                   JOIN pg_type t ON t.oid = p.prorettype
+                   WHERE n.nspname = 'api'
+                     AND p.prokind = 'f'
+                     AND p.prosecdef IS TRUE
+                     AND t.typname NOT IN ('trigger', 'event_trigger')
+                     AND NOT has_function_privilege('vega_read', p.oid, 'EXECUTE')
+                   ORDER BY 1"""
+            ).fetchall()
+        ]
+        self.assertEqual(
+            unexecutable_api_fns,
+            [],
+            f"api.* SECURITY DEFINER functions missing EXECUTE for vega_read: {unexecutable_api_fns}",
         )
 
     def test_3_every_partitioned_core_match_table_has_season_match_index(self):
