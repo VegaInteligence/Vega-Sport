@@ -708,6 +708,7 @@ export default function PlayerSeasonProfile({
         >
           <ResearchTabs
             animated
+            secondaryNav
             label={td("player.analysisAria")}
             value={historyView}
             items={historyTabs}
@@ -880,6 +881,7 @@ export default function PlayerSeasonProfile({
         >
           <ResearchTabs
             animated
+            secondaryNav
             label={td("player.analysisAria")}
             value={view}
             items={tabs}

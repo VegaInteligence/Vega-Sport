@@ -54,14 +54,15 @@ html[data-theme="light"] {
   margin-bottom: 18px;
 }
 :root .competitions-page .edition-head--page {
+  display: contents;
+}
+:root .competitions-page .edition-head--page .edition-head-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas:
-    "title bar"
-    "tools tools";
+  grid-template-areas: "title bar";
   align-items: center;
   gap: 16px 20px;
-  margin: 4px 0 18px;
+  margin: 4px 0 16px;
   padding: 0;
   border: 0;
 }
@@ -111,9 +112,10 @@ html[data-theme="light"] {
   text-decoration: none;
 }
 :root .competitions-page .edition-head--page .edition-tools {
-  grid-area: tools;
-  justify-content: flex-start;
-  margin: 0;
+  justify-content: center;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 18px;
 }
 /* The views (Classement, Matchs, Projection, Joueurs) in the home's track, the chosen one filled. */
 :root .competitions-page .edition-head--page .segmented-control {
@@ -823,12 +825,11 @@ html[data-theme="dark"]
 }
 
 @media (max-width: 1050px) {
-  :root .competitions-page .edition-head--page {
+  :root .competitions-page .edition-head--page .edition-head-row {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "title"
-      "bar"
-      "tools";
+      "bar";
     gap: 12px;
   }
   :root .competitions-page .edition-bar {
@@ -1224,7 +1225,8 @@ html[data-theme="dark"]
 
   /* Phase 3 (GH #457): competition head flows directly in main so .edition-tools sticks across the whole page,
      season/competition bar never clips, and view switcher matches the unified sticky opaque underlined tabs. */
-  :root .competitions-page .edition-head--page {
+  :root .competitions-page .edition-head--page,
+  :root .competitions-page .edition-head--page .edition-head-row {
     display: contents;
   }
   :root .competitions-page .edition-head--page .edition-title {

@@ -40,6 +40,7 @@ export function ResearchTabs({
   onChange,
   panelId,
   animated = false,
+  secondaryNav = false,
 }) {
   const id = useId(),
     refs = useRef([]),
@@ -107,6 +108,7 @@ export function ResearchTabs({
     <div
       ref={list}
       className={`research-tabs${animated ? " research-tabs-animated" : ""}`}
+      data-secondary-nav={secondaryNav ? "" : undefined}
       role="tablist"
       aria-label={label}
     >

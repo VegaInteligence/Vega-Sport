@@ -482,7 +482,7 @@ export default function PowerRankingPage() {
       actions={bar}
       loader={<RankingSkeleton kind="power" />}
     >
-      <div className="power-tabs">
+      <div className="power-tabs" data-secondary-nav="wrap">
         <Segments label={t("home.rankingLabel")} value={tab} items={tabs} onChange={setTab} />
       </div>
       {tab === "players" ? (

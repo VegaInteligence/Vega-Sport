@@ -17,24 +17,31 @@ export const EditionPageProvider = ({ bar, league, children }) => <EditionPage.P
 export const useEditionPage = () => useContext(EditionPage);
 
 function PageHead({ imageUrl, name, editions, season, onSeason, label, bar, league, children }) {
+  const hasTools = React.Children.toArray(children).some(Boolean);
   return (
     <header className="edition-head edition-head--page">
-      <div className="edition-title" data-league={league}>
-        <Media url={imageUrl} className="crest edition-logo" initials={false} />
-        <h1 className="edition-name">{name}</h1>
+      <div className="edition-head-row">
+        <div className="edition-title" data-league={league}>
+          <Media url={imageUrl} className="crest edition-logo" initials={false} />
+          <h1 className="edition-name">{name}</h1>
+        </div>
+        <div className="home-settings edition-bar">
+          <SeasonSelect
+            bare
+            label={label}
+            value={season}
+            disabled={editions.length < 2}
+            seasons={editions.map((edition) => ({ value: edition.season, label: edition.label || edition.season }))}
+            onChange={onSeason}
+          />
+          {bar}
+        </div>
       </div>
-      <div className="home-settings edition-bar">
-        <SeasonSelect
-          bare
-          label={label}
-          value={season}
-          disabled={editions.length < 2}
-          seasons={editions.map((edition) => ({ value: edition.season, label: edition.label || edition.season }))}
-          onChange={onSeason}
-        />
-        {bar}
-      </div>
-      {React.Children.toArray(children).some(Boolean) && <div className="edition-tools">{children}</div>}
+      {hasTools && (
+        <div className="edition-tools" data-secondary-nav="wrap">
+          {children}
+        </div>
+      )}
     </header>
   );
 }

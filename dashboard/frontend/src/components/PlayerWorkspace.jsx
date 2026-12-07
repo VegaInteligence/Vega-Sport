@@ -31,7 +31,7 @@ export default function PlayerWorkspace({
   return (
     <>
       {/* § 87: the views in a track, the search in a pill on their line. */}
-      <div className="players-tabs-row">
+      <div className="players-tabs-row" data-secondary-nav="row">
         <ResearchTabs
           label={t("players.viewsAria")}
           value={view}

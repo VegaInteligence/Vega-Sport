@@ -74,7 +74,7 @@ export default function ReportPage() {
         </p>
       ) : (
         <>
-          <div className="report-head">
+          <div className="report-head" data-secondary-nav="row">
             <BackLink
               className="inline-link"
               href={back}
