@@ -460,6 +460,7 @@
   gap: 8px;
   height: 38px;
   padding: 0 18px;
+  border-radius: 999px;
   background: var(--account-cta);
   color: var(--account-cta-ink);
   font-size: 13.5px;
@@ -485,6 +486,7 @@
   height: 36px;
   padding: 0 14px;
   border: 1px solid var(--border-strong);
+  border-radius: 10px;
   background: var(--surface);
   color: var(--ink-strong);
   font-size: 13px;
@@ -507,6 +509,7 @@
   height: 34px;
   padding: 0 14px;
   border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--border-strong));
+  border-radius: 999px;
   background: var(--surface);
   color: var(--danger);
   font-size: 13px;
@@ -526,6 +529,7 @@
   justify-content: center;
   height: 36px;
   padding: 0 10px;
+  border-radius: 8px;
   color: var(--muted);
   font-size: 13px;
   font-weight: 500;
@@ -563,6 +567,11 @@
   justify-items: stretch;
   width: min(100%, 380px);
 }
+.account-form .signin-field input:not([type="checkbox"]):not([type="radio"]) {
+  height: 40px;
+  border-radius: 10px;
+  font-size: 14px;
+}
 .account-form .account-actions {
   justify-content: flex-end;
 }
@@ -580,6 +589,7 @@
   margin-top: 14px;
   padding: 12px 14px;
   border: 1px solid color-mix(in srgb, var(--warning-ink) 40%, var(--border));
+  border-radius: 12px;
   background: color-mix(in srgb, var(--warning-ink) 8%, var(--surface));
   color: var(--warning-ink);
   font-size: 13.5px;
@@ -638,6 +648,7 @@
   height: 40px;
   padding: 0 12px;
   border: 1px solid var(--border-strong);
+  border-radius: 10px;
   background: var(--bg);
   color: var(--ink-strong);
   font-size: 14px;
@@ -661,6 +672,7 @@
 .account-input-sm {
   height: 32px;
   padding: 0 10px;
+  border-radius: 8px;
   font-size: 13px;
 }
 
@@ -700,9 +712,10 @@
 
 /* Country & Language pickers */
 .account-country .home-country-button {
-  height: 34px;
+  height: 36px;
   padding: 0 12px;
   border: 1px solid var(--border-strong);
+  border-radius: 10px;
   background: var(--bg);
   color: var(--ink-strong);
   font-size: 13.5px;
@@ -719,12 +732,29 @@
 }
 .account-country .home-country-menu {
   min-width: 240px;
+  border-radius: 12px;
 }
 .account-language {
   position: relative;
 }
+.account-language .lang-trigger-account {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--ink-strong);
+  font-size: 13.5px;
+}
+.account-language .lang-trigger-account:hover {
+  background: var(--surface-hover);
+  border-color: var(--muted-light);
+  color: var(--ink-strong);
+}
 .account-language .lang-popover {
   min-width: 240px;
+  border-radius: 12px;
+  overflow: hidden;
 }
 
 /* Accessible toggle switch */
@@ -862,6 +892,7 @@
   gap: 8px;
   height: 42px;
   padding: 0 14px;
+  border-radius: 8px 8px 0 0;
   color: var(--muted);
   font-size: 13.5px;
   font-weight: 500;
@@ -935,11 +966,13 @@
 .account-card {
   background: var(--surface);
   border: 1px solid var(--border);
+  border-radius: 14px;
   padding: 22px 24px;
 }
 .account-list-card,
 .account-notif-card {
   padding: 0;
+  overflow: hidden;
 }
 .account-card-titlebar {
   padding: 16px 22px;
@@ -1052,6 +1085,7 @@
   padding: 10px 12px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
+  border-radius: 10px;
   color: var(--muted);
   font-size: 12.5px;
   line-height: 1.5;
@@ -1091,6 +1125,7 @@
   padding: 12px 14px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
+  border-radius: 10px;
 }
 .account-fantasy-item-head {
   display: flex;
@@ -1226,6 +1261,7 @@
   place-items: center;
   width: 34px;
   height: 34px;
+  border-radius: 10px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   color: var(--muted);
@@ -1260,6 +1296,7 @@
   gap: 12px;
   padding: 12px 14px;
   border: 1px solid var(--border);
+  border-radius: 10px;
   background: var(--surface);
 }
 .account-session-current {
@@ -1291,6 +1328,7 @@
   gap: 8px;
   padding: 28px 16px;
   border: 1px dashed var(--border-strong);
+  border-radius: 10px;
   background: var(--surface-subtle);
   color: var(--muted);
   font-size: 13px;
@@ -1306,6 +1344,7 @@
   flex-wrap: wrap;
   padding: 16px 20px;
   border: 1px solid var(--border);
+  border-radius: 14px;
 }
 .account-banner-danger {
   border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
@@ -1412,6 +1451,7 @@
   gap: 10px;
   padding: 12px 16px;
   border: 1px solid var(--border);
+  border-radius: 12px;
   background: var(--surface-subtle);
   color: var(--muted);
   font-size: 13px;
@@ -1502,6 +1542,7 @@
   place-items: center;
   width: 36px;
   height: 36px;
+  border-radius: 10px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   color: var(--ink-strong);
@@ -1579,6 +1620,7 @@
   width: 34px;
   height: 34px;
   border: 1px solid var(--border-strong);
+  border-radius: 8px;
   background: var(--bg);
   color: var(--muted);
   flex-shrink: 0;
