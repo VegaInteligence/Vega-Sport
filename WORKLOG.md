@@ -1,3 +1,16 @@
+## Audit & correction des 6 specs Modèles Vega & Elo | 7 décembre 2026 | branche `docs/fix-modeles-vega-specs`
+
+- **Objectif** : corriger les 5 bugs mathématiques P0, les 4 contradictions inter-documents, la grille des trophées Ballon d'Or et les prérequis schéma BDD dans `docs/calculs/08-modeles-vega/01..06` (rebasée sur `origin/main@d537c22cf0`) et y intégrer les ajouts compatibles issus de PR `#479` (exclusion des coupes de `agg.league_levels`, pistes optionnelles `F*` asymétrique et `team_xg_impact` / `availability_prev_weight` à backtester) avant toute implémentation ou recompute. Coordination Linear `Vega Inteligence` non effectuée via MCP (connecteur lié à `Inception_technology1`, annulé par l'utilisateur).
+- **Décisions & corrections clés** :
+  - `01-score-vega.md` & `03-joueur-de-la-saison.md` : suppression de la double normalisation garbage time (`c_s^SV` brut sur tirs avec $\tilde t_{pm}$, dénominateur plein $t_{pm}$ sur `A/xA/PW/PC/P-Q/OG`), décomposition exacte $\phi(z)$ par groupe de traduction $g$ à dénominateur global partagé, alignement strict de la grille $a_m^{\text{SV}}$ de `03` sur `01`, variance 2 vitesses exacte pour $h_r^E(t)$ et garde-fou `J5` / calibration `SCALE`.
+  - `02-ballon-dor.md` : suppression du subside de minutes caché (`− μ_r`) dans `J_p`, calibration backtest obligatoire de `(c_I, s_I)` sur `I*`, grille trophées hybride (`UEL 0,32`, `Coupes 0,12 × factor`, `Huitième 10 %`), invalidation *back-to-back* multi-années (`N−1 / N−2 / N−4`), centrage Ledger sur `Elo_opp` seul et borne gardien `±3√t_m`.
+  - `04-note-du-match.md` : plancher `v_min = 0,25` + caps `±4/±3/±2`, minute réelle d'expulsion via `core.match_events.minute`, `OG_on_pitch`, reconstruction `SoT_faced` (`is_saved_off_line`), parité `arrival_grades.py` sur `match_coverage.player_stats` post-`restore_zeros` + `core.player_match_advanced`.
+  - `05-elo-clubs-et-selections.md` & `06-elo-championnats.md` : $\bar g_\lambda(x) = 1 + \exp(a + bx/400) > 1$ et signe explicite `± h_m`, plateau $P_E$ pré-coup d'envoi non pondéré + borne contre écarts extrêmes (`Auckland City`), fix `League Levels v5` (projection zéro-somme inter-ligues + transition promus/relégués $\ell_j' = (T\ell)_j + \bar u_{M_j}^{\text{nouveau}}$), `league_moves` linéaire en temps, table Elo Top 4 / MLS alignée.
+- **Validation** : vérification automatisée Python de 100 % des liens internes/ancres (0 erreur) et des valeurs numériques des 6 documents. Aucun code Python/SQL modifié à ce stade (discussion specs avant recompute).
+- **Prochaine action** : revue / push de `docs/fix-modeles-vega-specs` vers `origin` dès feu vert utilisateur, puis hotfix `League Levels v4.1` et backtest de calibration `SCALE` / `(c_I, s_I)` avant implémentation `v11`/`v3`.
+
+---
+
 ## CloudWatch alert severity tiering | 6–7 décembre 2026 | branche `feat/gh459-alerts-severity-tiering`
 
 - **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#459` / PR `#460` (suivi de `#450` / PR `#455` / `VI-232`). Coordination Linear `Vega Inteligence` non effectuée via MCP (connecteur lié à `Inception_technology1`), vérifiée via GitHub `#450` / `#455`.

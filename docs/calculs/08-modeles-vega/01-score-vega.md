@@ -27,7 +27,7 @@
 
 ## 2. Pondération des matchs (enjeux doux, adversaire, garbage time, traduction non-annulée)
 
-> **Règle d'or anti-annulation (P0-1)** : le poids d'importance d'un match $\omega_m$ porte **uniquement** le poids de saison, l'enjeu couperet et la force relative de l'adversaire — **jamais** `league_translation` ($\tau$). La traduction $\tau$ est appliquée **une seule fois après agrégation sur l'excès positif par compétition**, afin qu'elle ne s'annule jamais entre numérateur et dénominateur et ne pardonne jamais un niveau négatif.
+> **Règle d'or anti-annulation (P0-1)** : le poids d'importance d'un match $\omega_m$ porte **uniquement** le poids de saison, l'enjeu couperet et la force relative de l'adversaire — **jamais** `league_translation` ($\tau$). La traduction $\tau$ est appliquée **une seule fois après agrégation par groupe de traduction (à dénominateur de lissage partagé) sur l'excès positif uniquement**, afin qu'elle ne s'annule jamais entre numérateur et dénominateur, ne crée aucun double lissage multi-compétitions et ne pardonne jamais un niveau négatif.
 
 $$\omega_m^{\text{SV}} = w_{\text{saison}}(m) \cdot a_m^{\text{SV}} \cdot \text{opp}_m^{\text{SV}}$$
 
@@ -52,22 +52,26 @@ $$\text{opp}_m^{\text{SV}} = \mathrm{clip}\!\left(1 + \frac{\text{Elo}_{\text{op
 
 *(Classification des tours : reconnaître explicitement `Knockout round play-offs` et `stage = 'playoff'` au même rang que `1/16` pour les barrages à élimination directe — `1,08×` en LDC — tout en gardant les tours de qualification préliminaires strictement exclus à `1,00×`.)*
 
-### C. Filtre garbage-time ($c_s^{\text{SV}}$ et exposition ajustée $\tilde t_{pm}$, via `core.shots`)
+### C. Filtre garbage-time ($c_s^{\text{SV}}$ brut et exposition ajustée $\tilde t_{pm}$, via `core.shots` + `core.match_events`)
 
 - **Match compétitif (`|écart| ≤ 2` avant le tir)** : $c_s^{\text{SV}} = \mathbf{1,00}$ (pas de bonus clutch tardif sur Score Vega).
 - **Garbage time (`|écart| ≥ 3`, ex. 5-0)** : $c_s^{\text{SV}} = \mathbf{0,60}$.
-- **Normalisation de couverture** : $\tilde c_s^{\text{SV}} = c_s^{\text{SV}} / \bar c^{\text{SV}}$ ($\bar c^{\text{SV}}$ = moyenne pondérée par xG de $c_s^{\text{SV}}$ sur les tirs couverts de la saison) afin de ne créer aucun biais entre compétitions avec ou sans `core.shots`.
-- **Exposition cohérente au dénominateur (P0-4)** : pour qu'un match gagné 5-0 ne pénalise pas le taux par 90 min, les minutes d'exposition du ledger sont ajustées de la même fraction :
+- **Pas de division par $\bar c^{\text{SV}}$ dans un modèle de taux (fix double normalisation)** : à la différence du volume cumulé du Ballon d'Or (`02`), Score Vega divise déjà les tirs par l'exposition ajustée $\tilde t_{pm}$. Utiliser **$c_s^{\text{SV}}$ brut** au numérateur avec $\tilde t_{pm}$ au dénominateur garantit une invariance exacte ($\frac{(1 - 0.4 g)\lambda t}{(1 - 0.4 g) t} \equiv \lambda$) et **0,0 % de biais** entre compétitions couvertes ou non couvertes par `core.shots`.
+- **Exposition cohérente au dénominateur (P0-4)** : pour les **termes tirs/arrêts pondérés par $c_s^{\text{SV}}$ uniquement**, les minutes d'exposition sont ajustées de la même fraction :
   $$\tilde t_{pm} = t_{pm} \cdot (1 - 0.4\,g_{pm})$$
-  où $g_{pm}$ est la part des minutes du joueur disputées à $|\text{écart}| \ge 3$ (repli $c = 1, \tilde t = t$ si la timeline des buts de `core.shots` ne reproduit pas le score officiel).
+  où $g_{pm}$ est la part des minutes effectives du joueur disputées à $|\text{écart}| \ge 3$. Les termes non-tirs du Ledger (`A`, `xA`, `PW`, `PC`, `P − Q`, `OG`, qui restent au poids `c = 1`) conservent le **dénominateur plein $t_{pm}$** afin que le garbage time ne gonfle jamais les taux de passes/xA.
+- **Contrat de timeline BDD** : $g_{pm}$ croise `core.shots` et `core.match_events` (buts, CSC, entrées/sorties de remplaçants, cartons rouges), triés strictement par `(period_order, minute, coalesce(minute_added, 0), shot_no / seq)` afin que `45+3'` ne passe jamais après `46'`. Si la timeline reconstituée ne reproduit pas exactement le score officiel (hors tirs au but), repli propre à $c_s^{\text{SV}} = 1,00$ et $\tilde t_{pm} = t_{pm}$.
 
-### D. Traduction de compétition asymétrique ($\tau_{cs}$, appliquée **après** agrégation par compétition)
+### D. Traduction de compétition asymétrique ($\tau_g$, appliquée **après** décomposition à dénominateur partagé)
 
-$$\tau(\text{elo}_{cs}) = \max\!\left(0.35,\; \exp\!\left(-\left(\frac{\max(0,\; 1780 - \text{elo}_{cs})}{340}\right)^2\right)\right)$$
+$$\tau(\text{elo}) = \max\!\left(0.35,\; \exp\!\left(-\left(\frac{\max(0,\; 1780 - \text{elo})}{340}\right)^2\right)\right)$$
 
-- Premier League (`1 826 Elo`) → **`1,000`** · Bundesliga / LaLiga / Serie A (`~1 700–1 720`) → **`~0,946–0,962`** · Ligue 1 (`~1 682`) → **`~0,920`** · Belgique / Pays-Bas (`1 555–1 570`) → **`0,645–0,683`** · MLS (`1 521`) → **`0,557`** · Qatar / Slovaquie (`≤ 1 431,6`) → **`0,350`** (plancher).
-- Pour les championnats domestiques **et les coupes nationales**, $\text{elo}_{cs}$ lit la moyenne Elo des **membres réels de la saison** du championnat national ($L_{j,s}$, voir [Elo des championnats](06-elo-championnats.md)) : un indicateur explicite `is_international` sépare les compétitions internationales des coupes nationales (ne **jamais** déduire le caractère international depuis $a_m^{\text{SV}} > 1.0$, ce qui ferait sauter le plafond domestique en demi-finale/finale de coupe nationale !). Pour les coupes continentales (LDC, Europa, CdM Clubs), $\text{elo}_{cs}$ utilise le plateau de la phase ; pour les **sélections nationales**, il applique le **[pont hybride Clubs ↔ Sélections](05-elo-clubs-et-selections.md#4-pont-déchelle-clubs--sélections-verrouillé--pour-score-vega-v11--ballon-dor-v3)** calibré sur les effectifs ($\rho_m = \max(P_E, \min(\tilde R_{\text{opp}}, 1780))$, avec $P_E = -\infty$ sur les qualifications afin qu'un `7–0` contre Saint-Marin reste au plancher `0,35` tandis qu'Espagne–France à l'Euro vaut `1,00`). L'univers féminin utilise sa propre jauge ancrée à `1 780`.
-- **Application par compétition** : un joueur disputant à la fois la MLS ($\tau = 0,56$) et la Coupe du Monde ($\tau = 1,00$) voit son excès positif MLS traduit exactement à **`0,56`** et son excès positif Coupe du Monde à **`1,00`**, sans jamais pardonner un excès négatif ($\tau = 1$ si $\le 0$).
+- **Repères indicatifs** *(exemples post-hotfix `v4.1`, voir [Elo des championnats](06-elo-championnats.md))* : Premier League (`1 826 Elo`) → **`1,000`** · Bundesliga / LaLiga / Serie A (`~1 710–1 770`) → **`~0,958–0,999`** · Ligue 1 (`~1 682`) → **`0,920`** · Belgique / Pays-Bas (`1 555–1 570`) → **`0,645–0,683`** · MLS (`1 521`) → **`0,560`** · Qatar / Slovaquie (`≤ 1 431,6`) → **`0,350`** (plancher).
+- **Source d'Elo & prérequis BDD (`is_international`)** :
+  - **Championnats domestiques & coupes nationales** : $\text{elo}$ lit la moyenne Elo des **membres réels de la saison** du championnat national ($L_{j,s}$, [Elo des championnats](06-elo-championnats.md)). Une colonne explicite **`is_international`** (migration additive sur `core.competitions`, `kind` pouvant être `NULL`) sépare strictement les compétitions internationales des coupes nationales : ne **jamais** déduire le caractère international depuis $a_m^{\text{SV}} > 1.0$.
+  - **Coupes continentales / CdM des Clubs** : plateau gelé $P_E$ borné face aux adversaires très hétérogènes via $\rho_m = \min\!\big(1780,\; \max(\text{Elo}_{\text{opp}},\; \min(P_E,\; \text{Elo}_{\text{opp}} + 150))\big)$ (un choc Real–Bayern vaut `1,00`, tandis qu'un match contre un club amateur/océanien à `1 250` Elo en CdM des Clubs retombe proprement au plancher `0,35`).
+  - **Sélections nationales** : **[pont hybride Clubs ↔ Sélections](05-elo-clubs-et-selections.md#4-pont-déchelle-clubs--sélections-verrouillé--pour-score-vega-v11--ballon-dor-v3)** calibré sur les effectifs ($\rho_m = \min(1780,\; \max(\tilde R_{\text{opp}},\; \min(P_E,\; \tilde R_{\text{opp}} + 150)))$ sur tournois finaux et $P_E = -\infty$ sur qualifications afin qu'un `7–0` contre Saint-Marin reste au plancher `0,35` tandis qu'Espagne–France à l'Euro vaut `1,00`). L'univers féminin utilise sa propre jauge ancrée à `1 780`.
+- **Groupes de traduction $g$ (anti-bruit & compatibilité qualifications)** : pour éviter le biais concave de Jensen sur les micro-échantillons (2–3 matchs de coupe) et gérer la variation match-à-match de $\tau_m$ en qualifications, les matchs sont regroupés par **groupe de traduction $g$** : (i) championnat domestique + coupes nationales du même pays (même $\tau_{j,s}$), (ii) chaque coupe continentale / tournoi final homogène (strates de plateau), (iii) qualifications internationales et affiches très hétérogènes regroupées en 3 bandes de $\tau_m$ (`[0,35; 0,55[`, `[0,55; 0,85[`, `[0,85; 1,00]`) pondérées à leur moyenne d'exposition $\bar\tau_g$. Un joueur disputant la MLS ($\tau = 0,560$) et la Coupe du Monde ($\tau = 1,000$) voit son excès positif MLS traduit exactement à **`0,560`** et son excès positif Coupe du Monde à **`1,000`**, sans jamais pardonner un excès négatif ($\tau = 1$ si $\le 0$).
 
 ---
 
@@ -77,31 +81,37 @@ $$\tau(\text{elo}_{cs}) = \max\!\left(0.35,\; \exp\!\left(-\left(\frac{\max(0,\;
 
 Même définition exacte du ledger que le Ballon d'Or v3, en unités-but (chaque composante centrée par poste sur les matchs couverts ; toute composante non couverte = `0` sans pénalité ; tirs au but exclus ; CSC exclus des tirs subis par le gardien) :
 
-- **Tirs dans le jeu (couple `(but, xG)` pondéré ensemble)** :
-  $$L_{\text{shots},pm} = \sum_{s \in \text{tirs NP}} \tilde c_s^{\text{SV}} \cdot \big(0.75\,\mathbb{1}_{\text{but}_s} - 0.25\,\text{xG}_s\big)$$
+- **Tirs dans le jeu (couple `(but, xG)` pondéré ensemble au poids brut $c_s^{\text{SV}}$)** :
+  $$L_{\text{shots},pm} = \sum_{s \in \text{tirs NP}} c_s^{\text{SV}} \cdot \big(0.75\,\mathbb{1}_{\text{but}_s} - 0.25\,\text{xG}_s\big)$$
   *(Repli match si `core.shots` absent : $0.75\,\text{npG} - 0.25\,\text{npxG}$ ; si `npxG` est `NULL` avec `npG` présent, imputer $0.10 \times \text{tirs}$ plutôt que payer `0,75` brut.)*
 - **Passes décisives & création attendue** (au poids $c = 1$, aucun lien tireur-passeur deviné) :
   $$L_{\text{ast},pm} = 0.25\,A_{pm} + 0.30\,\text{xA}_{pm}$$
 - **Penalties & événements rares** (masquage strict par terme si couverture incomplète : jamais de `pen_missed = NULL` forcé à `0`) :
   $$L_{\text{pen},pm} = (P_{pm} - Q_{pm}) + 0.55(\text{PW}_{pm} - \text{PC}_{pm}) - 0.65\,\text{OG}_{pm}$$
   avec $P = \mathrm{clip}(\text{goals} - \text{np\_goals},\; 0,\; \text{goals})$, et $Q = 0.78(P + \text{pen\_missed})$ si couvert (ou `xG − npxG` couvert sans second facteur `0,78`, masqué si incomplet).
-- **Gardiens (biais xGOT soustrait à l'intérieur de la somme pondérée)** :
-  $$L_{\text{GK},pm} = 0.75 \cdot \mathrm{clip}\!\left(\sum_{s \in \text{tirs cadrés}} \tilde c_s^{\text{SV}}\big(\text{xGOT}_s - \mathbb{1}_{\text{but}_s} - \hat\beta_{cs}\big),\; -3\,t_m,\; +3\,t_m\right)$$
-  où $\hat\beta_{cs} = \sum_{cs}(\text{xGOT} - \text{but}) / (n_{cs} + 75)$ sur les matchs de ligue domestique.
+- **Gardiens (biais xGOT soustrait à l'intérieur de la somme pondérée, borne $\pm 3\sqrt{t_m}$ unifiée avec [Note du match v2](04-note-du-match.md))** :
+  $$L_{\text{GK},pm} = 0.75 \cdot \mathrm{clip}\!\left(\sum_{s \in \text{tirs cadrés}} c_s^{\text{SV}}\big(\text{xGOT}_s - \mathbb{1}_{\text{but}_s} - \hat\beta_{cs}\big),\; -3\sqrt{t_m},\; +3\sqrt{t_m}\right)$$
+  où $\hat\beta_{cs} = \sum_{cs}(\text{xGOT} - \text{but}) / (n_{cs} + 75)$ sur les matchs de ligue domestique, et seuls les CSC encaissés **pendant la présence sur le terrain** de ce gardien ($\text{OG}_{\text{on\_pitch}}$) sont exclus de ses buts encaissés.
 
-**Lissage bayésien en deux vitesses (P0-7, spécifique à Score Vega)** : on sépare exactement $L_{\text{out}} = X + Y$ pour protéger le taux par 90 min contre les séries chanceuses de finition sans étouffer la création fiable :
-- **Part processus fiable $X$** : $X = 0.50\,\text{npxG} + 0.55\,\text{xA} + 0.55(\text{PW} - \text{PC})$ (centré par **poste seul**, jamais par l'écart d'équipe $\text{Elo}_{\text{own}} - \text{Elo}_{\text{opp}}$) → prior léger **$N_X = 6$ matchs (`540 min`)**.
-- **Part exécution bruitée $Y$** : $Y = 0.75(\text{npG} - \text{npxG}) + 0.25(A - \text{xA}) + (P - Q) - 0.65\,\text{OG}$ → prior fort **$N_Y = 35$ matchs (`3 150 min`)**, calibré par split-half.
-- **Taux lissé par 90 min** :
-  $$\hat r_{L,pr} = \frac{\sum \omega_m X^\circ_{pm}}{\sum \omega_m \tilde t_{pm} + N_X} + \frac{\sum \omega_m Y^\circ_{pm}}{\sum \omega_m \tilde t_{pm} + N_Y}$$
-  *(Sur une saison pleine de 3 000+ min, un buteur conserve ~85 % de sa création $X$ et ~50 % de sa surperformance pure $Y$ ; une série chanceuse de 500 min est ramenée proprement vers la moyenne.)*
-- **Gardien (prior en tirs cadrés subis)** : $\hat r_{\text{GK}} = \bar s_{\text{ref}} \cdot \frac{\sum \omega_m L_{\text{GK},pm}}{\sum \omega_m \tilde c\,\text{SoT}_{pm} + n_0}$ avec $n_0 = (13\,291 / 90)\,\bar s_{\text{ref}}$ (~`517` tirs cadrés à `3,5` SoT/90, calculé directement depuis le $\bar s_{\text{ref}}$ gelé de la référence).
+**Lissage bayésien en deux vitesses (P0-7, spécifique à Score Vega)** : on sépare exactement $L_{\text{out}} = (X_{\text{shots}} + X_{\text{other}}) + (Y_{\text{shots}} + Y_{\text{other}})$ pour protéger le taux par 90 min contre les séries chanceuses de finition sans étouffer la création fiable ni biaiser les termes non-tirs :
+- **Part processus fiable $X$** : $X_{\text{shots}} = 0.50\sum_s c_s^{\text{SV}}\text{npxG}_s$ (dénominateur $\tilde t_{pm}$) et $X_{\text{other}} = 0.55\,\text{xA} + 0.55(\text{PW} - \text{PC})$ (dénominateur $t_{pm}$), centrés par **`(poste, Elo_opp − Ē_c)` — adversaire seul, JAMAIS sur $\text{Elo}_{\text{own}}$** (évite de pénaliser les attaquants face aux défenses d'élite en phase KO LDC/CdM sans jamais pénaliser les joueurs des grands clubs) → prior léger **$N_X = 6$ matchs (`540 min`)**.
+- **Part exécution bruitée $Y$** : $Y_{\text{shots}} = 0.75\sum_s c_s^{\text{SV}}(\mathbb{1}_{\text{but}_s} - \text{xG}_s)$ (dénominateur $\tilde t_{pm}$) et $Y_{\text{other}} = 0.25(A - \text{xA}) + (P - Q) - 0.65\,\text{OG}$ (dénominateur $t_{pm}$) → prior fort **$N_Y = 35$ matchs (`3 150 min`)**, calibré par split-half.
+- **Taux lissé par 90 min et décomposition exacte par groupe de traduction $g$ (dénominateurs globaux partagés)** :
+  $$\hat r_{L,pr,g} = \frac{\sum_{m \in g} \omega_m X^\circ_{\text{shots},pm}}{\sum_{\forall m} \omega_m \tilde t_{pm} + N_X} + \frac{\sum_{m \in g} \omega_m X^\circ_{\text{other},pm}}{\sum_{\forall m} \omega_m t_{pm} + N_X} + \frac{\sum_{m \in g} \omega_m Y^\circ_{\text{shots},pm}}{\sum_{\forall m} \omega_m \tilde t_{pm} + N_Y} + \frac{\sum_{m \in g} \omega_m Y^\circ_{\text{other},pm}}{\sum_{\forall m} \omega_m t_{pm} + N_Y}$$
+  *(Propriétés exactes : (i) $\sum_g \hat r_{L,pr,g} \equiv \hat r_{L,pr}$ identiquement — **zéro double lissage** même sur 4 compétitions ; (ii) lorsque $g_{pm} = 0$, $\tilde t_{pm} = t_{pm}$ et les fractions se réunissent exactement ; (iii) sur une saison pleine de 3 000+ min, un buteur conserve ~85 % de sa création $X$ et ~50 % de sa surperformance pure $Y$.)*
+- **Gardien (prior en tirs cadrés subis, décomposé à dénominateur global partagé)** : $\hat r_{\text{GK},g} = \bar s_{\text{ref}} \cdot \frac{\sum_{m \in g} \omega_m L_{\text{GK},pm}}{\sum_{\forall m} \omega_m c^{\text{SV}}\,\text{SoT}_{pm} + n_0}$ avec $n_0 = (13\,291 / 90)\,\bar s_{\text{ref}}$ (~`517` tirs cadrés à `3,5` SoT/90, calculé directement depuis le $\bar s_{\text{ref}}$ gelé de la référence).
 
 ### B. Bloc 2 — Jeu hors-buts (log-rate conjugué sur la fenêtre $N + w_{N-1}\cdot(N-1)$)
 
 Chaque composante est comparée à son attente pré-match ($\Delta^* = \mathrm{clip}((\text{Elo}_{\text{own}} - \text{Elo}_{\text{opp}} + h_m)/400,\; -1.5,\; +1.5)$ sur l'Elo natif, niveau de ligue — plus rythme de passes adverse et défense à 3 pour la défense) sur les sommes pondérées par $\omega_m^{\text{SV}}$ (sans $\tau$ !), puis standardisée par `(poste, bloc, composante)` avec dés-atténuation Empirical Bayes ($\tau_c = \sqrt{\mathrm{Var}(r_c)/\max(\bar k_c, 0.05)}$), z-score composante borné `±4,0`, lissage corrélé inter-postes (`shrunk`), et bloc final borné **`±3,0 SD`** (**`±2,0 SD`** pour la défense, identique au Ballon d'Or v3) :
 
 - **Volume** : $r_c = \log\!\big((X_\omega + \alpha) / (H_\omega + \alpha)\big)$ · **Conditionnel** : $r_c = (M_\omega - H_{m,\omega}) / (T_\omega + \alpha)$.
+- **Décomposition exacte par groupe de traduction $g$ (zéro singularité, zéro double lissage)** :
+  - *Volume* : avec $z = (X_\omega - H_\omega)/(H_\omega + \alpha)$ et la fonction analytique $\phi(z) = \log(1 + z)/z$ pour $|z| > 10^{-6}$ (et $1 - z/2 + z^2/3$ sinon), on attribue à chaque groupe $g$ :
+    $$r_{c,g} = \phi(z)\cdot\frac{X_{\omega,g} - H_{\omega,g}}{H_\omega + \alpha}$$
+    *(Identité exacte $\sum_g r_{c,g} \equiv \log((X_\omega + \alpha)/(H_\omega + \alpha)) = r_c$ même si $X_\omega = H_\omega$ avec $+5$ en MLS et $-5$ en CdM !)*
+  - *Conditionnel* : déjà linéaire en $g$ au dénominateur global partagé, $r_{c,g} = (M_{\omega,g} - H_{m,\omega,g})/(T_\omega + \alpha)$ ($\sum_g r_{c,g} \equiv r_c$).
+  - Lorsqu'un cap de composante (`±4,0`) ou de bloc (`±3,0` / `±2,0`) s'applique sur la somme globale $B_{prb}$, chaque part $B_{prb,g}$ est multipliée par le même ratio $\mathrm{clip}(B_{prb}) / B_{prb}$ afin de conserver $\sum_g B_{prb,g}^{\text{cap}} \equiv \mathrm{clip}(B_{prb})$.
 - **Composition des blocs de jeu** :
   - **Progression (`progression`)** :
     - *Standard* : `progressive_passes` (`30 %`), `passes_into_final_third` (`25 %`), `progressive_carries` (`25 %`), `dribbles_succeeded / total` (`20 %`).
@@ -124,11 +134,11 @@ Chaque composante est comparée à son attente pré-match ($\Delta^* = \mathrm{c
 | **Défenseur central (`CB`)** | **`10 %`** | `15 %` | `55 %` | `20 %` |
 | **Gardien (`GK`)** | **`60 %`** *(arrêts `xGOT`)* | `20 %` relance | `10 %` aérien | `10 %` profondeur |
 
-Pour chaque poste $r$, on combine le ledger standardisé par son écart-type de référence $h_r^{\text{SV}}$ avec les blocs de jeu, puis on divise par l'écart-type composite $\sqrt{w_r^\top R_r w_r}$ mesuré sur l'année finie de référence :
-$$Q_{pr} = \frac{9.1}{\sqrt{w_r^\top R_r w_r}} \left[\pi_{r,L}\,\frac{\hat r_{L,pr}}{h_r^{\text{SV}}} + \sum_b \pi_{rb}\,B_{prb}\right]$$
+Pour chaque poste $r$ et chaque groupe de traduction $g$, on combine la part de ledger standardisée par son écart-type de référence $h_r^{\text{SV}}$ avec les parts des blocs de jeu, puis on divise par l'écart-type composite $\sqrt{w_r^\top R_r w_r}$ mesuré sur l'année finie de référence :
+$$Q_{pr,g} = \frac{9.1}{\sqrt{w_r^\top R_r w_r}} \left[\pi_{r,L}\,\frac{\hat r_{L,pr,g}}{h_r^{\text{SV}}} + \sum_b \pi_{rb}\,B_{prb,g}^{\text{cap}}\right], \qquad Q_{pr}^{\text{trad}} = \sum_g \Big(\bar\tau_g\max(Q_{pr,g},\; 0) + \min(Q_{pr,g},\; 0)\Big)$$
 
-- **Effet clé** : supprime le biais structurel de **`+9 points`** en faveur des avant-centres (`√Σw² = 0,81` vs `0,51` pour les milieux centraux) — les **9 postes partagent exactement la même dispersion de `9,1` Elo/SD** avant traduction de compétition $\tau_{cs}$ !
-- Après recentrage par poste, on applique la traduction asymétrique $\tau_{cs}$ sur l'excès positif par compétition (jamais sur le négatif), puis on agrège sur les postes acquis pour obtenir `blocks_p`.
+- **Effet clé** : supprime le biais structurel de **`+9 points`** en faveur des avant-centres (`√Σw² = 0,81` vs `0,51` pour les milieux centraux) — les **9 postes partagent exactement la même dispersion de `9,1` Elo/SD** avant traduction de compétition $\tau_g$ !
+- Lorsque toutes les compétitions valent $\tau = 1,0$, $Q_{pr}^{\text{trad}} \equiv \sum_g Q_{pr,g} = Q_{pr}$ identiquement (zéro perte de shrinkage). On agrège enfin $Q_{pr}^{\text{trad}}$ sur les postes acquis pour obtenir `blocks_p`.
 
 ---
 
@@ -148,10 +158,14 @@ $$Q_{pr} = \frac{9.1}{\sqrt{w_r^\top R_r w_r}} \left[\pi_{r,L}\,\frac{\hat r_{L,
 
 $$\text{level}_p = \text{blocks}_p + \text{starts}_p + \text{club}_p, \qquad \text{Score Vega}_p = \frac{100}{1 + 10^{-(\text{level}_p - \text{SCORE\_ANCHOR}) / \text{SCALE}}}$$
 
-- **Calibration gelée** : `SCORE_ANCHOR = 0.0`, et `SCALE` calibré une fois sur le backtest `v11` (pour que `P99_ref ↦ ~90/100`, puis gelé avec les références `μ_r, h_r, R_r`) afin qu'un score de `75/100` conserve exactement la même signification d'une saison à l'autre.
+- **Calibration gelée** : `SCORE_ANCHOR = 0.0`, et `SCALE` calibré une fois sur le backtest `v11` (pour que `P99_ref ↦ ~90/100`, puis gelé avec les références `μ_r, h_r, R_r` et partagé avec [Joueur de la saison](03-joueur-de-la-saison.md) — noter que réduire `PSI` de `10` à `5` abaisse le P99 vers `~85–86/100` si `SCALE` reste figé à l'ancienne valeur `36`, d'où la calibration obligatoire sur backtest).
+- **Pistes additives à backtester après le moteur `v11` de base (propositions issues de PR `#479`, non activées par défaut)** :
+  - *Représentation défensive* : après vérification empirique de l'effet de la normalisation composite $9.1/\sqrt{w_r^\top R_r w_r}$ sur la part de `CB`/`DM` dans le Top 30, évaluer si un terme régularisé d'impact défensif d'équipe ajusté Elo (`team_xg_impact`, prior `1 800 min`) dans le bloc `defence` améliore le signal défensif sans réintroduire de biais club.
+  - *Disponibilité saison $N$* : vérifier si la fenêtre $w_{N-1}(\varphi) = 1 - 0.7\varphi$ suffit pour les joueurs blessés en saison $N$ ou si un amortisseur de disponibilité de saison courante (`availability_prev_weight`) améliore les cas extrêmes.
 - **Tests bloquants obligatoires** :
-  1. Même ligne statistique en MLS vs Premier League ⇒ ratio d'excès positif exactement égal à **`0,56`** quel que soit le nombre de minutes (zéro annulation de $\tau$).
-  2. $\mathbb{E}[L_{\text{shots}}] = 0.50\,\tilde c\,\text{xG}$ dans chaque état de score pour un finisseur moyen.
+  1. Même ligne statistique en MLS vs Premier League ⇒ ratio d'excès positif exactement égal à **`0,560`** quel que soit le nombre de minutes (zéro annulation de $\tau$).
+  2. $\mathbb{E}[L_{\text{shots}}] = 0.50\,c_s^{\text{SV}}\,\text{xG}$ dans chaque état de score pour un finisseur moyen ; **0,0 % d'écart** entre ligues avec/sans `core.shots` pour un joueur à taux constant, et **zéro inflation garbage-time** sur `A`/`xA`.
   3. Écart-type de `blocks` égal entre les 9 postes à **`±2 %`** près (zéro biais attaquant).
-  4. Gardiens avec et sans stats secondaires ⇒ même écart-type (imputation `0,0`, zéro re-scaling `60 → 100 %`).
+  4. Gardiens avec et sans stats secondaires ⇒ même écart-type (imputation `0,0`, zéro re-scaling `60 → 100 %`), borne `±3√t_m` préservant un gardien entré en cours de match.
   5. Transition au 1er août ($w_{N-1}(\varphi) = 1 - 0.7\varphi$) : aucun décrochage supérieur à `1` point entre le 31 juillet et le 1er août.
+  6. Décomposition partagée $\sum_g Q_{pr,g} \equiv Q_{pr}$ à $\tau = 1$ (zéro double lissage multi-compétitions et zéro singularité quand $X_\omega = H_\omega$).
