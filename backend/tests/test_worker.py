@@ -2485,6 +2485,129 @@ class W11WorkerDispatchTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(opened_daily, [env["V2_DATABASE_URL"], env["V2_CALC_DATABASE_URL"]], "unlocked DailyTask still needs calc_conn for daily() agg writes")
 
+    def test_rounds_due_holds_open_for_unlabelled_peers_and_projections_due_catches_stale_amended_rounds(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        sat = datetime(2026, 12, 5, 15, 0, tzinfo=timezone.utc)
+        sat_late = datetime(2026, 12, 5, 20, 0, tzinfo=timezone.utc)
+        sun_late = datetime(2026, 12, 6, 16, 30, tzinfo=timezone.utc)
+        sun_morning = sat_late + timedelta(hours=8, minutes=1)  # 04:01 UTC Sun
+
+        # 1. rounds_due mirrors rounds.refresh: Saturday round already open with 7 matches + 3 unlabelled Sunday peers -> NOT due!
+        match_rows = [
+            (42, 100 + i, 675804, "14", "finished", sat if i < 6 else sat_late, 2 * i + 1, 2 * i + 2)
+            for i in range(7)
+        ] + [
+            (42, 201, None, None, "not_started", sun_late - timedelta(hours=2, minutes=30), 15, 16),
+            (42, 202, None, None, "not_started", sun_late - timedelta(hours=2, minutes=30), 17, 18),
+            (42, 203, None, None, "not_started", sun_late, 19, 20),
+        ]
+        known_rows = [(42, "r675804", "open", 7, 7, 0, sat_late, "14", sat, sat_late)]
+        known_matches = [(42, "r675804", [100 + i for i in range(7)])]
+        stale_proj_seasons = []
+        daily_steps = [(step, sun_morning.date(), sun_morning, None) for step in (*worker_mod.DAILY_ONCE_STEPS, "award due")]
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                s = str(sql)
+                if "ops.daily_steps" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(daily_steps))
+                if "SELECT DISTINCT season_id FROM core.matches" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(2026,)])
+                if "FROM core.matches m" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(match_rows))
+                if "FROM agg.power_runs" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(2026, sat_late + timedelta(hours=3))])
+                if "FROM agg.league_rounds WHERE season_id" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(known_rows))
+                if "FROM agg.league_round_matches" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(known_matches))
+                if "FROM agg.season_projections" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(x,) for x in stale_proj_seasons])
+                return types.SimpleNamespace(fetchall=lambda: [])
+
+        conn = FakeConn()
+        self.assertEqual(worker_mod.rounds_due(conn, sun_morning), [])
+
+        # 2. projections_due + daily_work_due detect stale season_projections after an amended/closed round,
+        #    and honor persisted retry_at backoff on `projections 2026`.
+        stale_proj_seasons[:] = [2026]
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[]):
+            self.assertEqual(worker_mod.daily_work_due(conn, conn, sun_morning, check_sources=False), ["projections"])
+            daily_steps.append(("projections 2026", None, None, sun_morning + timedelta(minutes=30)))
+            self.assertEqual(worker_mod.daily_work_due(conn, conn, sun_morning, check_sources=False), [])
+            self.assertEqual(
+                worker_mod.daily_work_due(conn, conn, sun_morning + timedelta(minutes=35), check_sources=False),
+                ["projections"],
+            )
+
+    def test_daily_refreshes_stale_projections_without_duplicate_pass(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        now = datetime(2026, 12, 6, 23, 50, tzinfo=timezone.utc)
+
+        class DummyCur:
+            def fetchone(self):
+                return (0,)
+
+            def fetchall(self):
+                return []
+
+            def __iter__(self):
+                return iter(())
+
+        class DummyConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                s = str(sql)
+                if "SELECT DISTINCT season_id FROM core.matches" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(2026,)])
+                return DummyCur()
+
+            @contextlib.contextmanager
+            def transaction(self):
+                yield
+
+        client = types.SimpleNamespace(wait_seconds=lambda: 0.0, cooldown_seconds=lambda: 0.0)
+        w = Worker(Store(DummyConn()), client, clock=lambda: now, source_get=None)
+        w._scoped = w._archive_twins = w._analyzed = w._fetch_log_purged = w._archives = w._lineups = w._award = now.date()
+        w._probable = now
+
+        # Case A: rounds.refresh returns empty (e.g. PL R14 already amended before deploy), projections_due catches 2026.
+        calls_a = []
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch.object(worker_mod, "projections_due", return_value=[2026]), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.rounds.refresh", return_value=set()), \
+             patch("vega.forecast.refresh", side_effect=lambda _c, s: calls_a.append(s) or (10, 5)), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            w.daily()
+        self.assertEqual(calls_a, [2026])
+
+        # Case B: rounds.refresh returns {42} (newly closed or amended) AND projections_due also lists 2026 -> refresh ONCE!
+        calls_b = []
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch.object(worker_mod, "projections_due", return_value=[2026]), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.rounds.refresh", return_value={42}), \
+             patch("vega.forecast.refresh", side_effect=lambda _c, s: calls_b.append(s) or (10, 5)), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            w.daily()
+        self.assertEqual(calls_b, [2026])
+
 
 if __name__ == "__main__":
     unittest.main()

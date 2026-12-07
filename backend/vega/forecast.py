@@ -1665,7 +1665,7 @@ def refresh(conn, season):
     # A league's matches of a round still open wait for the round's close (rounds.py).
     from .rounds import open_league_matches
 
-    held = open_league_matches(conn, season)
+    held = open_league_matches(conn, season, now=now)
     with conn.transaction():
         phases = {
             r[0]: LEAGUE_PHASE_MATCHES_BY_CUP.get(r[1], LEAGUE_PHASE_MATCHES)

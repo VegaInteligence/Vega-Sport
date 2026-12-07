@@ -4,14 +4,18 @@ and the league's Player of the Season race, and the league-wide predictions that
 A round is a league edition's `core.rounds` row. A league whose played matches carry no
 round (MLS) is cut into weeks, from Tuesday 12:00 UTC to the next Tuesday: the American
 weekend and the European Monday end before the cut, the European Tuesday starts after it.
-Future matches without a round are not played yet and block nothing.
+Unlabelled matches (`round_id IS NULL`) belonging to an active round's matchweek window
+(within `ON_TIME` and with teams not yet present in the round) hold closure open until the
+source attaches their round (subject to `STALE` and `HARD_CAP`); distant future matches
+without a round block nothing.
 
 A round closes (ROUND RULES, docs/calculs/06-accueil-et-matchs/05-journees.md):
 - a match is on time when it kicks off no later than the round's median kick-off + 4 days;
   a match moved later never blocks its round;
-- every on-time match is over (finished, awarded, canceled), excused (postponed,
-  suspended), or still not started / in play 72 hours after its kick-off (a status the source
-  never updated);
+- every on-time match (including unlabelled matchweek peers awaiting round attachment) is
+  over (finished, awarded, canceled), excused (postponed, suspended), or still not started
+  / in play / unattached 72 hours after its kick-off (a status or round the source never
+  updated);
 - 6 hours have passed since the end of its last on-time match (kick-off + 2 hours), for the
   statistics' late corrections, and the year's player ranking ran after that end, so the
   grades include the round;
@@ -19,8 +23,8 @@ A round closes (ROUND RULES, docs/calculs/06-accueil-et-matchs/05-journees.md):
 
 At its closure a round gets its Team of the Round and a snapshot of the league's Player of
 the Season race, both frozen afterwards. A postponed match played later stays in its round
-for the data (the round is marked amended); the cumulative race and the projections take it
-in at the next closure. The Team of the Round is never rewritten.
+for the data (the round is marked amended); the projections refresh immediately, while the
+cumulative race takes it in at the next closure. The Team of the Round is never rewritten.
 """
 
 from collections import defaultdict
@@ -93,23 +97,30 @@ def week_key(kickoff):
     return start
 
 
-def round_state(matches, now, ranked_at=None):
+def round_state(matches, now, ranked_at=None, pending=()):
     """A round's state from its matches [(status, kick-off)]: (status, played, excused,
     last end) with status 'closed' or 'open', or None for a round nothing was played in.
     `ranked_at`: when the year's player ranking last started (None: unknown, never ready).
+    `pending`: unlabelled matches [(status, kick-off)] of the same matchweek not yet
+    attached to a round by the source; they hold closure open (subject to STALE and
+    HARD_CAP) without altering `played`, `excused`, or `end`.
     Closure readiness is judged on on-time matches, while `played` counts every finished
     match of the round so a postponed match played later triggers `amended`."""
-    kicks = sorted(k for _, k in matches if k is not None)
-    if not kicks:
+    all_kicks = sorted(k for _, k in (*matches, *pending) if k is not None)
+    if not all_kicks:
         return None
-    median = kicks[(len(kicks) - 1) // 2]
+    median = all_kicks[(len(all_kicks) - 1) // 2]
     on_time = [(s, k) for s, k in matches if k is None or k <= median + ON_TIME]
+    pending_on_time = [(s, k) for s, k in pending if k is None or k <= median + ON_TIME]
     played_on_time = [k for s, k in on_time if s == "finished" and k is not None]
     all_played = [k for s, k in matches if s == "finished" and k is not None]
     if not all_played:
         return None
     excused = sum(1 for s, _ in on_time if s in EXCUSED)
-    done = all(s in OVER or s in EXCUSED or (s in ("not_started", "in_play") and k is not None and k < now - STALE) for s, k in on_time)
+    done = all(
+        s in OVER or s in EXCUSED or (s in ("not_started", "in_play") and k is not None and k < now - STALE)
+        for s, k in on_time
+    ) and all(k is not None and k < now - STALE for _, k in pending_on_time)
     end = (max(played_on_time) if played_on_time else max(all_played)) + MATCH_LENGTH
     ready = done and now >= end + GRACE and ranked_at is not None and ranked_at >= end
     return ("closed" if ready or now >= median + HARD_CAP else "open", len(all_played), excused, end)
@@ -229,10 +240,12 @@ def season_race(rows, club_matches):
 
 
 # The league editions of a season and their matches: (edition, match, round id, round name,
-# status, kick-off). Leagues are the rows of agg.league_levels; the regular rounds only.
+# status, kick-off, home team id, away team id). Leagues are the rows of agg.league_levels;
+# the regular rounds only.
 MATCHES = """
 SELECT m.competition_season_id, m.id, m.round_id, r.name, m.status::text,
-  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC')
+  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'),
+  m.home_team_id, m.away_team_id
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
 JOIN agg.league_levels l ON l.competition_id = cs.competition_id
@@ -242,10 +255,12 @@ WHERE m.season_id = %s AND coalesce(r.stage::text, 'regular') = 'regular'"""
 
 def season_rounds(rows):
     """{edition: {round key: (round id, label, [(match, status, kick-off)])}} from MATCHES'
-    rows. An edition whose played matches carry no round is cut into weeks; in another, a
-    match without a round (not scheduled in one yet) is left out."""
+    rows (6-tuples or 8-tuples with team ids). An edition whose played matches carry no
+    round is cut into weeks; in another, a match without a round (not scheduled in one yet)
+    is left out of the round's match list and evaluated separately by pending_round_matches."""
     by_edition = defaultdict(list)
-    for edition, match, round_id, name, status, kickoff in rows:
+    for row in rows:
+        edition, match, round_id, name, status, kickoff = row[:6]
         by_edition[edition].append((match, round_id, name, status, kickoff))
     out = {}
     for edition, matches in by_edition.items():
@@ -264,6 +279,80 @@ def season_rounds(rows):
             rounds.setdefault(key, (rid, label, []))[2].append((match, status, kickoff))
         out[edition] = rounds
     return out
+
+
+def pending_round_matches(rows, by_edition, *, closed_keys=frozenset()):
+    """Unlabelled (round_id IS NULL) regular-season matches of each named-round edition
+    that belong to an active round's matchweek window (within ±ON_TIME, disjoint teams).
+
+    PitchAPI fixtures carry no round_id until played/collected: without counting these
+    unlabelled peers, a round would close prematurely after Friday's or Saturday's matches.
+    Rounds in `closed_keys` (`{(edition, round_key)}`) are already closed/amended and never
+    claim unlabelled fixtures away from open rounds.
+    Returns {(edition, round_key): [(status, kick-off), ...]}."""
+    by_ed = defaultdict(list)
+    for row in rows:
+        if len(row) < 8:
+            continue
+        edition, match, round_id, _name, status, kickoff, home_team, away_team = row[:8]
+        by_ed[edition].append((match, round_id, status, kickoff, home_team, away_team))
+    pending = {}
+    for edition, rounds in by_edition.items():
+        ed_rows = by_ed.get(edition)
+        if not ed_rows or not rounds or all(not key.startswith("r") for key in rounds):
+            continue
+        round_teams = defaultdict(set)
+        finished_kicks = defaultdict(list)
+        unlabelled = []
+        for match, round_id, status, kickoff, home_team, away_team in ed_rows:
+            if round_id is None:
+                if (
+                    status != "canceled"
+                    and kickoff is not None
+                    and home_team is not None
+                    and away_team is not None
+                    and home_team != away_team
+                ):
+                    unlabelled.append((match, status, kickoff, home_team, away_team))
+                continue
+            key = "r%d" % round_id
+            if key not in rounds or (edition, key) in closed_keys:
+                continue
+            if home_team is not None:
+                round_teams[key].add(home_team)
+            if away_team is not None:
+                round_teams[key].add(away_team)
+            if status == "finished" and kickoff is not None:
+                finished_kicks[key].append(kickoff)
+        if not unlabelled or not finished_kicks:
+            continue
+        anchors = {
+            key: sorted(kicks)[(len(kicks) - 1) // 2]
+            for key, kicks in finished_kicks.items()
+        }
+        candidates = []
+        for match, status, kickoff, home_team, away_team in unlabelled:
+            for key, anchor in anchors.items():
+                teams = round_teams[key]
+                if home_team in teams or away_team in teams:
+                    continue
+                gap = abs(kickoff - anchor)
+                if gap <= ON_TIME:
+                    candidates.append((gap, status in EXCUSED, kickoff, match, key, status, home_team, away_team))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        used_matches = set()
+        seen_teams = {key: set(round_teams[key]) for key in anchors}
+        for _gap, _excused, kickoff, match, key, status, home_team, away_team in candidates:
+            if match in used_matches:
+                continue
+            if home_team in seen_teams[key] or away_team in seen_teams[key]:
+                continue
+            used_matches.add(match)
+            seen_teams[key].add(home_team)
+            seen_teams[key].add(away_team)
+            if status not in EXCUSED:
+                pending.setdefault((edition, key), []).append((status, kickoff))
+    return pending
 
 
 def ranked_at(conn, season):
@@ -287,9 +376,10 @@ ORDER BY g.match_id, g.player_id"""
 def refresh(conn, season, now=None):
     """Close the league rounds of an edition season that are over, publishing their Team of
     the Round and Player of the Season race; mark amended a closed round whose late match
-    was played. Returns the editions with a round newly closed."""
+    was played. Returns the editions with a round newly closed or amended."""
     now = now or datetime.now(timezone.utc)
-    rounds = season_rounds(conn.execute(MATCHES, (season,)).fetchall())
+    raw_rows = conn.execute(MATCHES, (season,)).fetchall()
+    rounds = season_rounds(raw_rows)
     runs = ranked_at(conn, season)
     known = {
         (e, k): (s, p, m, ex, lm, lb, ws, we)
@@ -300,6 +390,8 @@ def refresh(conn, season, now=None):
             (season,),
         ).fetchall()
     }
+    closed_keys = {ek for ek, row in known.items() if row[0] != "open"}
+    pending_by_round = pending_round_matches(raw_rows, rounds, closed_keys=closed_keys)
     known_matches = {
         (e, k): tuple(ids or ())
         for e, k, ids in conn.execute(
@@ -319,7 +411,12 @@ def refresh(conn, season, now=None):
         for key, (round_id, label, matches) in ordered:
             last_end = max((k for _, s, k in matches if s == "finished" and k), default=None)
             ran = runs.get(award_season_of(last_end)) if last_end else None
-            state = round_state([(s, k) for _, s, k in matches], now, ran)
+            state = round_state(
+                [(s, k) for _, s, k in matches],
+                now,
+                ran,
+                pending=pending_by_round.get((edition, key), ()),
+            )
             if state is None:
                 continue
             status, played, excused, end = state
@@ -367,13 +464,18 @@ def refresh(conn, season, now=None):
                         (edition, key, match_ids),
                     )
 
-                    # A late match of a closed round was played: the data takes it, the team stays.
+                    # A late match of a closed round was played: the data takes it, the team stays,
+                    # and the edition's season projections refresh immediately.
                     amended_last = max((k for _, s, k in matches if s == "finished" and k is not None), default=last_match_at)
                     conn.execute(
-                        """UPDATE agg.league_rounds SET played = %s, status = 'amended', revision = revision + 1, last_match_at = greatest(last_match_at, %s),
-                             updated_at = now() WHERE competition_season_id = %s AND round_key = %s""",
-                        (played, amended_last, edition, key),
+                        """UPDATE agg.league_rounds
+                              SET matches = greatest(matches, %s), played = %s, status = 'amended',
+                                  revision = revision + 1, last_match_at = greatest(last_match_at, %s),
+                                  updated_at = now()
+                            WHERE competition_season_id = %s AND round_key = %s""",
+                        (len(matches), played, amended_last, edition, key),
                     )
+                    closed_now.add(edition)
     complete_races(conn, season)
     return closed_now
 
@@ -461,11 +563,53 @@ def closed_matches(conn, edition, key):
         (edition, key, edition, key)).fetchall()}
 
 
-def open_league_matches(conn, season):
+def open_league_matches(conn, season, now=None):
     """The finished league matches of an edition season whose round is still open: the
-    league-wide predictions leave them out until it closes."""
+    league-wide predictions leave them out until it closes.
+
+    In addition to matches already listed in agg.league_round_matches for an open round,
+    holds back finished regular-season matches of editions that already track named rounds
+    when their round is open, newly started (unregistered in agg.league_rounds within
+    2 * HARD_CAP), or recently finished without a round_id yet (within STALE)."""
+    ref = "%(now)s::timestamptz" if now is not None else "now()"
+    params = {"season": season} if now is None else {"season": season, "now": now}
     return {m for (m,) in conn.execute(
-        """SELECT rm.match_id FROM agg.league_round_matches rm JOIN agg.league_rounds r
-             ON r.competition_season_id = rm.competition_season_id AND r.round_key = rm.round_key
-           WHERE r.season_id = %s AND r.status = 'open'""",
-        (season,)).fetchall()}
+        f"""SELECT rm.match_id
+              FROM agg.league_round_matches rm
+              JOIN agg.league_rounds r
+                ON r.competition_season_id = rm.competition_season_id AND r.round_key = rm.round_key
+             WHERE r.season_id = %(season)s AND r.status = 'open'
+            UNION
+            SELECT m.id
+              FROM core.matches m
+              JOIN core.competition_seasons cs
+                ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+              LEFT JOIN core.rounds cr ON cr.id = m.round_id
+             WHERE m.season_id = %(season)s
+               AND m.status IN ('finished', 'awarded')
+               AND coalesce(cr.stage::text, 'regular') = 'regular'
+               AND (
+                 (m.round_id IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM agg.league_rounds r
+                    WHERE r.competition_season_id = m.competition_season_id
+                      AND r.round_key = 'r' || m.round_id
+                      AND r.status = 'open'))
+                 OR (m.round_id IS NOT NULL
+                     AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') >= {ref} - interval '14 days'
+                     AND EXISTS (
+                       SELECT 1 FROM agg.league_rounds er
+                        WHERE er.competition_season_id = m.competition_season_id
+                          AND er.round_id IS NOT NULL)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM agg.league_rounds r
+                        WHERE r.competition_season_id = m.competition_season_id
+                          AND r.round_key = 'r' || m.round_id))
+                 OR (m.round_id IS NULL
+                     AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') >= {ref} - interval '72 hours'
+                     AND EXISTS (
+                       SELECT 1 FROM agg.league_rounds er
+                        WHERE er.competition_season_id = m.competition_season_id
+                          AND er.round_id IS NOT NULL))
+               )""",
+        params,
+    ).fetchall()}

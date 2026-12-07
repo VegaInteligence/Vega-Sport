@@ -1001,13 +1001,25 @@ class Worker:
 
         _, live = self._daily_step(("live seasons",), now, lambda: [s for (s,) in self.calc_conn.execute(
             "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1", (now, now)).fetchall()])
+        attempted_projections = set()
         for season in live or []:
             if stop():
                 return seasons
             ok, closed = self._daily_step(("rounds", season), now, lambda: rounds.refresh(self.calc_conn, season, now))
             if ok and closed:
                 print(f"rounds season={season} closed_editions={len(closed)}", flush=True)
+                attempted_projections.add(season)
                 self._daily_step(("projections", season), now, lambda: forecast.refresh(self.calc_conn, season))
+        # Catch up any season whose published projections are older than a closed or amended round
+        # (e.g. after a late/amended match or an interrupted daily pass).
+        _, stale_proj = self._daily_step(("projections due",), now, lambda: projections_due(self.calc_conn), persist_success=False)
+        for season in stale_proj or []:
+            if stop():
+                return seasons
+            if season in attempted_projections:
+                continue
+            attempted_projections.add(season)
+            self._daily_step(("projections", season), now, lambda: forecast.refresh(self.calc_conn, season))
         # Every season's player ranking is of the present method: a season the rules above leave
         # out (no match in 400 days, an archive season) is ranked again, its ranking alone, most
         # recent first and STALE_RANKINGS a pass. Without player statistics it is a quick, empty run.
@@ -1679,7 +1691,8 @@ def rounds_due(calc_conn, now, *, blocked=None):
     for season in live:
         if blocked(f"rounds {season}"):
             continue
-        by_edition = rounds.season_rounds(calc_conn.execute(rounds.MATCHES, (season,)).fetchall())
+        raw_rows = calc_conn.execute(rounds.MATCHES, (season,)).fetchall()
+        by_edition = rounds.season_rounds(raw_rows)
         if not by_edition:
             continue
         runs = rounds.ranked_at(calc_conn, season)
@@ -1692,6 +1705,8 @@ def rounds_due(calc_conn, now, *, blocked=None):
                 (season,),
             ).fetchall()
         }
+        closed_keys = {ek for ek, row in known.items() if row[0] != "open"}
+        pending_by_round = rounds.pending_round_matches(raw_rows, by_edition, closed_keys=closed_keys)
         known_matches = {
             (e, k): tuple(ids or ())
             for e, k, ids in calc_conn.execute(
@@ -1709,7 +1724,12 @@ def rounds_due(calc_conn, now, *, blocked=None):
             for key, (_round_id, label, matches) in by_key.items():
                 last_end = max((k for _, s, k in matches if s == "finished" and k), default=None)
                 ran = runs.get(rounds.award_season_of(last_end)) if last_end else None
-                state = rounds.round_state([(s, k) for _, s, k in matches], now, ran)
+                state = rounds.round_state(
+                    [(s, k) for _, s, k in matches],
+                    now,
+                    ran,
+                    pending=pending_by_round.get((edition, key), ()),
+                )
                 if state is None:
                     continue
                 status, played, excused, end = state
@@ -1733,6 +1753,30 @@ def rounds_due(calc_conn, now, *, blocked=None):
         if needs_work:
             due.append(season)
     return due
+
+
+def projections_due(calc_conn, *, blocked=None):
+    """Seasons whose published season projections are older than a closed or amended
+    league round of the same edition and season (e.g. after a late/amended match or an
+    interrupted daily pass). Honors persisted ops.daily_steps retry backoff on
+    `projections <season>`."""
+    blocked = blocked or (lambda _name: False)
+    rows = calc_conn.execute(
+        """SELECT DISTINCT sp.season_id
+             FROM (
+               SELECT sp.season_id, sp.competition_season_id, max(fm.fitted_at) AS fitted_at
+                 FROM agg.season_projections sp
+                 JOIN agg.forecast_models fm ON fm.id = sp.model_id
+                GROUP BY sp.season_id, sp.competition_season_id
+             ) sp
+             JOIN agg.league_rounds r
+               ON r.competition_season_id = sp.competition_season_id
+              AND r.season_id = sp.season_id
+            WHERE r.status IN ('closed', 'amended')
+              AND r.updated_at > sp.fitted_at
+            ORDER BY 1"""
+    ).fetchall()
+    return [s for (s,) in rows if not blocked(f"projections {s}")]
 
 
 def daily_work_due(conn, calc_conn, now, *, check_sources=True):
@@ -1781,6 +1825,9 @@ def daily_work_due(conn, calc_conn, now, *, check_sources=True):
 
     if rounds_due(calc_conn, now, blocked=blocked):
         reasons.append("rounds")
+
+    if projections_due(calc_conn, blocked=blocked):
+        reasons.append("projections")
 
     if any(not blocked(f"ranking {season}") for season in (power.stale_rankings(calc_conn) or [])[:STALE_RANKINGS]):
         reasons.append("stale_rankings")

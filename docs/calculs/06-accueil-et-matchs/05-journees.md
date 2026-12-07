@@ -6,7 +6,7 @@ Code : [rounds.py](../../../backend/vega/rounds.py). Routes : `/api/rankings/rou
 
 - **Une journée** est une ligne de `core.rounds` d'une édition de championnat.
 - **Quand les matchs joués n'ont pas de journée** (la MLS), le championnat est découpé en **semaines**, du mardi 12 h UTC au mardi suivant. Le week-end américain et le lundi européen finissent avant la coupure ; le mardi européen commence après.
-- **Un match futur sans journée** n'est pas encore programmé dans une journée : il ne bloque rien.
+- **Un match sans journée** dans la fenêtre d'une journée en cours (±4 jours, équipes non encore présentes dans cette journée) retient la fermeture jusqu'à ce que la source rattache sa journée (dans la limite des 72 heures et des 7 jours) ; un match futur lointain sans journée ne bloque rien.
 - Seules les journées de la phase régulière comptent.
 
 ## Quand une journée se ferme
@@ -44,7 +44,7 @@ Tous ces réglages sont **choisis** ; aucun n'est ajusté sur les données.
 
 **Pourquoi le classement global n'attend pas.** Des centaines de compétitions ont des journées qui se chevauchent : elles ne sont jamais toutes fermées en même temps, et l'attente ne ferait que le retarder. Une journée à moitié jouée ne le fausse pas plus que des matchs en retard. Faire attendre la projection d'un championnat est un choix de cohérence pour le lecteur : elle se lit « après la journée N ».
 
-**Un match reporté joué plus tard** reste dans sa journée pour les données, et la journée passe « amendée ». La projection et la course, qui cumulent toute la saison, le prennent à la fermeture suivante. L'équipe de la journée, une fois publiée, ne change plus.
+**Un match reporté joué plus tard** reste dans sa journée pour les données, et la journée passe « amendée ». La projection se recalcule aussitôt ; la course au joueur de la saison, qui cumule toute la saison, le prend à la fermeture suivante. L'équipe de la journée, une fois publiée, ne change plus.
 
 ## L'équipe de la journée
 
