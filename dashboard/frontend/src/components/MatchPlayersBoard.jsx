@@ -66,7 +66,6 @@ function Cell({ row, column, best }) {
 /** The finished match's strip (FAILURE_MODES § 63, on the Résumé): its best grade and three leaders. */
 export function MatchLeaders({ match }) {
   const f = useFootballData();
-  const fantasy = useFantasySquads();
   const { t, td } = useI18n();
   const players = useMatchPlayerStats(match);
   const events = useMatchSection(match, "events");
@@ -136,6 +135,7 @@ export function MatchLeaders({ match }) {
 
 export default function MatchPlayersBoard({ match }) {
   const f = useFootballData();
+  const fantasy = useFantasySquads();
   const { t, td, lang } = useI18n();
   const glossary = useGlossary(lang);
   const players = useMatchPlayerStats(match);
