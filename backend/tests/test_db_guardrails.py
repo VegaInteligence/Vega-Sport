@@ -182,6 +182,16 @@ class StaticDbGuardrailsTest(unittest.TestCase):
         good_do_block = "-- vega:online\nSET LOCAL lock_timeout = '3s';\nDO $$ BEGIN PERFORM 1; END $$;\n"
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_good_do.sql", good_do_block), [])
 
+        # Newly created TEMP/TEMPORARY table + index on it is online-safe in M2.
+        good_temp_table = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE TEMP TABLE guard_scratch (id int);
+CREATE INDEX guard_scratch_idx ON guard_scratch(id);
+DROP INDEX guard_scratch_idx;
+DROP TABLE guard_scratch;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_good_temp.sql", good_temp_table), [])
+
         # Deferred function body containing ALTER TABLE is NOT executed during migration (online-safe).
         good_deferred_fn = """-- vega:online
 SET LOCAL lock_timeout = '3s';
@@ -390,7 +400,11 @@ SELECT * FROM all_shots;
             ("single_table", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON core.shots TO vega_read;\n"),
             ("multi_target", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON api.matches, core.shots TO vega_read;\n"),
             ("all_tables_schema", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON ALL TABLES IN SCHEMA core TO vega_read;\n"),
+            ("all_tables_multi_schema_core_second", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON ALL TABLES IN SCHEMA agg, core TO vega_read;\n"),
+            ("all_tables_multi_schema_quoted_core", '-- vega:online\nSET LOCAL lock_timeout = \'3s\';\nGRANT SELECT ON ALL TABLES IN SCHEMA agg, "core" TO vega_read;\n'),
             ("schema_usage", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT USAGE ON SCHEMA core TO vega_read;\n"),
+            ("multi_schema_usage_core_second", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT USAGE ON SCHEMA api, core TO vega_read;\n"),
+            ("default_privileges_core", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nALTER DEFAULT PRIVILEGES IN SCHEMA agg, core GRANT SELECT ON TABLES TO vega_read;\n"),
         ):
             with self.subTest(grant=label):
                 self.assertIn("M5", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_grant)})
@@ -454,6 +468,13 @@ SELECT * FROM all_shots;
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_subq)})
         bad_w3_lineups = 'SQL = "SELECT l.match_id, l.team_id, l.formation FROM core.lineups l WHERE l.match_id = ANY(%(mids)s)"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w3_lineups)})
+        bad_w3_tautology = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = s.season_id AND s.match_id = %(mid)s"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_tautology)})
+        # Live preview_insights.py mutation: replacing `ps.season_id = %(sid)s` with tautology `ps.season_id = ps.season_id` MUST fail W3!
+        pi_taut_src = (db_guardrails.ROOT / "backend/vega/preview_insights.py").read_text()
+        mutated_pi_taut = pi_taut_src.replace("WHERE ps.season_id = %(sid)s", "WHERE ps.season_id = ps.season_id", 1)
+        self.assertNotEqual(mutated_pi_taut, pi_taut_src)
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", mutated_pi_taut)})
         good_w3 = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3), [])
         good_w3_union = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s UNION ALL SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s"'

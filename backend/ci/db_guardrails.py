@@ -644,14 +644,29 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         # statement order (normalizing quoted and unqualified targets against active search_path)
         # so neither a later CREATE, search_path tricks, nor quoted identifiers can bypass M2.
         created_tables: set[str] = set()
+        created_temp_tables: set[str] = set()
         created_indexes: dict[str, str] = {}
-        # Effective user-schema search_path (excluding implicit/system pg_catalog & pg_temp).
+        # Effective user-schema search_path (excluding pg_catalog & pg_temp) and whether pg_temp
+        # is implicitly searched first (PostgreSQL searches pg_temp first unless explicitly placed after a user schema).
         user_search_path: list[str] = ["public"]
+        pg_temp_first = True
 
         def _qualify_table(raw_name: str) -> str:
             norm = _normalize_pg_name(raw_name)
             if "." in norm:
                 return norm
+            if pg_temp_first and norm in created_temp_tables:
+                return f"pg_temp.{norm}"
+            if user_search_path:
+                return f"{user_search_path[0]}.{norm}"
+            return f"<no_user_schema>.{norm}"
+
+        def _qualify_index(raw_name: str) -> str:
+            norm = _normalize_pg_name(raw_name)
+            if "." in norm:
+                return norm
+            if pg_temp_first and f"pg_temp.{norm}" in created_indexes:
+                return f"pg_temp.{norm}"
             if user_search_path:
                 return f"{user_search_path[0]}.{norm}"
             return f"<no_user_schema>.{norm}"
@@ -669,6 +684,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
             if re.match(r"^\s*RESET\s+search_path\b", stmt, re.I):
                 user_search_path = ["public"]
+                pg_temp_first = True
                 continue
 
             sp_stmt_m = re.match(
@@ -687,10 +703,20 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 ]
                 if len(raw_parts) == 1 and raw_parts[0].lower() == "default":
                     user_search_path = ["public"]
+                    pg_temp_first = True
                 else:
+                    lowered = [s.lower() for s in raw_parts if s]
                     user_search_path = [
                         s for s in raw_parts if s and s.lower() not in ("pg_catalog", "pg_temp")
                     ]
+                    if "pg_temp" in lowered:
+                        first_user_idx = next(
+                            (i for i, s in enumerate(lowered) if s not in ("pg_catalog", "pg_temp")),
+                            None,
+                        )
+                        pg_temp_first = first_user_idx is None or lowered.index("pg_temp") < first_user_idx
+                    else:
+                        pg_temp_first = True
                 continue
 
             # Creating/replacing a FUNCTION or PROCEDURE does not execute its body during migration
@@ -699,11 +725,16 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 continue
 
             create_m = re.match(
-                rf"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)({PG_QUAL_NAME})(?![a-z0-9_\"])",
+                rf"^\s*CREATE\s+(?:(?:(?:GLOBAL|LOCAL)\s+)?(TEMP|TEMPORARY)\s+|UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)({PG_QUAL_NAME})(?![a-z0-9_\"])",
                 stmt,
                 re.I,
             )
-            new_tbl = _qualify_table(create_m.group(1)) if create_m else None
+            is_temp_create = bool(create_m and create_m.group(1))
+            if create_m:
+                raw_new = _normalize_pg_name(create_m.group(2))
+                new_tbl = f"pg_temp.{raw_new.split('.', 1)[-1]}" if is_temp_create else _qualify_table(create_m.group(2))
+            else:
+                new_tbl = None
 
             for pattern, desc in (
                 (
@@ -749,7 +780,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 for raw_target in _split_top_level_commas(drop_idx_m.group(1)):
                     im = re.match(rf"^\s*({PG_QUAL_NAME})(?![a-z0-9_\"])", raw_target, re.I)
                     if im:
-                        itgt = _qualify_table(im.group(1))
+                        itgt = _qualify_index(im.group(1))
                         if itgt not in created_indexes:
                             violations.append(
                                 Violation(
@@ -771,7 +802,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 rkind = reindex_m.group(1).upper()
                 rtgt = _normalize_pg_name(reindex_m.group(2))
                 is_new = (rkind == "TABLE" and _qualify_table(rtgt) in created_tables) or (
-                    rkind == "INDEX" and _qualify_table(rtgt) in created_indexes
+                    rkind == "INDEX" and _qualify_index(rtgt) in created_indexes
                 )
                 if not is_new:
                     violations.append(
@@ -817,9 +848,11 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 )
                             elif desc == "DROP TABLE":
                                 created_tables.discard(tgt)
+                                if tgt.startswith("pg_temp."):
+                                    created_temp_tables.discard(tgt.split(".", 1)[1])
                                 for k in [k for k, v in created_indexes.items() if v == tgt]:
                                     del created_indexes[k]
-            if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
+            if re.match(r"^\s*CREATE\s+(?:(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP|TEMPORARY)\s+|UNLOGGED\s+)?TABLE\b", stmt, re.I):
                 for m in re.finditer(rf"\bPARTITION\s+OF\s+({PG_QUAL_NAME})(?![a-z0-9_\"])", stmt, re.I):
                     parent_target = _qualify_table(m.group(1))
                     if parent_target not in created_tables:
@@ -830,7 +863,7 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                 f"`-- vega:online` migration creates a partition `PARTITION OF {parent_target}` on pre-existing parent table `{parent_target}` (acquires ACCESS EXCLUSIVE lock). Omit `-- vega:online` or use `core.ensure_season_partitions()`.",
                             )
                         )
-            if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
+            if re.match(r"^\s*(?:CREATE\s+(?:(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP|TEMPORARY)\s+|UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
                 allowed_refs = created_tables | ({new_tbl} if new_tbl else set())
                 for m in re.finditer(rf"\bREFERENCES\s+({PG_QUAL_NAME})(?![a-z0-9_\"])", stmt, re.I):
                     ref_target = _qualify_table(m.group(1))
@@ -844,6 +877,8 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                         )
             if new_tbl is not None and allow_create_exempt:
                 created_tables.add(new_tbl)
+                if is_temp_create:
+                    created_temp_tables.add(new_tbl.split(".", 1)[1])
 
     # M3: SECURITY DEFINER hygiene (safe SET search_path + statement-order effective ACL validation:
     # REVOKE FROM PUBLIC + surviving GRANT EXECUTE to an application role, incl. vega_read for api.*).
@@ -1045,8 +1080,26 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 )
             )
 
-    # M5: Never grant direct SELECT/table/schema access on core.* to vega_read (incl. multi-target lists, quoted names & ALL TABLES IN SCHEMA core).
+    # M5: Never grant direct SELECT/table/schema access on core.* to vega_read (incl. multi-target lists,
+    # multi-schema ALL TABLES IN SCHEMA / SCHEMA lists, quoted identifiers, and ALTER DEFAULT PRIVILEGES).
     for stmt in stmts:
+        def_priv_m = re.match(
+            r"^\s*ALTER\s+DEFAULT\s+PRIVILEGES\b.*?\bIN\s+SCHEMA\s+(.+?)\s+GRANT\s+.+?\s+ON\s+(?:TABLES|ALL\s+TABLES)\s+TO\s+(.+)$",
+            stmt,
+            re.I | re.S,
+        )
+        if def_priv_m and "vega_read" in _parse_pg_roles(def_priv_m.group(2)):
+            schemas = {_normalize_pg_ident(s).lower() for s in _split_top_level_commas(def_priv_m.group(1)) if s.strip()}
+            if "core" in schemas:
+                violations.append(
+                    Violation(
+                        "M5",
+                        path_label,
+                        "Direct `ALTER DEFAULT PRIVILEGES IN SCHEMA core ... TO vega_read` violates split-role isolation.",
+                    )
+                )
+            continue
+
         grant_m = re.match(
             r"^\s*GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+(.+)$",
             stmt,
@@ -1054,17 +1107,28 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         )
         if not grant_m:
             continue
-        targets = grant_m.group(2)
+        targets = grant_m.group(2).strip()
         grantees = _parse_pg_roles(grant_m.group(3))
         if "vega_read" not in grantees:
             continue
-        if re.match(r"^\s*(?:FUNCTION|FUNCTIONS|PROCEDURE|PROCEDURES|ROUTINE|ROUTINES|TYPE|DOMAIN)\b", targets, re.I):
+        if re.match(r"^(?:FUNCTION|FUNCTIONS|PROCEDURE|PROCEDURES|ROUTINE|ROUTINES|TYPE|DOMAIN)\b", targets, re.I):
             continue
-        if re.search(
-            rf"(?:\bALL\s+TABLES\s+IN\s+SCHEMA\s+(?:\"core\"|core)(?![a-z0-9_\"])|\bSCHEMA\s+(?:\"core\"|core)(?![a-z0-9_\"])|(?:\"core\"|\bcore)\s*\.\s*{PG_IDENT})",
-            targets,
-            re.I,
-        ):
+        bad_core_grant = False
+        m_all_in = re.match(r"^ALL\s+(?:TABLES|SEQUENCES)\s+IN\s+SCHEMA\s+(.+)$", targets, re.I | re.S)
+        m_sch = re.match(r"^SCHEMA\s+(.+)$", targets, re.I | re.S)
+        if m_all_in:
+            schemas = {_normalize_pg_ident(s).lower() for s in _split_top_level_commas(m_all_in.group(1)) if s.strip()}
+            bad_core_grant = "core" in schemas
+        elif m_sch:
+            schemas = {_normalize_pg_ident(s).lower() for s in _split_top_level_commas(m_sch.group(1)) if s.strip()}
+            bad_core_grant = "core" in schemas
+        else:
+            tbl_list = re.sub(r"^(?:TABLE|SEQUENCE)\s+", "", targets, flags=re.I)
+            for item in _split_top_level_commas(tbl_list):
+                if _normalize_pg_name(item).lower().startswith("core."):
+                    bad_core_grant = True
+                    break
+        if bad_core_grant:
             violations.append(
                 Violation(
                     "M5",
@@ -1301,6 +1365,53 @@ def _split_sql_scopes(clean_sql: str) -> list[str]:
     return scopes if scopes else [clean_sql]
 
 
+def _has_constraining_col_predicate(tail: str, col: str, alias: str | None) -> bool:
+    """True iff `tail` constrains `col` (for `alias` when given) with a non-tautological predicate."""
+    if re.search(rf"\bUSING\s*\([^)]*\b{col}\b", tail, re.I):
+        return True
+    operand_pat = r"(?:%\([^)]+\)s|%s|\$\d+|[a-z_][a-z0-9_.]*|\d+|'[^']*')"
+    if alias:
+        ref = rf"{re.escape(alias)}\.{col}"
+        self_norm = f"{alias}.{col}".lower()
+        # Reject self-comparisons like `ps.season_id = ps.season_id` or `ps.season_id = (ps.season_id)`.
+        lhs_re = re.compile(
+            rf"\b{ref}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*\(?\s*({operand_pat}|\()",
+            re.I,
+        )
+        for m in lhs_re.finditer(tail):
+            if m.group(1).lower() != self_norm:
+                return True
+        rev_re = re.compile(
+            rf"({operand_pat}|\))\s*(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*\(?\s*{ref}\b",
+            re.I,
+        )
+        for m in rev_re.finditer(tail):
+            if m.group(1).lower() != self_norm:
+                return True
+        return False
+
+    # Unaliased table: inspect predicates after WHERE / ON.
+    clause_m = re.search(r"\b(?:WHERE|ON)\b(.*)$", tail, re.I | re.S)
+    if not clause_m:
+        return False
+    pred_zone = clause_m.group(1)
+    lhs_re = re.compile(
+        rf"\b((?:[a-z_][a-z0-9_]*\.)?{col})\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*\(?\s*({operand_pat}|\()",
+        re.I,
+    )
+    for m in lhs_re.finditer(pred_zone):
+        if m.group(1).lower() != m.group(2).lower():
+            return True
+    rev_re = re.compile(
+        rf"({operand_pat}|\))\s*(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*\(?\s*((?:[a-z_][a-z0-9_]*\.)?{col})\b",
+        re.I,
+    )
+    for m in rev_re.finditer(pred_zone):
+        if m.group(1).lower() != m.group(2).lower():
+            return True
+    return False
+
+
 def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
     violations: list[Violation] = []
     tree = ast.parse(source)
@@ -1388,22 +1499,7 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 alias = raw_alias if raw_alias and raw_alias.lower() not in SQL_CLAUSE_KEYWORDS else None
                 # When optional alias matched a SQL clause keyword (e.g. WHERE), keep that keyword in tail!
                 tail = chunk[m_part.end() if alias else m_part.end(1) :]
-                if alias:
-                    pred_re = re.compile(
-                        rf"(?:\b{re.escape(alias)}\.season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
-                        rf"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*{re.escape(alias)}\.season_id\b"
-                        rf"|\bUSING\s*\([^)]*\bseason_id\b)",
-                        re.I,
-                    )
-                else:
-                    pred_re = re.compile(
-                        r"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*(?:"
-                        r"\b(?:[a-z_][a-z0-9_]*\.)?season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
-                        r"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*(?:[a-z_][a-z0-9_]*\.)?season_id\b)"
-                        r"|\bUSING\s*\([^)]*\bseason_id\b)",
-                        re.I,
-                    )
-                if not pred_re.search(tail):
+                if not _has_constraining_col_predicate(tail, "season_id", alias):
                     violations.append(
                         Violation(
                             "W3",
@@ -1418,22 +1514,7 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 alias = raw_alias if raw_alias and raw_alias.lower() not in SQL_CLAUSE_KEYWORDS else None
                 tail = chunk[m_agg.end() if alias else m_agg.end(1) :]
                 for col in ("season_id", "match_id"):
-                    if alias:
-                        col_re = re.compile(
-                            rf"(?:\b{re.escape(alias)}\.{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
-                            rf"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*{re.escape(alias)}\.{col}\b"
-                            rf"|\bUSING\s*\([^)]*\b{col}\b)",
-                            re.I,
-                        )
-                    else:
-                        col_re = re.compile(
-                            rf"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*(?:"
-                            rf"\b(?:[a-z_][a-z0-9_]*\.)?{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
-                            rf"|(?:=|>=|<=|>|<|\bIS\s+NOT\s+DISTINCT\s+FROM\b)\s*(?:[a-z_][a-z0-9_]*\.)?{col}\b)"
-                            rf"|\bUSING\s*\([^)]*\b{col}\b)",
-                            re.I,
-                        )
-                    if not col_re.search(tail):
+                    if not _has_constraining_col_predicate(tail, col, alias):
                         violations.append(
                             Violation(
                                 "W1",
