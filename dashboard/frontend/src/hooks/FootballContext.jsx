@@ -11,7 +11,6 @@ import React, {
   useState,
   useEffect,
 } from "react";
-import { loadSeason } from "../season_data.js";
 import {
   filterAppearances,
   filterMatches,
@@ -27,7 +26,6 @@ import {
   primeResource,
   cachedResource,
 } from "../services/resources.js";
-import { warmProfiles } from "../services/player-profile.js";
 import { expandManifest } from "../services/manifest-shape.js";
 import {
   filterSeasonPlayerScope,
@@ -66,16 +64,19 @@ import {
   playerReadParams,
   supportsCompactRead,
 } from "../services/compact-reads.js";
-import { directoryCSV } from "../services/player-directory.js";
 import { t as translateActive } from "../i18n/engine.js";
 import { enrichSeasonCompetitions } from "../services/competition-identity.js";
-import { clubDataTeam, loadClubSeason } from "../services/scouting-history.js";
 import { actorReadKey, actorReadParams } from "../services/actor-reads.js";
-import { prefetchPlayerPage } from "../services/player-prefetch.js";
 import {
   holdExplicitPublication,
   onPublicationChanged,
 } from "../services/publication-change.js";
+
+function clubDataTeam(params, { playerOpen = false, comparing = false } = {}) {
+  if (playerOpen || comparing || ["style", "compare"].includes(params.get("clubView"))) return null;
+  const id = params.get("id");
+  return /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "") ? id : null;
+}
 import { AsyncState, Skeleton } from "../components/UI.jsx";
 import LoadingPage from "../components/LoadingPage.jsx";
 import {
@@ -342,6 +343,41 @@ export function FootballProvider({
     : validSeason(pageSeasons[currentPage])
       ? pageSeasons[currentPage]
       : manifest.value?.defaultSeason;
+  // OPT-5A: Hydrate the full manifest in the background when SSR seeded a slim projection.
+  // Urgent when switching away from the active season or entering /clubs or /competitions;
+  // deferred to browser idle otherwise (and suppressed under ?acceptance=1).
+  const slimHydratedRef = useRef(null);
+  useEffect(() => {
+    const raw = currentManifest.value;
+    if (!raw?._slim || requestedVersion) return undefined;
+    if (slimHydratedRef.current === raw) return undefined;
+    const urgent = Boolean(
+      (chosen && raw._slimSeason && chosen !== raw._slimSeason) ||
+        pathname.startsWith("/clubs") ||
+        pathname.startsWith("/competitions"),
+    );
+    const run = () => {
+      if (slimHydratedRef.current === raw) return;
+      slimHydratedRef.current = raw;
+      void Promise.resolve(refreshManifest()).catch(() => {});
+    };
+    if (urgent) {
+      run();
+      return undefined;
+    }
+    if (
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("acceptance") === "1"
+    ) {
+      return undefined;
+    }
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(run, { timeout: 2500 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = setTimeout(run, 1500);
+    return () => clearTimeout(timer);
+  }, [currentManifest.value, chosen, pathname, requestedVersion, refreshManifest]);
   // A competition filter only narrows the download when the whole scope has
   // not been loaded yet (deep link). Once it has, the filter runs in memory:
   // no second download, no re-merge, no loading screen.
@@ -556,23 +592,27 @@ export function FootballProvider({
     if (compactMode) return Promise.resolve(emptySeason);
     if (pagedMatches) return Promise.resolve(emptySeason);
     if (clubTeam)
-      return loadClubSeason(manifest.value, clubTeam, chosen, fetch, {
-        signal,
-      });
-    return loadSeason(
-      manifest.value,
-      chosen,
-      fetch,
-      leagueOnly
-        ? new Set(
-            dataFocus !== "europe" || EUROPE_FOCUS_IDS.has(filters.league)
-              ? [filters.league]
-              : [],
-          )
-        : dataFocus === "europe" || progressive
-          ? EUROPE_FOCUS_IDS
-          : null,
-      { signal },
+      return import("../services/scouting-history.js").then(({ loadClubSeason }) =>
+        loadClubSeason(manifest.value, clubTeam, chosen, fetch, {
+          signal,
+        }),
+      );
+    return import("../season_data.js").then(({ loadSeason }) =>
+      loadSeason(
+        manifest.value,
+        chosen,
+        fetch,
+        leagueOnly
+          ? new Set(
+              dataFocus !== "europe" || EUROPE_FOCUS_IDS.has(filters.league)
+                ? [filters.league]
+                : [],
+            )
+          : dataFocus === "europe" || progressive
+            ? EUROPE_FOCUS_IDS
+            : null,
+        { signal },
+      ),
     );
   }
   const dataset = useResource(
@@ -606,7 +646,18 @@ export function FootballProvider({
   const prefetchManifest = manifest.value;
   useEffect(() => {
     if (!prefetchedPlayer || !prefetchManifest || !chosen) return undefined;
-    return prefetchPlayerPage({ manifest: prefetchManifest, season: chosen }, prefetchedPlayer);
+    let cancelled = false;
+    let release = null;
+    void import("../services/player-prefetch.js")
+      .then(({ prefetchPlayerPage }) => {
+        if (cancelled) return;
+        release = prefetchPlayerPage({ manifest: prefetchManifest, season: chosen }, prefetchedPlayer);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      release?.();
+    };
     // The manifest's publication, not its object: a re-read of the same publication keeps the reads held.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefetchedPlayer, prefetchManifest?.publicationVersion, chosen]);
@@ -777,7 +828,9 @@ export function FootballProvider({
       const target = performanceContext.season;
       if (!target) throw unavailablePerformance();
       const targetScope = () =>
-        loadSeason(manifest.value, target, fetch, new Set([match.leagueId]));
+        import("../season_data.js").then(({ loadSeason }) =>
+          loadSeason(manifest.value, target, fetch, new Set([match.leagueId])),
+        );
       if (performanceContext.matchOnly) return targetScope();
       const scope = await primeResource(seasonKey, loadScope);
       if (!scope.competitions.some((c) => c.id === match.leagueId))
@@ -812,10 +865,12 @@ export function FootballProvider({
     if (!progressive || !data) return;
     let active = true;
     primeResource(fullKey, () =>
-      loadSeason(manifest.value, chosen, fetch, null).then((value) => {
-        loadedScopes.add(scopeKey);
-        return value;
-      }),
+      import("../season_data.js").then(({ loadSeason }) =>
+        loadSeason(manifest.value, chosen, fetch, null).then((value) => {
+          loadedScopes.add(scopeKey);
+          return value;
+        }),
+      ),
     )
       .then(() => active && settle((n) => n + 1))
       .catch(() => {});
@@ -895,10 +950,12 @@ export function FootballProvider({
     if (fullSeason && data && !displayedSnapshot.retained)
       return Promise.resolve(data);
     return primeResource(searchDataKey, () =>
-      loadSeason(manifest.value, chosen, fetch, null).then((value) => {
-        loadedScopes.add(`${chosen}:all:${versions.all}`);
-        return value;
-      }),
+      import("../season_data.js").then(({ loadSeason }) =>
+        loadSeason(manifest.value, chosen, fetch, null).then((value) => {
+          loadedScopes.add(`${chosen}:all:${versions.all}`);
+          return value;
+        }),
+      ),
     );
   }
   const competitions = useMemo(
@@ -1004,8 +1061,15 @@ export function FootballProvider({
   useEffect(() => {
     if (!loadData || !data || deferSeason || (!player && !selectedPerformances.length)) return;
     // The performance card's peers: the read's finished appearances (VI-23 stage 7, §16.1).
-    const cancelProfiles = warmProfiles(finishedReadAppearances(data)),
-      idle =
+    let cancelled = false;
+    let cancelProfiles = () => {};
+    void import("../services/player-profile.js")
+      .then(({ warmProfiles }) => {
+        if (cancelled) return;
+        cancelProfiles = warmProfiles(finishedReadAppearances(data));
+      })
+      .catch(() => {});
+    const idle =
         window.requestIdleCallback ||
         ((callback) =>
           setTimeout(() => callback({ timeRemaining: () => 8 }), 50)),
@@ -1013,6 +1077,7 @@ export function FootballProvider({
     let handle;
     const step = (deadline) => {
       if (
+        !cancelled &&
         !appearanceIndex.fill(
           Math.max(4, Math.min(12, deadline.timeRemaining())),
         )
@@ -1021,6 +1086,7 @@ export function FootballProvider({
     };
     handle = idle(step, { timeout: 2000 });
     return () => {
+      cancelled = true;
       cancelProfiles();
       cancelIdle(handle);
     };
@@ -1155,6 +1221,7 @@ export function FootballProvider({
           ),
           result = await readCompactPages("players", params),
           allPlayers = result.pages.flatMap((page) => page.players);
+        const { directoryCSV } = await import("../services/player-directory.js");
         download(
           translateActive("csv.playersFilename"),
           directoryCSV(allPlayers, mode),

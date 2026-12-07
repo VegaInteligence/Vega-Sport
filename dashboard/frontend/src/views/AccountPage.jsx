@@ -7,8 +7,10 @@ import AccountLetter from "../components/AccountLetter.jsx";
 import { useAccountPage } from "../components/AccountParts.jsx";
 import { Skeleton } from "../components/UI.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useI18nExtra } from "../i18n/extra-client.js";
 
 export default function AccountPage() {
+  useI18nExtra();
   const page = useAccountPage();
   const { t } = useI18n();
   return (

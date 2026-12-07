@@ -11,6 +11,10 @@ import { createResourceCache } from "./resource-cache.js";
 import { useResourceBootstrap } from "./resource-bootstrap.js";
 import { acceptMediaPayload } from "./media-registry.js";
 import { recordAcceptanceCacheRead } from "./acceptance-bridge.js";
+import {
+  compactCatalogueSeedKey,
+  resolveBootstrapResource,
+} from "./bootstrap-manifest.js";
 const cache = createResourceCache({ onRead: recordAcceptanceCacheRead });
 const unavailable = Object.freeze({ loading: true });
 const COMPACT_COHORT_LIMIT = 4;
@@ -33,6 +37,11 @@ export function seedBootstrapResources(bootstrap) {
     if (value === undefined) continue;
     cache.seed(key, value, { updatedAt });
     if (key === "manifest") acceptMediaPayload("/api/dashboard/manifest", value);
+  }
+  const catKey = compactCatalogueSeedKey(bootstrap.compactCatalogueSeed);
+  if (catKey && !Object.hasOwn(bootstrap.resources, catKey)) {
+    const derived = resolveBootstrapResource(bootstrap, catKey);
+    if (derived !== undefined) cache.seed(catKey, derived, { updatedAt });
   }
   if (bootstrap.media) acceptMediaPayload("/api/read/home", { media: bootstrap.media });
 }
@@ -84,11 +93,12 @@ export function useResource(key, loader, enabled = true) {
     loaderRef.current = { key, loader };
   }, [key, loader]);
   const store = useMemo(() => {
+    const seededValue = resolveBootstrapResource(bootstrap, key);
     const seeded =
-      bootstrap?.resources && Object.hasOwn(bootstrap.resources, key)
+      seededValue !== undefined
         ? {
             key,
-            value: bootstrap.resources[key],
+            value: seededValue,
             loading: false,
             refreshing: false,
           }

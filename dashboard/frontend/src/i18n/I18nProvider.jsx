@@ -13,11 +13,17 @@ import {
   formatLocaleNumber,
   formatLocalePercent,
   formatRegionName,
-  loadMessages,
+  loadCoreMessages,
   setActiveLocale,
   translate,
 } from "./engine.js";
-import frMessages from "./messages/fr.js";
+import frCoreMessages from "./messages-core/fr.js";
+import {
+  getCachedExtra,
+  hasExtraConsumer,
+  loadExtraMessages,
+  subscribeExtra,
+} from "./extra-registry.js";
 import {
   getCachedDetails,
   hasDetailsConsumer,
@@ -33,10 +39,10 @@ const fallbackContext = {
   lang: DEFAULT_LANGUAGE,
   locale: localeOf(DEFAULT_LANGUAGE),
   meta: LANGUAGE_META[DEFAULT_LANGUAGE],
-  messages: frMessages,
+  messages: frCoreMessages,
   details: null,
   loading: false,
-  t: (key, vars) => translate(frMessages, key, vars),
+  t: (key, vars) => translate(frCoreMessages, key, vars),
   td: (key, vars) => translateDetailFrom(getCachedDetails(DEFAULT_LANGUAGE), key, vars),
   setLanguage: async () => {},
   formatNumber: (value, options) => formatLocaleNumber(value, DEFAULT_LANGUAGE, options),
@@ -62,7 +68,7 @@ function hasValidLanguageCookie() {
 export function I18nProvider({
   initialLang = DEFAULT_LANGUAGE,
   initialSource = "default",
-  initialMessages = frMessages,
+  initialMessages = frCoreMessages,
   initialDetails = null,
   children,
 }) {
@@ -70,12 +76,13 @@ export function I18nProvider({
   const switchSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const [state, setState] = useState(() => {
-    const msgs = initialMessages || frMessages;
+    const msgs = initialMessages || frCoreMessages;
     if (typeof window !== "undefined") setActiveLocale(safeInitial, msgs);
     if (initialDetails) seedDetails(safeInitial, initialDetails, { silent: true });
     return {
       lang: safeInitial,
       messages: msgs,
+      extra: getCachedExtra(safeInitial),
       details: initialDetails || getCachedDetails(safeInitial),
       loading: false,
     };
@@ -106,21 +113,47 @@ export function I18nProvider({
     return subscribeDetails(syncDetails);
   }, [state.lang, state.details]);
 
+  // Re-sync when a route-only chunk registers extra translations (account/auth/onboarding/fantasy).
+  useEffect(() => {
+    const syncExtra = () => {
+      const next = getCachedExtra(state.lang);
+      if (next && next !== state.extra) {
+        setState((prev) =>
+          prev.lang === state.lang && prev.extra !== next
+            ? { ...prev, extra: next }
+            : prev,
+        );
+      } else if (state.lang !== DEFAULT_LANGUAGE && hasExtraConsumer() && !next) {
+        void loadExtraMessages(state.lang);
+      }
+    };
+    syncExtra();
+    return subscribeExtra(syncExtra);
+  }, [state.lang, state.extra]);
+
   const switchTo = useCallback(async (nextLang, { persist = true, notifySync = true } = {}) => {
     const normalized = normalizeLanguage(nextLang);
     if (!normalized) return;
     const seq = ++switchSeqRef.current;
     setState((prev) => (prev.lang === normalized ? prev : { ...prev, loading: true }));
     const needDetails = hasDetailsConsumer();
-    const [messages, details] = await Promise.all([
-      loadMessages(normalized),
+    const needExtra = hasExtraConsumer();
+    const [messages, extra, details] = await Promise.all([
+      loadCoreMessages(normalized),
+      needExtra ? loadExtraMessages(normalized) : Promise.resolve(getCachedExtra(normalized)),
       needDetails ? loadDetails(normalized) : Promise.resolve(getCachedDetails(normalized)),
     ]);
     if (!mountedRef.current || seq !== switchSeqRef.current) return;
     setActiveLocale(normalized, messages);
     if (persist) applyLanguage(normalized, { emit: false });
     else if (typeof document !== "undefined") document.documentElement.lang = normalized;
-    setState({ lang: normalized, messages, details: details || getCachedDetails(normalized), loading: false });
+    setState({
+      lang: normalized,
+      messages,
+      extra: extra || getCachedExtra(normalized),
+      details: details || getCachedDetails(normalized),
+      loading: false,
+    });
     if (notifySync) preferencesChanged();
   }, []);
 
@@ -182,15 +215,17 @@ export function I18nProvider({
   const value = useMemo(() => {
     const lang = state.lang;
     const locale = localeOf(lang);
+    const activeExtra = state.extra || getCachedExtra(lang);
+    const activeMessages = activeExtra ? { ...state.messages, ...activeExtra } : state.messages;
     const activeDetails = state.details || getCachedDetails(lang);
     return {
       lang,
       locale,
       meta: LANGUAGE_META[lang],
-      messages: state.messages,
+      messages: activeMessages,
       details: activeDetails,
       loading: state.loading,
-      t: (key, vars) => translate(state.messages, key, vars),
+      t: (key, vars) => translate(activeMessages, key, vars, lang),
       td: (key, vars) => translateDetailFrom(state.details || getCachedDetails(lang), key, vars),
       setLanguage,
       formatNumber: (v, options) => formatLocaleNumber(v, lang, options),

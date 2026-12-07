@@ -10,6 +10,7 @@ import { MediaProvider } from "../src/components/MediaContext.jsx";
 import PreferencesSync from "../src/components/PreferencesSync.jsx";
 import AccountSync from "../src/components/AccountSync.jsx";
 import AccountOnboarding from "../src/components/AccountOnboarding.jsx";
+import WebVitalsReporter from "../src/components/WebVitalsReporter.jsx";
 import { useBackMemory } from "../src/services/back-navigation.js";
 import { seedBootstrapResources } from "../src/services/resources.js";
 import LoadingPage from "../src/components/LoadingPage.jsx";
@@ -124,6 +125,7 @@ function DataProviders({ children, rawPathname, pathname, bootstrap, persistent 
             {persistent && <PreferencesSync />}
             {persistent && <AccountSync />}
             {persistent && <AccountOnboarding />}
+            {persistent && <WebVitalsReporter />}
             {children}
           </ResearchProvider>
         </FootballProvider>

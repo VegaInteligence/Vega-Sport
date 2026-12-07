@@ -3232,3 +3232,9 @@ html:not([data-route-skeleton]) .route-skeleton {
   border-color: var(--accent);
   color: #fff;
 }
+
+/* OPT-5D: defer layout/paint for off-screen ranking & directory table rows below the fold. */
+.data-table tbody tr:nth-child(n + 16) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}

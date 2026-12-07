@@ -2164,3 +2164,9 @@ a.home-tick-team:hover span:not(.crest),
     grid-template-columns: 1fr;
   }
 }
+
+/* OPT-5D: defer off-screen layout/paint for below-the-fold home sections while keeping LCP cards eager. */
+.home-bento > :nth-child(n + 4) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+}

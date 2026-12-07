@@ -11,77 +11,23 @@
  *   3. Competition × country rights lookup across 35+ countries / territories.
  */
 
+import {
+  BROADCAST_COUNTRY_FLAGS,
+  COUNTRY_ALIASES,
+  LANGUAGE_DEFAULT_COUNTRY,
+  isBroadcastEligibleMatch,
+  normalizeBroadcastCountry,
+} from "./broadcaster-helpers.js";
+
+export {
+  BROADCAST_COUNTRY_FLAGS,
+  LANGUAGE_DEFAULT_COUNTRY,
+  isBroadcastEligibleMatch,
+  normalizeBroadcastCountry,
+};
+
 export const RIGHTS_SEASON = "2026/2027";
 export const RIGHTS_REVIEWED_AT = "2026-12-07";
-
-/** Canonical 3-letter country code aliases (ISO-2, ISO-3, and legacy variants -> Vega code). */
-const COUNTRY_ALIASES = Object.freeze({
-  // ISO-2 -> Vega 3-letter code
-  AR: "ARG",
-  AT: "AUT",
-  AU: "AUS",
-  BE: "BEL",
-  BR: "BRA",
-  CA: "CAN",
-  CH: "SUI",
-  CL: "CHI",
-  CN: "CHN",
-  CO: "COL",
-  CZ: "CZE",
-  DE: "GER",
-  DK: "DEN",
-  DZ: "ALG",
-  EG: "EGY",
-  ES: "ESP",
-  FI: "FIN",
-  FR: "FRA",
-  GB: "GBR",
-  GR: "GRE",
-  HR: "CRO",
-  IE: "IRL",
-  IL: "ISR",
-  IN: "IND",
-  IT: "ITA",
-  JP: "JPN",
-  KR: "KOR",
-  MA: "MAR",
-  MX: "MEX",
-  NL: "NED",
-  NO: "NOR",
-  PL: "POL",
-  PT: "POR",
-  QA: "QAT",
-  RO: "ROU",
-  RS: "SRB",
-  RU: "RUS",
-  SA: "KSA",
-  SE: "SWE",
-  SK: "SVK",
-  TN: "TUN",
-  TR: "TUR",
-  UA: "UKR",
-  UK: "GBR",
-  US: "USA",
-  AE: "UAE",
-  ZA: "RSA",
-  // ISO-3 / legacy -> Vega 3-letter code
-  ARE: "UAE",
-  CHE: "SUI",
-  CHL: "CHI",
-  DEU: "GER",
-  DNK: "DEN",
-  DZA: "ALG",
-  ENG: "GBR",
-  GRC: "GRE",
-  HRV: "CRO",
-  IRE: "IRL",
-  NLD: "NED",
-  PRT: "POR",
-  SAU: "KSA",
-  SCO: "GBR",
-  WAL: "GBR",
-  ZAF: "RSA",
-});
 
 /** Broadcast territory folding for shared rights markets. */
 const TERRITORY_MAP = Object.freeze({
@@ -92,64 +38,6 @@ const TERRITORY_MAP = Object.freeze({
   MAR: "MENA",
   TUN: "MENA",
   ALG: "MENA",
-});
-
-/** Country fallback by UI language when neither preference nor edge geo header is set. */
-export const LANGUAGE_DEFAULT_COUNTRY = Object.freeze({
-  fr: "FRA",
-  en: "GBR",
-  es: "ESP",
-  de: "GER",
-  it: "ITA",
-  nl: "NED",
-  pt: "POR",
-  ru: "RUS",
-});
-
-/** Flag-icons codes for countries selectable in the broadcaster country menu. */
-export const BROADCAST_COUNTRY_FLAGS = Object.freeze({
-  ALG: "dz",
-  ARG: "ar",
-  AUS: "au",
-  AUT: "at",
-  BEL: "be",
-  BRA: "br",
-  CAN: "ca",
-  COL: "co",
-  CRO: "hr",
-  CZE: "cz",
-  DEN: "dk",
-  EGY: "eg",
-  ESP: "es",
-  FIN: "fi",
-  FRA: "fr",
-  GBR: "gb",
-  GER: "de",
-  GRE: "gr",
-  IND: "in",
-  IRL: "ie",
-  ITA: "it",
-  JPN: "jp",
-  KOR: "kr",
-  KSA: "sa",
-  MAR: "ma",
-  MEX: "mx",
-  NED: "nl",
-  NOR: "no",
-  POL: "pl",
-  POR: "pt",
-  QAT: "qa",
-  ROU: "ro",
-  RSA: "za",
-  RUS: "ru",
-  SRB: "rs",
-  SUI: "ch",
-  SWE: "se",
-  TUN: "tn",
-  TUR: "tr",
-  UAE: "ae",
-  UKR: "ua",
-  USA: "us",
 });
 
 /** Ordered list of featured broadcast markets shown in the country picker. */
@@ -308,14 +196,6 @@ export const BROADCASTERS = Object.freeze({
 });
 
 /** Normalize any country code (ISO-2, ISO-3, Vega 3-letter) to a Vega 3-letter code. */
-export function normalizeBroadcastCountry(code) {
-  if (typeof code !== "string") return null;
-  const raw = code.trim().toUpperCase();
-  if (!raw || raw === "NONE" || raw === "XX" || raw === "T1") return null;
-  const mapped = COUNTRY_ALIASES[raw] || raw;
-  return Object.hasOwn(BROADCAST_COUNTRY_FLAGS, mapped) ? mapped : null;
-}
-
 /** Map a normalized Vega country code to its broadcast rights territory key. */
 export function broadcastTerritory(country) {
   const code = normalizeBroadcastCountry(country);
@@ -1184,16 +1064,6 @@ export function resolveCompetitionRightsKey(match) {
 }
 
 /** Whether a match should show broadcast channels (upcoming or live only). */
-export function isBroadcastEligibleMatch(
-  match,
-  { upcoming = false, running = false, inPlayNoCore = false, isFinishedStatus = false } = {},
-) {
-  if (!match || isFinishedStatus) return false;
-  if (upcoming || running || inPlayNoCore) return true;
-  const status = String(match.status || "").toLowerCase();
-  return status === "scheduled" || status === "in_play" || status === "live";
-}
-
 function evaluateRule(rule, match) {
   if (!rule) return null;
   if (typeof rule === "function") {

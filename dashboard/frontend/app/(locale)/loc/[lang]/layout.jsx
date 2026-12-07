@@ -10,7 +10,8 @@ import {
   SUPPORTED_LANGUAGES,
   normalizeLanguage,
 } from "../../../../src/i18n/config.js";
-import { loadMessages, translate } from "../../../../src/i18n/engine.js";
+import { translate } from "../../../../src/i18n/engine.js";
+import { loadServerCoreMessages } from "../../../../src/i18n/server-messages.js";
 import { I18nProvider } from "../../../../src/i18n/I18nProvider.jsx";
 import {
   BRAND_NAME,
@@ -51,7 +52,7 @@ export function generateStaticParams() {
 export async function generateMetadata({ params }) {
   const raw = (await params)?.lang;
   const lang = normalizeLanguage(raw) || DEFAULT_LANGUAGE;
-  const messages = await loadMessages(lang);
+  const messages = await loadServerCoreMessages(lang);
   const title = translate(messages, "meta.title");
   const description = translate(messages, "meta.description");
   const ogLocale = LANGUAGE_META[lang].ogLocale;
@@ -104,9 +105,9 @@ const apiOrigin = (() => {
 export default async function LocaleRootLayout({ params, children }) {
   const raw = (await params)?.lang;
   const lang = normalizeLanguage(raw) || DEFAULT_LANGUAGE;
-  // Omit initialMessages on FR (already bundled client-side in I18nProvider) and omit
-  // detail dictionaries completely from the root layout (seeded only on detail routes).
-  const initialMessages = lang === "fr" ? undefined : await loadMessages(lang);
+  // Omit initialMessages on FR (already bundled client-side in I18nProvider) and pass ONLY
+  // core global messages for non-FR locales (route-only extra & detail packs stay off root HTML).
+  const initialMessages = lang === "fr" ? undefined : await loadServerCoreMessages(lang);
   return (
     <html lang={lang} data-theme="dark" suppressHydrationWarning>
       <head>

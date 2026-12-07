@@ -25,7 +25,7 @@ import {
 import {
   LANGUAGE_DEFAULT_COUNTRY,
   normalizeBroadcastCountry,
-} from "../services/broadcasters.js";
+} from "../services/broadcaster-helpers.js";
 
 const OVERRIDE_STORAGE_KEY = "vega:broadcast-country";
 const listeners = new Set();

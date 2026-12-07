@@ -6,6 +6,10 @@ import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createResourceCache } from "../dashboard/frontend/src/services/resource-cache.js";
+import {
+  compactCatalogueSeedKey,
+  resolveBootstrapResource,
+} from "../dashboard/frontend/src/services/bootstrap-manifest.js";
 
 process.env.NODE_ENV = "development";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -121,6 +125,10 @@ async function withHook(run, { strict = false } = {}) {
     "./resource-cache.js": {
       createResourceCache: (options) =>
         (cache = createResourceCache({ ...options, now: () => clock })),
+    },
+    "./bootstrap-manifest.js": {
+      compactCatalogueSeedKey,
+      resolveBootstrapResource,
     },
   };
   vm.runInThisContext(`(function(require,module,exports){${code}\n})`, {
