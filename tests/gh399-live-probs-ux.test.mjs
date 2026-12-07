@@ -221,13 +221,21 @@ test("LP-07: all 8 locales define home.liveForecastAria, and HomeTicker ComingTi
   const tickOf = (id) => html.split('<div class="home-tick"').slice(1).find((t) => t.includes(`id=${id}`));
 
   const che = tickOf("m_2nz4Kg");
-  assert.ok(che.includes("<span>50 %</span><span>26 %</span><span>24 %</span>"), `Expected live 50%/26%/24% on ticker: ${che}`);
+  assert.ok(
+    che.includes('<small class="home-tick-prob" data-side="home">50 %</small>') &&
+      che.includes('<small class="home-tick-draw">Nul 26 %</small>') &&
+      che.includes('<small class="home-tick-prob" data-side="away">24 %</small>'),
+    `Expected inline live 50%/26%/24% on ticker: ${che}`,
+  );
   assert.ok(che.includes("Probabilités en direct"), `Expected live forecast aria label: ${che}`);
   assert.ok(!che.includes("Pronostic d’avant-match"), che);
 
-  // Finished live card must hide forecast odds bar
+  // Finished live card must hide inline forecast probabilities
   const fin = tickOf("m_fin999");
-  assert.ok(!fin.includes("home-tick-odds"), `Finished live tick must hide forecast odds bar: ${fin}`);
+  assert.ok(
+    !fin.includes("home-tick-prob") && !fin.includes("home-tick-draw"),
+    `Finished live tick must hide forecast probabilities: ${fin}`,
+  );
 
   // Live window card without liveData yet must still route to matchHref (tab=results), never tab=upcoming
   const nd = tickOf("m_nodata");

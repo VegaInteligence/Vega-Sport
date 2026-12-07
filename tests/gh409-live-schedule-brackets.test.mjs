@@ -273,9 +273,17 @@ test("BH-02: Home ahead() excludes postponed/canceled/abandoned/awarded, and Com
   );
   const tickOf = (id) => html.split('<div class="home-tick"').slice(1).find((s) => s.includes(`id=${id}`)) || "";
   // Live 3-0 score with inplayModel active and missing rates MUST hide stale static pre-match odds (Fable #6)
-  assert.ok(!tickOf("m_norate").includes("home-tick-odds"), `Live 3-0 ticker without rates must NOT show static pre-match odds: ${tickOf("m_norate")}`);
-  // Pre-score fallback (no live score yet) keeps F1 pre-match bar cleanly
-  assert.ok(tickOf("m_nodata").includes("home-tick-odds"), `Pre-score ticker preserves F1 pre-match bar: ${tickOf("m_nodata")}`);
+  assert.ok(
+    !tickOf("m_norate").includes("home-tick-prob") && !tickOf("m_norate").includes("home-tick-draw"),
+    `Live 3-0 ticker without rates must NOT show static pre-match odds: ${tickOf("m_norate")}`,
+  );
+  // Pre-score fallback (no live score yet) keeps F1 inline pre-match probabilities cleanly
+  assert.ok(
+    tickOf("m_nodata").includes('<small class="home-tick-prob" data-side="home">25 %</small>') &&
+      tickOf("m_nodata").includes('<small class="home-tick-draw">Nul 25 %</small>') &&
+      tickOf("m_nodata").includes('<small class="home-tick-prob" data-side="away">50 %</small>'),
+    `Pre-score ticker preserves F1 inline pre-match probabilities: ${tickOf("m_nodata")}`,
+  );
 });
 
 // ===== BH-03 & BH-01b: MatchNav active tile corrected score sync, core in_play past 4.5h, off-statuses, and liveFeed abandoned w/o kickoff =====

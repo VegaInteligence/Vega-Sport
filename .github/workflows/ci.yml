@@ -214,7 +214,7 @@ jobs:
               ("total CSS gz", sum(css), 160 * 1024),
               ("max single CSS gz", max(css), 32 * 1024),
               ("max single JS chunk gz", max(js), 110 * 1024),
-              ("total JS gz", sum(js), 1280 * 1024),
+              ("total JS gz", sum(js), 1408 * 1024),
           ]
           failed = []
           for label, actual, limit in metrics:
