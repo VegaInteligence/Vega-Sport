@@ -67,6 +67,15 @@ class StaticDbGuardrailsTest(unittest.TestCase):
         late = "CREATE OR REPLACE VIEW api.v_bad AS SELECT 1;\nSET LOCAL lock_timeout = '3s';\n"
         self.assertIn("M1", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_late.sql", late)})
 
+        for label, disabled in (
+            ("zero", "SET LOCAL lock_timeout = '0';\nALTER TABLE core.matches ADD COLUMN x int;\n"),
+            ("zero_s", "SET LOCAL lock_timeout = '0s';\nCREATE OR REPLACE VIEW api.v_bad AS SELECT 1;\n"),
+            ("default", "SET LOCAL lock_timeout = DEFAULT;\nCREATE OR REPLACE VIEW api.v_bad AS SELECT 1;\n"),
+            ("too_high", "SET LOCAL lock_timeout = '60s';\nCREATE OR REPLACE VIEW api.v_bad AS SELECT 1;\n"),
+        ):
+            with self.subTest(lock_timeout=label):
+                self.assertIn("M1", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", disabled)})
+
         good = "-- vega:online\nSET LOCAL lock_timeout = '3s';\nCREATE OR REPLACE VIEW api.v_good AS SELECT 1;\n"
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_good.sql", good), [])
 
@@ -164,11 +173,18 @@ SELECT * FROM all_shots;
 """
         self.assertIn("M4", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_mat.sql", bad_view)})
 
-        bad_grant = """-- vega:online
-SET LOCAL lock_timeout = '3s';
-GRANT SELECT ON core.shots TO vega_read;
-"""
-        self.assertIn("M5", {v.rule for v in db_guardrails.check_migration_text("backend/sql/225_grant.sql", bad_grant)})
+        for label, bad_grant in (
+            ("single_table", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON core.shots TO vega_read;\n"),
+            ("multi_target", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON api.matches, core.shots TO vega_read;\n"),
+            ("all_tables_schema", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT SELECT ON ALL TABLES IN SCHEMA core TO vega_read;\n"),
+            ("schema_usage", "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT USAGE ON SCHEMA core TO vega_read;\n"),
+        ):
+            with self.subTest(grant=label):
+                self.assertIn("M5", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_grant)})
+
+        # GRANT EXECUTE on a core.* immutable/SECURITY DEFINER helper function to vega_read stays allowed.
+        good_fn_grant = "-- vega:online\nSET LOCAL lock_timeout = '3s';\nGRANT EXECUTE ON FUNCTION core.tactical_slot(smallint, text, smallint) TO vega_read;\n"
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_fn_grant.sql", good_fn_grant), [])
 
     def test_07_worker_sql_rules_w1_to_w6_catch_regressions(self):
         # W1: unscoped agg view join
@@ -190,6 +206,8 @@ GRANT SELECT ON core.shots TO vega_read;
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_cte)})
         good_w3 = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3), [])
+        good_w3_unaliased = 'SQL = "SELECT match_id FROM core.shots WHERE season_id = %(sid)s AND match_id = %(mid)s"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_unaliased), [])
 
         # W4: GROUP BY in probable._refresh_watermarks
         bad_w4 = 'def _refresh_watermarks(conn, first):\n    return conn.execute("SELECT team_id, count(*) FROM core.lineup_players GROUP BY team_id")\n'

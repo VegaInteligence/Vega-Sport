@@ -28,7 +28,27 @@ MIGRATION_BASELINES = (
 
 ONLINE_MARKER_RE = re.compile(r"^-- vega:online[ \t]*$", re.M)
 DDL_RE = re.compile(r"\b(CREATE|ALTER|DROP|TRUNCATE|REINDEX)\b", re.I)
-LOCK_TIMEOUT_RE = re.compile(r"\bSET\s+(?:LOCAL\s+)?lock_timeout\s*=", re.I)
+LOCK_TIMEOUT_STMT_RE = re.compile(
+    r"\bSET\s+(?:LOCAL\s+)?lock_timeout\s*(?:=|\bTO\b)\s*(?:'([^']*)'|([A-Za-z0-9_]+))",
+    re.I,
+)
+MAX_LOCK_TIMEOUT_MS = 10_000
+
+
+def _parse_pg_duration_ms(raw: str) -> int | None:
+    """Parse a PostgreSQL duration literal (e.g. '3s', '3000ms', '3000', '0') into milliseconds, or None if invalid/DEFAULT."""
+    val = raw.strip().lower()
+    if not val or val == "default":
+        return None
+    m = re.fullmatch(r"(\d+)\s*(us|ms|s|min|h|d)?", val)
+    if not m:
+        return None
+    num = int(m.group(1))
+    unit = m.group(2) or "ms"
+    if unit == "us":
+        return num // 1000
+    mult = {"ms": 1, "s": 1000, "min": 60_000, "h": 3_600_000, "d": 86_400_000}[unit]
+    return num * mult
 
 UNSCOPED_AGG_VIEWS = (
     "agg.team_match_stats_enriched",
@@ -380,16 +400,21 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
     clean = strip_sql_comments(raw_sql)
     stmts = split_sql_statements(clean)
 
-    # M1: Lock timeout before first DDL statement.
+    # M1: Positive bounded lock_timeout before first DDL statement (rejects 0 / 0s / DEFAULT).
     ddl_match = DDL_RE.search(clean)
     if ddl_match:
-        lt_match = LOCK_TIMEOUT_RE.search(clean)
-        if not lt_match or lt_match.start() > ddl_match.start():
+        prior_timeouts = list(LOCK_TIMEOUT_STMT_RE.finditer(clean[: ddl_match.start()]))
+        effective_ms = (
+            _parse_pg_duration_ms(prior_timeouts[-1].group(1) if prior_timeouts[-1].group(1) is not None else prior_timeouts[-1].group(2))
+            if prior_timeouts
+            else None
+        )
+        if effective_ms is None or effective_ms <= 0 or effective_ms > MAX_LOCK_TIMEOUT_MS:
             violations.append(
                 Violation(
                     "M1",
                     path_label,
-                    "DDL migration must declare `SET LOCAL lock_timeout = '3s';` (or `SET lock_timeout`) before the first DDL statement.",
+                    "DDL migration must declare a positive bounded `SET LOCAL lock_timeout = '3s';` (1ms..10s, non-zero) before the first DDL statement.",
                 )
             )
 
@@ -525,14 +550,31 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 )
             )
 
-    # M5: Never grant direct SELECT on core.* tables to vega_read.
+    # M5: Never grant direct SELECT/table/schema access on core.* to vega_read (incl. multi-target lists & ALL TABLES IN SCHEMA core).
     for stmt in stmts:
-        if re.search(r"\bGRANT\s+[^;]*\bON\s+(?:TABLE\s+)?core\.[a-z_][a-z0-9_]*[^;]*\bTO\s+[^;]*\bvega_read\b", stmt, re.I):
+        grant_m = re.match(
+            r"^\s*GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+(.+)$",
+            stmt,
+            re.I | re.S,
+        )
+        if not grant_m:
+            continue
+        targets = grant_m.group(2)
+        grantees = grant_m.group(3)
+        if not re.search(r"\bvega_read\b", grantees, re.I):
+            continue
+        if re.match(r"^\s*(?:FUNCTION|FUNCTIONS|PROCEDURE|PROCEDURES|ROUTINE|ROUTINES|TYPE|DOMAIN)\b", targets, re.I):
+            continue
+        if re.search(
+            r"\b(?:ALL\s+TABLES\s+IN\s+SCHEMA\s+core|SCHEMA\s+core|core\.[a-z_][a-z0-9_]*)\b",
+            targets,
+            re.I,
+        ):
             violations.append(
                 Violation(
                     "M5",
                     path_label,
-                    "Direct GRANT on `core.*` to `vega_read` violates split-role isolation; expose an `api.*` view or `SECURITY DEFINER` function instead.",
+                    "Direct GRANT on `core.*` (table list or schema-wide) to `vega_read` violates split-role isolation; expose an `api.*` view or `SECURITY DEFINER` function instead.",
                 )
             )
 
@@ -600,7 +642,8 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 tbl = m_part.group(1)
                 raw_alias = m_part.group(2)
                 alias = raw_alias if raw_alias and raw_alias.lower() not in SQL_CLAUSE_KEYWORDS else None
-                tail = chunk[m_part.end() :]
+                # When optional alias matched a SQL clause keyword (e.g. WHERE), keep that keyword in tail!
+                tail = chunk[m_part.end() if alias else m_part.end(1) :]
                 if alias:
                     pred_re = re.compile(
                         rf"(?:\b{re.escape(alias)}\.season_id\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
