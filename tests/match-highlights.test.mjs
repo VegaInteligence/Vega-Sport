@@ -341,3 +341,43 @@ test("MH-8: multi-platform VK Video, Bilibili, and China external highlights val
   assert.equal(cnRes.matchedBy, "detected");
   assert.equal(cnRes.selected.video_id, cn.video_id);
 });
+
+test("MH-9: unverified RSS videos stay local to their broadcaster territory and never leak via worldwide or cross-border preference", () => {
+  const rssFrOnly = [
+    {
+      channel_key: "fr_dazn_france",
+      platform: "youtube",
+      video_id: "RssFrDazn01",
+      broadcaster_name: "DAZN France",
+      territories: ["FR"],
+      language: "fr",
+      title: "Real Madrid - Barça | Résumé | LALIGA",
+      duration_seconds: null,
+      embeddable: false,
+      region_allowed: null,
+      region_blocked: null,
+      region_verified: false,
+      priority: 10,
+    },
+  ];
+
+  // Physical visitor in France still gets their local French RSS broadcaster (as external link).
+  const fr = selectMatchHighlight(rssFrOnly, { detectedIso: "FR", homeCountry: "", lang: "fr" });
+  assert.equal(fr.matchedBy, "detected");
+  assert.equal(fr.selected.video_id, "RssFrDazn01");
+  assert.equal(fr.selected.embeddable, false);
+
+  // Visitor in US must NOT get an unverified France-only RSS row via Priority 4 worldwide fallback.
+  const us = selectMatchHighlight(rssFrOnly, { detectedIso: "US", homeCountry: "", lang: "en" });
+  assert.equal(us.selected, null);
+  assert.deepEqual(us.options, []);
+
+  // Visitor physically in US with homeCountry=FRA must NOT get an unverified France-only RSS row across borders.
+  const usPrefFr = selectMatchHighlight(rssFrOnly, { detectedIso: "US", homeCountry: "FRA", lang: "fr" });
+  assert.equal(usPrefFr.selected, null);
+
+  // Visitor with unknown IP (null) and explicit homeCountry=FRA still gets manual preference.
+  const unknownIpPrefFr = selectMatchHighlight(rssFrOnly, { detectedIso: null, homeCountry: "FRA", lang: "fr" });
+  assert.equal(unknownIpPrefFr.matchedBy, "preference");
+  assert.equal(unknownIpPrefFr.selected.video_id, "RssFrDazn01");
+});

@@ -463,6 +463,7 @@ class FetcherTest(unittest.TestCase):
         self.assertFalse(videos[0].is_short)
         self.assertEqual(videos[0].video_id, "AbCdEfGhIjK")
         self.assertEqual(videos[0].source, "youtube_rss")
+        self.assertFalse(videos[0].embeddable)
         self.assertTrue(videos[1].is_short)
         self.assertEqual(is_rejected_video(videos[1])[1], "short")
 
@@ -580,6 +581,86 @@ class FetcherTest(unittest.TestCase):
         self.assertEqual(cn_vids[0].region_allowed, ("CN",))
         self.assertFalse(cn_vids[0].embeddable)
         self.assertEqual(cn_vids[0].source, "china_api")
+
+    def test_refresh_keeps_covered_fixtures_in_ambiguity_guard_and_honors_time_budget(self):
+        from unittest.mock import patch
+
+        earlier = _fixture(
+            match_id=701,
+            competition_key=highlights_catalog.PREMIER_LEAGUE,
+            kickoff_at=KICKOFF - timedelta(days=4),
+            home_name="Chelsea FC",
+            away_name="Arsenal FC",
+            home_score=1,
+            away_score=1,
+        )
+        later = _fixture(
+            match_id=702,
+            competition_key=highlights_catalog.PREMIER_LEAGUE,
+            kickoff_at=KICKOFF,
+            home_name="Arsenal FC",
+            away_name="Chelsea FC",
+            home_score=2,
+            away_score=0,
+        )
+        ambiguous_vid = _video(
+            video_id="AmbVid00001",
+            title="Arsenal vs Chelsea | Highlights",
+            published_at=KICKOFF + timedelta(hours=3),
+            region_allowed=("GB",),
+        )
+        ch = highlights_catalog.CHANNELS_BY_KEY["gb_sky_sports_pl"]
+
+        class FakeCursor:
+            rowcount = 1
+            def fetchone(self):
+                return None
+
+        class FakeTx:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class FakeConn:
+            def __init__(self):
+                self.inserts = []
+            def transaction(self):
+                return FakeTx()
+            def execute(self, sql, params=None):
+                if "INSERT INTO core.match_highlights" in sql:
+                    self.inserts.append(params)
+                return FakeCursor()
+
+        conn = FakeConn()
+        with (
+            patch.object(highlights, "CATALOG", (ch,)),
+            patch.object(highlights, "sync_catalog", return_value={ch.channel_key: (ch.youtube_channel_id, None)}),
+            patch.object(
+                highlights,
+                "load_recent_fixtures",
+                return_value=([earlier, later], {702: {f"{ch.channel_key}:youtube_api"}}),
+            ),
+            patch.object(highlights, "fetch_channel_videos_api", return_value=[ambiguous_vid]),
+        ):
+            res = highlights.refresh(conn, lambda *a, **kw: {}, now=NOW, api_key="fake-key")
+        self.assertEqual(res["written"], 0)
+        self.assertEqual(conn.inserts, [], "Scoreless highlight of already-covered match 702 must NOT misassign to match 701")
+        self.assertFalse(res["incomplete"])
+
+        # Per-pass time budget stops cleanly before polling channels when exhausted.
+        conn2 = FakeConn()
+        ticks = iter([100.0, 200.0])
+        with (
+            patch.object(highlights, "CATALOG", (ch,)),
+            patch.object(highlights, "sync_catalog", return_value={ch.channel_key: (ch.youtube_channel_id, None)}),
+            patch.object(highlights, "load_recent_fixtures", return_value=([earlier], {})),
+        ):
+            budget_res = highlights.refresh(
+                conn2, lambda *a, **kw: {}, now=NOW, api_key="fake-key", max_seconds=10.0, monotonic=lambda: next(ticks)
+            )
+        self.assertEqual(budget_res["channels"], 0)
+        self.assertTrue(budget_res["incomplete"])
 
 
 if __name__ == "__main__":

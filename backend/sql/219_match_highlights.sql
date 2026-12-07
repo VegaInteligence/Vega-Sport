@@ -77,6 +77,7 @@ SELECT
   h.thumbnail_url,
   h.region_allowed,
   h.region_blocked,
+  (h.source <> 'youtube_rss') AS region_verified,
   h.priority,
   h.fetched_at
 FROM core.match_highlights h;

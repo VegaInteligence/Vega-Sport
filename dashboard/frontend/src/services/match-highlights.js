@@ -317,8 +317,15 @@ export function selectMatchHighlight(
       buckets.push({ matchedBy: "detected", territory: ipIso, items: local });
   }
   if (prefIso && prefIso !== ipIso) {
+    // When physical IP differs from manual homeCountry, only allow preference videos whose
+    // regional playback restrictions were actually verified (never leak unverified RSS rows
+    // from a domestic broadcaster across borders).
     const preferred = rankCandidates(
-      valid.filter((item) => hasTerritory(item, prefIso)),
+      valid.filter(
+        (item) =>
+          hasTerritory(item, prefIso) &&
+          (!ipIso || item.region_verified !== false),
+      ),
       { prefLang },
     );
     if (preferred.length)
@@ -336,11 +343,13 @@ export function selectMatchHighlight(
     buckets.push({ matchedBy: "global", territory: "GLOBAL", items: global });
 
   // Priority 4: when no local, preferred, or GLOBAL league channel is playable in this
-  // territory, fall back to any other official broadcaster highlight confirmed playable
-  // here (e.g., worldwide-unblocked sport tv for Liga Portugal or CBS/ESPN in unmapped
-  // countries). When IP is unknown, only allow genuinely unrestricted videos.
+  // territory, fall back to any other official broadcaster highlight whose regional playback
+  // restrictions were verified (excluding unverified RSS fallback rows) and confirmed playable
+  // here (e.g., worldwide-unblocked sport tv for Liga Portugal). When IP is unknown, only
+  // allow genuinely unrestricted verified videos.
   if (!buckets.length) {
-    const fallbackPool = ipIso ? valid : valid.filter(isUnrestricted);
+    const verified = valid.filter((item) => item.region_verified !== false);
+    const fallbackPool = ipIso ? verified : verified.filter(isUnrestricted);
     const worldwide = rankCandidates(fallbackPool, {
       prefLang,
       preferLanguage: true,

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import os
 import re
+import time
 import unicodedata
 from urllib.parse import urlencode
 import xml.etree.ElementTree as ET
@@ -43,6 +44,7 @@ MAX_PUBLISH_AFTER_KICKOFF = timedelta(days=7)
 CHANNEL_RECHECK_MIN = timedelta(minutes=25)
 CHANNEL_RECHECK_STALE = timedelta(hours=6)
 RECENT_FIXTURE_WINDOW = timedelta(hours=24)
+DEFAULT_REFRESH_BUDGET_SECONDS = 90.0
 MIN_DURATION_SECONDS = 75
 MAX_DURATION_SECONDS = 2400
 
@@ -915,7 +917,7 @@ def parse_rss_feed(xml_text, *, since):
                 description=description.strip(),
                 published_at=pub,
                 duration_seconds=None,
-                embeddable=True,
+                embeddable=False,
                 thumbnail_url=thumb_url,
                 region_allowed=None,
                 region_blocked=None,
@@ -1174,7 +1176,18 @@ def _needs_channel(channel: HighlightChannel, fixtures, existing, api_enabled):
     return want
 
 
-def refresh(conn, get, now=None, *, api_key=None, vk_token=None, china_api_key=None):
+def refresh(
+    conn,
+    get,
+    now=None,
+    *,
+    api_key=None,
+    vk_token=None,
+    china_api_key=None,
+    stop=None,
+    max_seconds=DEFAULT_REFRESH_BUDGET_SECONDS,
+    monotonic=time.monotonic,
+):
     """Poll due highlight channels (YouTube + optional VK Video / China feeds) for recent finished matches."""
     instant = now or datetime.now(timezone.utc)
     if api_key is None:
@@ -1187,14 +1200,16 @@ def refresh(conn, get, now=None, *, api_key=None, vk_token=None, china_api_key=N
     channel_state = sync_catalog(conn, instant)
     fixtures, existing = load_recent_fixtures(conn, instant)
     if not fixtures:
-        return {"channels": 0, "fetched": 0, "written": 0, "errors": 0}
+        return {"channels": 0, "fetched": 0, "written": 0, "errors": 0, "incomplete": False}
 
     since = instant - LOOKBACK
+    deadline = (monotonic() + max_seconds) if max_seconds is not None else None
     api_quota_exhausted = False
     channels_checked = 0
     videos_fetched = 0
     written = 0
     errors = 0
+    incomplete = False
 
     for ch in CATALOG:
         if ch.platform == "vkvideo" and not vk_token:
@@ -1209,6 +1224,13 @@ def refresh(conn, get, now=None, *, api_key=None, vk_token=None, china_api_key=N
         recheck_min = CHANNEL_RECHECK_MIN if has_fresh else CHANNEL_RECHECK_STALE
         if last_checked is not None and last_checked > instant - recheck_min:
             continue
+        if (stop and stop()) or (deadline is not None and monotonic() >= deadline):
+            incomplete = True
+            break
+
+        covered_set = set(ch.competitions)
+        all_channel_fixtures = [f for f in fixtures if f.competition_key in covered_set]
+        needed_ids = {f.match_id for f in target_fixtures}
 
         resolved_id = channel_id
         error_code = None
@@ -1247,7 +1269,10 @@ def refresh(conn, get, now=None, *, api_key=None, vk_token=None, china_api_key=N
             errors += 1
             videos = []
 
-        matched = match_videos_to_fixtures(videos, target_fixtures) if videos else {}
+        # Score against ALL channel-covered fixtures (including already-covered meetings in the
+        # 7-day window) so back-to-back clashes cannot bypass the ambiguity guard, then write only
+        # missing/upgradable fixtures.
+        matched = match_videos_to_fixtures(videos, all_channel_fixtures) if videos else {}
 
         with conn.transaction():
             conn.execute("SET LOCAL lock_timeout = '30s'")
@@ -1261,6 +1286,8 @@ def refresh(conn, get, now=None, *, api_key=None, vk_token=None, china_api_key=N
                 (resolved_id, instant, error_code, instant, ch.channel_key),
             )
             for match_id, (video, mscore) in matched.items():
+                if match_id not in needed_ids:
+                    continue
                 # Avoid violating UNIQUE(match_id, platform, video_id) if another channel key holds the exact same video.
                 clash = conn.execute(
                     "SELECT channel_key FROM core.match_highlights WHERE match_id = %s AND platform = %s AND video_id = %s",
@@ -1331,4 +1358,4 @@ def refresh(conn, get, now=None, *, api_key=None, vk_token=None, china_api_key=N
                 if cur.rowcount:
                     written += 1
 
-    return {"channels": channels_checked, "fetched": videos_fetched, "written": written, "errors": errors}
+    return {"channels": channels_checked, "fetched": videos_fetched, "written": written, "errors": errors, "incomplete": incomplete}

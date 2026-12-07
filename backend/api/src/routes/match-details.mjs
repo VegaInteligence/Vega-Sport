@@ -246,7 +246,7 @@ async function highlights(read, req, id, params, clock) {
     f.status === "finished"
       ? await read(
           `SELECT channel_key, platform, video_id, embed_url, watch_url, broadcaster_name, territories, language, title,
-                  published_at, duration_seconds, embeddable, thumbnail_url, region_allowed, region_blocked, priority, fetched_at
+                  published_at, duration_seconds, embeddable, thumbnail_url, region_allowed, region_blocked, region_verified, priority, fetched_at
            FROM api.match_highlights WHERE match_key=$1
            ORDER BY priority ASC, published_at DESC, video_id ASC`,
           [f.match_id],
@@ -269,6 +269,7 @@ async function highlights(read, req, id, params, clock) {
     thumbnail_url: r.thumbnail_url,
     region_allowed: Array.isArray(r.region_allowed) ? r.region_allowed : null,
     region_blocked: Array.isArray(r.region_blocked) ? r.region_blocked : null,
+    region_verified: r.region_verified !== false,
     priority: Number(r.priority ?? 50),
   }));
   const stamp = rows.map((r) => `${r.channel_key}:${r.platform || "youtube"}:${r.video_id}:${iso(r.fetched_at) ?? ""}`).join(",");

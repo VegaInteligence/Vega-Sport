@@ -38,6 +38,7 @@ test("GET /api/matches/{id}/highlights returns broadcaster highlights with ETag 
       thumbnail_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
       region_allowed: ["FR", "MC"],
       region_blocked: null,
+      region_verified: true,
       priority: 10,
       fetched_at: "2026-12-07T23:00:00Z",
     },
@@ -57,6 +58,7 @@ test("GET /api/matches/{id}/highlights returns broadcaster highlights with ETag 
       thumbnail_url: "https://i.ytimg.com/vi/AbCdEfGhIjK/hqdefault.jpg",
       region_allowed: null,
       region_blocked: ["FR", "ES"],
+      region_verified: false,
       priority: 90,
       fetched_at: "2026-12-07T23:15:00Z",
     },
@@ -93,7 +95,9 @@ test("GET /api/matches/{id}/highlights returns broadcaster highlights with ETag 
   assert.equal(body.data.highlights[0].broadcaster_name, "DAZN France");
   assert.deepEqual(body.data.highlights[0].territories, ["FR"]);
   assert.equal(body.data.highlights[0].embeddable, true);
+  assert.equal(body.data.highlights[0].region_verified, true);
   assert.equal(body.data.highlights[1].embeddable, false);
+  assert.equal(body.data.highlights[1].region_verified, false);
   assert.deepEqual(body.data.highlights[1].region_blocked, ["FR", "ES"]);
   assert.equal(body.data.highlights[2].platform, "vkvideo");
   assert.match(body.data.highlights[2].embed_url, /^https:\/\/vkvideo\.ru\/video_ext\.php/);
