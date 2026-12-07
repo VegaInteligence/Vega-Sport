@@ -177,7 +177,10 @@ export function NationIndex({ query: externalQuery, onQueryChange } = {}) {
   const countLabel = t("ranking.nationsCount", { count: number(rows.length) });
   return (
     <>
-      <div className="power-tabs">
+      <div
+        className="power-tabs"
+        data-secondary-nav={externalQuery !== undefined ? "wrap" : undefined}
+      >
         {externalQuery === undefined && (
           <label className={`home-settings-search ${s.search}`}>
             <Icon name="search" />
@@ -1118,6 +1121,7 @@ export function NationProfile({ id }) {
         <div>
           <ResearchTabs
             animated
+            secondaryNav
             label={td("nation.tabsAria")}
             items={tabs}
             value={tab}

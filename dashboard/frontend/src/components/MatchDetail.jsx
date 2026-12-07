@@ -267,6 +267,7 @@ function MatchViewTabs({ view, onChange, panelId, views }) {
     <div
       ref={stripRef}
       className="match-view-tabs"
+      data-secondary-nav=""
       role="tablist"
       aria-label={td("match.tabsAria")}
       data-overflow-right={overflowRight || undefined}

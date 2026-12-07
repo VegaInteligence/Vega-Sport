@@ -447,12 +447,15 @@ html[data-theme="dark"]
     animation: none;
   }
   .nav-glide,
+  .topbar,
+  .app-shell::before,
   .topbar .main-nav,
   .topbar .global-search .global-search-field,
   .nav-panel,
   .nav-panel.is-open,
   .nav-panel.is-open.is-sliding,
-  .nav-menu-item {
+  .nav-menu-item,
+  :root main.workspace [data-secondary-nav] {
     transition: none;
   }
   .nav-league:hover,
@@ -692,5 +695,133 @@ html[data-theme="dark"]
   .account-menu-links a,
   .account-menu-out {
     min-height: 48px;
+  }
+}
+
+/* ---------- Secondary navbar alignment & discreet scroll takeover (desktop >= 641 px) ----------
+   Every page-level secondary pill bar aligns on the primary navbar's horizontal centre. While
+   scrolling down past its top slot, .topbar discreetly retracts and the secondary bar glides into
+   its 8 px top slot; scrolling back up reveals .topbar and returns the secondary bar beneath it. */
+@media (min-width: 641px) {
+  :root {
+    --secondary-nav-top: calc(var(--header-h) + 8px);
+    --nav-bottom: var(--header-h);
+  }
+  html[data-subnav-stuck="true"] {
+    --nav-bottom: calc(var(--header-h) + 56px);
+  }
+  html[data-subnav-takeover="true"] {
+    --secondary-nav-top: 8px;
+    --nav-bottom: var(--header-h);
+  }
+
+  .topbar {
+    transition:
+      transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.22s ease;
+  }
+  html[data-subnav-takeover="true"] .topbar {
+    transform: translateY(-100%);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Soft blurred fade along the top edge while the secondary navbar occupies the topbar's slot. */
+  .app-shell::before {
+    content: "";
+    position: fixed;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 28;
+    height: calc(var(--header-h) + 8px);
+    pointer-events: none;
+    opacity: 0;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg) 90%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 68%, transparent) 64%,
+      transparent 100%
+    );
+    -webkit-backdrop-filter: blur(12px) saturate(1.3);
+    backdrop-filter: blur(12px) saturate(1.3);
+    -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent);
+    mask-image: linear-gradient(to bottom, #000 58%, transparent);
+    transition: opacity 0.24s ease;
+  }
+  html[data-subnav-takeover="true"] .app-shell::before {
+    opacity: 1;
+  }
+
+  :root main.workspace [data-secondary-nav] {
+    position: sticky;
+    top: var(--secondary-nav-top);
+    z-index: 32;
+    transition:
+      top 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.22s ease,
+      background-color 0.22s ease;
+  }
+
+  /* Standalone pill tracks (.match-view-tabs, .research-tabs, .matches-view-switch, .fc-tabs). */
+  :root main.workspace [data-secondary-nav=""] {
+    display: flex;
+    width: fit-content;
+    max-width: 100%;
+    margin-inline: auto;
+  }
+
+  /* Wrapper bars (.edition-tools, .power-tabs, .account-tabs-wrap): centred track, no wide wall. */
+  :root main.workspace [data-secondary-nav="wrap"] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    width: fit-content;
+    max-width: 100%;
+    margin-inline: auto;
+  }
+
+  /* Side-accessory rows (.players-tabs-row, .report-head): keep empty grid space click-through when stuck. */
+  :root main.workspace [data-secondary-nav="row"][data-stuck="true"] {
+    pointer-events: none;
+  }
+  :root main.workspace [data-secondary-nav="row"][data-stuck="true"] > * {
+    pointer-events: auto;
+  }
+
+  /* Frosted pill fill + subtle elevation while docked over scrolling content. */
+  :root main.workspace [data-secondary-nav=""][data-stuck="true"],
+  :root
+    main.workspace
+    [data-secondary-nav="wrap"][data-stuck="true"]
+    > :is(.segmented-control, .account-tabs),
+  :root
+    main.workspace
+    [data-secondary-nav="row"][data-stuck="true"]
+    > :is(.research-tabs, .segmented-control, .players-search) {
+    background:
+      linear-gradient(var(--pill-track), var(--pill-track)),
+      color-mix(in srgb, var(--bg) 88%, transparent);
+    -webkit-backdrop-filter: blur(16px) saturate(1.4);
+    backdrop-filter: blur(16px) saturate(1.4);
+    box-shadow:
+      inset 0 0 0 1px var(--pill-quiet-hover),
+      0 10px 26px -12px rgb(0 0 0 / 0.48);
+  }
+  html[data-theme="light"]
+    main.workspace
+    [data-secondary-nav=""][data-stuck="true"],
+  html[data-theme="light"]
+    main.workspace
+    [data-secondary-nav="wrap"][data-stuck="true"]
+    > :is(.segmented-control, .account-tabs),
+  html[data-theme="light"]
+    main.workspace
+    [data-secondary-nav="row"][data-stuck="true"]
+    > :is(.research-tabs, .segmented-control, .players-search) {
+    box-shadow:
+      inset 0 0 0 1px var(--pill-quiet-hover),
+      0 10px 24px -12px rgb(11 13 15 / 0.18);
   }
 }

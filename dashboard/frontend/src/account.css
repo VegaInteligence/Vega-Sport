@@ -1012,6 +1012,20 @@ html:not([data-theme="light"]) .account-switch-thumb {
   background: linear-gradient(var(--bg), transparent);
   pointer-events: none;
 }
+@media (min-width: 641px) {
+  .account-tabs-wrap {
+    top: var(--secondary-nav-top, calc(var(--header-h) + 8px));
+    z-index: 32;
+    width: fit-content;
+    max-width: 100%;
+    margin: 0 auto 36px;
+    padding: 0;
+    background: transparent;
+  }
+  .account-tabs-wrap::after {
+    display: none;
+  }
+}
 .account-tabs {
   position: relative;
   display: flex;
@@ -2344,7 +2358,8 @@ html:not([data-theme="light"]) .account-switch-thumb {
 }
 .account-col-sticky {
   position: sticky;
-  top: calc(var(--header-h) + 84px);
+  top: calc(var(--nav-bottom, var(--header-h)) + 20px);
+  transition: top 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .account-mark-claude {
   background: color-mix(in srgb, #d97757 15%, transparent);

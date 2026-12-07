@@ -10,6 +10,7 @@ import { HeaderMenus, translateNavSection } from "./SiteNavigation.jsx";
 import { SECTIONS } from "./navigation.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { usePhoneTab } from "../hooks/usePhoneTab.js";
+import { useSecondaryNavTakeover } from "../hooks/useSecondaryNavTakeover.js";
 import { TAB_ROOTS } from "../services/tab-memory.js";
 import {
   goBack,
@@ -370,6 +371,10 @@ export default function SiteHeader({ path, href }) {
   const room = useSearchRoom(header);
   const phone = usePhoneTab();
   const condensed = useCondensed(header, `${phone.path}|${phone.visits}`);
+  useSecondaryNavTakeover(
+    header,
+    `${path}|${pageIdentity(phone.visitUrl || phone.path || path)}`,
+  );
   useEffect(() => {
     stepTrail({
       url: phone.visitUrl,

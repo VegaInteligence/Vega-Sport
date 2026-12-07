@@ -8,6 +8,25 @@
   gap: 12px;
   margin-bottom: 16px;
 }
+@media (min-width: 641px) {
+  .report-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+  }
+  .report-head > :first-child {
+    justify-self: start;
+    transition: opacity 0.2s ease;
+  }
+  .report-head[data-stuck="true"] > :first-child {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .report-head > .segmented-control {
+    grid-column: 2;
+    justify-self: center;
+  }
+}
 .report-text {
   width: 100%;
   padding: 10px 12px;

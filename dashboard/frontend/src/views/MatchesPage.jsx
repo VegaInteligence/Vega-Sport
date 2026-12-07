@@ -111,7 +111,7 @@ export default function MatchesPage() {
       loader={id && !archived ? <MatchSkeleton /> : undefined}
       subnav={
         !id && (
-          <nav className="matches-view-switch" aria-label={t("calendar.matchesViewAria")}>
+          <nav className="matches-view-switch" data-secondary-nav="" aria-label={t("calendar.matchesViewAria")}>
             {[
               ...(hasSaved ? [["saved", t("calendar.myMatches")]] : []),
               ["upcoming", t("calendar.upcoming")],

@@ -847,7 +847,7 @@ export default function FantasyClubDashboard() {
         )}
 
         {/* Sticky 5-Tab Workspace Navigation */}
-        <div className="fc-tabs" role="tablist" aria-label={t("fantasyClub.tabsAria")}>
+        <div className="fc-tabs" data-secondary-nav="" role="tablist" aria-label={t("fantasyClub.tabsAria")}>
           {tabs.map((tab, idx) => {
             const Icon = tab.icon;
             const selected = activeTab === tab.id;

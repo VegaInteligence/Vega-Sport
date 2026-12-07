@@ -831,12 +831,12 @@ select optgroup {
 
 /* View switches (Clubs Explorer/Favoris, Matches): standard 40 px pill track (§ 90.3). */
 .matches-view-switch {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 2px;
   width: fit-content;
   max-width: 100%;
-  margin: 0 0 16px;
+  margin: 0 auto 16px;
   padding: 3px;
   overflow-x: auto;
   border: 0;

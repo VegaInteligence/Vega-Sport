@@ -401,11 +401,11 @@
   width: fit-content;
   max-width: 100%;
   position: sticky;
-  top: var(--header-h);
-  z-index: 15;
+  top: var(--secondary-nav-top, calc(var(--header-h) + 8px));
+  z-index: 32;
   overflow-x: auto;
   scrollbar-width: none;
-  margin: 16px 0 20px;
+  margin: 16px auto 20px;
   padding: 3px;
   border: 0;
   border-radius: 999px;
@@ -598,12 +598,18 @@
   .match-overview-grid
     > .card
     > .card-body
-    > :is(.comparison-stats, .match-goals, .club-match-list, .context-players),
+    > :is(.comparison-stats, .match-goals, .context-players),
   .match-overview-grid > .card > .card-body > .comparison-stats > .stat-rows {
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;
     justify-content: space-around;
+  }
+  .match-overview-grid > .card > .card-body > .club-match-list {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    justify-content: flex-start;
   }
   .match-overview-grid > .card > .card-body > .comparison-stats {
     justify-content: flex-start;

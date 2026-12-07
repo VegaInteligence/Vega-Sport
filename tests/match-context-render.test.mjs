@@ -90,3 +90,13 @@ test("R35 the wide players' card keeps its two teams side by side on a computer"
   const media = css.lastIndexOf("@media (min-width: 851px)", css.indexOf(rule[0]));
   assert.ok(media > 0 && css.indexOf(rule[0]) > css.indexOf(".match-overview-grid > .card > .card-body > :is(", media), "after the column rule it overrides");
 });
+
+test("H2H list rows pack naturally from the top instead of stretching with space-around", async () => {
+  const css = await fs.readFile(path.join(root, "dashboard/frontend/src/match-analysis.css"), "utf8");
+  const spreadBlock = /:is\(([^)]*)\)[\s\S]*?justify-content:\s*space-around/.exec(css);
+  assert.ok(spreadBlock, "expected match-overview-grid spread rule");
+  assert.doesNotMatch(spreadBlock[1], /\.club-match-list\b/, ".club-match-list must not be spread with space-around");
+  const listRule = /\.match-overview-grid > \.card > \.card-body > \.club-match-list \{([^}]*)\}/.exec(css);
+  assert.ok(listRule, "expected explicit flex-start rule for .club-match-list");
+  assert.match(listRule[1], /justify-content:\s*flex-start/);
+});

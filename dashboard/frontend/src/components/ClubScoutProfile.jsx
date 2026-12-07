@@ -262,6 +262,7 @@ function Profile({ dossier, backHref }) {
         />
         <ResearchTabs
           animated
+          secondaryNav
           label={td("club.tabsAria")}
           items={tabs}
           value={tab}

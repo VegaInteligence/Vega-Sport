@@ -63,7 +63,7 @@ const EMPTY_FIXTURES = [];
 // different size. Twenty-four cards fit both three- and four-column grids.
 const DIRECTORY_PAGE_SIZE = 24;
 
-function ClubsViewSwitch({ activeView = "explore", savedFirst = false, hasFantasy = false, href }) {
+function ClubsViewSwitch({ activeView = "explore", savedFirst = false, hasFantasy = false, sticky = true, href }) {
   const { t } = useI18n();
   const tabs = [
     ["explore", t("clubs.explore"), activeView === "explore"],
@@ -74,7 +74,11 @@ function ClubsViewSwitch({ activeView = "explore", savedFirst = false, hasFantas
     tabs.push(["fantasy", t("account.fantasy.filterMySquad"), activeView === "fantasy"]);
   }
   return (
-    <nav className="matches-view-switch" aria-label={t("clubs.viewAria")}>
+    <nav
+      className="matches-view-switch"
+      data-secondary-nav={sticky ? "" : undefined}
+      aria-label={t("clubs.viewAria")}
+    >
       {tabs.map(([view, label, current]) => (
         <Link
           prefetch={false}
@@ -438,7 +442,7 @@ export default function ClubsPage() {
         )
       ) : fantasyView ? (
         <>
-          <ClubsViewSwitch activeView="fantasy" savedFirst={hasSavedClubs} hasFantasy href={f.href} />
+          <ClubsViewSwitch activeView="fantasy" savedFirst={hasSavedClubs} hasFantasy sticky={false} href={f.href} />
           <Suspense fallback={<Skeleton data-page-loading="" kind="table" lines={8} label={t("fantasyClub.loading")} />}>
             <FantasyClubDashboard />
           </Suspense>

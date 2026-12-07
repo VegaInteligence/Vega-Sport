@@ -119,7 +119,7 @@ export default function AccountLetter({ page }) {
         <UnsavedNotice page={page} />
       </header>
 
-      <div className="account-tabs-wrap">
+      <div className="account-tabs-wrap" data-secondary-nav="wrap">
         <div
           ref={listRef}
           className="account-tabs"
