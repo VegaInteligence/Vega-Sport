@@ -1160,4 +1160,25 @@ export default Object.freeze({
   "ranking.colScore": "Score Vega",
   "ranking.colClubForce": "Força do Clube",
   "ballonDor.colSeasonScore": "Temporada",
+  "feedback.trigger": "Algo parece errado? Conte para nós",
+  "feedback.title": "Enviar feedback",
+  "feedback.subtitle":
+    "Adoraríamos saber o que funcionou bem ou como podemos melhorar o produto.",
+  "feedback.prefill": "Página: {page}\n\nO que parece errado: ",
+  "feedback.textareaAria": "Mensagem de feedback",
+  "feedback.moodAria": "Como foi sua experiência?",
+  "feedback.moodSad": "Insatisfeito",
+  "feedback.moodNeutral": "Neutro",
+  "feedback.moodHappy": "Satisfeito",
+  "feedback.submit": "Enviar",
+  "feedback.submitting": "Enviando…",
+  "feedback.sentTitle": "Obrigado pelo seu feedback",
+  "feedback.sentBody":
+    "Sua mensagem foi enviada por e-mail para nossa equipe.",
+  "feedback.errorGeneric":
+    "Não foi possível enviar seu feedback. Tente novamente.",
+  "feedback.errorRateLimit":
+    "Muitas mensagens enviadas recentemente. Aguarde alguns minutos.",
+  "feedback.errorUnavailable":
+    "O envio de feedback por e-mail está temporariamente indisponível.",
 });

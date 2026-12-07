@@ -120,6 +120,7 @@ test("competition page renders a result-derived league table and its limits", as
   // § 82: the bar's choice of competition, its lists written out (the panel's own behaviour is in the E2E).
   stubs["../components/CompetitionPicker.jsx"] = { CompetitionSwitcher: ({ lists, current }) => elem("nav", { "data-switcher": current?.id }, lists.map((list) => elem("section", { key: list.key, "data-list": list.key }, elem("h2", null, list.label), list.competitions.map((c) => elem("h3", { key: c.id }, c.name))))) };
   stubs["../components/NationalFlag.jsx"] = { __esModule: true, default: () => null };
+  stubs["../components/PageFeedback.jsx"] = { __esModule: true, default: () => null };
   stubs["../services/trophy-art.js"] = trophies;
   stubs["../i18n/I18nProvider.jsx"] = defaultI18nStub;
   stubs["../i18n/engine.js"] = i18nEngine;

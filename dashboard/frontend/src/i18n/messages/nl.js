@@ -1169,4 +1169,24 @@ export default Object.freeze({
   "ranking.colScore": "Vega Score",
   "ranking.colClubForce": "Clubsterkte",
   "ballonDor.colSeasonScore": "Seizoenscore",
+  "feedback.trigger": "Klopt er iets niet? Laat het ons weten",
+  "feedback.title": "Feedback versturen",
+  "feedback.subtitle":
+    "We horen graag wat goed ging of hoe we het product kunnen verbeteren.",
+  "feedback.prefill": "Pagina: {page}\n\nWat er niet klopt: ",
+  "feedback.textareaAria": "Feedbackbericht",
+  "feedback.moodAria": "Hoe was je ervaring?",
+  "feedback.moodSad": "Ontevreden",
+  "feedback.moodNeutral": "Neutraal",
+  "feedback.moodHappy": "Tevreden",
+  "feedback.submit": "Versturen",
+  "feedback.submitting": "Versturen…",
+  "feedback.sentTitle": "Bedankt voor je feedback",
+  "feedback.sentBody": "Je bericht is per e-mail naar ons team verzonden.",
+  "feedback.errorGeneric":
+    "Je feedback kon niet worden verzonden. Probeer het opnieuw.",
+  "feedback.errorRateLimit":
+    "Te veel berichten in korte tijd verstuurd. Wacht een paar minuten.",
+  "feedback.errorUnavailable":
+    "Het verzenden van feedback per e-mail is tijdelijk niet beschikbaar.",
 });

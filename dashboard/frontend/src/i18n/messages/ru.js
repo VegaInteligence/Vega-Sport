@@ -1152,4 +1152,24 @@ export default Object.freeze({
   "ranking.colScore": "Score Vega",
   "ranking.colClubForce": "Сила клуба",
   "ballonDor.colSeasonScore": "Сезон",
+  "feedback.trigger": "Что-то выглядит неверно? Сообщите нам",
+  "feedback.title": "Отправить отзыв",
+  "feedback.subtitle":
+    "Нам важно знать, что вам понравилось и как мы можем улучшить продукт.",
+  "feedback.prefill": "Страница: {page}\n\nЧто выглядит неверно: ",
+  "feedback.textareaAria": "Текст отзыва",
+  "feedback.moodAria": "Оцените впечатления",
+  "feedback.moodSad": "Недоволен",
+  "feedback.moodNeutral": "Нейтрально",
+  "feedback.moodHappy": "Доволен",
+  "feedback.submit": "Отправить",
+  "feedback.submitting": "Отправка…",
+  "feedback.sentTitle": "Спасибо за ваш отзыв",
+  "feedback.sentBody":
+    "Ваше сообщение отправлено нашей команде по электронной почте.",
+  "feedback.errorGeneric": "Не удалось отправить отзыв. Попробуйте ещё раз.",
+  "feedback.errorRateLimit":
+    "Слишком много сообщений за короткое время. Подождите несколько минут.",
+  "feedback.errorUnavailable":
+    "Отправка отзывов по электронной почте временно недоступна.",
 });

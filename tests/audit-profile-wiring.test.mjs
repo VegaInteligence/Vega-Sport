@@ -219,6 +219,7 @@ const pageModule = load("views/PlayersPage.jsx", {
   "../components/Layout.jsx": { __esModule: true, default: ({ children }) => e("main", null, children) },
   "../components/UI.jsx": { Skeleton: record("Skeleton", Noop) },
   "../components/PlayerSeasonProfile.jsx": { __esModule: true, default: record("PlayerSeasonProfile", Noop) },
+  "../components/PageFeedback.jsx": { __esModule: true, default: Noop },
   "./PlayerMatchesPage.jsx": { __esModule: true, default: record("PlayerMatchesPage", Noop) },
   "../i18n/I18nProvider.jsx": defaultI18nStub,
 });

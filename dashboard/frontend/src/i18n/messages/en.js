@@ -1154,4 +1154,23 @@ export default Object.freeze({
   "ranking.colScore": "Vega Score",
   "ranking.colClubForce": "Club Strength",
   "ballonDor.colSeasonScore": "Season score",
+  "feedback.trigger": "Something look wrong? Tell us",
+  "feedback.title": "Send feedback",
+  "feedback.subtitle":
+    "We'd love to hear what went well or how we can improve the product.",
+  "feedback.prefill": "Page: {page}\n\nWhat looks wrong: ",
+  "feedback.textareaAria": "Feedback message",
+  "feedback.moodAria": "How was your experience?",
+  "feedback.moodSad": "Unhappy",
+  "feedback.moodNeutral": "Neutral",
+  "feedback.moodHappy": "Happy",
+  "feedback.submit": "Submit",
+  "feedback.submitting": "Sending…",
+  "feedback.sentTitle": "Thanks for your feedback",
+  "feedback.sentBody": "Your message has been emailed to our team.",
+  "feedback.errorGeneric": "Could not send your feedback. Please try again.",
+  "feedback.errorRateLimit":
+    "Too many messages sent recently. Please wait a few minutes.",
+  "feedback.errorUnavailable":
+    "Feedback email delivery is temporarily unavailable.",
 });

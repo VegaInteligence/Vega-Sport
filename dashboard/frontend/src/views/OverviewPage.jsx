@@ -37,6 +37,7 @@ import { chooseUpcoming } from "../services/home-upcoming.js";
 import { favouriteSets, titleRaceOpening } from "../services/preference-effects.js";
 import { fixtureWeek, parisDay } from "../services/fixtures.js";
 import HomeSettings from "../components/HomeSettings.jsx";
+import PageFeedback from "../components/PageFeedback.jsx";
 import {
   HomeTicker,
   MatchOfTheWeek,
@@ -689,6 +690,7 @@ function OverviewContent({
             </Link>
           )}
         </Empty>
+        <PageFeedback entityType="overview" fallbackPath="/" />
       </>
     );
     return bare ? (
@@ -882,6 +884,7 @@ function OverviewContent({
           </div>
         )}
       </div>
+      <PageFeedback entityType="overview" fallbackPath="/" />
     </>
   );
   return bare ? (

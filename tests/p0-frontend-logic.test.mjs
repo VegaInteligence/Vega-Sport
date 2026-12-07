@@ -165,6 +165,7 @@ test("FE-2 CompactOverview wires Ballon d'Or ranking only when raceOpen or overr
       "../services/compact-reads.js": await src("services/compact-reads.js"),
       "../services/fixtures.js": await src("services/fixtures.js"),
       "../components/HomeSettings.jsx": { __esModule: true, default: () => null },
+      "../components/PageFeedback.jsx": { __esModule: true, default: () => null },
       "../components/HomeMatchday.jsx": { HomeTicker: () => null, MatchOfTheWeek: () => null, NumberOfTheWeek: () => null },
       "../components/HomePlayers.jsx": { AlsoShone: () => null, YourPlayers: () => null, Finishing: () => null, PlayerOfTheWeek: () => null, SeasonScorers: () => null },
       "../components/HomeSeason.jsx": {

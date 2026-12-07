@@ -27,6 +27,7 @@ import PlayerWorkspace from "../components/PlayerWorkspace.jsx";
 import PlayersSkeleton from "../components/PlayersSkeleton.jsx";
 const PlayerMatchesPage = lazy(() => import("./PlayerMatchesPage.jsx"));
 import { ResearchComparisonTray } from "../components/ResearchUI.jsx";
+import PageFeedback from "../components/PageFeedback.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import {
   cohortGroupParams,
@@ -494,6 +495,14 @@ export default function PlayersPage() {
                   : null
                 : null
             }
+          />
+        )}
+        {id && (
+          <PageFeedback
+            entityType="player"
+            entityName={subject?.name || playerRows[0]?.name || ""}
+            entityId={id}
+            fallbackPath="/joueurs"
           />
         )}
         <ResearchComparisonTray performanceComparison={Boolean(id)} />

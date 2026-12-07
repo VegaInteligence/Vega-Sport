@@ -30,6 +30,7 @@ const ClubScoutProfile = lazy(
 );
 import StandingsClubProfile from "../components/StandingsClubProfile.jsx";
 import { ResearchLists, useHasSaved } from "../components/ResearchUI.jsx";
+import PageFeedback from "../components/PageFeedback.jsx";
 import usePreselect, { isPreselectCleared } from "../hooks/usePreselect.js";
 import { clubsCountry } from "../services/preference-effects.js";
 import { fixtureClub } from "../services/club-fixtures.js";
@@ -596,6 +597,14 @@ export default function ClubsPage() {
             }
           />
         </>
+      )}
+      {(selected || fromStandings) && (
+        <PageFeedback
+          entityType="club"
+          entityName={selected?.name || (fromStandings ? clubTeam : "") || ""}
+          entityId={selected?.id || ""}
+          fallbackPath="/clubs"
+        />
       )}
     </Layout>
   );

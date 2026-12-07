@@ -1168,4 +1168,24 @@ export default Object.freeze({
   "ranking.colScore": "Vega Score",
   "ranking.colClubForce": "Klubstärke",
   "ballonDor.colSeasonScore": "Saisonwert",
+  "feedback.trigger": "Stimmt etwas nicht? Sag es uns",
+  "feedback.title": "Feedback senden",
+  "feedback.subtitle":
+    "Wir freuen uns über dein Feedback, was gut lief oder wie wir das Produkt verbessern können.",
+  "feedback.prefill": "Seite: {page}\n\nWas nicht stimmt: ",
+  "feedback.textareaAria": "Feedback-Nachricht",
+  "feedback.moodAria": "Wie war deine Erfahrung?",
+  "feedback.moodSad": "Unzufrieden",
+  "feedback.moodNeutral": "Neutral",
+  "feedback.moodHappy": "Zufrieden",
+  "feedback.submit": "Absenden",
+  "feedback.submitting": "Wird gesendet…",
+  "feedback.sentTitle": "Danke für dein Feedback",
+  "feedback.sentBody": "Deine Nachricht wurde per E-Mail an unser Team gesendet.",
+  "feedback.errorGeneric":
+    "Dein Feedback konnte nicht gesendet werden. Bitte versuche es erneut.",
+  "feedback.errorRateLimit":
+    "Zu viele Nachrichten in kurzer Zeit. Bitte warte ein paar Minuten.",
+  "feedback.errorUnavailable":
+    "Der E-Mail-Versand für Feedback ist vorübergehend nicht verfügbar.",
 });

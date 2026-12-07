@@ -19,6 +19,7 @@ import {
 } from "../services/catalog-client.js";
 import CupCompetition from "../components/CupCompetition.jsx";
 import NationsCompetition from "../components/NationsCompetition.jsx";
+import PageFeedback from "../components/PageFeedback.jsx";
 import { inEuropeFocus } from "../../../shared/competition-scope.js";
 import {
   WORLD_CUP_ID,
@@ -465,34 +466,42 @@ export default function CompetitionsPage() {
           />
         )}
         {selected ? (
-          selected.sourceKey === "nations-league" ? (
-            <NationsCompetition key={selected.id} competition={selected} />
-          ) : selected.source ? (
-            <CupCompetition
-              key={`${selected.id}:${requestedEdition}`}
-              competition={selected}
-              name={
-                selected.id === WORLD_CUP_ARCHIVE_ID
-                  ? t("competitions.worldCup")
-                  : selected.name
-              }
-              initialSeason={requestedEdition || openSeason}
-              {...edition}
+          <>
+            {selected.sourceKey === "nations-league" ? (
+              <NationsCompetition key={selected.id} competition={selected} />
+            ) : selected.source ? (
+              <CupCompetition
+                key={`${selected.id}:${requestedEdition}`}
+                competition={selected}
+                name={
+                  selected.id === WORLD_CUP_ARCHIVE_ID
+                    ? t("competitions.worldCup")
+                    : selected.name
+                }
+                initialSeason={requestedEdition || openSeason}
+                {...edition}
+              />
+            ) : (
+              <CompetitionEdition
+                key={`${selected.id}:${requestedEdition}`}
+                competition={selected}
+                initialSeason={requestedEdition || openSeason}
+                {...(isCup(selected)
+                  ? edition
+                  : {
+                      initialView: edition.initialView,
+                      onView: edition.onView,
+                      onSeason: edition.onSeason,
+                    })}
+              />
+            )}
+            <PageFeedback
+              entityType="competition"
+              entityName={selected.name || ""}
+              entityId={selected.id || ""}
+              fallbackPath="/competitions"
             />
-          ) : (
-            <CompetitionEdition
-              key={`${selected.id}:${requestedEdition}`}
-              competition={selected}
-              initialSeason={requestedEdition || openSeason}
-              {...(isCup(selected)
-                ? edition
-                : {
-                    initialView: edition.initialView,
-                    onView: edition.onView,
-                    onSeason: edition.onSeason,
-                  })}
-            />
-          )
+          </>
         ) : (!id && !choice.ready) ||
           (awaitsCupIndex(id) && cupIndex.loading) ? (
           <CompetitionSkeleton detail />

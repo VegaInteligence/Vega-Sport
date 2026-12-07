@@ -8,6 +8,7 @@ import { useSearchParams } from "next/navigation";
 import Layout from "../components/Layout.jsx";
 import { MatchLink } from "../components/MatchLink.jsx";
 import { AsyncState, Empty } from "../components/UI.jsx";
+import PageFeedback from "../components/PageFeedback.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { nationalTeamName } from "../services/national-flags.js";
 import { playerCareerGroups } from "../services/player-career.js";
@@ -260,6 +261,14 @@ export default function PlayerMatchesPage({ currentRows } = {}) {
             )
           }
         </AsyncState>
+      )}
+      {valid && (
+        <PageFeedback
+          entityType="player"
+          entityName={currentRows?.[0]?.name || ""}
+          entityId={id}
+          fallbackPath="/joueurs/matchs"
+        />
       )}
     </Layout>
   );

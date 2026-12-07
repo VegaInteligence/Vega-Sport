@@ -1169,4 +1169,25 @@ export default Object.freeze({
   "ranking.colScore": "Score Vega",
   "ranking.colClubForce": "Fuerza Club",
   "ballonDor.colSeasonScore": "Puntuación",
+  "feedback.trigger": "¿Algo parece incorrecto? Cuéntanoslo",
+  "feedback.title": "Enviar comentarios",
+  "feedback.subtitle":
+    "Nos encantaría saber qué funcionó bien o cómo podemos mejorar el producto.",
+  "feedback.prefill": "Página: {page}\n\nQué parece incorrecto: ",
+  "feedback.textareaAria": "Mensaje de comentario",
+  "feedback.moodAria": "¿Cómo fue tu experiencia?",
+  "feedback.moodSad": "Insatisfecho",
+  "feedback.moodNeutral": "Neutral",
+  "feedback.moodHappy": "Satisfecho",
+  "feedback.submit": "Enviar",
+  "feedback.submitting": "Enviando…",
+  "feedback.sentTitle": "Gracias por tus comentarios",
+  "feedback.sentBody":
+    "Tu mensaje ha sido enviado por correo a nuestro equipo.",
+  "feedback.errorGeneric":
+    "No se pudo enviar tu comentario. Inténtalo de nuevo.",
+  "feedback.errorRateLimit":
+    "Se han enviado demasiados mensajes recientemente. Espera unos minutos.",
+  "feedback.errorUnavailable":
+    "El envío de comentarios por correo no está disponible temporalmente.",
 });

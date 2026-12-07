@@ -1166,4 +1166,25 @@ export default Object.freeze({
   "ranking.colScore": "Score Vega",
   "ranking.colClubForce": "Force Club",
   "ballonDor.colSeasonScore": "Score saison",
+  "feedback.trigger": "Quelque chose semble incorrect ? Dites-le-nous",
+  "feedback.title": "Envoyer un retour",
+  "feedback.subtitle":
+    "Dites-nous ce qui fonctionne bien ou comment améliorer le produit.",
+  "feedback.prefill": "Page : {page}\n\nCe qui semble incorrect : ",
+  "feedback.textareaAria": "Message de retour",
+  "feedback.moodAria": "Quel est votre ressenti ?",
+  "feedback.moodSad": "Insatisfait",
+  "feedback.moodNeutral": "Neutre",
+  "feedback.moodHappy": "Satisfait",
+  "feedback.submit": "Envoyer",
+  "feedback.submitting": "Envoi…",
+  "feedback.sentTitle": "Merci pour votre retour",
+  "feedback.sentBody":
+    "Votre message a bien été envoyé par e-mail à notre équipe.",
+  "feedback.errorGeneric":
+    "Impossible d'envoyer votre retour. Veuillez réessayer.",
+  "feedback.errorRateLimit":
+    "Trop de messages envoyés récemment. Veuillez patienter quelques minutes.",
+  "feedback.errorUnavailable":
+    "L'envoi d'e-mails de retour est temporairement indisponible.",
 });

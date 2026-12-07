@@ -333,6 +333,7 @@ test("FM-5.1: ClubsPage has no dangling pageSize reference and renders cleanly i
     "../components/ClubScoutProfile.jsx": esm(() => React.createElement("section", { "data-club-profile": "1" })),
     "../components/StandingsClubProfile.jsx": esm(() => null),
     "../components/ResearchUI.jsx": { ResearchLists: () => null, useHasSaved: () => false },
+    "../components/PageFeedback.jsx": esm(() => null),
     "../hooks/usePreselect.js": { __esModule: true, default: () => {}, isPreselectCleared: () => false },
     "../services/preference-effects.js": { clubsCountry: (c) => (c === "FR" ? "FRA" : null) },
     "../services/club-fixtures.js": { fixtureClub: () => null },

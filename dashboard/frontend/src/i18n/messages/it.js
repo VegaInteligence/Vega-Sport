@@ -1166,4 +1166,24 @@ export default Object.freeze({
   "ranking.colScore": "Score Vega",
   "ranking.colClubForce": "Forza Club",
   "ballonDor.colSeasonScore": "Stagione",
+  "feedback.trigger": "Qualcosa sembra sbagliato? Segnalacelo",
+  "feedback.title": "Invia feedback",
+  "feedback.subtitle":
+    "Ci piacerebbe sapere cosa è andato bene o come possiamo migliorare il prodotto.",
+  "feedback.prefill": "Pagina: {page}\n\nCosa sembra sbagliato: ",
+  "feedback.textareaAria": "Messaggio di feedback",
+  "feedback.moodAria": "Com'è stata la tua esperienza?",
+  "feedback.moodSad": "Insoddisfatto",
+  "feedback.moodNeutral": "Neutrale",
+  "feedback.moodHappy": "Soddisfatto",
+  "feedback.submit": "Invia",
+  "feedback.submitting": "Invio…",
+  "feedback.sentTitle": "Grazie per il tuo feedback",
+  "feedback.sentBody":
+    "Il tuo messaggio è stato inviato via e-mail al nostro team.",
+  "feedback.errorGeneric": "Impossibile inviare il feedback. Riprova.",
+  "feedback.errorRateLimit":
+    "Troppi messaggi inviati di recente. Attendi qualche minuto.",
+  "feedback.errorUnavailable":
+    "L'invio dei feedback via e-mail è temporaneamente non disponibile.",
 });

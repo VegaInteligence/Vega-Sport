@@ -168,6 +168,7 @@ async function overview({
     "../services/home-upcoming.js": await src("services/home-upcoming.js"),
     "../services/home-country.js": await src("services/home-country.js"),
     "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../components/PageFeedback.jsx": { __esModule: true, default: () => null },
     "../services/publication-change.js": { isExplicitPublication: () => false },
     "../services/visitor-country.js": {
       readCachedVisitorCountry: () => ({ country: null, fresh: false }),
