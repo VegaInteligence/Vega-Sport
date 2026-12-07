@@ -3,6 +3,7 @@ import React, { useMemo } from "react";
 import { Card, Empty } from "./UI.jsx";
 import { StatRows } from "./StatRows.jsx";
 import MatchWinProbability from "./MatchWinProbability.jsx";
+import { MatchBroadcastCard } from "./MatchBroadcast.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { liveFeed, liveShootout, liveStatRows, liveStatus } from "../services/match-live.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -138,6 +139,7 @@ export default function MatchLive({ match, live, now = null, minMinute = null })
       <div className={s.side}>
         {shootout && <Shootout shootout={shootout} match={match} />}
         <MatchWinProbability match={match} live={live} />
+        {status.tone !== "over" && <MatchBroadcastCard match={match} />}
         <Card title={td("match.tab.stats")}>{stats ? <StatRows match={match} stats={stats} /> : <Empty>{td("match.liveStatsEmpty")}</Empty>}</Card>
       </div>
     </div>

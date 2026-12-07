@@ -62,6 +62,8 @@ import MatchLineups from "./MatchLineups.jsx";
 import MatchPlayersBoard, { MatchLeaders } from "./MatchPlayersBoard.jsx";
 import MatchAnalyses from "./MatchAnalyses.jsx";
 import MatchLive from "./MatchLive.jsx";
+import { MatchBroadcastStrip } from "./MatchBroadcast.jsx";
+import { isBroadcastEligibleMatch } from "../services/broadcasters.js";
 import {
   effectiveLiveMinute,
   liveMatchViews,
@@ -994,6 +996,14 @@ export default function MatchDetail({ match: initialMatch }) {
     ? (localizeCountdown(match.timeUtc, now, td) ??
       countdown(match.timeUtc, now))
     : null;
+  const showBroadcast =
+    !liveProbePending &&
+    isBroadcastEligibleMatch(match, {
+      upcoming,
+      running,
+      inPlayNoCore,
+      isFinishedStatus,
+    });
   return (
     <div className="match-detail" style={teamColours}>
       <TopBarDetailActions
@@ -1214,6 +1224,7 @@ export default function MatchDetail({ match: initialMatch }) {
             </div>
           </Link>
         </div>
+        {showBroadcast && <MatchBroadcastStrip match={match} />}
         <LiveTimeline events={liveEvents} match={match} />
         {view === "live" ? null : liveStats ? (
           <div className="match-kpis" data-live="">
