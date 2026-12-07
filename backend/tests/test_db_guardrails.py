@@ -80,6 +80,10 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "fk_to_existing",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_tbl (id int PRIMARY KEY, cs_id int REFERENCES core.competition_seasons(id));\n",
             ),
+            (
+                "if_not_exists_spoof_index",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE IF NOT EXISTS core.matches (id int);\nCREATE INDEX idx_spoof ON core.matches(id);\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -153,9 +157,11 @@ GRANT SELECT ON core.shots TO vega_read;
         bad_w1 = 'TEAM_SQL = "SELECT * FROM core.matches m LEFT JOIN agg.team_match_stats_enriched e ON e.match_id = m.id"'
         self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w1)})
 
-        # W2: upsert without IS DISTINCT FROM
+        # W2: upsert without IS DISTINCT FROM fails, while f-string interpolating ONLY the guard passes!
         bad_w2 = 'SQL = "INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts"'
         self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2)})
+        good_w2_fstring = 'SQL = f"INSERT INTO agg.example(id, val) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE {_distinct_guard(\'target\', [\'val\'])}"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w2_fstring), [])
 
         # W3: partitioned core table without season_id
         bad_w3 = 'SQL = "SELECT count(*) FROM core.match_actions WHERE match_id = 1"'

@@ -196,19 +196,29 @@ def strip_js_and_sql_comments(source: str) -> str:
 
 
 def _extract_python_sql_literals(node: ast.AST) -> list[str]:
-    """Collect string constants and JoinedStr (f-string) templates from a Python AST node."""
+    """Collect string constants and JoinedStr (f-string) templates without re-emitting f-string literal fragments."""
     found: list[str] = []
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.JoinedStr):
+
+    def _visit(cur: ast.AST) -> None:
+        if isinstance(cur, ast.JoinedStr):
             parts: list[str] = []
-            for v in sub.values:
+            for v in cur.values:
                 if isinstance(v, ast.Constant) and isinstance(v.value, str):
                     parts.append(v.value)
+                elif isinstance(v, ast.FormattedValue):
+                    parts.append("{" + ast.unparse(v) + "}")
+                    _visit(v.value)
                 else:
                     parts.append("{" + ast.unparse(v) + "}")
             found.append("".join(parts))
-        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            found.append(sub.value)
+            return
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            found.append(cur.value)
+            return
+        for child in ast.iter_child_nodes(cur):
+            _visit(child)
+
+    _visit(node)
     return found
 
 
@@ -244,10 +254,12 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
 
     # M2: Strict -- vega:online contract (zero blocking locks on pre-existing tables).
     if ONLINE_MARKER_RE.search(raw_sql):
+        # Only unconditional CREATE TABLE proves the table is newly created in this migration;
+        # CREATE TABLE IF NOT EXISTS could silently reference a pre-existing production table.
         created_tables = {
             m.group(1).lower()
             for m in re.finditer(
-                r"\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
+                r"\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b",
                 clean,
                 re.I,
             )
