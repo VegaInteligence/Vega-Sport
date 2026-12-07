@@ -40,9 +40,11 @@ import {
   finiteSql,
   normalizedSql,
   parseReadScope,
+  peekEditions,
   publicationSql,
   readResponse,
   readValidator,
+  rememberEditions,
   resolveEditions,
   scopeVersion,
   scopeWhere,
@@ -400,9 +402,13 @@ dirty AS MATERIALIZED (
  SELECT * FROM ticker_ordered WHERE daily_number<=8
 ),${filters.archive ? ` featured AS MATERIALIZED (
  SELECT w.season_id,w.match_id,api.public_id('match',w.match_id) id,
- w.base_showcase_weight+coalesce(EXISTS(SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id)::int,0) showcase_weight
- FROM weekly w
- WHERE w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
+ w.base_showcase_weight+coalesce(sh.has_shots,0) showcase_weight
+ FROM (
+  SELECT w.season_id,w.match_id,w.base_showcase_weight,w.kickoff
+  FROM weekly w
+  WHERE w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
+ ) w
+ LEFT JOIN LATERAL (SELECT 1 AS has_shots FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id LIMIT 1) sh ON true
  ORDER BY showcase_weight DESC,w.kickoff DESC,api.public_id('match',w.match_id) LIMIT 1
 ), biggest_win AS MATERIALIZED (
  SELECT b.season_id,b.match_id,api.public_id('match',b.match_id) id,b.margin,b.goals FROM (
@@ -424,11 +430,17 @@ dirty AS MATERIALIZED (
  JOIN LATERAL (SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=c.match_id LIMIT 1) sh ON true
  ORDER BY c.base_showcase_weight DESC,c.kickoff DESC,c.match_id LIMIT 1
 ), featured_curr_raw AS MATERIALIZED (
+ -- LATERAL LIMIT 1 prevents PostgreSQL from decorrelating EXISTS(api.match_shots) into a full-partition
+ -- core.shots scan when featured_curr_worth is empty (e.g. Mondays before current-week prestige matches).
  SELECT w.season_id,w.match_id,api.public_id('match',w.match_id) id,
- w.base_showcase_weight+coalesce(EXISTS(SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id)::int,0) showcase_weight
- FROM weekly w
- WHERE NOT EXISTS(SELECT 1 FROM featured_curr_worth)
- AND w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
+ w.base_showcase_weight+coalesce(sh.has_shots,0) showcase_weight
+ FROM (
+  SELECT w.season_id,w.match_id,w.base_showcase_weight,w.kickoff
+  FROM weekly w
+  WHERE NOT EXISTS(SELECT 1 FROM featured_curr_worth)
+  AND w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
+ ) w
+ LEFT JOIN LATERAL (SELECT 1 AS has_shots FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id LIMIT 1) sh ON true
  ORDER BY showcase_weight DESC,w.kickoff DESC,api.public_id('match',w.match_id) LIMIT 1
 )`}, finishing_stats AS MATERIALIZED (
  -- Paired goals & xG support (128): lean IOS directly on agg.player_list_editions (218).
@@ -925,10 +937,17 @@ export function homeReadRecord(snapshot) {
  * - any scoped match crossing kickoff or entering the rules.upcoming_days horizon,
  * - forecast model refreshes, editorial/rules changes, or international results.
  */
-function homeVersion(read, filters, now) {
+async function homeVersion(read, filters, now) {
   const instant = "$3::timestamptz";
   const parisDay = parisToday(instant);
-  const seasonId = "(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)";
+  const cached = peekEditions(read, filters.scope, { now: () => now });
+  const hasBoundSeason = cached?.seasonId != null;
+  // Bind season_id directly as $1::smallint whenever cached so PG prunes all 4 partitioned tables at
+  // plan time; always return live season_id + edition ids alongside the version so createHomeReadRoute
+  // skips the redundant resolveEditions round-trip while keeping homeVersion as query #1 and 304 = 1 query.
+  const seasonId = hasBoundSeason ? "$1::smallint" : "(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)";
+  const editionFilter = hasBoundSeason ? "season_id=$1::smallint" : "season=$1";
+  const editionSource = `SELECT e.competition_season_id AS id FROM api.edition_keys e WHERE e.${editionFilter} AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))`;
   const intlSql = filters.archive
     ? "NULL"
     : `(SELECT coalesce(json_agg(json_build_array(i.match_id,i.home_score,i.away_score) ORDER BY i.match_date DESC,i.match_id),'[]'::json) FROM api.home_internationals(${parisDay}-14,${parisDay}) AS i)`;
@@ -942,7 +961,7 @@ function homeVersion(read, filters, now) {
      )
      FROM api.home_match_dates m
      WHERE m.season_id=${seasonId}
-       AND ($2::text[] IS NULL OR m.competition_season_id=ANY(ARRAY(SELECT ek.competition_season_id FROM api.edition_keys ek WHERE ek.season=$1 AND ek.league_id=ANY($2::text[]))))
+       AND ($2::text[] IS NULL OR m.competition_season_id=ANY(ARRAY(SELECT ek.competition_season_id FROM api.edition_keys ek WHERE ek.${editionFilter} AND ek.league_id=ANY($2::text[]))))
        AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisDay}-2 AND ${parisDay}+greatest(10,(SELECT upcoming_days FROM api.home_rules_v1)+2)),
     (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts_meta f WHERE f.season_id=${seasonId}),
     (SELECT json_build_array(count(*),max(l.computed_at)) FROM api.match_lineup_forecasts l WHERE l.season_id=${seasonId}),
@@ -951,14 +970,21 @@ function homeVersion(read, filters, now) {
     (SELECT coalesce(json_agg(json_build_array(l.list_kind,l.entity_type,l.entity_key,l.seq) ORDER BY l.list_kind,l.entity_type,l.seq),'[]'::json) FROM api.editorial_lists l),
     (SELECT r.finished_at FROM api.power_run_times r WHERE r.kind='elo' AND EXISTS(SELECT 1 FROM api.power_clubs_keys w WHERE w.season_id=${seasonId} AND w.scope='clubs' AND w.run_id=r.id) ORDER BY r.finished_at DESC NULLS LAST LIMIT 1)
   )`;
-  return editionsVersion(
+  const params = [hasBoundSeason ? cached.seasonId : filters.scope.season, filters.scope.leagueIds, new Date(now).toISOString()];
+  const { version, row } = await editionsVersion(
     read,
     [`home-v4:${filters.archive ? 1 : 0}`, filters.scope.season],
-    `SELECT e.competition_season_id AS id FROM api.edition_keys e WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))`,
-    [filters.scope.season, filters.scope.leagueIds, new Date(now).toISOString()],
+    editionSource,
+    params,
     now,
-    { extra },
+    {
+      extra,
+      returnMeta: `${seasonId} AS season_id, coalesce(array_agg(DISTINCT e.id ORDER BY e.id), '{}') AS ids`,
+    },
   );
+  const editions = { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
+  rememberEditions(read, filters.scope, editions, { now: () => now });
+  return { version, editions };
 }
 
 export function createHomeReadRoute(read, clock = Date.now) {
@@ -975,7 +1001,7 @@ export function createHomeReadRoute(read, clock = Date.now) {
     const versioned = versionParam(params);
     // Both versioned and generation-pinned homes use the semantic version so kickoffs and
     // horizon crossings invalidate conditional ETags immediately without 5-min polling churn.
-    const semVersion = await homeVersion(read, filters, now);
+    const { version: semVersion, editions } = await homeVersion(read, filters, now);
     const periodKey = versioned ? parisDateKey(now) : semVersion;
     const gate = versioned
       ? versionGate(req, params, semVersion, {
@@ -991,7 +1017,7 @@ export function createHomeReadRoute(read, clock = Date.now) {
     if (!pending) {
       pending = (async () => {
         try {
-          const { sql, values } = homeReadQuery(filters, params, now, await resolveEditions(read, filters.scope));
+          const { sql, values } = homeReadQuery(filters, params, now, editions);
           const [snapshot] = await read(sql, values);
           checkReadGeneration(params, snapshot?.generation);
           const raw = homeReadRecord(snapshot);

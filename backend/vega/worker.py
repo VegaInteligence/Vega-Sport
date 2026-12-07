@@ -760,6 +760,14 @@ class Worker:
                 deferred_rollups=self._deferred_rollups if defer_rollups else None,
                 now=now,
             )
+            if done:
+                # Drain dirty_editions triggered by process_dirty's own resource_versions bumps so
+                # /api/read/home stays on precomputed api.edition_table_form instead of dirty fallback.
+                try:
+                    row = self.calc_conn.execute("SELECT ops.drain_dirty_editions()").fetchone()
+                    drained += int(row[0] or 0) if row else 0
+                except psycopg.errors.UndefinedFunction:
+                    pass
             flushed = 0
             if defer_rollups:
                 flushed = calculator.flush_deferred_rollups(self.calc_conn, self._deferred_rollups, now=clock())

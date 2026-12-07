@@ -63,6 +63,8 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   assert.match(sql, /api\.home_period\([^\n]+,3650\)/, "period must keep the latest played week of the season without a 14-day cutoff");
   assert.match(sql, /featured_curr_worth AS MATERIALIZED/, "featured must evaluate current-week worthiness before falling back to prev_featured");
   assert.match(sql, /JOIN LATERAL \(SELECT 1 FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint AND sh\.match_id=c\.match_id LIMIT 1\) sh ON true/, "featured worthiness must probe api.match_shots via bounded LATERAL LIMIT 1 instead of Hash Semi Join");
+  assert.doesNotMatch(sql, /EXISTS\(SELECT 1 FROM api\.match_shots\b/, "featured_curr_raw must use LEFT JOIN LATERAL LIMIT 1 instead of bare EXISTS(api.match_shots)");
+  assert.match(sql, /LEFT JOIN LATERAL \(SELECT 1 AS has_shots FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint AND sh\.match_id=w\.match_id LIMIT 1\) sh ON true/, "featured_curr_raw must use bounded LEFT JOIN LATERAL LIMIT 1");
   assert.match(sql, /prev_editions AS MATERIALIZED/, "previous-week fallback must scope prev_window_raw to Top 7 + UEFA when prestige scope matches");
   assert.match(sql, /potw_curr_worth AS MATERIALIZED/, "potw must evaluate current-week worthiness independently before falling back to prev_potw");
   assert.match(sql, /prev_need AS MATERIALIZED/, "previous-week fallback CTEs must short-circuit when current week already has worth-showing MOTW and POTW");
@@ -73,6 +75,7 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
     { seasonId: 2026, ids: [101, 102, 103] },
   );
   assert.doesNotMatch(archiveSql, /prev_window_raw|prev_need|featured_curr_worth/, "archive=1 must omit live previous-week fallback CTEs completely");
+  assert.doesNotMatch(archiveSql, /EXISTS\(SELECT 1 FROM api\.match_shots\b/, "archive featured must use LEFT JOIN LATERAL LIMIT 1 instead of bare EXISTS(api.match_shots)");
   assert.doesNotMatch(sql, /FROM api\.match_sides s WHERE s\.season_id=f\.season_id/, "records must pass bound season_id to matchRecordColumns");
   // SITE-SPEED-12 structural contract preserved.
   const cleanStart = sql.indexOf("clean_ranked AS");

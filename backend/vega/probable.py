@@ -675,18 +675,15 @@ def _refresh_watermarks(conn, first):
                     coalesce(bit_xor(hashtext(season_id::text || ':' || match_id::text || ':' || team_id::text || ':'
                       || coalesce(formation, '') || ':' || coalesce(confirmed::text, ''))), 0))
                   FROM core.lineups WHERE season_id >= %(first)s),
-                 (SELECT json_build_array(count(*),
-                    coalesce(bit_xor(hashtext(season_id::text || ':' || match_id::text || ':' || team_id::text || ':'
-                      || starter_cnt::text)), 0))
-                  FROM (
-                    SELECT lp.season_id, lp.match_id, lp.team_id,
-                           count(*) FILTER (WHERE lp.is_starter) AS starter_cnt
-                    FROM core.lineup_players lp
-                    JOIN core.lineups l
-                      ON l.season_id = lp.season_id AND l.match_id = lp.match_id AND l.team_id = lp.team_id
-                    WHERE lp.season_id >= %(first)s AND l.confirmed IS TRUE
-                    GROUP BY lp.season_id, lp.match_id, lp.team_id
-                  ) cs),
+                 (SELECT json_build_array(
+                    count(*),
+                    count(*) FILTER (WHERE lp.is_starter),
+                    coalesce(bit_xor(hashtext(lp.season_id::text || ':' || lp.match_id::text || ':'
+                      || lp.team_id::text || ':' || lp.player_id::text || ':' || coalesce(lp.is_starter::text, ''))), 0))
+                  FROM core.lineup_players lp
+                  JOIN core.lineups l
+                    ON l.season_id = lp.season_id AND l.match_id = lp.match_id AND l.team_id = lp.team_id
+                  WHERE lp.season_id >= %(first)s AND l.season_id >= %(first)s AND l.confirmed IS TRUE),
                  (SELECT json_build_array(count(*), max(updated_at),
                     coalesce(bit_xor(hashtext(id::text || ':' || player_id::text || ':' || coalesce(kind::text, '') || ':'
                       || coalesce(label, '') || ':' || coalesce(start_date::text, '') || ':' || coalesce(end_date::text, ''))), 0))
