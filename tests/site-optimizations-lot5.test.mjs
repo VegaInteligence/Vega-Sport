@@ -274,6 +274,22 @@ test("OPT-5B: route-only i18n messages split across all 8 locales with 100% pari
     assert.match(read(rel), /useI18nExtra/, `${rel} must activate useI18nExtra()`);
   }
 
+  // Non-FR SSR: translate(enCore, extraKey, vars, "en") must resolve seeded EN extra even while activeLanguage stays "fr"
+  const { setActiveLocale, translate } = await import("../dashboard/frontend/src/i18n/engine.js");
+  const { seedExtraMessages } = await import("../dashboard/frontend/src/i18n/extra-registry.js");
+  const enCore = await loadCoreMessages("en");
+  const enExtra = await loadExtraMessages("en");
+  const sampleExtraKey = frExtraKeys.find((k) => enExtra[k] && enExtra[k] !== frExtra[k]);
+  assert.ok(sampleExtraKey, "expected at least one EN extra key differing from FR");
+  setActiveLocale("fr", frCore);
+  seedExtraMessages("fr", frExtra, { silent: true });
+  seedExtraMessages("en", enExtra, { silent: true });
+  assert.equal(
+    translate(enCore, sampleExtraKey, undefined, "en"),
+    enExtra[sampleExtraKey],
+    "SSR non-FR translate must read the request locale's seeded extra pack instead of activeLanguage (FR)",
+  );
+
   // OverviewPage lazy-loads HomeSettings modal
   const overviewSrc = read("src/views/OverviewPage.jsx");
   assert.doesNotMatch(overviewSrc, /^import HomeSettings from/m, "OverviewPage must lazy-load HomeSettings");
@@ -387,5 +403,7 @@ test("OPT-5F: /api/vitals route enforces strict schema/size/rate limits and WebV
   assert.match(reporterSrc, /PerformanceObserver/);
   assert.match(reporterSrc, /sendBeacon\(\s*["']\/api\/vitals["']/);
   assert.match(reporterSrc, /acceptance/);
+  assert.match(reporterSrc, /VITALS_SAMPLE_RATE\s*=\s*0\.(?:0?[1-9]|1\d?|2[0-5]?)\b/, "WebVitalsReporter must sample beacons (<=25%)");
+  assert.match(reporterSrc, /initialPath/, "WebVitalsReporter must pin initialPath at mount so SPA nav never misattributes LCP/TTFB");
   assert.match(read("app/providers.jsx"), /WebVitalsReporter/);
 });

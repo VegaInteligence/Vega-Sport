@@ -225,7 +225,7 @@ export function I18nProvider({
       messages: activeMessages,
       details: activeDetails,
       loading: state.loading,
-      t: (key, vars) => translate(activeMessages, key, vars),
+      t: (key, vars) => translate(activeMessages, key, vars, lang),
       td: (key, vars) => translateDetailFrom(state.details || getCachedDetails(lang), key, vars),
       setLanguage,
       formatNumber: (v, options) => formatLocaleNumber(v, lang, options),

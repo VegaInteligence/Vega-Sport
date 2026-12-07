@@ -82,12 +82,12 @@ export async function loadMessages(lang) {
   return merged;
 }
 
-export function translate(messages, key, vars) {
+export function translate(messages, key, vars, lang = activeLanguage) {
   const dict = messages || activeMessages || frCoreMessages;
   const raw =
     dict[key] ??
+    getCachedExtra(lang)?.[key] ??
     frCoreMessages[key] ??
-    getCachedExtra(activeLanguage)?.[key] ??
     getCachedExtra(DEFAULT_LANGUAGE)?.[key] ??
     key;
   if (!vars || typeof raw !== "string") return raw;
