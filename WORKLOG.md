@@ -1,3 +1,16 @@
+## CloudWatch alert severity tiering | 6–7 décembre 2026 | branche `feat/gh459-alerts-severity-tiering`
+
+- **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#459` / PR `#460` (suivi de `#450` / PR `#455` / `VI-232`). Coordination Linear `Vega Inteligence` non effectuée via MCP (connecteur lié à `Inception_technology1`), vérifiée via GitHub `#450` / `#455`.
+- **Décisions validées par l'utilisateur (6 déc.)** :
+  - **Critique (27 alarmes : 25 dans `alerts.yaml` + 2 dans `alerts-edge.yaml`)** : conservent `AlarmActions: [!Ref Topic]` et `OKActions: [!Ref Topic]` (`ALARM` + `OK` par e-mail via `vega-v2-alerts`). Contrat fail-closed : toute nouvelle alarme est critique par défaut (prévention VI-33).
+  - **Warning (9 alarmes dans `alerts.yaml`)** : `vega-v2-api-p95`, `vega-v2-api-route-5xx`, `vega-v2-api-copies`, `vega-v2-db-high-swap`, `vega-v2-db-cpu-credits`, `vega-v2-db-cpu-surplus`, `vega-v2-worker-score-lag`, `vega-v2-worker-provider-deferrals`, `vega-v2-live-stale-feed` — **dashboard CloudWatch uniquement** (omission propre de `AlarmActions`/`OKActions`, zéro e-mail, mention `warning — dashboard only` dans `AlarmDescription`).
+  - **Dashboard CloudWatch `vega-v2`** : scindé en deux widgets distincts **Critical alarms (email)** et **Warning alarms (dashboard only)** couvrant exhaustivement les 34 alarmes `us-east-2` sur les 16 combinaisons de paramètres conditionnels.
+  - Zéro nouveau droit IAM, zéro renommage d'ID logique ou `AlarmName`, déployable en autonome via `components=alerts`.
+- **Preuve & validation** : [EVIDENCE.md](docs/audits/2026-12-06/preuves/gh459-alerts-severity-tiering/EVIDENCE.md) (`FM-ST-1`..`FM-ST-7`, RED `24 failures` avant édition YAML → GREEN `86/86` suites ciblées, `185/185` sur les 11 suites infra/déploiement/CI, `cfn-lint` 0 erreur / 0 warning sur `us-east-2` et `us-east-1`). Rebasée sur `origin/main@0122b3999b` le 7 déc.
+- **Prochaine action** : merger PR `#460` dès validation CI + feu vert utilisateur, puis déclencher `Deploy` (`components=alerts`) et vérifier les alarmes en prod.
+
+---
+
 # WORKLOG — GH #457 / VI-233 : Refonte mobile des pages de détail (Phase 3/3)
 
 - **Goal**: sur téléphone (`≤ 640 px`), unifier les 5 pages de détail (Match, Club, Joueur, Compétition, Nation) avec des en-têtes plein cadre (en conservant l'ombre radiale à la couleur de l'équipe validée par le propriétaire le 2026-12-06) et des onglets soulignés collants opaques (`top: var(--header-h)`). Bureau (`≥ 641 px`) strictement inchangé.
