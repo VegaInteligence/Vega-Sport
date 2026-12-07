@@ -160,7 +160,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Expose walking_m on api.player_physical_matches and api.competition_physical_peers (-- vega:online).
          "220_physical_walking_read.sql",
          # Pre-game tactical insights: agg.team_attacking_zones, agg.team_conceded_by_position, core.tactical_slot, api.match_preview_bundle (-- vega:online).
-         "221_match_preview_insights.sql"]
+         "221_match_preview_insights.sql",
+         # RDS perf & role fixes: SECURITY DEFINER agg.match_xpts_v3, partition-pruned api.keeper_shot_totals, guarded api.home_importance_v2 (-- vega:online).
+         "222_perf_and_role_fixes.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

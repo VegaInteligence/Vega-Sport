@@ -129,6 +129,10 @@ class PreviewInsightsUnitTest(unittest.TestCase):
             # Strip valid %% escapes and %(name)s / %s placeholders; zero bare '%' may remain
             stripped = re.sub(r"%%|%\([a-zA-Z_][a-zA-Z0-9_]*\)s|%s", "", stmt)
             self.assertNotIn("%", stripped, f"Unescaped '%' found in {name}")
+            # Must guard no-op writes and prune stale rows atomically for both full & incremental refreshes
+            self.assertIn("IS DISTINCT FROM", stmt, f"{name} must guard unchanged rows with IS DISTINCT FROM")
+            self.assertIn("DELETE FROM agg.", stmt, f"{name} must prune stale aggregate rows atomically")
+            self.assertIn("%(all)s OR", stmt, f"{name} stale prune must handle both full and incremental team refreshes")
 
 
 if __name__ == "__main__":

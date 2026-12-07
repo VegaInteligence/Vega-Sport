@@ -148,6 +148,28 @@ class ExpectedPointsLawTest(unittest.TestCase):
                 wrong.append(f"{a} v {b}: {row}")
         self.assertEqual(wrong, [])
 
+    def test_7_api_match_xpts_readable_under_vega_read_with_shots(self):
+        # Migration 222: agg.match_xpts_v3 must be SECURITY DEFINER so api.match_xpts succeeds
+        # under vega_read (which has no SELECT on core.shots) without SQLSTATE 42501.
+        with self.db.transaction(force_rollback=True):
+            self.db.execute(
+                """INSERT INTO core.shots(season_id, match_id, shot_no, team_id, outcome, situation, xg, minute, minute_added)
+                   VALUES (2025, 1, 1, 102, 'goal', 'regular_play', 0.40, 12, 0),
+                          (2025, 1, 2, 103, 'saved', 'regular_play', 0.20, 44, 0)
+                   ON CONFLICT DO NOTHING"""
+            )
+            self.db.execute("SET LOCAL ROLE vega_read")
+            row = self.db.execute(
+                "SELECT p_win, p_draw, p_loss, xpts FROM api.match_xpts WHERE season_id=2025 AND match_id=1 AND team_id=102"
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertIsNotNone(row[3])
+        # Shot-by-shot (0.40 vs 0.20): win=0.32, draw=0.56, loss=0.12 -> xPts=1.52
+        self.assertAlmostEqual(row[0], 0.32, delta=1e-4)
+        self.assertAlmostEqual(row[1], 0.56, delta=1e-4)
+        self.assertAlmostEqual(row[2], 0.12, delta=1e-4)
+        self.assertAlmostEqual(row[3], 1.52, delta=1e-4)
+
 
 @unittest.skipUnless(DSN and psycopg, "requires disposable local agg DB and psycopg")
 class ServerIndicatorSupportTest(unittest.TestCase):
@@ -611,3 +633,210 @@ class MatchScoringTest(unittest.TestCase):
             "SELECT match_id, own_goals_for_home, own_goals_for_away, penalties_home, penalties_away FROM agg.match_scoring WHERE season_id=2025 ORDER BY match_id").fetchall()
         self.assertEqual(api, agg)
         self.assertEqual(len(agg), len(self.case) - 1)
+
+
+def _walk_plan(node, out):
+    out.append(node)
+    for child in node.get("Plans", ()):
+        _walk_plan(child, out)
+
+
+@unittest.skipUnless(DSN and psycopg, "requires disposable local agg DB and psycopg")
+class TeamSqlScopedPerformanceAndParityTest(unittest.TestCase):
+    """Verify TEAM_SQL 209 parity, bounded core.match_actions EXPLAIN scans, keeper_shot_totals
+    season pruning, and preview_insights no-op + incremental stale cleanup."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.db = _connect()
+        cls.addClassCleanup(_drop, cls.db)
+        from vega.store import Store
+
+        x = cls.db.execute
+        with cls.db.transaction():
+            Store(cls.db).season("2024/2025")
+        # Second competition in same season (2025) + another season (2024) packed with unrelated match_actions.
+        x("INSERT INTO core.competitions(id,name,kind,country_code) VALUES(2,'OtherLeague','league','FRA')")
+        x("INSERT INTO core.competition_seasons(id,competition_id,season_id,native_label) VALUES(2,2,2025,'2025/2026'),(3,1,2024,'2024/2025')")
+        for tid in (10, 11, 12, 13, 20, 21, 30, 31):
+            x("INSERT INTO core.teams(id,name) VALUES(%s,%s)", (tid, f"Team {tid}"))
+        for pid in (501, 502):
+            x("INSERT INTO core.players(id,name) VALUES(%s,%s)", (pid, f"Player {pid}"))
+
+        # Target edition cs=1 (season 2025):
+        # m1: Opta match with actions (passes + def actions + boundary x=60/x=40 + 3rd team + NULL team) and NULL native enriched cols
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,home_score,away_score,match_date)
+             VALUES (1,1,2025,'opta','finished',10,11,2,1,'2025-10-01'),
+                    (2,1,2025,'pitchapi','finished',10,12,1,0,'2025-10-08'),
+                    (3,1,2025,'pitchapi','finished',11,12,0,0,'2025-10-15'),
+                    (4,1,2025,'pitchapi','finished',12,13,3,2,'2025-10-22'),
+                    (5,1,2025,'opta','finished',13,13,1,1,'2025-10-29'),
+                    (6,2,2025,'opta','finished',20,21,2,0,'2025-10-05'),
+                    (7,3,2024,'opta','finished',30,31,1,0,'2024-10-05')""")
+        # m1 stats: NULL possession_pct/big_chances/xg_open_play/xg_set_play -> must enrich from actions + shots
+        x("""INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,own_half_passes,tackles,interceptions,fouls,total_shots)
+             VALUES (2025,1,10,'all',1.4,100,10,5,5,10),
+                    (2025,1,11,'all',0.8,120,8,4,6,8)""")
+        # m2 stats: PitchAPI native values + NO actions
+        x("""INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,possession_pct,big_chances,xg_open_play,xg_set_play,own_half_passes,tackles,interceptions,fouls)
+             VALUES (2025,2,10,'all',1.1,58.0,2,0.9,0.2,90,12,6,4),
+                    (2025,2,12,'all',0.4,42.0,0,0.3,0.1,110,9,5,7)""")
+        # m3 stats: existing 'all' row with NULL big_chances and ZERO shots -> big_chances must fall back to 0, xg_* to NULL
+        x("""INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg)
+             VALUES (2025,3,11,'all',0.0), (2025,3,12,'all',0.0)""")
+        # m4: NO core.team_match_stats rows at all (scored match only) -> enriched cols NULL, goals/points counted
+        # m5: degenerate home=away team (13 vs 13) with actions
+        x("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg) VALUES (2025,5,13,'all',0.5)")
+        # Shots on m1 (open play, set piece, big chance, penalty shootout excluded, own goal excluded from big_chances)
+        x("""INSERT INTO core.shots(season_id,match_id,shot_no,team_id,keeper_id,outcome,situation,xg,xgot,is_on_target,is_own_goal,period,minute)
+             VALUES (2025,1,1,10,501,'goal','regular_play',0.42,0.55,true,false,'first_half',10),
+                    (2025,1,2,10,501,'saved','from_corner',0.18,0.20,true,false,'first_half',25),
+                    (2025,1,3,10,501,'goal','regular_play',0.50,0.50,true,true,'second_half',60),
+                    (2025,1,4,10,501,'goal','penalty',0.79,0.80,true,false,'penalties',120),
+                    (2025,1,5,11,502,'saved',NULL,0.35,0.40,true,false,'second_half',70),
+                    (2024,7,1,30,501,'saved','regular_play',0.25,0.30,true,false,'first_half',15)""")
+        # Actions on m1 (team 10, team 11, 3rd team 99, NULL team_id) and m5 (team 13)
+        x("""INSERT INTO core.match_actions(season_id,match_id,ordinal,team_id,type_code,outcome_code,x,y)
+             VALUES (2025,1,1,10,1,1,55,75),
+                    (2025,1,2,10,1,1,70,50),
+                    (2025,1,3,10,4,1,40,20),
+                    (2025,1,4,10,7,1,80,80),
+                    (2025,1,5,11,1,1,60,30),
+                    (2025,1,6,11,1,1,30,40),
+                    (2025,1,7,11,8,1,39,50),
+                    (2025,1,8,99,1,1,50,50),
+                    (2025,1,9,NULL,1,1,50,50),
+                    (2025,5,1,13,1,1,50,50),
+                    (2025,5,2,13,7,1,55,50)""")
+        # Unrelated noise actions in same-season cs=2 (m6: 400 rows) and other season 2024 (m7: 200 rows)
+        x("""INSERT INTO core.match_actions(season_id,match_id,ordinal,team_id,type_code,outcome_code,x,y)
+             SELECT 2025, 6, g, CASE WHEN g % 2 = 0 THEN 20 ELSE 21 END, 1, 1, 50, 50 FROM generate_series(1, 400) g""")
+        x("""INSERT INTO core.match_actions(season_id,match_id,ordinal,team_id,type_code,outcome_code,x,y)
+             SELECT 2024, 7, g, CASE WHEN g % 2 = 0 THEN 30 ELSE 31 END, 1, 1, 50, 50 FROM generate_series(1, 200) g""")
+        # Opta keeper xMetrics for keeper 502 (no shots faced in m2, Opta fallback in m1? 502 faces shot 5 -> give 503 pure Opta)
+        x("INSERT INTO core.players(id,name) VALUES(503,'Opta GK')")
+        x("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played,saves,goals_conceded) VALUES(2025,2,12,503,90,4,1)")
+        x("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xgot_faced,gsaa) VALUES(2025,2,12,503,1.8,0.8)")
+        x("ANALYZE core.matches, core.team_match_stats, core.shots, core.match_actions, core.opta_player_xmetrics, core.player_match_stats")
+
+    def _legacy_team_select(self):
+        from vega import calculator
+
+        # Replace new scoped CTE + joins in TEAM_SQL with the exact pre-fix 209 view-join SQL for parity verification.
+        new_sql = calculator.TEAM_SQL
+        insert_idx = new_sql.index("INSERT INTO agg.team_season_stats")
+        select_idx = new_sql.index("SELECT side.team_id,")
+        conflict_idx = new_sql.index("ON CONFLICT (team_id, competition_season_id)")
+        new_select = new_sql[:insert_idx] + new_sql[select_idx:conflict_idx]
+        old_select = (
+            """WITH side AS (
+  SELECT m.id AS match_id, m.season_id, x.team_id, x.opp_id, x.gf, x.ga, x.home
+  FROM core.matches m
+  CROSS JOIN LATERAL (VALUES (m.home_team_id, m.away_team_id, m.home_score, m.away_score, true),
+                             (m.away_team_id, m.home_team_id, m.away_score, m.home_score, false)) AS x(team_id, opp_id, gf, ga, home)
+  WHERE m.competition_season_id = %(cs)s AND m.season_id = %(sid)s AND m.status = 'finished'
+    AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND x.team_id IS NOT NULL
+    AND (%(all)s OR x.team_id = ANY(%(teams)s::integer[]))
+)
+"""
+            + new_sql[select_idx:conflict_idx]
+            .replace("LEFT JOIN team_match_stats_enriched oe", "LEFT JOIN agg.team_match_stats_enriched oe")
+            .replace("LEFT JOIN team_match_stats_enriched pe", "LEFT JOIN agg.team_match_stats_enriched pe")
+            .replace("LEFT JOIN match_zonal_ppda zp", "LEFT JOIN agg.match_zonal_ppda zp")
+            .replace(
+                "LEFT JOIN match_scoring_scoped sc ON sc.season_id = side.season_id AND sc.match_id = side.match_id",
+                "LEFT JOIN LATERAL (SELECT ms.* FROM agg.match_scoring ms WHERE ms.season_id = side.season_id AND ms.match_id = side.match_id) sc ON true",
+            )
+        )
+        return new_select, old_select
+
+    def test_1_team_sql_exact_bidirectional_parity_with_209_views(self):
+        new_select, old_select = self._legacy_team_select()
+        for label, args in (
+            ("full", {"cs": 1, "sid": 2025, "all": True, "teams": []}),
+            ("one_team_opta", {"cs": 1, "sid": 2025, "all": False, "teams": [10]}),
+            ("one_team_null_stats", {"cs": 1, "sid": 2025, "all": False, "teams": [12]}),
+            ("degenerate_same_team", {"cs": 1, "sid": 2025, "all": False, "teams": [13]}),
+            ("empty_selection", {"cs": 1, "sid": 2025, "all": False, "teams": [9999]}),
+        ):
+            with self.subTest(scope=label):
+                diff_new_minus_old = self.db.execute(f"({new_select}) EXCEPT ALL ({old_select})", args).fetchall()
+                diff_old_minus_new = self.db.execute(f"({old_select}) EXCEPT ALL ({new_select})", args).fetchall()
+                self.assertEqual(diff_new_minus_old, [], f"new minus old mismatch for {label}")
+                self.assertEqual(diff_old_minus_new, [], f"old minus new mismatch for {label}")
+
+    def test_2_team_sql_explain_bounds_match_actions_to_target_edition_and_season(self):
+        new_select, _ = self._legacy_team_select()
+        for label, args, max_action_rows in (
+            ("one_team_pitchapi_only_m2_m3_m4", {"cs": 1, "sid": 2025, "all": False, "teams": [12]}, 0),
+            ("one_team_opta_m1", {"cs": 1, "sid": 2025, "all": False, "teams": [10]}, 15),
+            ("full_edition_cs1", {"cs": 1, "sid": 2025, "all": True, "teams": []}, 20),
+        ):
+            with self.subTest(scope=label):
+                plan = self.db.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + new_select, args).fetchone()[0][0]["Plan"]
+                nodes = []
+                _walk_plan(plan, nodes)
+                action_nodes = [n for n in nodes if "match_actions" in str(n.get("Relation Name") or n.get("Index Name") or "")]
+                # Must never scan season 2024 partition!
+                for n in action_nodes:
+                    self.assertNotIn("2024", str(n.get("Relation Name") or ""), f"scanned wrong season partition: {n}")
+                # Must never scan cs=2's 400 unrelated actions in season 2025!
+                total_action_rows = sum(n.get("Actual Rows", 0) * n.get("Actual Loops", 1) for n in action_nodes)
+                self.assertLessEqual(
+                    total_action_rows,
+                    max_action_rows,
+                    f"TEAM_SQL read {total_action_rows} match_actions rows for {label} (expected <= {max_action_rows})",
+                )
+
+    def test_3_team_sql_noop_preserves_xmin_and_updated_at(self):
+        from vega.calculator import refresh_competition_season
+
+        refresh_competition_season(self.db, 1)
+        before = self.db.execute(
+            "SELECT team_id, xmin::text, updated_at FROM agg.team_season_stats WHERE competition_season_id=1 ORDER BY team_id"
+        ).fetchall()
+        self.assertGreaterEqual(len(before), 4)
+        refresh_competition_season(self.db, 1)
+        after = self.db.execute(
+            "SELECT team_id, xmin::text, updated_at FROM agg.team_season_stats WHERE competition_season_id=1 ORDER BY team_id"
+        ).fetchall()
+        self.assertEqual(before, after, "no-op TEAM_SQL refresh must preserve xmin and updated_at")
+
+    def test_4_keeper_shot_totals_prunes_season_and_keeps_opta_fallback(self):
+        rows = self.db.execute(
+            "SELECT keeper_key, shots, goals, round(xgot::numeric, 2)::float8 FROM api.keeper_shot_totals WHERE season_id=2025 ORDER BY keeper_key"
+        ).fetchall()
+        # 501: 2 valid shots on m1 (shootout + own goal excluded); 502: 1 shot on m1; 503: Opta saves(4)+gc(1)=5
+        self.assertEqual(rows, [(501, 2, 1, 0.75), (502, 1, 0, 0.40), (503, 5, 1, 1.80)])
+        plan = self.db.execute(
+            "EXPLAIN (FORMAT JSON) SELECT shots, goals, xgot FROM api.keeper_shot_totals WHERE season_id=2025"
+        ).fetchone()[0][0]["Plan"]
+        nodes = []
+        _walk_plan(plan, nodes)
+        self.assertFalse(any(n.get("Node Type") == "CTE Scan" for n in nodes), "keeper_shot_totals must not materialize a shared CTE")
+        self.assertFalse(any("2024" in str(n.get("Relation Name") or "") for n in nodes), "keeper_shot_totals must prune 2024 partition")
+
+    def test_5_preview_insights_noop_preserves_updated_at_and_prunes_stale_incrementally(self):
+        from vega import preview_insights
+
+        # Seed team_attacking_zones from m1 actions (team 10 has x>=66.7 actions)
+        with self.db.transaction():
+            preview_insights.refresh_competition_season(self.db, 1, 2025)
+        before = self.db.execute(
+            "SELECT team_id, xmin::text, updated_at FROM agg.team_attacking_zones WHERE competition_season_id=1 ORDER BY team_id"
+        ).fetchall()
+        self.assertTrue(any(r[0] == 10 for r in before))
+        with self.db.transaction():
+            preview_insights.refresh_competition_season(self.db, 1, 2025, teams={10})
+        after = self.db.execute(
+            "SELECT team_id, xmin::text, updated_at FROM agg.team_attacking_zones WHERE competition_season_id=1 ORDER BY team_id"
+        ).fetchall()
+        self.assertEqual(before, after, "no-op preview_insights refresh must preserve xmin and updated_at")
+        # Remove team 10's final-third actions while keeping finished match m1 -> incremental refresh must prune stale row!
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("DELETE FROM core.match_actions WHERE season_id=2025 AND match_id=1 AND team_id=10")
+            preview_insights.refresh_competition_season(self.db, 1, 2025, teams={10})
+            remaining = self.db.execute(
+                "SELECT team_id FROM agg.team_attacking_zones WHERE competition_season_id=1 AND team_id=10"
+            ).fetchall()
+            self.assertEqual(remaining, [], "incremental preview_insights refresh must delete stale team row when evidence disappears")
