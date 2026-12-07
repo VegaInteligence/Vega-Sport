@@ -55,6 +55,20 @@ UNSCOPED_AGG_VIEWS = (
     "agg.match_zonal_ppda",
 )
 
+SCOPED_AGG_VIEWS_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+agg\.(match_scoring|match_xpts)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
+    re.I,
+)
+
+
+def is_safe_search_path(raw_value: str) -> bool:
+    """True only for PostgreSQL-safe SECURITY DEFINER search_path values: pg_catalog, (pg_catalog, pg_temp), or ''."""
+    cleaned = raw_value.strip()
+    if cleaned in ("''", '""'):
+        return True
+    parts = [p.strip().strip("'\"").lower() for p in cleaned.split(",")]
+    return parts in (["pg_catalog"], ["pg_catalog", "pg_temp"], [""])
+
 SQL_CLAUSE_KEYWORDS = frozenset({
     "where", "join", "left", "right", "inner", "outer", "full", "cross",
     "on", "using", "group", "order", "having", "limit", "offset", "union",
@@ -471,6 +485,17 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                                     f"`-- vega:online` migration runs {desc} on pre-existing table `{tm.group(1).lower()}`. Omit `-- vega:online` so deploy.sh stops the worker first.",
                                 )
                             )
+            if re.match(r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\b", stmt, re.I):
+                for m in re.finditer(r"\bPARTITION\s+OF\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
+                    parent_target = m.group(1).lower()
+                    if parent_target not in created_tables:
+                        violations.append(
+                            Violation(
+                                "M2",
+                                path_label,
+                                f"`-- vega:online` migration creates a partition `PARTITION OF {parent_target}` on pre-existing parent table `{parent_target}` (acquires ACCESS EXCLUSIVE lock). Omit `-- vega:online` or use `core.ensure_season_partitions()`.",
+                            )
+                        )
             if re.match(r"^\s*(?:CREATE\s+(?:UNLOGGED\s+)?TABLE|ALTER\s+TABLE)\b", stmt, re.I):
                 for m in re.finditer(r"\bREFERENCES\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", stmt, re.I):
                     ref_target = m.group(1).lower()
@@ -523,12 +548,19 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
         if re.search(r"\bSECURITY\s+DEFINER\b", stmt_outer, re.I):
             fn_name = fn_m.group(1)
             fn_key = fn_name.lower()
-            if not re.search(r"\bSET\s+search_path\s*(?:=|\bTO\b)", stmt_outer, re.I):
+            sp_matches = list(
+                re.finditer(
+                    r"\bSET\s+search_path\s*(?:=|\bTO\b)\s*(.+?)(?=\s+(?:AS|SET|RESET|BEGIN|LANGUAGE|IMMUTABLE|STABLE|VOLATILE|STRICT|CALLED|RETURNS|SECURITY|PARALLEL|COST|ROWS|SUPPORT|LEAKPROOF|NOT|WINDOW|EXTERNAL)\b|$)",
+                    stmt_outer,
+                    re.I | re.S,
+                )
+            )
+            if not sp_matches or not is_safe_search_path(sp_matches[-1].group(1)):
                 violations.append(
                     Violation(
                         "M3",
                         path_label,
-                        f"SECURITY DEFINER function `{fn_name}` must declare `SET search_path = pg_catalog`.",
+                        f"SECURITY DEFINER function `{fn_name}` must declare a safe `SET search_path = pg_catalog` (or `pg_catalog, pg_temp` / `''`).",
                     )
                 )
             paren = _extract_paren_group(stmt_outer, fn_m.end() - 1)
@@ -612,6 +644,38 @@ def check_migrations(root: Path = ROOT) -> list[Violation]:
 # ---------------------------------------------------------------------------
 
 
+def _split_sql_scopes(clean_sql: str) -> list[str]:
+    """Split a SQL query into isolated CTE bodies plus its outer statement using balanced parens."""
+    with_m = re.match(r"^\s*WITH(?:\s+RECURSIVE)?\s+", clean_sql, re.I)
+    if not with_m:
+        return [clean_sql]
+    scopes: list[str] = []
+    pos = with_m.end()
+    cte_head_re = re.compile(
+        r"\s*[a-z_][a-z0-9_]*\s*(?:\([^)]*\)\s*)?AS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(",
+        re.I | re.S,
+    )
+    while pos < len(clean_sql):
+        m = cte_head_re.match(clean_sql, pos)
+        if not m:
+            break
+        paren = _extract_paren_group(clean_sql, m.end() - 1)
+        if paren is None:
+            break
+        body, end_idx = paren
+        scopes.append(body)
+        pos = end_idx + 1
+        comma_m = re.match(r"\s*,", clean_sql[pos:])
+        if comma_m:
+            pos += comma_m.end()
+        else:
+            break
+    outer = clean_sql[pos:].strip()
+    if outer:
+        scopes.append(outer)
+    return scopes if scopes else [clean_sql]
+
+
 def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
     violations: list[Violation] = []
     tree = ast.parse(source)
@@ -650,8 +714,9 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
             r"pass_network_edges|pass_network_nodes|pass_network_teams)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
             re.I,
         )
-        # Split multi-CTE queries roughly at CTE boundaries `), <cte_name> AS (` so one CTE's season_id cannot mask another.
-        cte_chunks = re.split(r"\)\s*,\s*[a-z_][a-z0-9_]*\s+AS\s+(?:MATERIALIZED\s+|NOT\s+MATERIALIZED\s+)?\(", clean, flags=re.I)
+        # Isolate each CTE body and the outer statement via balanced parens so predicates in
+        # one CTE or the outer INSERT/SELECT cannot mask an unscoped read in another CTE.
+        cte_chunks = _split_sql_scopes(clean)
         for chunk in cte_chunks:
             for m_part in part_re.finditer(chunk):
                 tbl = m_part.group(1)
@@ -680,6 +745,34 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                             f"Query reads partitioned table `core.{tbl}` without a constraining `season_id` predicate.",
                         )
                     )
+            # W1/W3: Scoped agg.match_scoring / agg.match_xpts views must constrain BOTH season_id AND match_id.
+            for m_agg in SCOPED_AGG_VIEWS_RE.finditer(chunk):
+                vname = m_agg.group(1)
+                raw_alias = m_agg.group(2)
+                alias = raw_alias if raw_alias and raw_alias.lower() not in SQL_CLAUSE_KEYWORDS else None
+                tail = chunk[m_agg.end() if alias else m_agg.end(1) :]
+                for col in ("season_id", "match_id"):
+                    if alias:
+                        col_re = re.compile(
+                            rf"(?:\b{re.escape(alias)}\.{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                            rf"|(?:=|>=|<=|>|<)\s*{re.escape(alias)}\.{col}\b"
+                            rf"|\bUSING\s*\([^)]*\b{col}\b)",
+                            re.I,
+                        )
+                    else:
+                        col_re = re.compile(
+                            rf"(?:\b(?:WHERE|AND|OR|ON)\b[^;]*\b(?:[a-z_][a-z0-9_]*\.)?{col}\s*(?:=|>=|<=|>|<|\bIN\b|\bBETWEEN\b|\bIS\s+NOT\s+DISTINCT\s+FROM\b)"
+                            rf"|\bUSING\s*\([^)]*\b{col}\b)",
+                            re.I,
+                        )
+                    if not col_re.search(tail):
+                        violations.append(
+                            Violation(
+                                "W1",
+                                path_label,
+                                f"Query reads `agg.{vname}` without a constraining `{col}` predicate (risks full-history view evaluation).",
+                            )
+                        )
     return violations
 
 

@@ -105,19 +105,28 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "multi_target_drop",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.new_t (id int);\nDROP TABLE agg.new_t, core.matches;\n",
             ),
+            (
+                "partition_of_existing_parent",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE core.shots_2099 PARTITION OF core.shots FOR VALUES IN (2099);\n",
+            ),
+            (
+                "partition_if_not_exists_of_existing_parent",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE IF NOT EXISTS core.shots_2099 PARTITION OF core.shots FOR VALUES IN (2099);\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
                 self.assertIn("M2", rules, f"expected M2 violation for {label}")
 
-        # Additive new table + index on that newly created table is valid -- vega:online!
+        # Additive new table + partition/index on that newly created table is valid -- vega:online!
         good_additive = """-- vega:online
 SET LOCAL lock_timeout = '3s';
 CREATE TABLE agg.new_insights (
   competition_season_id integer NOT NULL,
   team_id integer NOT NULL,
   PRIMARY KEY (competition_season_id, team_id)
-);
+) PARTITION BY LIST (competition_season_id);
+CREATE TABLE agg.new_insights_2099 PARTITION OF agg.new_insights FOR VALUES IN (2099);
 CREATE INDEX new_insights_team ON agg.new_insights(team_id);
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_additive.sql", good_additive), [])
@@ -158,7 +167,24 @@ GRANT EXECUTE ON FUNCTION api.fn_good() TO vega_read;
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn.sql", good), [])
 
-        # PostgreSQL also accepts `SET search_path TO ...` syntax.
+        # Unsafe search_path values (pg_temp first, public, DEFAULT, arbitrary schema) MUST fail M3!
+        for label, bad_sp in (
+            ("pg_temp_first", "pg_temp, pg_catalog"),
+            ("public_included", "pg_catalog, public"),
+            ("default_path", "DEFAULT"),
+            ("custom_schema", "core, pg_catalog"),
+        ):
+            with self.subTest(search_path=label):
+                sql_bad_sp = f"""-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_unsafe_{label}() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = {bad_sp} AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_unsafe_{label}() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.fn_unsafe_{label}() TO vega_read;
+"""
+                self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", sql_bad_sp)})
+
+        # PostgreSQL also accepts `SET search_path TO ...` syntax and `pg_catalog, pg_temp` (pg_temp last).
         good_to = """-- vega:online
 SET LOCAL lock_timeout = '3s';
 CREATE OR REPLACE FUNCTION api.fn_good_to() RETURNS integer
@@ -167,6 +193,14 @@ REVOKE ALL ON FUNCTION api.fn_good_to() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION api.fn_good_to() TO vega_read;
 """
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn_to.sql", good_to), [])
+        good_pgtemp_last = """-- vega:online
+SET LOCAL lock_timeout = '3s';
+CREATE OR REPLACE FUNCTION api.fn_good_pgtemp() RETURNS integer
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 1 $$;
+REVOKE ALL ON FUNCTION api.fn_good_pgtemp() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.fn_good_pgtemp() TO vega_read;
+"""
+        self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_goodfn_pgtemp.sql", good_pgtemp_last), [])
 
         # Two overloads: revoking only the integer overload MUST still flag the unrevoked text overload!
         two_overloads_bad = """-- vega:online
@@ -205,9 +239,27 @@ SELECT * FROM all_shots;
         self.assertEqual(db_guardrails.check_migration_text("backend/sql/225_fn_grant.sql", good_fn_grant), [])
 
     def test_07_worker_sql_rules_w1_to_w6_catch_regressions(self):
-        # W1: unscoped agg view join
+        # W1: unscoped agg view join (incl. agg.match_scoring missing season_id or match_id scope,
+        # even when it is the final CTE before an outer query reusing the same alias `ms`).
         bad_w1 = 'TEAM_SQL = "SELECT * FROM core.matches m LEFT JOIN agg.team_match_stats_enriched e ON e.match_id = m.id"'
         self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w1)})
+        bad_w1_ms = (
+            'TEAM_SQL = "WITH match_scoring_scoped AS MATERIALIZED (SELECT ms.* FROM agg.match_scoring ms) '
+            'SELECT * FROM core.matches cm LEFT JOIN match_scoring_scoped ms ON ms.season_id = cm.season_id AND ms.match_id = cm.id"'
+        )
+        self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w1_ms)})
+        bad_w1_ms_nomatch = 'TEAM_SQL = "SELECT ms.* FROM agg.match_scoring ms WHERE ms.season_id = %(sid)s"'
+        self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w1_ms_nomatch)})
+        good_w1_ms = 'TEAM_SQL = "SELECT ms.* FROM agg.match_scoring ms WHERE ms.season_id = %(sid)s AND ms.match_id = ANY(%(mids)s)"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w1_ms), [])
+        # Also verify removing the WHERE predicates directly from live calculator.py's match_scoring_scoped CTE is caught.
+        calc_src = (db_guardrails.ROOT / "backend/vega/calculator.py").read_text()
+        mutated_calc = calc_src.replace(
+            "  WHERE ms.season_id = %(sid)s\n    AND ms.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))\n",
+            "",
+        )
+        self.assertNotEqual(mutated_calc, calc_src)
+        self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", mutated_calc)})
 
         # W2: upsert without IS DISTINCT FROM fails, while f-string interpolating ONLY the guard passes!
         bad_w2 = 'SQL = "INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts"'
@@ -307,19 +359,21 @@ class LiveSchemaGuardrailsTest(unittest.TestCase):
         db.close()
 
     def test_1_every_security_definer_function_pins_search_path(self):
-        bad = self.db.execute(
-            """SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+        rows = self.db.execute(
+            """SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')',
+                      coalesce(p.proconfig, ARRAY[]::text[])
                FROM pg_proc p
                JOIN pg_namespace n ON n.oid = p.pronamespace
                WHERE n.nspname IN ('api', 'agg', 'core', 'ops')
                  AND p.prosecdef IS TRUE
-                 AND NOT EXISTS (
-                   SELECT 1 FROM unnest(coalesce(p.proconfig, ARRAY[]::text[])) cfg
-                   WHERE cfg LIKE 'search_path=%'
-                 )
                ORDER BY 1"""
         ).fetchall()
-        self.assertEqual(bad, [], f"SECURITY DEFINER functions missing SET search_path: {bad}")
+        bad = []
+        for fn, cfg in rows:
+            sp_entries = [entry.split("=", 1)[1] for entry in cfg if entry.startswith("search_path=")]
+            if not sp_entries or not db_guardrails.is_safe_search_path(sp_entries[-1]):
+                bad.append((fn, cfg))
+        self.assertEqual(bad, [], f"SECURITY DEFINER functions with missing or unsafe search_path: {bad}")
 
     def test_2_every_api_view_is_readable_by_vega_read_and_definer_safe(self):
         views = [
