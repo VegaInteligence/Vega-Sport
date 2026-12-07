@@ -346,10 +346,15 @@ SELECT * FROM all_shots;
         self.assertNotEqual(mutated_calc, calc_src)
         self.assertIn("W1", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", mutated_calc)})
 
-        # W2: upsert without IS DISTINCT FROM fails (including outer upsert after a guarded CTE upsert),
-        # while f-string interpolating ONLY the guard passes!
+        # W2: upsert without top-level conflict-update WHERE IS DISTINCT FROM fails (including
+        # outer upsert after a guarded CTE upsert, IS DISTINCT FROM inside SET expression, or
+        # nested subquery WHERE inside SET), while f-string interpolating ONLY the guard passes!
         bad_w2 = 'SQL = "INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts"'
         self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2)})
+        bad_w2_set_expr = 'SQL = "INSERT INTO agg.example AS t(id, val) VALUES (1, true) ON CONFLICT (id) DO UPDATE SET val = (t.val IS DISTINCT FROM EXCLUDED.val)"'
+        self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2_set_expr)})
+        bad_w2_subq_where = 'SQL = "INSERT INTO agg.example AS t(id, val) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET val = (SELECT x FROM u WHERE u.a IS DISTINCT FROM u.b)"'
+        self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w2_subq_where)})
         bad_w2_cte_plus_outer = (
             'SQL = "WITH first_up AS ('
             'INSERT INTO agg.standings(id, pts) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET pts = EXCLUDED.pts WHERE agg.standings.pts IS DISTINCT FROM EXCLUDED.pts RETURNING id'
@@ -359,17 +364,24 @@ SELECT * FROM all_shots;
         good_w2_fstring = 'SQL = f"INSERT INTO agg.example(id, val) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE {_distinct_guard(\'target\', [\'val\'])}"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w2_fstring), [])
 
-        # W3: partitioned core table without a constraining season_id predicate (including projection-only & multi-CTE leak)
+        # W3: partitioned core table without a constraining season_id predicate (including projection-only,
+        # multi-CTE leak, UNION/INTERSECT/EXCEPT branch leak, and nested subquery leak)
         bad_w3 = 'SQL = "SELECT count(*) FROM core.match_actions WHERE match_id = 1"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w3)})
         bad_w3_proj = 'SQL = "SELECT season_id, match_id FROM core.shots WHERE match_id = %(mid)s"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_proj)})
         bad_w3_cte = 'SQL = "WITH a AS (SELECT id FROM core.matches WHERE season_id = %(sid)s), b AS (SELECT s.match_id FROM core.shots s WHERE s.match_id = 1) SELECT * FROM b"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_cte)})
+        bad_w3_union = 'SQL = "SELECT s.match_id FROM core.shots s UNION ALL SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_union)})
+        bad_w3_subq = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.match_id IN (SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s)"'
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", bad_w3_subq)})
         bad_w3_lineups = 'SQL = "SELECT l.match_id, l.team_id, l.formation FROM core.lineups l WHERE l.match_id = ANY(%(mids)s)"'
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", bad_w3_lineups)})
         good_w3 = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3), [])
+        good_w3_union = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s UNION ALL SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_union), [])
         good_w3_unaliased = 'SQL = "SELECT match_id FROM core.shots WHERE season_id = %(sid)s AND match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_unaliased), [])
 
@@ -389,6 +401,11 @@ def process_cohorts(conn):
         rules_w5 = {v.rule for v in db_guardrails.check_models_source("backend/vega/models.py", bad_w5)}
         self.assertIn("W5", rules_w5)
         self.assertIn("W2", rules_w5)
+        bad_w5_set_distinct = """
+def refresh_player_index(conn, season):
+    conn.execute("INSERT INTO agg.player_index AS t VALUES (1, true) ON CONFLICT (player_id, season_id) DO UPDATE SET flag = (t.flag IS DISTINCT FROM EXCLUDED.flag)")
+"""
+        self.assertIn("W2", {v.rule for v in db_guardrails.check_models_source("backend/vega/models.py", bad_w5_set_distinct)})
 
         # W6: unguarded or inverted-polarity self._dirty inside _save_matches_once fails,
         # while nested inner condition inside positive status guard passes.

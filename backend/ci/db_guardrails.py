@@ -819,6 +819,180 @@ def check_migrations(root: Path = ROOT) -> list[Violation]:
 # ---------------------------------------------------------------------------
 
 
+def _find_top_level_keyword(sql_text: str, keyword: str, start: int = 0) -> int | None:
+    """Return the index of the first top-level (depth 0, outside quotes) SQL keyword, or None."""
+    kw = keyword.upper()
+    kw_len = len(kw)
+    depth = 0
+    i, n = start, len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql_text[i] == "'":
+                    if i + 1 < n and sql_text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql_text[i] == '"':
+                    if i + 1 < n and sql_text[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and sql_text[i : i + kw_len].upper() == kw:
+            before_ok = i == 0 or not (sql_text[i - 1].isalnum() or sql_text[i - 1] == "_")
+            after_pos = i + kw_len
+            after_ok = after_pos >= n or not (sql_text[after_pos].isalnum() or sql_text[after_pos] == "_")
+            if before_ok and after_ok:
+                return i
+        i += 1
+    return None
+
+
+def _has_conflict_update_distinct_guard(scope: str) -> bool:
+    """True iff an ON CONFLICT ... DO UPDATE SET scope has a top-level WHERE clause with IS DISTINCT FROM."""
+    m_upd = re.search(r"\bDO\s+UPDATE\s+SET\b", scope, re.I)
+    if not m_upd:
+        return True
+    tail = scope[m_upd.end() :]
+    ret_idx = _find_top_level_keyword(tail, "RETURNING")
+    if ret_idx is not None:
+        tail = tail[:ret_idx]
+    where_idx = _find_top_level_keyword(tail, "WHERE")
+    if where_idx is None:
+        return False
+    where_clause = tail[where_idx + len("WHERE") :]
+    return bool(re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", where_clause, re.I))
+
+
+def _split_top_level_set_ops(sql_block: str) -> list[str]:
+    """Split a SQL query block on top-level UNION / INTERSECT / EXCEPT set operations."""
+    parts: list[str] = []
+    depth = 0
+    seg_start = 0
+    i, n = 0, len(sql_block)
+    set_op_re = re.compile(r"\b(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?\b", re.I)
+    while i < n:
+        ch = sql_block[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql_block[i] == "'":
+                    if i + 1 < n and sql_block[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql_block[i] == '"':
+                    if i + 1 < n and sql_block[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and ch in "uUiIeE":
+            before_ok = i == 0 or not (sql_block[i - 1].isalnum() or sql_block[i - 1] == "_")
+            if before_ok:
+                m = set_op_re.match(sql_block, i)
+                if m:
+                    seg = sql_block[seg_start:i].strip()
+                    if seg:
+                        parts.append(seg)
+                    seg_start = m.end()
+                    i = m.end()
+                    continue
+        i += 1
+    tail = sql_block[seg_start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts if parts else [sql_block]
+
+
+def _isolate_query_blocks(sql_block: str) -> list[str]:
+    """Split a scope into independent query blocks across set operations and nested SELECT/WITH subqueries."""
+    out: list[str] = []
+    for branch in _split_top_level_set_ops(sql_block):
+        # Extract parenthesized subqueries starting with SELECT or WITH so their internal predicates
+        # cannot leak into the enclosing block, while recursively inspecting each subquery block.
+        masked: list[str] = []
+        subqueries: list[str] = []
+        i, n = 0, len(branch)
+        while i < n:
+            ch = branch[i]
+            if ch == "'":
+                j = i + 1
+                while j < n:
+                    if branch[j] == "'":
+                        if j + 1 < n and branch[j + 1] == "'":
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                masked.append(branch[i:j])
+                i = j
+            elif ch == '"':
+                j = i + 1
+                while j < n:
+                    if branch[j] == '"':
+                        if j + 1 < n and branch[j + 1] == '"':
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                masked.append(branch[i:j])
+                i = j
+            elif ch == "(":
+                paren = _extract_paren_group(branch, i)
+                if paren is not None and re.match(r"^\s*(?:SELECT|WITH)\b", paren[0], re.I):
+                    inner, end_idx = paren
+                    subqueries.append(inner)
+                    masked.append("(__subq__)")
+                    i = end_idx + 1
+                    continue
+                masked.append(ch)
+                i += 1
+            else:
+                masked.append(ch)
+                i += 1
+        outer_masked = "".join(masked).strip()
+        if outer_masked:
+            out.append(outer_masked)
+        for sub in subqueries:
+            for sc in _split_sql_scopes(sub):
+                out.extend(_isolate_query_blocks(sc))
+    return out
+
+
 def _split_sql_scopes(clean_sql: str) -> list[str]:
     """Split a SQL query into isolated CTE bodies plus its outer statement using balanced parens."""
     with_m = re.match(r"^\s*WITH(?:\s+RECURSIVE)?\s+", clean_sql, re.I)
@@ -869,14 +1043,12 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 )
         # Isolate every SQL statement and CTE body so each upsert & read is checked independently.
         scopes = [sc for sql_stmt in split_sql_statements(clean) for sc in _split_sql_scopes(sql_stmt)]
-        # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must independently guard with IS DISTINCT FROM.
+        # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must guard in its top-level WHERE clause.
         for scope in scopes:
             if re.search(r"\bINSERT\s+INTO\s+agg\.[a-z_][a-z0-9_]*\b", scope, re.I) and re.search(
                 r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", scope, re.I | re.S
             ):
-                after_update = re.split(r"\bDO\s+UPDATE\s+SET\b", scope, maxsplit=1, flags=re.I)[1]
-                after_update = re.split(r"\bRETURNING\b", after_update, maxsplit=1, flags=re.I)[0]
-                if not re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", after_update, re.I):
+                if not _has_conflict_update_distinct_guard(scope):
                     violations.append(
                         Violation(
                             "W2",
@@ -884,7 +1056,8 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                             "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
                         )
                     )
-        # W3: Every partitioned core.* fact table read must constrain season_id in a predicate (not just SELECT projection).
+        # W3: Every partitioned core.* fact table read must constrain season_id in its own query block
+        # (isolated across CTEs, UNION/INTERSECT/EXCEPT set operations, and nested subqueries).
         part_re = re.compile(
             r"\b(?:FROM|JOIN)\s+core\.(match_actions|match_events|match_momentum|shots|lineups|lineup_players|"
             r"opta_lineup_details|opta_player_xmetrics|opta_player_match_extra|opta_shot_aggregates|"
@@ -893,7 +1066,8 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
             r"pass_network_edges|pass_network_nodes|pass_network_teams)\b(?:\s+(?:AS\s+)?([a-z_][a-z0-9_]*))?",
             re.I,
         )
-        for chunk in scopes:
+        query_blocks = [blk for sc in scopes for blk in _isolate_query_blocks(sc)]
+        for chunk in query_blocks:
             for m_part in part_re.finditer(chunk):
                 tbl = m_part.group(1)
                 raw_alias = m_part.group(2)
@@ -990,14 +1164,12 @@ def check_models_source(path_label: str, source: str) -> list[Violation]:
             for sql_stmt in split_sql_statements(clean):
                 for scope in _split_sql_scopes(sql_stmt):
                     if re.search(r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", scope, re.I | re.S):
-                        after_update = re.split(r"\bDO\s+UPDATE\s+SET\b", scope, maxsplit=1, flags=re.I)[1]
-                        after_update = re.split(r"\bRETURNING\b", after_update, maxsplit=1, flags=re.I)[0]
-                        if not re.search(r"\bIS\s+DISTINCT\s+FROM\b|_distinct_guard\s*\(", after_update, re.I):
+                        if not _has_conflict_update_distinct_guard(scope):
                             violations.append(
                                 Violation(
                                     "W2",
                                     path_label,
-                                    "`refresh_player_index()` upsert must include `IS DISTINCT FROM` to prevent no-op row rewrites.",
+                                    "`refresh_player_index()` upsert must include a `WHERE ... IS DISTINCT FROM` no-op guard.",
                                 )
                             )
     fn_proc = _find_function_node(tree, "process_cohorts")
