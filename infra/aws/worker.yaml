@@ -39,6 +39,10 @@ Parameters:
     Type: String
     Default: ''
     Description: SSM parameter of the China partner highlights API key (Migu Video / iQIYI Sports / Bilibili); empty to leave off
+  ChinaHighlightsApiBaseParameter:
+    Type: String
+    Default: ''
+    Description: SSM parameter of the China partner highlights HTTPS API base URL; empty to leave off
   ArchiveSourcesBucket:
     Type: String
     Default: ''
@@ -77,6 +81,7 @@ Conditions:
   HasYoutubeApi: !Not [!Equals [!Ref YoutubeApiKeyParameter, '']]
   HasVkApi: !Not [!Equals [!Ref VkApiTokenParameter, '']]
   HasChinaHighlightsApi: !Not [!Equals [!Ref ChinaHighlightsApiKeyParameter, '']]
+  HasChinaHighlightsApiBase: !Not [!Equals [!Ref ChinaHighlightsApiBaseParameter, '']]
 Resources:
   Repository:
     Type: AWS::ECR::Repository
@@ -122,6 +127,7 @@ Resources:
                   - !If [HasYoutubeApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${YoutubeApiKeyParameter}', !Ref AWS::NoValue]
                   - !If [HasVkApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${VkApiTokenParameter}', !Ref AWS::NoValue]
                   - !If [HasChinaHighlightsApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiKeyParameter}', !Ref AWS::NoValue]
+                  - !If [HasChinaHighlightsApiBase, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiBaseParameter}', !Ref AWS::NoValue]
               - Effect: Allow
                 Action: ['secretsmanager:GetSecretValue']
                 Resource: !ImportValue vega-v2-db-master-secret
@@ -251,6 +257,10 @@ Resources:
               - HasChinaHighlightsApi
               - {Name: V2_CHINA_HIGHLIGHTS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiKeyParameter}'}
               - !Ref AWS::NoValue
+            - !If
+              - HasChinaHighlightsApiBase
+              - {Name: V2_CHINA_HIGHLIGHTS_API_BASE, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiBaseParameter}'}
+              - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: daily}
@@ -304,6 +314,10 @@ Resources:
             - !If
               - HasChinaHighlightsApi
               - {Name: V2_CHINA_HIGHLIGHTS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiKeyParameter}'}
+              - !Ref AWS::NoValue
+            - !If
+              - HasChinaHighlightsApiBase
+              - {Name: V2_CHINA_HIGHLIGHTS_API_BASE, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ChinaHighlightsApiBaseParameter}'}
               - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs

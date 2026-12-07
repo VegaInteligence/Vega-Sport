@@ -237,7 +237,7 @@ class Run:
 # known: FAILURE_MODES_OPTIMISATIONS.md GH157, GH340): the image built and pushed before anything stops; counts saved,
 # then merged stop + candidate template/image at 0, migrations, services started; Wave 1 (live || api-pkg + waf),
 # read API, Wave 2 (edge-logs || alerts || alerts-edge), then verification probes.
-WORKER = ("ImageTag", "TaskImageTag", "DesiredCount", "BackfillDesiredCount", "ArchiveSourcesBucket", "OddsApiKeyParameter", "YoutubeApiKeyParameter", "VkApiTokenParameter", "ChinaHighlightsApiKeyParameter", "SecretsRevision",
+WORKER = ("ImageTag", "TaskImageTag", "DesiredCount", "BackfillDesiredCount", "ArchiveSourcesBucket", "OddsApiKeyParameter", "YoutubeApiKeyParameter", "VkApiTokenParameter", "ChinaHighlightsApiKeyParameter", "ChinaHighlightsApiBaseParameter", "SecretsRevision",
           "TemplateDigest")
 LIVE_BRANCH = [
     ("python3", "infra/aws/package_api.py <tmp>/live-package live"),

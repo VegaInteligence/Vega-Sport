@@ -532,7 +532,13 @@ def services_after(state, stack, before_params, before_sha):
         service = state.setdefault("services", {}).setdefault(name, {"desired": 0, "revision": 0, "starts": 0, "stops": 0,
                                                                        "replacements": 0, "image": None, "timeline": []})
         keys = ["ImageTag", "SecretsRevision"] + (
-            ["OddsApiKeyParameter", "YoutubeApiKeyParameter", "VkApiTokenParameter", "ChinaHighlightsApiKeyParameter"]
+            [
+                "OddsApiKeyParameter",
+                "YoutubeApiKeyParameter",
+                "VkApiTokenParameter",
+                "ChinaHighlightsApiKeyParameter",
+                "ChinaHighlightsApiBaseParameter",
+            ]
             if name == "worker"
             else []
         )

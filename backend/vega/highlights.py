@@ -76,9 +76,9 @@ _REJECT_CATEGORY_RE = re.compile(
     r"\b("
     r"women|women's|womens|feminin\w*|femenin\w*|femminil\w*|frauen|vrouwen|dames|"
     r"uwcl|arkema|wsl|nwsl|liga\s+f|serie\s+a\s+femminile|"
-    r"u-?1[56789]|u-?2[0123]|sub-?1[79]|sub-?2[013]|youth\s+league|primavera|castilla|"
+    r"u[\s-]?1[56789]|u[\s-]?2[0123]|sub[\s-]?1[79]|sub[\s-]?2[013]|youth\s+league|primavera|castilla|"
     r"barca\s+atletic|b\s+team|reserves?|"
-    r"esports?|e-?sports?|ea\s*fc|eafc|fc\s*2[4567]|fifa\s*2[34567]|efootball|"
+    r"esports?|e[\s-]?sports?|ea\s*fc|eafc|fc\s*2[4567]|fifa\s*2[34567]|efootball|"
     r"nba|nfl|nhl|mlb|formula\s*1|f1\b|motogp|ufc|boxing|tennis|rugby|top\s*14|"
     r"handball|basketball|basket\b|betclic\s+elite|euroleague|pro\s+a|volleyball|pga\s+tour|golf|wwe|mma|cyclisme|padel"
     r")\b",
@@ -696,7 +696,8 @@ def score_match(video, fixture):
     (hs, he, _), (as_, ae, _) = pair
     home_first = hs < as_
 
-    # Score verification: if the title explicitly states a score, it must agree with the fixture.
+    # Score verification: if the title explicitly states a score, it must agree with the fixture
+    # in the same team order as the title (so "Chelsea 2-1 Arsenal" never matches Arsenal 2-1 Chelsea).
     title_scores = extract_scores(video.title)
     score_bonus = 0.0
     if title_scores and fixture.home_score is not None and fixture.away_score is not None:
@@ -708,11 +709,11 @@ def score_match(video, fixture):
             else None
         )
         pen_reversed = (pen_expected[1], pen_expected[0]) if pen_expected else None
-        if expected in title_scores:
-            score_bonus = 0.35
-        elif not home_first and reversed_expected in title_scores:
-            score_bonus = 0.25
-        elif pen_expected and (pen_expected in title_scores or (not home_first and pen_reversed in title_scores)):
+        oriented_expected = expected if home_first else reversed_expected
+        oriented_pen = (pen_expected if home_first else pen_reversed) if pen_expected else None
+        if oriented_expected in title_scores:
+            score_bonus = 0.35 if home_first else 0.25
+        elif oriented_pen and oriented_pen in title_scores:
             score_bonus = 0.25
         else:
             return None

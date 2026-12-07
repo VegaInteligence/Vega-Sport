@@ -401,17 +401,23 @@ class MatcherTest(unittest.TestCase):
         fix = _fixture(home_name="Real Madrid", away_name="FC Barcelona", home_score=2, away_score=1)
         bad_cases = [
             _video(title="Real Madrid 0-4 Barcelona | Highlights"),
+            _video(title="Barcelona 2-1 Real Madrid | Highlights"),
             _video(title="Real Madrid vs Barcelona Highlights #shorts", duration_seconds=45),
             _video(title="Real Madrid vs Barcelona Highlights", is_short=True, duration_seconds=None),
             _video(title="Real Madrid Femenino vs Barcelona Women | Highlights"),
             _video(title="Real Madrid U19 vs Barcelona U19 | UEFA Youth League Highlights"),
+            _video(title="Real Madrid U-19 2-1 Barcelona U-19 | Highlights"),
+            _video(title="Real Madrid Sub-21 2-1 Barcelona Sub-21 | Highlights"),
             _video(title="Real Madrid vs Barcelona | Conférence de presse d'après-match"),
             _video(title="Real Madrid vs Barcelona | EA FC 27 Simulation Highlights"),
+            _video(title="Real Madrid vs Barcelona | E-Sports Highlights"),
             _video(title="Real Madrid vs Barcelona | Full Match Replay", duration_seconds=5400),
             _video(title="Real Madrid vs Barcelona | Preview", published_at=KICKOFF - timedelta(hours=2)),
         ]
         for vid in bad_cases:
             self.assertIsNone(score_match(vid, fix), f"Expected rejection for {vid.title!r}")
+        # Away-first title with matching reversed score (1-2 for Real Madrid 2-1 Barcelona) is still accepted.
+        self.assertIsNotNone(score_match(_video(title="Barcelona 1-2 Real Madrid | Highlights"), fix))
 
     def test_rejects_pre_filter_reasons(self):
         self.assertEqual(is_rejected_video(_video(duration_seconds=30))[1], "too_short")
