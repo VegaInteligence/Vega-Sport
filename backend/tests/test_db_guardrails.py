@@ -177,6 +177,14 @@ class StaticDbGuardrailsTest(unittest.TestCase):
                 "attach_existing_child_to_new_parent",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TABLE agg.guard_parent (LIKE core.team_seasons) PARTITION BY LIST(team_id);\nALTER TABLE agg.guard_parent ATTACH PARTITION core.team_seasons DEFAULT;\n",
             ),
+            (
+                "create_trigger_on_existing_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE TRIGGER guard_new BEFORE INSERT ON core.matches FOR EACH ROW EXECUTE FUNCTION core.protect_attested_archive_match();\n",
+            ),
+            (
+                "drop_trigger_on_existing_table",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nDROP TRIGGER IF EXISTS guard_old ON core.matches;\n",
+            ),
         ):
             with self.subTest(case=label):
                 rules = {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)}
@@ -358,6 +366,10 @@ GRANT EXECUTE ON FUNCTION api.ov(integer) TO vega_read;
                 "alter_fn_reset_search_path",
                 "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE FUNCTION api.guard_rst() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;\nREVOKE ALL ON FUNCTION api.guard_rst() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.guard_rst() TO vega_read;\nALTER FUNCTION api.guard_rst() RESET search_path;\n",
             ),
+            (
+                "single_quoted_body_spoofs_search_path",
+                "-- vega:online\nSET LOCAL lock_timeout='3s';\nCREATE FUNCTION api.guard_sq() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT ''SET search_path = pg_catalog''';\nREVOKE ALL ON FUNCTION api.guard_sq() FROM PUBLIC;\nGRANT EXECUTE ON FUNCTION api.guard_sq() TO vega_read;\n",
+            ),
         ):
             with self.subTest(grant_case=label):
                 self.assertIn("M3", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/225_{label}.sql", bad_sql)})
@@ -494,8 +506,15 @@ SELECT * FROM all_shots;
         self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/preview_insights.py", mutated_pi_taut)})
         good_w3 = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3), [])
-        good_w3_union = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s UNION ALL SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s"'
+        good_w3_union = 'SQL = "SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s UNION ALL SELECT s.match_id FROM core.shots s WHERE s.season_id = %(sid)s AND s.match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_union), [])
+        # Live calculator.py mutation: removing match_id bound from picked_shots_agg MUST fail W3!
+        mutated_calc_shots = calc_src.replace(
+            "    AND sh.match_id = ANY(ARRAY(SELECT match_id FROM picked_matches))\n",
+            "",
+        )
+        self.assertNotEqual(mutated_calc_shots, calc_src)
+        self.assertIn("W3", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/calculator.py", mutated_calc_shots)})
         good_w3_unaliased = 'SQL = "SELECT match_id FROM core.shots WHERE season_id = %(sid)s AND match_id = %(mid)s"'
         self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/calculator.py", good_w3_unaliased), [])
         good_w3_unaliased_reversed = 'SQL = "SELECT match_id FROM core.shots WHERE %(sid)s = season_id AND match_id = %(mid)s"'

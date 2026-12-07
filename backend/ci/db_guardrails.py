@@ -745,8 +745,28 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                     rf"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:{PG_IDENT}\s+)?ON\s+(?:ONLY\s+)?({PG_QUAL_NAME})(?![a-z0-9_\"])",
                     "blocking CREATE INDEX",
                 ),
+                (
+                    rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\b.+?\bON\s+({PG_QUAL_NAME})(?![a-z0-9_\"])",
+                    "CREATE TRIGGER",
+                ),
+                (
+                    rf"\bDROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?{PG_IDENT}\s+ON\s+({PG_QUAL_NAME})(?![a-z0-9_\"])",
+                    "DROP TRIGGER",
+                ),
+                (
+                    rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?RULE\s+{PG_IDENT}\s+AS\s+ON\s+\w+\s+TO\s+({PG_QUAL_NAME})(?![a-z0-9_\"])",
+                    "CREATE RULE",
+                ),
+                (
+                    rf"\bDROP\s+RULE\s+(?:IF\s+EXISTS\s+)?{PG_IDENT}\s+ON\s+({PG_QUAL_NAME})(?![a-z0-9_\"])",
+                    "DROP RULE",
+                ),
+                (
+                    rf"\b(?:CREATE|DROP)\s+POLICY\s+(?:IF\s+EXISTS\s+)?{PG_IDENT}\s+ON\s+({PG_QUAL_NAME})(?![a-z0-9_\"])",
+                    "CREATE/DROP POLICY",
+                ),
             ):
-                for m in re.finditer(pattern, stmt, re.I):
+                for m in re.finditer(pattern, stmt, re.I | re.S):
                     target = _qualify_table(m.group(1))
                     if target not in created_tables:
                         violations.append(
@@ -972,8 +992,11 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
             re.I,
         )
         if fn_m:
-            # Strip dollar-quoted body so comments/strings inside the body never spoof header attributes.
+            # Strip all supported function body forms (dollar-quoted, single-quoted AS '...', and
+            # SQL-standard BEGIN ATOMIC ... END) so body text never spoofs header attributes.
             stmt_outer = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*|)\$.*?\$\1\$", " ", stmt, flags=re.S)
+            stmt_outer = re.sub(r"\bAS\s+'(?:[^']|'')*'(?:\s*,\s*'(?:[^']|'')*')*", " AS ", stmt_outer, flags=re.I | re.S)
+            stmt_outer = re.sub(r"\bBEGIN\s+ATOMIC\b.*$", " ", stmt_outer, flags=re.I | re.S)
             fn_name = _normalize_pg_name(fn_m.group(1))
             fn_key = fn_name.lower()
             fn_schema = fn_key.split(".", 1)[0] if "." in fn_key else ""
@@ -1581,14 +1604,15 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                 alias = raw_alias if raw_alias and raw_alias.lower() not in SQL_CLAUSE_KEYWORDS else None
                 # When optional alias matched a SQL clause keyword (e.g. WHERE), keep that keyword in tail!
                 tail = chunk[m_part.end() if alias else m_part.end(1) :]
-                if not _has_constraining_col_predicate(tail, "season_id", alias):
-                    violations.append(
-                        Violation(
-                            "W3",
-                            path_label,
-                            f"Query reads partitioned table `core.{tbl}` without a constraining `season_id` predicate.",
+                for col in ("season_id", "match_id"):
+                    if not _has_constraining_col_predicate(tail, col, alias):
+                        violations.append(
+                            Violation(
+                                "W3",
+                                path_label,
+                                f"Query reads partitioned table `core.{tbl}` without a constraining `{col}` predicate.",
+                            )
                         )
-                    )
             # W1/W3: Scoped agg.match_scoring / agg.match_xpts views must constrain BOTH season_id AND match_id.
             for m_agg in SCOPED_AGG_VIEWS_RE.finditer(chunk):
                 vname = m_agg.group(1)
