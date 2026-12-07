@@ -1564,11 +1564,20 @@ ON CONFLICT (match_id) DO UPDATE SET season_id = EXCLUDED.season_id, home_win = 
   home_elo = EXCLUDED.home_elo, away_elo = EXCLUDED.away_elo, home_form = EXCLUDED.home_form, away_form = EXCLUDED.away_form,
   model_version = EXCLUDED.model_version, kickoff_at = EXCLUDED.kickoff_at, computed_at = EXCLUDED.computed_at"""
 
+LOG_EDITIONS = LOG.replace(
+    "WHERE f.season_id = %s AND k.at > clock.at AND k.at <= %s",
+    "WHERE f.season_id = %s AND m.competition_season_id = ANY(%s) AND k.at > clock.at AND k.at <= %s",
+)
 
-def refresh(conn, season):
+
+def refresh(conn, season, *, editions=None):
     """The forecasts and projections of a season in progress (after power.refresh_elo);
     returns (matches forecast, leagues projected). A season with nothing left to play
-    keeps none."""
+    keeps none. When `editions` is given, only those competition_season_ids are simulated,
+    deleted, and rewritten, preserving every other edition's forecasts and projections."""
+    edition_set = None if editions is None else frozenset(editions)
+    if edition_set is not None and not edition_set:
+        return 0, 0
     with conn.transaction():
         observed = conn.execute(FITTED).fetchall()
         nat_observed = conn.execute(FITTED_NATIONS).fetchall()
@@ -1653,7 +1662,8 @@ def refresh(conn, season):
         cases = [(delta(row[0], row[1], row[2]), home[0] - away[0], home[1] - away[1], row[3], row[4])
                  for row, (home, away) in zip(observed, before) if home and away]
         weights = fit_form(cases, model)
-    upcoming = [r for r in rows if r[5] == "not_started" and r[2] in strengths and r[3] in strengths
+    upcoming = [r for r in rows if (edition_set is None or r[1] in edition_set)
+                and r[5] == "not_started" and r[2] in strengths and r[3] in strengths
                 and not (r[11] and r[10] is not None and r[10] < now - STALE_AFTER)]
     forecasts = []
     for r in upcoming if model else []:
@@ -1695,8 +1705,13 @@ def refresh(conn, season):
         brackets = knockout_state(conn.execute(KNOCKOUT, (sorted(phases),)).fetchall()) if phases else {}
         cup_rows = conn.execute(CUP_MATCHES, (season,)).fetchall()
         nations_rows = conn.execute(NATIONS_MATCHES, (season,)).fetchall()
+    if edition_set is not None:
+        cup_rows = [r for r in cup_rows if r[0] in edition_set]
+        nations_rows = [r for r in nations_rows if r[0] in edition_set]
     leagues = {}
     for edition, (table, games) in sorted(league_state(rows, held, phases).items()) if model else []:
+        if edition_set is not None and edition not in edition_set:
+            continue
         if edition in phases:
             # A cup over, or with a club the Elo does not rate (its ties would be replayed at a
             # strength of 0), has no projection.
@@ -1709,19 +1724,42 @@ def refresh(conn, season):
             leagues[edition] = (table, simulate(table, games, model, strengths, seed=edition))
     # The domestic knockout cups whose next round is drawn (VI-19, 124): their rounds, from the one in play.
     for edition, odds in (knockout_projections(cup_rows, model, strengths, now.date()) if model else {}).items():
+        if edition_set is not None and edition not in edition_set:
+            continue
         leagues[edition] = ({}, {team: {"positions": [], "points": 0.0, "stages": shares} for team, shares in odds.items()})
     # The Nations League (VI-19, 125): each group's places, then League A's knockout.
     for edition, projection in (nations_projections(nations_rows, model, strengths, now.date()) if model else {}).items():
+        if edition_set is not None and edition not in edition_set:
+            continue
         leagues[edition] = projection
+    edition_list = sorted(edition_set) if edition_set is not None else None
     with conn.transaction():
-        conn.execute("DELETE FROM agg.match_forecasts WHERE season_id = %s", (season,))
-        # PN-78 / Residual #6: globally prune orphan agg.match_forecasts across all seasons so deleted/merged
-        # fixtures never leak through api.match_forecasts.
-        conn.execute(
-            """DELETE FROM agg.match_forecasts mf
-               WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
-        )
-        conn.execute("DELETE FROM agg.season_projections WHERE season_id = %s", (season,))
+        if edition_list is None:
+            conn.execute("DELETE FROM agg.match_forecasts WHERE season_id = %s", (season,))
+            # PN-78 / Residual #6: globally prune orphan agg.match_forecasts across all seasons so deleted/merged
+            # fixtures never leak through api.match_forecasts.
+            conn.execute(
+                """DELETE FROM agg.match_forecasts mf
+                   WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
+            )
+            conn.execute("DELETE FROM agg.season_projections WHERE season_id = %s", (season,))
+        else:
+            conn.execute(
+                """DELETE FROM agg.match_forecasts mf
+                   USING core.matches m
+                   WHERE m.id = mf.match_id
+                     AND m.season_id = %s
+                     AND m.competition_season_id = ANY(%s)""",
+                (season, edition_list),
+            )
+            conn.execute(
+                """DELETE FROM agg.match_forecasts mf
+                   WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
+            )
+            conn.execute(
+                "DELETE FROM agg.season_projections WHERE season_id = %s AND competition_season_id = ANY(%s)",
+                (season, edition_list),
+            )
         if not model:
             conn.execute(
                 """DELETE FROM agg.forecast_models f
@@ -1768,9 +1806,17 @@ def refresh(conn, season):
                SELECT s.match_id, s.season_id, s.home_win, s.draw, s.away_win, s.home_goals, s.away_goals, s.likely_home, s.likely_away,
                       s.home_elo, s.away_elo, s.home_form, s.away_form, s.model_id
                FROM pg_temp._mf_stage s
-               JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id"""
+               JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id
+               ON CONFLICT (match_id) DO UPDATE SET
+                 season_id = EXCLUDED.season_id, home_win = EXCLUDED.home_win, draw = EXCLUDED.draw, away_win = EXCLUDED.away_win,
+                 home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals, likely_home = EXCLUDED.likely_home,
+                 likely_away = EXCLUDED.likely_away, home_elo = EXCLUDED.home_elo, away_elo = EXCLUDED.away_elo,
+                 home_form = EXCLUDED.home_form, away_form = EXCLUDED.away_form, model_id = EXCLUDED.model_id"""
         )
-        conn.execute(LOG, (season, now + FORM_HORIZON))
+        if edition_list is None:
+            conn.execute(LOG, (season, now + FORM_HORIZON))
+        else:
+            conn.execute(LOG_EDITIONS, (season, edition_list, now + FORM_HORIZON))
         for edition, (table, projection) in leagues.items():
             for team, p in projection.items():
                 points, _, _, played = table.get(team, (0, 0, 0, 0))

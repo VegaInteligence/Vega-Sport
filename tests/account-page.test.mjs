@@ -101,12 +101,12 @@ test("C4 the words of the rest", () => {
 test("settings tabs and legacy/new hash anchors resolve cleanly", () => {
   assert.deepEqual(
     ACCOUNT_TABS.map((t) => t.id),
-    ["profile", "security", "billing", "notifications", "assistants"],
+    ["profile", "fantasy", "security", "billing", "notifications", "assistants"],
   );
   assert.deepEqual(resolveAccountTarget(""), { tab: "profile", anchor: null });
   assert.deepEqual(resolveAccountTarget("#parametres"), { tab: "profile", anchor: "parametres" });
   assert.deepEqual(resolveAccountTarget("favoris"), { tab: "profile", anchor: "favoris" });
-  assert.deepEqual(resolveAccountTarget("#fantasy"), { tab: "profile", anchor: "fantasy" });
+  assert.deepEqual(resolveAccountTarget("#fantasy"), { tab: "fantasy", anchor: "fantasy" });
   assert.deepEqual(resolveAccountTarget("#securite"), { tab: "security", anchor: "securite" });
   assert.deepEqual(resolveAccountTarget("security"), { tab: "security", anchor: "securite" });
   assert.deepEqual(resolveAccountTarget("#abonnement"), { tab: "billing", anchor: "abonnement" });
@@ -116,6 +116,7 @@ test("settings tabs and legacy/new hash anchors resolve cleanly", () => {
   assert.deepEqual(resolveAccountTarget("ai"), { tab: "assistants", anchor: "assistants" });
   assert.deepEqual(resolveAccountTarget("unknown"), { tab: "profile", anchor: null });
   assert.equal(hashForTab("profile"), "");
+  assert.equal(hashForTab("fantasy"), "#fantasy");
   assert.equal(hashForTab("security"), "#securite");
   assert.equal(hashForTab("billing"), "#abonnement");
   assert.equal(hashForTab("notifications"), "#notifications");

@@ -220,6 +220,7 @@ test("GH404-06: MatchLive omits live indicator dot when status is finished (tone
     },
     "./StatRows.jsx": { StatRows: () => null },
     "./MatchWinProbability.jsx": { __esModule: true, default: () => null },
+    "./MatchBroadcast.jsx": { MatchBroadcastCard: () => React.createElement("div", { "data-stub-broadcast": "" }) },
     "../hooks/useMatchSection.js": { __esModule: true, default: () => ({ data: null }) },
     "../services/match-live.js": matchLive,
     "./MatchLive.module.css": { __esModule: true, default: new Proxy({}, { get: (_, k) => String(k) }) },
@@ -250,6 +251,7 @@ test("GH404-06: MatchLive omits live indicator dot when status is finished (tone
   );
   assert.match(finishedHtml, /data-live-tone="over"/, "finished provisional MatchLive must expose data-live-tone=over");
   assert.doesNotMatch(finishedHtml, /<span class="state over"><i /, "finished MatchLive must NOT render live status dot beside Terminé");
+  assert.doesNotMatch(finishedHtml, /data-stub-broadcast/, "finished MatchLive must omit TV broadcasters");
 
   const inPlayHtml = renderToStaticMarkup(
     React.createElement(MatchLive, {
@@ -271,6 +273,7 @@ test("GH404-06: MatchLive omits live indicator dot when status is finished (tone
   );
   assert.match(inPlayHtml, /data-live-tone="live"/);
   assert.match(inPlayHtml, /<span class="state live"><i /, "in-play MatchLive keeps its pulsing dot");
+  assert.match(inPlayHtml, /data-stub-broadcast/, "in-play MatchLive shows TV broadcasters");
 });
 
 test("GH404-07: isProvisionalFallbackWindow covers (KO+4.5h .. KO+72h] for non-terminal matches only", () => {

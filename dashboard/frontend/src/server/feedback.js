@@ -35,6 +35,7 @@ export const VALID_ENTITY_TYPES = Object.freeze([
   "competition",
   "player",
   "club",
+  "fantasy",
 ]);
 
 const MOOD_SET = new Set(VALID_MOODS);
@@ -51,6 +52,7 @@ const ENTITY_LABELS = Object.freeze({
   competition: "Competition",
   player: "Player",
   club: "Club",
+  fantasy: "Fantasy",
 });
 
 const CODES = {

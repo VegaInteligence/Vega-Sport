@@ -22,6 +22,11 @@ import {
   writeNotificationPrefs,
   writePreferredCompetition,
 } from "../services/local-preferences.js";
+import {
+  readFantasySquads,
+  staleLiveFantasyTargets,
+  writeFantasySquads,
+} from "../services/fantasy-squads.js";
 
 export default function PreferencesSync() {
   const f = useFootballData();
@@ -32,7 +37,36 @@ export default function PreferencesSync() {
 
   useEffect(() => {
     if (!ready) return undefined;
-    return connectPreferences({
+    let timer = null;
+    let cancelled = false;
+
+    const triggerAutoSync = () => {
+      if (cancelled) return;
+      const stale = staleLiveFantasyTargets(readFantasyLinks(), readFantasySquads());
+      if (!stale.length) return;
+      import("../services/fantasy-autosync.js")
+        .then(({ runFantasyAutoSync }) => {
+          if (cancelled) return;
+          return runFantasyAutoSync({
+            season: latest.current?.f?.season || "",
+            getResearchData: () => latest.current?.research?.data || null,
+            updateResearch: latest.current?.research?.update || null,
+            onWatchlistUpdated: () => preferencesChanged(),
+          });
+        })
+        .catch(() => {});
+    };
+
+    const scheduleAutoSync = (delayMs = 1500) => {
+      if (cancelled) return;
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        triggerAutoSync();
+      }, delayMs);
+    };
+
+    const disconnect = connectPreferences({
       read: () =>
         toContract({
           preferences: latest.current.f.preferences,
@@ -52,9 +86,37 @@ export default function PreferencesSync() {
         if (next.language && next.language !== readLanguage()) applyLanguage(next.language);
         writePreferredCompetition(next.competition);
         writeFantasyLinks(next.fantasy ?? null);
+        // Prune local squad caches for providers no longer linked (e.g. sign-out or remote disconnect).
+        const allowedLinks = next.fantasy || {};
+        const currentSquads = readFantasySquads();
+        const prunedSquads = Object.fromEntries(
+          Object.entries(currentSquads).filter(([id]) => Boolean(allowedLinks[id])),
+        );
+        if (Object.keys(prunedSquads).length !== Object.keys(currentSquads).length) {
+          writeFantasySquads(prunedSquads);
+        }
         writeNotificationPrefs(next.notifications ?? null);
+        // Hydrate any linked live-API fantasy squads missing or stale after remote account sync.
+        if (Object.keys(allowedLinks).length > 0) {
+          scheduleAutoSync(150);
+        }
       },
     });
+
+    // Run once gently after hydration for returning visitors whose cached live squads expired (> 6h).
+    scheduleAutoSync(1500);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") scheduleAutoSync(400);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      disconnect?.();
+    };
   }, [ready]);
 
   useEffect(() => {

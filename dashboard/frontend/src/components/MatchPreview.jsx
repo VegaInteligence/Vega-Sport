@@ -11,6 +11,7 @@ import { useMatchContext, seasonStatRows } from "./MatchContext.jsx";
 import { StatRows } from "./StatRows.jsx";
 import { PreviewAbsences, useUpcomingAbsences } from "./Absences.jsx";
 import MatchOdds from "./MatchOdds.jsx";
+import { MatchBroadcastCard } from "./MatchBroadcast.jsx";
 import { matchForecastReading, projectionRows, share, useMatchForecast, useSeasonProjection } from "../services/forecasts.js";
 import { beforeMatch, clubMetric, clubSquad, clubSummary } from "../services/club-analysis.js";
 import { formMatches, formMeans, gridReading, inForm, place, profileCount, SEASON_MINUTES, tableRow, tableSlices, useCompetitionTable } from "../services/match-preview.js";
@@ -711,6 +712,7 @@ export default function MatchPreview({ match }) {
     <div className={s.preview}>
       <Heroes match={match} reading={reading} clubs={clubs} absents={absents} />
       {reading && <ModelCard match={match} answer={answer} reading={reading} />}
+      <MatchBroadcastCard match={match} />
       <MatchOdds match={match} />
       {ready ? (
         <>

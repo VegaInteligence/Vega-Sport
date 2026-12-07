@@ -36,11 +36,19 @@ Tous ces réglages sont **choisis** ; aucun n'est ajusté sur les données.
 - l'équipe de la journée ;
 - la course au joueur de la saison.
 
-**Bougent à chaque match terminé**, au plus une heure après :
-- la note de chaque match ;
-- l'Elo des clubs ;
-- les pronostics d'un match ;
-- le classement Vega des joueurs, toutes ligues confondues.
+**Bougent à chaque match terminé**, dès le calcul incrémental :
+- la note de chaque match et les cumuls de la saison ;
+- les pronostics mis à jour avec les compositions confirmées.
+
+**Fenêtres nocturnes régionales (`schedule.py`, `VEGA_SCHEDULE_WINDOWS=1`).** En production, les calculs lourds ne tournent plus en pleine journée européenne :
+- **Passe globale quotidienne (`01 h – 05 h UTC`, soit `02 h – 06 h` Paris hiver / `03 h – 07 h` été)** : Elo des clubs, classement Score Vega des joueurs, niveaux des championnats, xG, embeddings, sources complémentaires et maintenance quotidienne.
+- **Fermeture des journées et projections par région (~03 h heure locale)** : chaque championnat ferme ses journées et recalcule sa projection dans la plage nocturne de sa région, sans jamais toucher les projections des autres régions (`forecast.refresh(..., editions=...)`) :
+  - **Europe, Afrique & UEFA** : `01 h – 05 h UTC`
+  - **Amériques Est & Sud** (Brésil, Argentine, MLS, Colombie, Chili…) : `05 h – 08 h UTC`
+  - **Amériques Ouest** (Mexique, Amérique centrale) : `08 h – 11 h UTC`
+  - **Asie & Océanie** (Japon, Corée, Australie…) : `17 h – 20 h UTC`
+  - **Moyen-Orient** (Arabie saoudite, Qatar, Émirats…) : `22 h – 01 h UTC`
+- **Plages calmes sans aucun lot lourd planifié** : `11 h – 17 h UTC` (`12 h – 18 h` Paris hiver / `13 h – 19 h` été) et `20 h – 22 h UTC` (soirées de matchs européens).
 
 **Pourquoi le classement global n'attend pas.** Des centaines de compétitions ont des journées qui se chevauchent : elles ne sont jamais toutes fermées en même temps, et l'attente ne ferait que le retarder. Une journée à moitié jouée ne le fausse pas plus que des matchs en retard. Faire attendre la projection d'un championnat est un choix de cohérence pour le lecteur : elle se lit « après la journée N ».
 

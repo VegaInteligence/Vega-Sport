@@ -22,6 +22,8 @@ import React, {
 } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useFavourites from "../hooks/useFavourites.js";
+import useFantasySquads from "../hooks/useFantasySquads.js";
+import { FixtureFantasyBadges } from "./FantasyBadge.jsx";
 import useLiveScores from "../hooks/useLiveScores.js";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
 import { liveTickState } from "../services/match-live.js";
@@ -261,7 +263,7 @@ const OFF_KEYS = {
   abandoned: "calendar.abandoned",
   suspended: "calendar.suspended",
 };
-function Row({ entry, now, day, favourite, liveData = null }) {
+function Row({ entry, now, day, favourite, liveData = null, fantasyBadges = null }) {
   const f = useFootball(),
     { t, locale } = useI18n(),
     timeZone = useVisitorTimeZone(),
@@ -444,6 +446,7 @@ function Row({ entry, now, day, favourite, liveData = null }) {
           forecast={rowForecast}
         />
       )}
+      <FixtureFantasyBadges badges={fantasyBadges} />
     </Link>
   );
 }
@@ -499,6 +502,7 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
     () => competitionIndex(f.competitions, f.data?.competitions, f.catalog),
     [f.competitions, f.data?.competitions, f.catalog],
   );
+  const fantasy = useFantasySquads();
   const followed = useMemo(
     () => new Set(f.preferences?.favoriteLeagueIds || []),
     [f.preferences?.favoriteLeagueIds],
@@ -601,6 +605,10 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
                   day={day}
                   favourite={favourite(entry.fixture)}
                   liveData={liveScores?.[entry.fixture.id] || null}
+                  fantasyBadges={fantasy.badgesForFixture(
+                    entry.fixture.home_team?.id,
+                    entry.fixture.away_team?.id,
+                  )}
                 />
               ))}
             </div>

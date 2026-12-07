@@ -11,8 +11,10 @@ import {
   comparisonKey,
   playerSelection,
 } from "../services/research-storage.js";
+import { fantasyProviderFromListId } from "../services/fantasy-squads.js";
 import { number } from "../services/format.js";
 import { Empty, Media, Modal } from "./UI.jsx";
+import PageFeedback from "./PageFeedback.jsx";
 import Icon from "./Icon.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeMetricDescription, localizeMetricLabel } from "../i18n/domain.js";
@@ -461,7 +463,16 @@ export function ResearchLists({ kind = "players" }) {
     f = useFootball();
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
-  const entries = r.currentList.entries.filter((item) => item.kind === kind);
+  // Fantasy watchlists only hold players: keep them out of /clubs, /nations, and /matchs.
+  const visibleLists =
+    kind === "players"
+      ? r.data.lists
+      : r.data.lists.filter((list) => !fantasyProviderFromListId(list.id));
+  const selectedList =
+    visibleLists.find((list) => list.id === r.data.activeList) ||
+    visibleLists[0] ||
+    r.currentList;
+  const entries = selectedList.entries.filter((item) => item.kind === kind);
   const emptyKey =
     kind === "players"
       ? "research.emptyPlayers"
@@ -489,7 +500,9 @@ export function ResearchLists({ kind = "players" }) {
     list.id === "main" && list.name === "Ma sélection"
       ? t("research.defaultList")
       : list.name;
-  const activeListName = displayListName(r.currentList);
+  const activeListName = displayListName(selectedList);
+  const fantasyProviderId =
+    kind === "players" ? fantasyProviderFromListId(selectedList.id) : "";
   return (
     <section className="favorites-section" aria-label={t("research.favorites")}>
       <div className="favorites-bar">
@@ -498,9 +511,9 @@ export function ResearchLists({ kind = "players" }) {
           role="group"
           aria-label={t("research.activeListAria")}
         >
-          {r.data.lists.map((list) => {
+          {visibleLists.map((list) => {
             const count = list.entries.filter((item) => item.kind === kind).length;
-            const active = list.id === r.data.activeList;
+            const active = list.id === selectedList.id;
             return (
               <button
                 key={list.id}
@@ -579,14 +592,14 @@ export function ResearchLists({ kind = "players" }) {
             </button>
           )}
         </div>
-        {r.data.lists.length > 1 && (
+        {visibleLists.length > 1 && (
           <button
             type="button"
             className="favorites-delete"
             onClick={() =>
               r.update((previous) => {
                 const lists = previous.lists.filter(
-                  (list) => list.id !== previous.activeList,
+                  (list) => list.id !== selectedList.id,
                 );
                 return {
                   ...previous,
@@ -658,6 +671,14 @@ export function ResearchLists({ kind = "players" }) {
           </div>
         )}
       </article>
+      {fantasyProviderId && (
+        <PageFeedback
+          entityType="fantasy"
+          entityName={activeListName}
+          entityId={fantasyProviderId}
+          fallbackPath="/joueurs?playersView=lists"
+        />
+      )}
     </section>
   );
 }

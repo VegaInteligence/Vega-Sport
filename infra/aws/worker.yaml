@@ -238,6 +238,7 @@ Resources:
           Environment:
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
             - {Name: VEGA_EMF_METRICS, Value: '1'}
+            - {Name: VEGA_SCHEDULE_WINDOWS, Value: '1'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
@@ -291,6 +292,7 @@ Resources:
             - {Name: V2_MEDIA_BUCKET, Value: !Ref MediaBucket}
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
             - {Name: VEGA_EMF_METRICS, Value: '1'}
+            - {Name: VEGA_SCHEDULE_WINDOWS, Value: '1'}
             - {Name: VEGA_DAILY_CLUSTER, Value: !Ref Cluster}
             - {Name: VEGA_DAILY_TASK_DEFINITION, Value: !Ref DailyTask}
             - {Name: VEGA_DAILY_SUBNETS, Value: 'subnet-0233a9567335f56ce,subnet-04c9af303f55d9718,subnet-0e72516f361932c15'}

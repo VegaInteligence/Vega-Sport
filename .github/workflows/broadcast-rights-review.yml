@@ -1,0 +1,66 @@
+name: Broadcast Rights Review
+# Semi-annual audit reminder for TV & streaming broadcast rights in
+# dashboard/frontend/src/services/broadcasters.js:
+#   - Dec 26 at 09:00 Europe/Paris (CET = UTC+1 -> 08:00 UTC) during winter break
+#   - Aug 1  at 09:00 Europe/Paris (CEST = UTC+2 -> 07:00 UTC) before season kickoff
+# Opens (or updates) one deduplicated GitHub Issue listing expired deals, deals
+# expiring/transitioning within the next 8 months, and key market spot-checks.
+on:
+  schedule:
+    - cron: "0 8 26 12 *"
+    - cron: "0 7 1 8 *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Generate the report in the job summary without opening a GitHub Issue"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: broadcast-rights-review
+  cancel-in-progress: false
+jobs:
+  audit:
+    name: Semi-annual TV rights checklist
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Generate broadcast rights audit report
+        id: report
+        run: |
+          title="$(node dashboard/scripts/broadcast-rights-audit.mjs --title-only)"
+          node dashboard/scripts/broadcast-rights-audit.mjs --body-only > "$RUNNER_TEMP/body.md"
+          {
+            echo "title=$title"
+          } >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/body.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Open or update GitHub Issue
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: ${{ steps.report.outputs.title }}
+          BODY_FILE: ${{ runner.temp }}/body.md
+        run: |
+          gh label create "broadcast-rights" \
+            --description "Semi-annual TV & streaming broadcast rights review" \
+            --color "1d76db" 2>/dev/null || true
+
+          existing="$(gh issue list --state open --label "broadcast-rights" --limit 50 --json number,title \
+            --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')"
+
+          if [ -n "$existing" ]; then
+            echo "Updating existing open issue #$existing"
+            gh issue comment "$existing" --body-file "$BODY_FILE"
+          else
+            echo "Creating new issue: $ISSUE_TITLE"
+            gh issue create \
+              --title "$ISSUE_TITLE" \
+              --label "broadcast-rights" \
+              --body-file "$BODY_FILE"
+          fi

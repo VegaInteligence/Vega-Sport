@@ -14,6 +14,8 @@ import { useHoverBubble } from "./HoverCard.jsx";
 import PlayerRecent from "./PlayerRecent.jsx";
 import { AbsenceGlyph, AbsentRows } from "./Absences.jsx";
 import { useFootballData } from "../hooks/FootballContext.jsx";
+import useFantasySquads from "../hooks/useFantasySquads.js";
+import { FantasyBadges } from "./FantasyBadge.jsx";
 import useMatchPlayerStats from "../hooks/useMatchPlayerStats.js";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { useMatchGrades } from "../services/match-grades.js";
@@ -187,7 +189,7 @@ function PlayerLine({ p, row }) {
   );
 }
 
-function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
+function Marker({ p, side, standing, bubble, row, basis, onOpen, recent, fantasyBadges }) {
   const { td } = useI18n();
   const at = spot(p, side, standing);
   // Before the kick-off: his last five matches and a link to his page (FAILURE_MODES § 71).
@@ -210,6 +212,11 @@ function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
       <span className={s.markerPhoto}>
         <Media name={p.name} url={p.imageUrl} className={`player-avatar ${s.markerAvatar} ${side === "home" ? s.homeRing : s.awayRing}`} />
         {p.shirt && <span className={s.markerNumber}>{p.shirt}</span>}
+        {fantasyBadges?.length > 0 && (
+          <span className="fantasy-marker-pill" title={fantasyBadges.map((b) => b.shortName).join(", ")}>
+            {fantasyBadges[0].badgeLabel}
+          </span>
+        )}
         {p.grade != null && <span className={`${s.markerGrade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span>}
       </span>
       <span className={s.markerName}>
@@ -277,21 +284,24 @@ function PitchLines({ standing }) {
   );
 }
 
-function BenchChips({ players, onOpen, hrefOf }) {
+function BenchChips({ players, onOpen, hrefOf, badgesForPlayer }) {
   return (
     <div className={o.chips}>
       {players.map((p) => {
         const text = `${p.shirt ? `${p.shirt} · ` : ""}${p.name}`;
+        const fBadges = badgesForPlayer?.(p.id);
         // Before the kick-off a substitute opens his page: the match has no performance yet (§ 71).
         if (p.id && hrefOf)
           return (
             <Link key={p.id} className={`${o.open} ${o.chip}`} href={hrefOf(p.id)} prefetch={false}>
               {text}
+              <FantasyBadges badges={fBadges} compact />
             </Link>
           );
         return p.id ? (
           <button type="button" key={p.id} className={`${o.open} ${o.chip}`} onClick={() => onOpen(p.id)}>
             {text}
+            <FantasyBadges badges={fBadges} compact />
           </button>
         ) : (
           <span key={p.name} className={o.chip}>
@@ -303,7 +313,7 @@ function BenchChips({ players, onOpen, hrefOf }) {
   );
 }
 
-function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
+function SideBench({ side, team, data, before, asOf, onOpen, hrefOf, badgesForPlayer }) {
   const { td } = useI18n();
   if (!data) return <p className={o.none}>{td("match.lineupMissing", { team: team?.name || side })}</p>;
   const head = (
@@ -333,7 +343,7 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
           </p>
         )}
         <p className={o.label}>{td("match.subs")}</p>
-        {data.bench.length ? <BenchChips players={data.bench} onOpen={onOpen} hrefOf={hrefOf} /> : <p className={o.none}>{td("match.notSpecifiedPlural")}</p>}
+        {data.bench.length ? <BenchChips players={data.bench} onOpen={onOpen} hrefOf={hrefOf} badgesForPlayer={badgesForPlayer} /> : <p className={o.none}>{td("match.notSpecifiedPlural")}</p>}
       </section>
     );
   return (
@@ -351,7 +361,10 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
               <span className={o.subMinute}>▲ {p.on.minute}′</span>
               <Media name={p.name} url={p.imageUrl} className={`player-avatar ${o.avatar}`} />
               <span className={o.who}>
-                <span className={o.name}>{p.name}</span>
+                <span className={o.name}>
+                  {p.name}
+                  <FantasyBadges badges={badgesForPlayer?.(p.id)} compact />
+                </span>
                 <small>{td("match.forPlayer", { name: p.on.for?.name || "—" })}</small>
               </span>
               {p.grade != null ? <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span> : <span />}
@@ -373,7 +386,7 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
       {data.bench.length > 0 && (
         <>
           <p className={o.label}>{td("match.unusedBench")}</p>
-          <BenchChips players={data.bench} onOpen={onOpen} />
+          <BenchChips players={data.bench} onOpen={onOpen} badgesForPlayer={badgesForPlayer} />
         </>
       )}
     </section>
@@ -382,6 +395,7 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
 
 export default function MatchLineups({ match, before, now, live = null }) {
   const f = useFootballData();
+  const fantasy = useFantasySquads();
   const { td } = useI18n();
   const lineupsSeen = useRef(null);
   // Watched until both sides are official, from 90 min before the kick-off to 30 min after it.
@@ -473,14 +487,15 @@ export default function MatchLineups({ match, before, now, live = null }) {
                     basis={sides[side]?.basis}
                     onOpen={open}
                     recent={recent}
+                    fantasyBadges={fantasy.badgesForPlayer(p.id)}
                   />
                 )),
             )}
           </div>
         </div>
         <div className={o.benches}>
-          <SideBench side="home" team={match.home} data={sides.home} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} />
-          <SideBench side="away" team={match.away} data={sides.away} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} />
+          <SideBench side="home" team={match.home} data={sides.home} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} badgesForPlayer={fantasy.badgesForPlayer} />
+          <SideBench side="away" team={match.away} data={sides.away} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} badgesForPlayer={fantasy.badgesForPlayer} />
         </div>
       </div>
       {bubble.bubble}

@@ -29,6 +29,7 @@ const PlayerMatchesPage = lazy(() => import("./PlayerMatchesPage.jsx"));
 import { ResearchComparisonTray } from "../components/ResearchUI.jsx";
 import PageFeedback from "../components/PageFeedback.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
+import useFantasySquads from "../hooks/useFantasySquads.js";
 import {
   cohortGroupParams,
   compactGeneration,
@@ -84,6 +85,9 @@ export default function PlayersPage() {
     fData = useFootballData(),
     fFilters = useFootballFilters(),
     [manualSort, setManualSort] = useState(null),
+    [fantasyOnly, setFantasyOnly] = useState(false),
+    fantasy = useFantasySquads() || {},
+    activeFantasyFilter = Boolean(fantasyOnly && fantasy.hasFantasyPlayers),
     [directoryPage, setDirectoryPage] = useState({ key: "", page: 1 }),
     [directoryFence, setDirectoryFence] = useState({ key: "", version: "" }),
     [comparisonIntent, setComparisonIntent] = useState(""),
@@ -181,9 +185,81 @@ export default function PlayersPage() {
       "players",
       directoryParams,
       {
-        enabled: f.compactMode && directoryRead,
+        enabled: f.compactMode && directoryRead && !activeFantasyFilter,
         refreshManifest: f.refreshManifest,
         clock: directoryParams.generation ? "" : compactGeneration(f.manifest),
+      },
+    ),
+    fantasyDirectoryParams = useMemo(() => {
+      const leagueIds = fantasy.leagueIds || [];
+      const teamIds = fantasy.teamIds || [];
+      const publishedLeagues = new Set(
+        f.manifest?.seasons
+          ?.find((s) => s.id === f.season)
+          ?.chunks?.map((c) => c.leagueId) || [],
+      );
+      const scopedLeagues = leagueIds.filter(
+        (lid) => !publishedLeagues.size || publishedLeagues.has(lid),
+      );
+      if (
+        fantasy.hasSingleLeagueLive &&
+        scopedLeagues.length > 0 &&
+        scopedLeagues.length === leagueIds.length
+      ) {
+        return {
+          season: f.season,
+          leagues: scopedLeagues.join(","),
+          teams: teamIds.slice(0, 60).join(","),
+          whole: 1,
+          minutes: 0,
+          basis: mode,
+          sort: sort?.key || "score",
+          direction: sort?.direction || "desc",
+          page: 1,
+          limit: 100,
+        };
+      }
+      if (teamIds.length > 0) {
+        return {
+          season: f.season,
+          leagues: "all",
+          teams: teamIds.slice(0, 60).join(","),
+          whole: 1,
+          detail: "profile",
+          minutes: 0,
+          page: 1,
+          limit: 100,
+        };
+      }
+      return {
+        season: f.season,
+        leagues: scopedLeagues.length
+          ? scopedLeagues.join(",")
+          : baseDirectoryParams.leagues,
+        whole: 1,
+        detail: "profile",
+        minutes: 0,
+        page: 1,
+        limit: 100,
+      };
+    }, [
+      f.manifest,
+      f.season,
+      fantasy.hasSingleLeagueLive,
+      fantasy.leagueIds,
+      fantasy.teamIds,
+      mode,
+      sort?.key,
+      sort?.direction,
+      baseDirectoryParams.leagues,
+    ]),
+    fantasyDirectory = useCompactRead(
+      "players",
+      fantasyDirectoryParams,
+      {
+        enabled: f.compactMode && directoryRead && activeFantasyFilter,
+        refreshManifest: f.refreshManifest,
+        clock: compactGeneration(f.manifest),
       },
     );
   useEffect(() => {
@@ -341,32 +417,51 @@ export default function PlayersPage() {
     () => filterPlayerAverages(averages, filters),
     [averages, filters.minutes, filters.advanced],
   );
-  const directoryRows = useMemo(
-    () =>
-      f.compactMode && directoryRead
-        ? (directory.value?.data.players || []).map((row) => ({
-            ...row,
-            score: row.power?.score ?? null,
-          }))
-        : ranking
-          ? rankSeasonPlayers(
-              searchPlayerAverages(eligible, filters.query),
-              ranking,
-            )
-          : sortPlayerAverages(
-              searchPlayerAverages(eligible, filters.query),
-              sort,
-            ),
-    [
-      eligible,
-      filters.query,
-      sort,
-      ranking,
-      f.compactMode,
-      directoryRead,
-      directory.value,
-    ],
-  );
+  const directoryRows = useMemo(() => {
+    if (f.compactMode && directoryRead && activeFantasyFilter) {
+      const raw = fantasyDirectory.value?.data.players || [];
+      const rows =
+        fantasyDirectoryParams.detail === "profile"
+          ? raw
+              .filter((row) => fantasy.playerIds.has(row.id || row.playerId))
+              .map((row) => playerAverage(row.profile, mode))
+          : raw
+              .filter((row) => fantasy.playerIds.has(row.playerId || row.id))
+              .map((row) => ({
+                ...row,
+                score: row.power?.score ?? null,
+              }));
+      const searched = searchPlayerAverages(rows, filters.query);
+      return ranking
+        ? rankSeasonPlayers(searched, ranking)
+        : sortPlayerAverages(searched, sort);
+    }
+    if (f.compactMode && directoryRead) {
+      return (directory.value?.data.players || []).map((row) => ({
+        ...row,
+        score: row.power?.score ?? null,
+      }));
+    }
+    const base = activeFantasyFilter
+      ? eligible.filter((row) => fantasy.playerIds.has(row.playerId))
+      : eligible;
+    return ranking
+      ? rankSeasonPlayers(searchPlayerAverages(base, filters.query), ranking)
+      : sortPlayerAverages(searchPlayerAverages(base, filters.query), sort);
+  }, [
+    eligible,
+    filters.query,
+    sort,
+    ranking,
+    mode,
+    f.compactMode,
+    directoryRead,
+    directory.value,
+    activeFantasyFilter,
+    fantasyDirectory.value,
+    fantasyDirectoryParams.detail,
+    fantasy.playerIds,
+  ]);
   const playerRows = useMemo(() => {
     if (!id) return [];
     return contextRows.filter((row) => row.playerId === id);
@@ -378,11 +473,12 @@ export default function PlayersPage() {
         [
           ...(fData.data.teams || []),
           ...(directory.value?.data.teams || []),
+          ...(fantasyDirectory.value?.data.teams || []),
           ...(cohort.value?.data.teams || []),
         ].map((team) => [team.id, team]),
       ).values(),
     ];
-  }, [f.compactMode, fData.data.teams, directory.value, cohort.value]);
+  }, [f.compactMode, fData.data.teams, directory.value, fantasyDirectory.value, cohort.value]);
   const displayDataContext = useMemo(
     () =>
       mergedTeams
@@ -482,16 +578,24 @@ export default function PlayersPage() {
             }
             mode={mode}
             onMode={setMode}
-            pagination={f.compactMode ? directory.value?.pagination : undefined}
+            fantasyOnly={activeFantasyFilter}
+            onFantasyOnly={setFantasyOnly}
+            pagination={
+              f.compactMode && !activeFantasyFilter
+                ? directory.value?.pagination
+                : undefined
+            }
             onPage={
-              f.compactMode
+              f.compactMode && !activeFantasyFilter
                 ? (value) => setDirectoryPage({ key: queryKey, page: value })
                 : undefined
             }
             resource={
               f.compactMode
                 ? directoryView === "table"
-                  ? directory
+                  ? activeFantasyFilter
+                    ? fantasyDirectory
+                    : directory
                   : null
                 : null
             }

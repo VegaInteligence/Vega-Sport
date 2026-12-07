@@ -115,10 +115,10 @@ a.step:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 5px;
-  width: 212px;
+  width: 224px;
   height: 100%;
   box-sizing: border-box;
-  padding: 10px 16px 11px;
+  padding: 10px 14px 11px;
   border: 0;
   border-radius: var(
     --match-radius,
@@ -143,19 +143,36 @@ a.step:focus-visible,
   color: var(--pill-ink);
 }
 .tileHead {
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
   color: var(--muted);
   font-size: var(--text-2xs);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
-.tile[aria-current="page"] :is(.tileHead, .score, .tileName, .kickoff, .xg) {
+.tileMeta {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draw {
+  flex: none;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  white-space: nowrap;
+}
+.tile[aria-current="page"] :is(.tileHead, .score, .tileName, .kickoff, .xg, .prob) {
   color: var(--pill-ink);
 }
-.tile[aria-current="page"] :is(.tileHead, .xg) {
+.tile[aria-current="page"] :is(.tileHead, .xg, .prob) {
   opacity: 0.72;
 }
 .tileLive {
@@ -206,7 +223,8 @@ a.step:focus-visible,
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.xg {
+.xg,
+.prob {
   flex: none;
   color: var(--muted);
   font-size: var(--text-xs);
@@ -214,6 +232,9 @@ a.step:focus-visible,
   font-variant-numeric: tabular-nums;
   line-height: 1;
   white-space: nowrap;
+}
+.prob {
+  font-weight: 500;
 }
 .score {
   flex: none;

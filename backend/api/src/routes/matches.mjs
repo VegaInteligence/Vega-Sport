@@ -290,12 +290,16 @@ const NAV_FIXTURE_COLUMNS = `f.id,f.season,f.native_season,f.day,f.time_utc,f.st
  f.home_team_id,f.home_name,f.home_image_url,f.away_team_id,f.away_name,f.away_image_url,
  f.score_home,f.score_away,f.score_penalty_home,f.score_penalty_away,
  CASE WHEN f.status='finished' THEN (SELECT s.xg::numeric::float8 FROM api.match_team_stat_rows s WHERE s.season_id=f.season_id AND s.match_id=f.match_id AND s.team_id=f.home_internal_id AND s.period='all') END AS xg_home,
- CASE WHEN f.status='finished' THEN (SELECT s.xg::numeric::float8 FROM api.match_team_stat_rows s WHERE s.season_id=f.season_id AND s.match_id=f.match_id AND s.team_id=f.away_internal_id AND s.period='all') END AS xg_away`;
-const NAV_SHAPE = "fixtures-season-nav-2";
+ CASE WHEN f.status='finished' THEN (SELECT s.xg::numeric::float8 FROM api.match_team_stat_rows s WHERE s.season_id=f.season_id AND s.match_id=f.match_id AND s.team_id=f.away_internal_id AND s.period='all') END AS xg_away,
+ ${FORECAST_COLUMN}`;
+const NAV_SHAPE = "fixtures-season-nav-3";
 
 const finiteNumber = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 function navFixture(row) {
+  const active = row.status === "not_started" || row.status === "in_play" || row.status === "suspended";
+  const forecast = active ? forecastOf(row.forecast) : null;
+  const rates = active ? ratesOf(row.forecast) : null;
   const xgHome = finiteNumber(row.xg_home);
   const xgAway = finiteNumber(row.xg_away);
   return {
@@ -314,6 +318,8 @@ function navFixture(row) {
     score_penalty_away: row.score_penalty_away,
     ...(xgHome != null && { xg_home: xgHome }),
     ...(xgAway != null && { xg_away: xgAway }),
+    ...(forecast && { forecast }),
+    ...(rates && { rates }),
   };
 }
 
@@ -338,14 +344,31 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
     const [vRow] = await read(
       `SELECT coalesce(json_agg(json_build_array(e.competition_season_id,coalesce(v.version,0),e.retrieved_at,e.match_count,
           e.finished_count,e.collected_count,e.team_count) ORDER BY e.competition_season_id),'[]'::json) AS editions,
-        coalesce(sum(e.match_count),0)::int AS total_matches
+        coalesce(sum(e.match_count),0)::int AS total_matches,
+        json_build_array(
+          (SELECT json_build_array(count(*),max(fm.fitted_at)) FROM api.match_forecasts_meta fm
+           WHERE fm.season_id=ANY(ARRAY(SELECT DISTINCT ek.season_id FROM api.edition_keys ek WHERE ek.league_id=$1 AND (ek.season=$2 OR ek.native_label=$2)))),
+          (SELECT json_build_array(count(*),max(l.computed_at)) FROM api.match_lineup_forecasts l
+           WHERE l.season_id=ANY(ARRAY(SELECT DISTINCT ek.season_id FROM api.edition_keys ek WHERE ek.league_id=$1 AND (ek.season=$2 OR ek.native_label=$2)))),
+          (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log_meta fl
+           WHERE fl.season_id=ANY(ARRAY(SELECT DISTINCT ek.season_id FROM api.edition_keys ek WHERE ek.league_id=$1 AND (ek.season=$2 OR ek.native_label=$2))))
+        ) AS forecast_ver
        FROM api.editions e
        LEFT JOIN api.versions v ON v.resource_kind='competition_season' AND v.resource_id=e.competition_season_id
        WHERE e.league_id=$1 AND (e.season=$2 OR e.native_label=$2)`,
       [league, season],
     );
     const version = createHash("sha256")
-      .update(JSON.stringify([NAV_SHAPE, league, season, vRow?.editions ?? [], Math.floor(clock() / 86_400_000)]))
+      .update(
+        JSON.stringify([
+          NAV_SHAPE,
+          league,
+          season,
+          vRow?.editions ?? [],
+          vRow?.forecast_ver ?? "",
+          Math.floor(clock() / 86_400_000),
+        ]),
+      )
       .digest("hex")
       .slice(0, 16);
     gate = versionGate(req, p, version, { ttl: PAGE_TTL, stale: { revalidate: 300, error: 3600 } });
@@ -362,8 +385,7 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
   const rows = `SELECT ${cols} FROM api.fixtures f
  WHERE ${SEASON_SELECTION}
  ORDER BY f.day ASC NULLS LAST,f.id ASC LIMIT ${SEASON_FIXTURES_MAX + 1}`;
-  const pubSql = isNav ? publication : fixturePublication;
-  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${pubSql}) g`, [league, season]);
+  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${fixturePublication}) g`, [league, season]);
   if (!r) reject(503, "Publication indisponible.");
   if (pinned !== null && r.version !== pinned) changed();
   if (r.rows.length > SEASON_FIXTURES_MAX) tooLarge();
@@ -377,7 +399,7 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
   if ((req.method === "HEAD" || req.headers.has("if-none-match")) && Buffer.byteLength(JSON.stringify(answer)) > SEASON_FIXTURES_MAX_BYTES)
     return tooHeavy(req);
   return send(req, answer, 200, {
-    etag: gate ? gate.etag : isNav ? tag(req, r.version) : fixtureEtag(req, r),
+    etag: gate ? gate.etag : fixtureEtag(req, r),
     ttl: PAGE_TTL,
     ...(gate && { stale: { revalidate: 300, error: 3600 } }),
     maxBytes: SEASON_FIXTURES_MAX_BYTES,

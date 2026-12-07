@@ -3,12 +3,13 @@
 // pill tab bar (Profile, Security, Billing & Subscription, Notifications, AI assistants) whose filled pill slides
 // to the chosen tab, with full keyboard & #hash anchor support, hosting the modular tab panels.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Bell, CreditCard, LockKeyhole, Sparkles, UserRound } from "lucide-react";
+import { Bell, CreditCard, LockKeyhole, Sparkles, Trophy, UserRound } from "lucide-react";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { accountInitial } from "../services/account-summary.js";
 import { ACCOUNT_TABS } from "../services/account-page.js";
 import { SignOutButton, SyncNote, UnsavedNotice, useAccountTabs } from "./AccountParts.jsx";
 import AccountProfileTab from "./account/AccountProfileTab.jsx";
+import AccountFantasySection from "./account/AccountFantasySection.jsx";
 import AccountSecurityTab from "./account/AccountSecurityTab.jsx";
 import AccountBillingTab from "./account/AccountBillingTab.jsx";
 import AccountNotificationsTab from "./account/AccountNotificationsTab.jsx";
@@ -16,6 +17,7 @@ import AccountAssistantsTab from "./account/AccountAssistantsTab.jsx";
 
 const TAB_META = Object.freeze({
   profile: { Icon: UserRound, labelKey: "account.tab.profile" },
+  fantasy: { Icon: Trophy, labelKey: "account.tab.fantasy" },
   security: { Icon: LockKeyhole, labelKey: "account.tab.security" },
   billing: { Icon: CreditCard, labelKey: "account.tab.billing" },
   notifications: { Icon: Bell, labelKey: "account.tab.notifications" },
@@ -167,6 +169,7 @@ export default function AccountLetter({ page }) {
         className="account-tabpanel"
       >
         {activeTab === "profile" && <AccountProfileTab page={page} onSelectTab={selectTab} />}
+        {activeTab === "fantasy" && <AccountFantasySection page={page} />}
         {activeTab === "security" && <AccountSecurityTab page={page} />}
         {activeTab === "billing" && <AccountBillingTab page={page} />}
         {activeTab === "notifications" && <AccountNotificationsTab page={page} />}

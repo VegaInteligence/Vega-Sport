@@ -318,6 +318,19 @@ test("buildFeedbackEmail formats overview and competition context cleanly", () =
   });
   assert.match(overviewEmail.subject, /Overview \(\/\)/);
   assert.match(overviewEmail.text, /Sentiment: 😐 Neutral/);
+
+  const fantasyEmail = buildFeedbackEmail({
+    message: "FPL standings row looks wrong",
+    mood: "sad",
+    page: "/clubs?clubsView=fantasy",
+    entityType: "fantasy",
+    entityName: "FPL · Mainoo Can't be Moved",
+    entityId: "fpl",
+    lang: "fr",
+    siteUrl: SITE,
+    submittedAt: "2026-12-07T09:00:00.000Z",
+  });
+  assert.match(fantasyEmail.subject, /Fantasy: FPL · Mainoo Can't be Moved/);
 });
 
 test("PageFeedback helpers and SSR trigger render cleanly and Players/Clubs views wire PageFeedback", async () => {
@@ -375,6 +388,9 @@ test("PageFeedback helpers and SSR trigger render cleanly and Players/Clubs view
     "dashboard/frontend/src/views/PlayersPage.jsx",
     "dashboard/frontend/src/views/PlayerMatchesPage.jsx",
     "dashboard/frontend/src/views/ClubsPage.jsx",
+    "dashboard/frontend/src/components/FantasyClubDashboard.jsx",
+    "dashboard/frontend/src/components/PlayerDirectory.jsx",
+    "dashboard/frontend/src/components/ResearchUI.jsx",
   ]) {
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
     assert.match(src, /<PageFeedback\b/, `${rel} must render PageFeedback`);
