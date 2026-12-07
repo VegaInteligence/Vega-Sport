@@ -3,7 +3,7 @@
 // Non-French catalogs are loaded on demand via dynamic import() to keep the base JS bundle lean.
 import { DEFAULT_LANGUAGE, LANGUAGE_META, localeOf, normalizeLanguage } from "./config.js";
 import frCoreMessages from "./messages-core/fr.js";
-import { loadCorePack } from "#i18n-loader";
+import { loadCorePack } from "./messages-loader.js";
 import { getCachedExtra, loadExtraMessages } from "./extra-registry.js";
 import { regionName } from "./region-names.js";
 

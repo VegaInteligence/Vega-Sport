@@ -101,6 +101,8 @@ async function withResourceHook(run, bootstrap = null) {
           createResourceCache: (options) =>
             (cache = createResourceCache(options)),
         },
+        "./bootstrap-manifest.js":
+          await import("../dashboard/frontend/src/services/bootstrap-manifest.js"),
       };
     vm.runInThisContext("(function(require,module,exports){" + code + "\n})", {
       filename,

@@ -2,7 +2,7 @@
 // Fetches /i18n/extra/<lang>.json in the browser (0 bytes in client JS chunks for non-FR locales),
 // mirroring details-registry.js, while keeping Node ESM test compatibility.
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./config.js";
-import { loadExtraPack } from "#i18n-loader";
+import { loadExtraPack } from "./messages-loader.js";
 
 const cache = new Map();
 const inflight = new Map();

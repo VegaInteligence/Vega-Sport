@@ -3,11 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "imports": {
-    "#i18n-loader": {
-      "browser": "./src/i18n/messages-loader.browser.js",
-      "default": "./src/i18n/messages-loader.js"
-    }
+  "browser": {
+    "./src/i18n/messages-loader.js": "./src/i18n/messages-loader.browser.js"
   },
   "scripts": {
     "build": "NEXT_TELEMETRY_DISABLED=1 node ../node_modules/next/dist/bin/next build",
