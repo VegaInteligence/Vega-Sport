@@ -9,11 +9,14 @@ import { completeFixtures, normalizeFixtureSeason } from "./fixture-pages.js";
 import { json } from "./resources.js";
 import { matchdayGroups, roundLabel, withWeeklyMatchdays } from "./competition-matchdays.js";
 
-const side = (team, score) => ({
+const finiteXg = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+const side = (team, score, xg) => ({
   id: team?.id,
   name: team?.name || "",
   imageUrl: team?.imageUrl ?? team?.image_url,
   score: score ?? team?.score ?? null,
+  xg: finiteXg(xg) ?? finiteXg(team?.xg),
 });
 
 /** A fixture row of the API (or an already normalised match) in one shape. */
@@ -30,8 +33,8 @@ export function navMatch(row) {
             playoff: row.has_playoff === true,
           }
         : null,
-    home: side(row.home_team || row.home, row.score_home),
-    away: side(row.away_team || row.away, row.score_away),
+    home: side(row.home_team || row.home, row.score_home, row.xg_home),
+    away: side(row.away_team || row.away, row.score_away, row.xg_away),
   };
 }
 
@@ -39,8 +42,18 @@ export function navMatch(row) {
 export async function loadMatchNav(f, { league, season: rawSeason }, { signal } = {}) {
   const season = normalizeFixtureSeason(rawSeason);
   const cached = f.client.fixtures?.get(`${league}:${season}`) || f.client.fixtures?.get(`${league}:${rawSeason}`);
+  // Reuse cached competition fixtures unless navSeasonFixtures is available and the cached
+  // API rows hold finished matches without xG (detail=full omits xG while detail=nav carries it).
+  const cachedUsable =
+    Array.isArray(cached?.matches) &&
+    (cached.source === "snapshot" ||
+      !f.manifest?.capabilities?.navSeasonFixtures ||
+      !cached.matches.some((row) => row?.status === "finished") ||
+      cached.matches.some(
+        (row) => finiteXg(row?.xg_home) != null || finiteXg(row?.home?.xg) != null,
+      ));
   const rows = (
-    Array.isArray(cached?.matches)
+    cachedUsable
       ? cached.matches
       : await completeFixtures(
           { league, season },

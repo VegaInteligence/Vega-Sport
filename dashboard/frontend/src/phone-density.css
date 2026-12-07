@@ -165,14 +165,14 @@
     display: none;
   }
 
-  /* ---------- Home: the week's matches, 148 × ~92px cards ---------- */
+  /* ---------- Home: the week's matches, 172 × ~92px cards ---------- */
   :root main.home-page .home-ticker-day {
     padding: 6px 3px;
     font-size: 10px;
   }
   :root main.home-page .home-tick {
     gap: 0;
-    width: 148px;
+    width: 172px;
     padding: 8px 10px 7px;
     border-radius: 14px;
   }
@@ -182,11 +182,20 @@
     font-size: 11px;
   }
   :root main.home-page .home-tick-team {
+    gap: 5px;
     min-height: 20px;
     padding-block: 0;
     font-size: 13px;
   }
+  :root main.home-page .home-tick-club {
+    gap: 5px;
+    padding-block: 0;
+  }
+  :root main.home-page .home-tick-xg {
+    font-size: 10px;
+  }
   :root main.home-page .home-tick-team b {
+    margin-left: 1px;
     font-size: 13px;
   }
   :root main.home-page .home-tick-foot {

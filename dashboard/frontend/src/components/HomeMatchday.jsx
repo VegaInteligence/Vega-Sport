@@ -180,9 +180,8 @@ export function HomeTicker({
 /**
  * A match to come or in play, in a result's box: the competition and either the kick-off (Paris time, as « À l'affiche »)
  * or the live clock / status from `useLiveMatch` when `m.tick === "live"`. Teams show live scores only when the live feed
- * reports both finite scores (never stale fixture scores or fabricated 0–0); in the foot, where a result has its xG, the
- * pre-match forecast when the record has one (home, draw, away: a bar in the matches lists' colours, then the shares),
- * else nothing.
+ * reports both finite scores (never stale fixture scores or fabricated 0–0); in the foot, the pre-match forecast when
+ * the record has one (home, draw, away: a bar in the matches lists' colours, then the shares), else nothing.
  */
 function ComingTick({ match: m, competitions, f, anchor, now }) {
   const { t } = useI18n();
@@ -386,55 +385,47 @@ function ClubTick({ match: m, competitions, f }) {
   const { t } = useI18n();
   const hx = Number.isFinite(m.home.xg) ? m.home.xg : null,
     ax = Number.isFinite(m.away.xg) ? m.away.xg : null,
-    total = (hx || 0) + (ax || 0),
+    hasXg = hx != null && ax != null && hx + ax > 0,
     competition = competitions.get(leagueOf(m)),
     href = matchHref(f, m);
   return (
-    <div className="home-tick">
-      <Link className="home-tick-top" href={href} prefetch={false}>
+    <div className="home-tick" data-tick="result">
+      <Link
+        className="home-tick-top"
+        href={href}
+        prefetch={false}
+        aria-label={t("home.viewMatchAria", { home: m.home.name, away: m.away.name })}
+      >
         <span>
           {shortCompetition(leagueOf(m), competition?.name || m.league)}
         </span>
         <span>{t("common.finished")}</span>
       </Link>
       {[m.home, m.away].map((team, i) => {
-        const other = i ? m.home : m.away;
+        const other = i ? m.home : m.away,
+          xg = i ? ax : hx;
         return (
-          <Link
+          <div
             key={i}
             className={`home-tick-team${team.score < other.score ? " is-lost" : ""}`}
-            href={f.href("/clubs/", { id: team.id })}
-            prefetch={false}
           >
-            <Media
-              name={team.name}
-              url={team.imageUrl}
-              className="crest home-crest-xs"
-            />
-            <span>{team.name}</span>
+            <Link
+              className="home-tick-club"
+              href={f.href("/clubs/", { id: team.id })}
+              prefetch={false}
+            >
+              <Media
+                name={team.name}
+                url={team.imageUrl}
+                className="crest home-crest-xs"
+              />
+              <span>{team.name}</span>
+            </Link>
+            {hasXg && <small className="home-tick-xg">{number(xg, 2)} xG</small>}
             <b>{team.score}</b>
-          </Link>
+          </div>
         );
       })}
-      <Link
-        className="home-tick-foot"
-        href={href}
-        prefetch={false}
-        aria-label={t("home.viewMatchAria", { home: m.home.name, away: m.away.name })}
-      >
-        {total > 0 && (
-          <>
-            <span className="home-tick-xg" aria-hidden="true">
-              <i style={{ width: `${(hx / total) * 100}%` }} />
-              <i style={{ width: `${(ax / total) * 100}%` }} />
-            </span>
-            <span className="home-tick-cap">
-              <span>{number(hx, 2)} xG</span>
-              <span>{number(ax, 2)}</span>
-            </span>
-          </>
-        )}
-      </Link>
     </div>
   );
 }

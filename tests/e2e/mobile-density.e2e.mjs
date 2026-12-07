@@ -11,7 +11,7 @@
 //  D2  Titles: a page's h1 (/joueurs/, /clubs/) and a detail's name (club, player) are 22 px at most.
 //  D3  Controls: the filter pills of /joueurs/ and of the home page (season, scope, segments, search field)
 //      are 32 px tall at most.
-//  D4  Home: a card of the week's matches is 100 px tall and 160 px wide at most, its team names 13 px at
+//  D4  Home: a card of the week's matches is 100 px tall and 180 px wide at most, its team names 13 px at
 //      most (it was 171 × 182, names on 44 px rows).
 //  D5  Page tabs are underlined: on a club's and a player's page the chosen tab has no filled background
 //      and a line under it; each tab is 38 px tall at most. The match page's tabs too.
@@ -234,9 +234,9 @@ try {
     await shot(page, "home-375");
     check(
       "D4",
-      "home: a match card 100 px tall and 160 px wide at most, team names 13 px at most",
+      "home: a match card 100 px tall and 180 px wide at most, team names 13 px at most",
       home.ticks,
-      home.ticks.length > 0 && home.ticks.every((t) => t.h <= 100 && t.w <= 160 && t.names.length && t.names.every((s) => s <= 13)),
+      home.ticks.length > 0 && home.ticks.every((t) => t.h <= 100 && t.w <= 180 && t.names.length && t.names.every((s) => s <= 13)),
     );
     const top = await readTopActions(page);
     check(

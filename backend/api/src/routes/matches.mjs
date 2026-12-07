@@ -288,10 +288,16 @@ const tooLarge = () => reject(413, `Plus de ${SEASON_FIXTURES_MAX} rencontres : 
 const tooHeavy = (req) => send(req, { error: { code: "PAGE_TOO_LARGE", message: "Réduisez la taille de page.", retry: false } }, 413);
 const NAV_FIXTURE_COLUMNS = `f.id,f.season,f.native_season,f.day,f.time_utc,f.status,f.round_name,f.has_playoff,
  f.home_team_id,f.home_name,f.home_image_url,f.away_team_id,f.away_name,f.away_image_url,
- f.score_home,f.score_away,f.score_penalty_home,f.score_penalty_away`;
-const NAV_SHAPE = "fixtures-season-nav-1";
+ f.score_home,f.score_away,f.score_penalty_home,f.score_penalty_away,
+ CASE WHEN f.status='finished' THEN (SELECT s.xg::numeric::float8 FROM api.match_team_stat_rows s WHERE s.season_id=f.season_id AND s.match_id=f.match_id AND s.team_id=f.home_internal_id AND s.period='all') END AS xg_home,
+ CASE WHEN f.status='finished' THEN (SELECT s.xg::numeric::float8 FROM api.match_team_stat_rows s WHERE s.season_id=f.season_id AND s.match_id=f.match_id AND s.team_id=f.away_internal_id AND s.period='all') END AS xg_away`;
+const NAV_SHAPE = "fixtures-season-nav-2";
+
+const finiteNumber = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 function navFixture(row) {
+  const xgHome = finiteNumber(row.xg_home);
+  const xgAway = finiteNumber(row.xg_away);
   return {
     id: row.id,
     season: row.native_season ?? row.season,
@@ -306,6 +312,8 @@ function navFixture(row) {
     score_away: row.score_away,
     score_penalty_home: row.score_penalty_home,
     score_penalty_away: row.score_penalty_away,
+    ...(xgHome != null && { xg_home: xgHome }),
+    ...(xgAway != null && { xg_away: xgAway }),
   };
 }
 

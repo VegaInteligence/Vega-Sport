@@ -138,7 +138,7 @@
 .match-skeleton-tick {
   display: grid;
   align-content: center;
-  flex: 0 0 172px;
+  flex: 0 0 212px;
   gap: 8px;
   height: 82px;
   padding: 0 14px;
@@ -366,7 +366,7 @@
 .home-skeleton-tick {
   display: grid;
   align-content: center;
-  flex: 0 0 182px;
+  flex: 0 0 212px;
   gap: 9px;
   height: 113px;
   padding: 0 16px;
@@ -458,7 +458,7 @@
     width: 100%;
   }
   .home-skeleton-tick {
-    flex-basis: 160px;
+    flex-basis: 172px;
   }
   .home-skeleton-chart {
     height: 180px;

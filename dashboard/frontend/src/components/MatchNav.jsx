@@ -166,6 +166,10 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
     : null;
   const hasLiveScore = Boolean(tick?.scores);
   const showScore = coreScore || hasLiveScore;
+  const hx = Number.isFinite(match.home?.xg) ? match.home.xg : null;
+  const ax = Number.isFinite(match.away?.xg) ? match.away.xg : null;
+  const showXg =
+    coreScore && !showLive && hx != null && ax != null && hx + ax > 0;
   const sideScore = (side, idx) =>
     hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null;
   const penSuffix = tick?.penalties
@@ -219,6 +223,9 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
           <span key={i} className={s.tileSide}>
             <ClubCrest club={side} size={16} />
             <span className={s.tileName}>{side.name}</span>
+            {showXg && (
+              <small className={s.xg}>{number(i ? ax : hx, 2)} xG</small>
+            )}
             {showScore && (
               <strong className={s.score}>
                 {number(sideScore(side, i))}
@@ -694,10 +701,18 @@ export default function MatchHead({
         const nextAwayScore = Object.hasOwn(match.away || {}, "score")
           ? match.away.score
           : m.away.score;
+        const nextHomeXg = Number.isFinite(match.home?.xg)
+          ? match.home.xg
+          : m.home.xg;
+        const nextAwayXg = Number.isFinite(match.away?.xg)
+          ? match.away.xg
+          : m.away.xg;
         if (
           m.status === nextStatus &&
           m.home.score === nextHomeScore &&
-          m.away.score === nextAwayScore
+          m.away.score === nextAwayScore &&
+          m.home.xg === nextHomeXg &&
+          m.away.xg === nextAwayXg
         ) {
           return m;
         }
@@ -705,8 +720,8 @@ export default function MatchHead({
         return {
           ...m,
           status: nextStatus,
-          home: { ...m.home, score: nextHomeScore },
-          away: { ...m.away, score: nextAwayScore },
+          home: { ...m.home, score: nextHomeScore, xg: nextHomeXg },
+          away: { ...m.away, score: nextAwayScore, xg: nextAwayXg },
         };
       });
       return { ...group, matches };

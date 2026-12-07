@@ -37,9 +37,14 @@
   box-shadow: inset 0 0 0 1px
     color-mix(in srgb, var(--gold) 52%, transparent);
 }
-:root .home-page .home-tick-team {
+:root .home-page a.home-tick-team {
   margin: 0 -6px;
   padding: 1px 6px;
+  border-radius: 999px;
+}
+:root .home-page .home-tick-club {
+  margin: 0 -2px 0 -6px;
+  padding: 1px 4px 1px 6px;
   border-radius: 999px;
 }
 

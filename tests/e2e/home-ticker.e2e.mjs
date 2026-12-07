@@ -30,7 +30,7 @@
 //  F2 The bar's colours are its own → its home / draw / away parts have the computed colours of the matches lists'
 //     forecast bar (.list-forecast-bar, probed on the same page).
 //  F3 A score shows on a tick not finished → no team score, and the foot holds only the three « N % ».
-//  F4 The ticks differ in size → every tick the same height (and 182 px wide, H4), at 1440 and on the phone.
+//  F4 The ticks differ in size → every tick the same height (and 212 px wide at 1440, 172 px on phone).
 //  X1 No page error, no console error, no hydration warning (failed remote loads excluded).
 //
 // Run (same setup as tests/e2e/home-country.e2e.mjs: the test double in front of the replay, the clock fixed for
@@ -235,7 +235,7 @@ const feet = (page) =>
       }),
     };
   });
-function checkFeet(tag, got) {
+function checkFeet(tag, got, expectedWidth = 212) {
   const open = got.ticks.filter((t) => t.liveTone || t.top !== "Terminé");
   const wrong = open.filter((t) => {
     const w = wantShares.get(t.id);
@@ -256,8 +256,8 @@ function checkFeet(tag, got) {
   const scored = open.filter((t) => (!t.liveTone && t.scores.length) || (t.liveTone && t.scores.length && !(t.scores.length === 2 && t.scores.every((s) => /^\d+$/.test(s)))) || (t.foot && !/^(\d+ %){3}$/.test(t.foot)));
   check(`F3 ${tag}: no score on upcoming ticks and valid integer scores only on live ticks`, [], scored, scored.length === 0);
   const heights = [...new Set(got.ticks.map((t) => t.height))], widths = [...new Set(got.ticks.map((t) => t.width))];
-  check(`F4 ${tag}: every tick the same height and width`, { heights: 1, widths: [182] }, { heights, widths },
-    heights.length === 1 && JSON.stringify(widths) === "[182]");
+  check(`F4 ${tag}: every tick the same height and width`, { heights: 1, widths: [expectedWidth] }, { heights, widths },
+    heights.length === 1 && JSON.stringify(widths) === JSON.stringify([expectedWidth]));
 }
 const consoleOf = (page, tag) => {
   page.on("console", (m) => {
@@ -302,8 +302,8 @@ async function visit({ phone = false, country = "XX", tag }) {
   check("H3 the server's HTML: the same ticks, « Résultats et matchs à venir », the opening script after the nav",
     { ticks: wantTicks, label: /^Résultats et matchs à venir /, holder: true }, { ticks: ticksOf(server), label: server?.label, holder: server?.holder },
     JSON.stringify(ticksOf(server)) === JSON.stringify(wantTicks) && /^Résultats et matchs à venir /.test(server?.label || "") && server?.holder && /^Résultats et matchs à venir /.test(strip?.label || ""));
-  check("H4 opened on the first tick not finished, it and the two before it in view", { anchorIndex: v.firstOpen, anchorInView: true, beforeInView: [true, true], oneWidth: [182] }, v,
-    v.anchorIndex === v.firstOpen && v.anchorIndex >= 0 && v.anchorInView && v.beforeInView.length === Math.min(2, v.anchorIndex) && v.beforeInView.every(Boolean) && v.scrollLeft > 0 && JSON.stringify(v.widths) === "[182]");
+  check("H4 opened on the first tick not finished, it and the two before it in view", { anchorIndex: v.firstOpen, anchorInView: true, beforeInView: [true, true], oneWidth: [212] }, v,
+    v.anchorIndex === v.firstOpen && v.anchorIndex >= 0 && v.anchorInView && v.beforeInView.length === Math.min(2, v.anchorIndex) && v.beforeInView.every(Boolean) && v.scrollLeft > 0 && JSON.stringify(v.widths) === "[212]");
   const lefts = [...new Set(log.map((s) => s.left))];
   check("H5 no horizontal jump: one scrollLeft from the first visible frame to after hydration", { lefts: [v.scrollLeft], hydrated: true }, { lefts, samples: log.slice(0, 12) },
     lefts.length === 1 && lefts[0] === v.scrollLeft && log.some((s) => !s.hydrated) && log.some((s) => s.hydrated));
@@ -324,7 +324,7 @@ async function visit({ phone = false, country = "XX", tag }) {
 {
   const { context, page, view: v, log, feet: ft } = await visit({ phone: true, tag: "phone" });
   inputs.phone = { view: v, log, feet: ft };
-  checkFeet("phone 390", ft);
+  checkFeet("phone 390", ft, 172);
   const lefts = [...new Set(log.map((s) => s.left))];
   check("P1 phone 390: the anchored tick in view, no jump, no sideways page scroll", { anchorInView: true, lefts: 1, overflow: 0 }, { ...v, lefts },
     v.anchorIndex === v.firstOpen && v.anchorInView && lefts.length === 1 && v.overflow <= 0);
