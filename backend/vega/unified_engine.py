@@ -439,7 +439,8 @@ def ledger_gk_match(
             p_s = max(0.02, min(0.98, xgot_f))
             is_goal = 1.0 if s.get("is_goal") else 0.0
             raw_sum += w * (xgot_f - is_goal - float(beta_cs))
-            var_sum += w * p_s * (1.0 - p_s)
+            # Exact variance of weighted Bernoulli sum Var(sum w_s (p_s - Y_s)) = sum w_s^2 p_s (1 - p_s).
+            var_sum += (w * w) * p_s * (1.0 - p_s)
         clipped = max(-bound, min(bound, raw_sum))
         return 0.75 * clipped, var_sum
 

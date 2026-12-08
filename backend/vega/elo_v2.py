@@ -281,6 +281,12 @@ def evaluate_elo_predictions(predictions) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 
 
+BRIDGE_DEFAULT_A = 1550.0  # R_tilde(1900) = 1750 => a = 1750 - 0.50 * 400 = 1550 (05 §4.1)
+BRIDGE_DEFAULT_B = 0.50
+BRIDGE_SLOPE_BOUNDS = (0.35, 0.95)
+BRIDGE_INTERCEPT_BOUNDS = (1350.0, 1700.0)
+
+
 def fit_club_nation_bridge(
     squad_q: dict,
     nation_elos: dict,
@@ -290,12 +296,14 @@ def fit_club_nation_bridge(
 ) -> dict[str, float | bool]:
     """Fit frozen annual WLS bridge R_tilde(R_nat) = a + b * (R_nat - 1500) (05 §4.1).
 
-    Falls back deterministically to `a = 1500.0, b = 0.90` when coverage is insufficient or
+    Falls back deterministically to `a = 1550.0, b = 0.50` (equivalently
+    `1750 + 0.50 * (R_nat - 1900)`, mapping Spain 2120 -> 1860, France 2050 -> 1825,
+    Morocco 1850 -> 1725, San Marino 900 -> 1250) when coverage is insufficient or
     sanity guardrails are violated.
     """
     keys = [k for k in squad_q if k in nation_elos]
     if len(keys) < min_nations:
-        return {"a": 1500.0, "b": 0.90, "fallback": True, "n": len(keys)}
+        return {"a": BRIDGE_DEFAULT_A, "b": BRIDGE_DEFAULT_B, "fallback": True, "n": len(keys)}
     x = np.asarray([float(nation_elos[k]) - 1500.0 for k in keys], dtype=float)
     y = np.asarray([float(squad_q[k]) for k in keys], dtype=float)
     w = np.asarray([max(1.0, float((weights or {}).get(k, 1.0))) for k in keys], dtype=float)
@@ -304,18 +312,20 @@ def fit_club_nation_bridge(
     my = float(np.dot(w, y)) / w_sum
     var_x = float(np.dot(w, (x - mx) ** 2))
     if var_x < 1e-6:
-        return {"a": 1500.0, "b": 0.90, "fallback": True, "n": len(keys)}
+        return {"a": BRIDGE_DEFAULT_A, "b": BRIDGE_DEFAULT_B, "fallback": True, "n": len(keys)}
     b = float(np.dot(w, (x - mx) * (y - my))) / var_x
     a = my - b * mx
-    if not (0.50 <= b <= 1.35) or not (1300.0 <= a <= 1700.0):
-        return {"a": 1500.0, "b": 0.90, "fallback": True, "n": len(keys)}
+    lo_b, hi_b = BRIDGE_SLOPE_BOUNDS
+    lo_a, hi_a = BRIDGE_INTERCEPT_BOUNDS
+    if not (lo_b <= b <= hi_b) or not (lo_a <= a <= hi_a):
+        return {"a": BRIDGE_DEFAULT_A, "b": BRIDGE_DEFAULT_B, "fallback": True, "n": len(keys)}
     return {"a": float(a), "b": float(b), "fallback": False, "n": len(keys)}
 
 
 def bridge_elo(r_nat: float, bridge: dict | None = None) -> float:
     """Map native national-team Elo onto the club Elo scale via the locked bridge."""
-    a = float((bridge or {}).get("a", 1500.0))
-    b = float((bridge or {}).get("b", 0.90))
+    a = float((bridge or {}).get("a", BRIDGE_DEFAULT_A))
+    b = float((bridge or {}).get("b", BRIDGE_DEFAULT_B))
     return a + b * (float(r_nat) - 1500.0)
 
 

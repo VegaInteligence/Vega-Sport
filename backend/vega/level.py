@@ -991,11 +991,29 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
                 refs["keeper_scale"] = {"men": float(prev)} if isinstance(prev, (int, float)) else {}
             refs["keeper_scale"].setdefault(universe, keeper_scale)
 
+        women_ref_elo = None
+        if universe == "women":
+            women_ref_elo = max(
+                (float(people[p]["league_elo"]) for p in reference if people[p].get("league_elo") is not None),
+                default=None,
+            )
+            if women_ref_elo is None:
+                women_ref_elo = max(
+                    (float(people[p]["league_elo"]) for p in members if people[p].get("league_elo") is not None),
+                    default=None,
+                )
+
         for p in members:
             base, positions, left = valued[p]
             person = people[p]
             is_measured = base != GOALKEEPER or keeper_measured(*in_goal[p])
-            league_elo = person.get("league_elo")
+            raw_league_elo = person.get("league_elo")
+            if raw_league_elo is not None and women_ref_elo is not None:
+                # 06-elo-championnats.md §4.A: anchor women's gauge at 1780 so top women's leagues
+                # are never penalized by men's 1780 translation anchor.
+                league_elo = 1780.0 + (float(raw_league_elo) - women_ref_elo)
+            else:
+                league_elo = float(raw_league_elo) if raw_league_elo is not None else None
             tau = unified_engine.league_translation(league_elo) if league_elo is not None else 1.0
             raw_blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
             if base == GOALKEEPER and not is_measured:
@@ -1438,6 +1456,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
     cells, components = {}, {}
     club = defaultdict(lambda: [0.0, 0.0])
     league_acc = defaultdict(lambda: [0.0, 0.0])
+    league_elo_acc = defaultdict(lambda: [0.0, 0.0])
     dom_acc = defaultdict(lambda: [0.0, 0.0])
     values = defaultdict(lambda: defaultdict(list))
     for r in rows:
@@ -1454,6 +1473,10 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
             le = league_acc[r["player_id"]]
             le[0] += m * (lg_val - R_REF) / 400.0
             le[1] += m
+            if league_elos:
+                lea = league_elo_acc[r["player_id"]]
+                lea[0] += m * lg_val
+                lea[1] += m
             de = dom_acc[r["player_id"]]
             de[0] += m * (own - lg_val) / 400.0
             de[1] += m
@@ -1543,6 +1566,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
         "components": components,
         "club": {p: total / mins for p, (total, mins) in club.items() if mins > 0},
         "league_level": {p: total / mins for p, (total, mins) in league_acc.items() if mins > 0},
+        "league_elo": {p: total / mins for p, (total, mins) in league_elo_acc.items() if mins > 0},
         "dominance": {p: total / mins for p, (total, mins) in dom_acc.items() if mins > 0},
         "shares": start_shares(rows),
         "samples": values,
@@ -1705,16 +1729,32 @@ def unpack(kept):
 
 def people_of(reading, scored):
     """levels()'s players of a reading: those with a club cell, each with his start share,
-    his 2-index club context (league_level + dominance), universe and v8 eligibility flags."""
+    his 2-index club context (league_level + dominance), effective league_elo for asymmetric
+    competition translation tau(league_elo), universe and v8 eligibility flags."""
     players = {p for p, _, _ in reading["cells"]}
     league_levels = reading.get("league_level") or {}
+    league_elos = reading.get("league_elo") or {}
     dominances = reading.get("dominance") or {}
     shares = reading["shares"]
-    return {p: {"share": shares.get(p, 0.5), "share_known": p in shares, "club": reading["club"].get(p, 0.0),
-                "league_level": league_levels.get(p, reading["club"].get(p, 0.0)),
-                "dominance": dominances.get(p, 0.0), "universe": r["universe"],
-                "reference": bool(r["eligible"] and r["linked"]), "eligible": bool(r["eligible"]), "linked": bool(r["linked"])}
-            for p, r in scored.items() if p in players}
+    out = {}
+    for p, r in scored.items():
+        if p not in players:
+            continue
+        entry = {
+            "share": shares.get(p, 0.5),
+            "share_known": p in shares,
+            "club": reading["club"].get(p, 0.0),
+            "league_level": league_levels.get(p, reading["club"].get(p, 0.0)),
+            "dominance": dominances.get(p, 0.0),
+            "universe": r["universe"],
+            "reference": bool(r["eligible"] and r["linked"]),
+            "eligible": bool(r["eligible"]),
+            "linked": bool(r["linked"]),
+        }
+        if p in league_elos:
+            entry["league_elo"] = league_elos[p]
+        out[p] = entry
+    return out
 
 
 def season(reading, before, kept, scored, *, before_components=None):
@@ -1774,6 +1814,7 @@ SETTINGS = {
     "default_lambda": DEFAULT_LAMBDA,
     "default_sd": DEFAULT_SD,
     "covariance_normalization": True,
+    "league_translation_live": True,
 }
 _CELL_COLUMNS = ("minutes", *(b + "_minutes" for b in BLOCKS), *(b + "_sum" for b in BLOCKS), "keeper_minutes", "goals_prevented")
 assert len(_CELL_COLUMNS) == CELL

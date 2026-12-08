@@ -339,6 +339,10 @@ class PerfBddWorkerDbTests(unittest.TestCase):
             "INSERT INTO agg.nation_elo_runs(run_id, version, k, start_date, national_teams, national_teams_md5) VALUES (%s, %s, 40, '2021-01-01', %s, %s)",
             (run_id, power.NATION_ELO_VERSION, cnt, digest),
         )
+        self.x(
+            "INSERT INTO agg.club_elo_runs(run_id, version, margin_lam, margin_a, margin_b, pooled_home_prior) VALUES (%s, %s, 0.5, -1.7686, 0.6031, 250.0)",
+            (run_id, power.CLUB_ELO_VERSION),
+        )
         try:
             self.assertFalse(elo_due(self.db))
             # Second call with unchanged watermark must NOT run the full NOT EXISTS anti-join against core.matches.
@@ -362,6 +366,7 @@ class PerfBddWorkerDbTests(unittest.TestCase):
             from vega import worker as worker_mod
 
             worker_mod._ELO_CLEAN_WATERMARK.clear()
+            self.x("DELETE FROM agg.club_elo_runs WHERE run_id = %s", (run_id,))
             self.x("DELETE FROM agg.power_runs WHERE id = %s", (run_id,))
             self.x("DELETE FROM ops.daily_steps WHERE step = 'elo_anti_join_ok'")
 

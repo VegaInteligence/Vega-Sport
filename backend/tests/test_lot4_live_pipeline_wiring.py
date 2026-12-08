@@ -47,11 +47,21 @@ class Lot4LiveWiringUnitTest(unittest.TestCase):
             "seen": set(),
         }
         hs = {h["player"]: h for h in award.honours_of(inputs, {101, 301})}
-        # Lot 6: honours_of wires probabilistic_title_factor (zero Top-3 cutoff) -> Monaco winning L1
-        # against PSG strictly outscores PSG cruising L1, bounded within (0, 0.50].
+        # Deterministic zero-look-ahead facteur_rivaux (02 §3.A): Monaco winning L1 against PSG
+        # strictly outscores PSG cruising L1 (> UEL 0.36 vs < UEL 0.36), bounded within (0, 0.50].
+        self.assertAlmostEqual(
+            hs[101]["factor"],
+            award.facteur_rivaux(1, l1_elos, max_rivals_elo=max_riv),
+            places=6,
+        )
+        self.assertAlmostEqual(
+            hs[301]["factor"],
+            award.facteur_rivaux(3, l1_elos, max_rivals_elo=max_riv),
+            places=6,
+        )
         self.assertGreater(hs[301]["factor"], hs[101]["factor"])
-        self.assertTrue(0.15 < 0.50 * hs[101]["factor"] < 0.35)
-        self.assertTrue(0.30 < 0.50 * hs[301]["factor"] <= 0.50)
+        self.assertTrue(0.20 < 0.50 * hs[101]["factor"] < 0.36)
+        self.assertTrue(0.36 < 0.50 * hs[301]["factor"] <= 0.50)
 
         # Single-league DB: champion (#1) faces #2..#4 == league's own ref_rivals -> factor == 1.0!
         single_ref = award.max_rivals_reference({200: l1_elos})
@@ -283,7 +293,7 @@ class Lot4LivePgE2ETest(unittest.TestCase):
                     ).fetchone()[0]
                     m_ids.append(mid)
 
-                # 1. power.write_match_grades persists elo_own_pre, elo_opp_pre, engine_version = 'match-grade-v2'!
+                # 1. power.write_match_grades persists elo_own_pre, elo_opp_pre and honest engine_version!
                 power.write_match_grades(
                     conn,
                     2025,
@@ -297,7 +307,7 @@ class Lot4LivePgE2ETest(unittest.TestCase):
                 ).fetchone()
                 self.assertAlmostEqual(g_row[0], 1680.0, places=3)
                 self.assertAlmostEqual(g_row[1], 1610.0, places=3)
-                self.assertEqual(g_row[2], "match-grade-v2")
+                self.assertEqual(g_row[2], power.MATCH_GRADE_ENGINE_VERSION)
 
                 # 2. rounds.publish populates level, score, role, engine_version, cutoff_at on agg.round_season_race!
                 cur.execute(
@@ -315,7 +325,7 @@ class Lot4LivePgE2ETest(unittest.TestCase):
                 self.assertIsNotNone(r_row)
                 self.assertAlmostEqual(r_row[1], r_row[3], places=4)
                 self.assertEqual(r_row[4], "attacking_midfielder")
-                self.assertEqual(r_row[5], rounds.SEASON_RACE_ENGINE_VERSION)
+                self.assertEqual(r_row[5], rounds.SEASON_RACE_LEGACY_ENGINE_VERSION)
                 self.assertIsNotNone(r_row[6])
 
                 # 3. award.prev_won_stale_seasons detects N-1/N-2/N-4 winner digest change!

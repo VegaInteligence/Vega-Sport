@@ -214,8 +214,7 @@ def settings():
         "individual_center_z": INDIVIDUAL_CENTER_Z,
         "individual_scale_z": INDIVIDUAL_SCALE_Z,
         "fair_play_scale_z": FAIR_PLAY_SCALE_Z,
-        "fair_play_mode": "asymmetric_v3",
-        "fair_play_upside_cap": 0.08,
+        "fair_play_mode": "symmetric_v3",
         "national_cups_mode": "country_top_flight_gaussian",
         "league_value": LEAGUE_VALUE,
         "cup_value": CUP_VALUE,
@@ -224,8 +223,7 @@ def settings():
         "league_ranks": {str(rank): value for rank, value in sorted(LEAGUE_RANKS.items())},
         "round_value": dict(ROUND_VALUE),
         "round_value_national_cup": dict(ROUND_VALUE_NATIONAL_CUP),
-        "league_factor_mode": "probabilistic_davidson_v3",
-        "davidson_nu": elo_v2.DAVIDSON_DEFAULT_NU,
+        "league_factor_mode": "top3_rivals_gaussian",
         "card_prior_minutes": CARD_PRIOR_MINUTES,
         "national_matches": NATIONAL_MATCHES,
         "national_proxy_share": NATIONAL_PROXY_SHARE,
@@ -396,8 +394,12 @@ def probabilistic_title_factor(
     seed=42,
     probs=None,
 ):
-    """Zero-cutoff probabilistic title difficulty factor combining league plateau strength and
+    """Research helper: probabilistic title difficulty factor combining league plateau strength and
     pre-season log-surprise `-log(p_champ(team_id))` relative to a competitive benchmark (`ref_p`).
+
+    NOTE: Must ONLY be evaluated on genuine pre-season `opening_club_elos` (feeding end-of-season
+    `agg.team_power.elo` penalizes dominant champions for finishing with a high Elo). Production
+    `honours_of()` uses deterministic, zero-look-ahead `facteur_rivaux()` (02-ballon-dor.md §3.A).
     """
     valid_elos = [float(v) for v in opening_club_elos.values() if v is not None]
     if not valid_elos or team_id not in opening_club_elos:
@@ -759,8 +761,8 @@ def individual(cells, refs, people, award_matches=None, *, mode="stationary_v3")
                         raw_elo += prices[b] * (float(x) / sd)
                         weight_seen += prices[b]
                     if weight_total > 0.0 and weight_seen >= MIN_BLOCK_WEIGHT_SHARE * weight_total:
-                        if weight_seen < weight_total:
-                            raw_elo *= weight_total / weight_seen
+                        # Neutral 0.0 imputation for missing blocks: never rescale by weight_total / weight_seen
+                        # (rescaling inflates variance on partial-coverage editions; 01-04 anti-inflation contract).
                         v_by_pr[p][pos] += stakes * (tau * max(raw_elo, 0.0) + min(raw_elo, 0.0))
         # Calibrate role denominators strictly on men's reference pool (falling back to all men,
         # then all players only when a role has no men) so women's matches never shift men's scores.
@@ -1010,11 +1012,13 @@ def own_spreads(people):
             "collective": _spread([men[p]["collective"] for p in reference]), "fair_play": fair_play}
 
 
-def combine(people, spreads=None):
-    """Award v2 race from each men's player's parts on explicit bounded [0, 1] scales:
+def combine(people, spreads=None, *, fair_play_mode="symmetric_v3"):
+    """Award v3 race from each men's player's parts on explicit bounded [0, 1] scales:
       B = 0.60 * I* + 0.30 * C* + 0.10 * F*,  score = 100 * B.
     Missing fair-play coverage (fair_play_minutes == 0) receives neutral F* = 0.5 and
-    fair_play_covered = False, explicitly separated from a verified clean 0-card season."""
+    fair_play_covered = False, explicitly separated from a verified clean 0-card season.
+    Defaults to symmetric smooth `fair_play_score()` matching 02-ballon-dor.md & Read API
+    `rankings.mjs:awardCriteriaScores()`; pass `fair_play_mode="asymmetric_v3"` for opt-in testing."""
     men = {p: r for p, r in people.items() if r.get("universe", "men") == "men"}
     own = own_spreads(men)
     missing_reference = spreads is not None and not spreads
@@ -1038,7 +1042,11 @@ def combine(people, spreads=None):
         zf = zscore(r["fair_play"], fair[0], fair[1], cap=Z_CAP) if covered else 0.0
         i_star = individual_score(zi)
         c_star = collective_score(r["collective"])
-        f_star = asymmetric_fair_play_score(zf, covered=covered)
+        f_star = (
+            asymmetric_fair_play_score(zf, covered=covered)
+            if fair_play_mode == "asymmetric_v3"
+            else fair_play_score(zf, covered=covered)
+        )
         b = combined(i_star, c_star, f_star)
         lvl = award_level(b, individual_spread[0], individual_spread[1])
         out[p] = {
@@ -1258,7 +1266,7 @@ JOIN (
   SELECT DISTINCT m.competition_season_id, t.team_id
   FROM core.matches m
   CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
-  WHERE m.competition_season_id = ANY(%(editions)s) AND m.status = 'finished'
+  WHERE m.season_id = ANY(%(seasons)s) AND m.competition_season_id = ANY(%(editions)s) AND m.status = 'finished'
 ) m ON m.team_id = tp.team_id
 WHERE tp.season_id = %(season)s AND tp.scope = 'clubs' AND tp.elo IS NOT NULL"""
 # Live points and remaining games per team for unfinished leagues (rank_secured, 02-ballon-dor.md §3.B).
@@ -1274,7 +1282,7 @@ CROSS JOIN LATERAL (VALUES
   (m.home_team_id, m.home_score > m.away_score),
   (m.away_team_id, m.away_score > m.home_score)
 ) t(team_id, won)
-WHERE m.competition_season_id = ANY(%(editions)s) AND m.status <> 'canceled'
+WHERE m.season_id = ANY(%(seasons)s) AND m.competition_season_id = ANY(%(editions)s) AND m.status <> 'canceled'
 GROUP BY 1, 2"""
 # Finished international matches with round metadata for stakes-weighted participation share (02-ballon-dor.md §3.A).
 INTL_TEAM_MATCH_STAKES = """
@@ -1283,7 +1291,7 @@ SELECT m.competition_season_id, t.team_id, m.id, r.stage::text, r.name,
 FROM core.matches m
 LEFT JOIN core.rounds r ON r.id = m.round_id
 CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
-WHERE m.competition_season_id = ANY(%(editions)s) AND m.status = 'finished'"""
+WHERE m.season_id = ANY(%(seasons)s) AND m.competition_season_id = ANY(%(editions)s) AND m.status = 'finished'"""
 INTL_PLAYER_MINUTES = """
 SELECT m.competition_season_id, s.team_id, s.player_id, m.id, s.minutes_played::float8
 FROM core.player_match_stats s
@@ -1692,7 +1700,8 @@ def read_inputs(conn, season):
     leagues = [e for e in ids if editions[e][0] == LEAGUE]
     for edition, finished, total in conn.execute(
             "SELECT competition_season_id, count(*) FILTER (WHERE status = 'finished'), count(*) FROM core.matches "
-            "WHERE competition_season_id = ANY(%s) AND status <> 'canceled' GROUP BY 1", (leagues,)).fetchall():
+            "WHERE season_id = ANY(%s) AND competition_season_id = ANY(%s) AND status <> 'canceled' GROUP BY 1",
+            (seasons, leagues)).fetchall():
         progress[edition] = [finished, total]
     ranks = {(e, t): pos for e, t, pos in conn.execute(STANDINGS, {"editions": leagues}).fetchall()} if leagues else {}
     # Unfinished league editions: read points and remaining games for worst-case rank_secured (02 §3.B).
@@ -1701,7 +1710,7 @@ def read_inputs(conn, season):
     if unfinished_leagues:
         pts_by_ed = defaultdict(dict)
         rem_by_ed = defaultdict(dict)
-        for ed, tid, pts, rem in conn.execute(LEAGUE_POINTS_REMAINING, {"editions": unfinished_leagues}).fetchall():
+        for ed, tid, pts, rem in conn.execute(LEAGUE_POINTS_REMAINING, {"seasons": seasons, "editions": unfinished_leagues}).fetchall():
             pts_by_ed[ed][tid] = int(pts)
             rem_by_ed[ed][tid] = int(rem)
         for ed in unfinished_leagues:
@@ -1710,7 +1719,7 @@ def read_inputs(conn, season):
     # Top-flight club Elo maps for facteur_rivaux (02 §3.A).
     league_club_elos = defaultdict(dict)
     if leagues:
-        for ed, tid, elo_val in conn.execute(LEAGUE_CLUB_ELOS, {"editions": leagues, "season": season}).fetchall():
+        for ed, tid, elo_val in conn.execute(LEAGUE_CLUB_ELOS, {"seasons": seasons, "editions": leagues, "season": season}).fetchall():
             league_club_elos[ed][tid] = float(elo_val)
     country_club_elos = {}
     for ed in leagues:
@@ -1727,7 +1736,7 @@ def read_inputs(conn, season):
     staked_shares = {}
     if intl_editions:
         team_match_info = defaultdict(dict)
-        for ed, tid, mid, stg, rname, has_et in conn.execute(INTL_TEAM_MATCH_STAKES, {"editions": intl_editions}).fetchall():
+        for ed, tid, mid, stg, rname, has_et in conn.execute(INTL_TEAM_MATCH_STAKES, {"seasons": seasons, "editions": intl_editions}).fetchall():
             fam = editions[ed][4]
             st = unified_engine.award_match_stake(fam, stg, rname)
             team_match_info[(ed, tid)][mid] = (bool(has_et), float(st))
@@ -1929,16 +1938,6 @@ def honours_of(inputs, players):
     league_tables = inputs.get("league_tables") or {}
     staked_shares = inputs.get("staked_shares") or {}
     prev_won_shares = inputs.get("prev_won_shares") or {}
-    # Pre-compute pre-season Davidson title probabilities ONCE per league/country (zero Top-3 cutoff).
-    max_league_elo = (
-        float(strongest)
-        if strongest is not None
-        else (
-            max((sum(e.values()) / len(e) for e in league_club_elos.values() if e), default=1826.0)
-        )
-    )
-    title_probs_by_edition = {}
-    title_probs_by_country = {}
     for (edition, team), facts in sorted(teams.items()):
         ed = editions[edition]
         kind, league_level, prestige = ed[0], ed[1], ed[2]
@@ -1960,24 +1959,11 @@ def honours_of(inputs, players):
                 rank, progress = inputs["ranks"].get((edition, team)), raw_progress
             club_elos = league_club_elos.get(edition)
             if club_elos and len(club_elos) >= TOP_RIVALS_COUNT + 1 and team in club_elos:
-                if (
-                    len(league_club_elos) == 1
-                    and league_level is not None
-                    and abs(max_league_elo - float(league_level)) < 1e-6
-                ):
-                    factor = 1.0
-                else:
-                    if edition not in title_probs_by_edition:
-                        title_probs_by_edition[edition] = preseason_title_probabilities(
-                            club_elos, nu=elo_v2.DAVIDSON_DEFAULT_NU, n_sims=2000, seed=42
-                        )
-                    factor = probabilistic_title_factor(
-                        team,
-                        club_elos,
-                        max_league_elo=max_league_elo,
-                        league_elo=league_level,
-                        probs=title_probs_by_edition[edition],
-                    )
+                factor = facteur_rivaux(
+                    team,
+                    club_elos,
+                    max_rivals_elo=max_rivals_elo or DEFAULT_MAX_RIVALS_ELO,
+                )
             else:
                 factor = league_factor(league_level, strongest) if strongest is not None else 1.0
         else:
@@ -1989,28 +1975,14 @@ def honours_of(inputs, players):
                     continue
                 c_elos = country_club_elos.get(cup_country) if cup_country else None
                 if c_elos and len(c_elos) >= TOP_RIVALS_COUNT + 1:
-                    top_flight = country_leagues.get(cup_country) if cup_country else None
-                    if (
-                        len(country_club_elos) == 1
-                        and len(league_club_elos) <= 1
-                        and top_flight is not None
-                        and abs(max_league_elo - float(top_flight)) < 1e-6
-                    ):
-                        factor = 1.0
-                    else:
-                        # Top-flight fairness: if winner is a lower-tier club, evaluate against top-flight #1 club.
-                        ref_team = team if team in c_elos else max(c_elos, key=lambda t: c_elos[t])
-                        if cup_country not in title_probs_by_country:
-                            title_probs_by_country[cup_country] = preseason_title_probabilities(
-                                c_elos, nu=elo_v2.DAVIDSON_DEFAULT_NU, n_sims=2000, seed=42
-                            )
-                        factor = probabilistic_title_factor(
-                            ref_team,
-                            c_elos,
-                            max_league_elo=max_league_elo,
-                            league_elo=top_flight,
-                            probs=title_probs_by_country[cup_country],
-                        )
+                    # Top-flight fairness: a top-flight club is judged against its top-3 domestic rivals;
+                    # a lower-tier upset winner is judged against the country's top-3 top-flight clubs (incl. #1).
+                    ref_team = team if team in c_elos else None
+                    factor = facteur_rivaux(
+                        ref_team,
+                        c_elos,
+                        max_rivals_elo=max_rivals_elo or DEFAULT_MAX_RIVALS_ELO,
+                    )
                 else:
                     top_flight = country_leagues.get(cup_country) if cup_country else None
                     lvl = top_flight if top_flight is not None else inputs["club_leagues"].get(team)

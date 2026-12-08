@@ -1460,6 +1460,23 @@ def refresh_elo(conn):
         conn.execute("""INSERT INTO agg.nation_elo_runs(run_id, version, k, start_date, seed_edition, national_teams, national_teams_md5)
                         VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                      (run, NATION_ELO_VERSION, NATION_K, NATION_START, seed_edition, *national_set))
+        # Track Club Elo version & calibrated parameters atomically per run (226_club_elo_runs.sql, 05 §2.B).
+        from . import elo_v2
+
+        conn.execute("""INSERT INTO agg.club_elo_runs(run_id, version, margin_lam, margin_a, margin_b, pooled_home_prior)
+                        VALUES (%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT (run_id) DO UPDATE SET
+                          version = EXCLUDED.version,
+                          margin_lam = EXCLUDED.margin_lam,
+                          margin_a = EXCLUDED.margin_a,
+                          margin_b = EXCLUDED.margin_b,
+                          pooled_home_prior = EXCLUDED.pooled_home_prior
+                        WHERE (agg.club_elo_runs.version, agg.club_elo_runs.margin_lam, agg.club_elo_runs.margin_a,
+                               agg.club_elo_runs.margin_b, agg.club_elo_runs.pooled_home_prior)
+                           IS DISTINCT FROM
+                              (EXCLUDED.version, EXCLUDED.margin_lam, EXCLUDED.margin_a,
+                               EXCLUDED.margin_b, EXCLUDED.pooled_home_prior)""",
+                     (run, CLUB_ELO_VERSION, elo_v2.CLUB_MARGIN_LAM, elo_v2.CLUB_MARGIN_A, elo_v2.CLUB_MARGIN_B, elo_v2.POOLED_HOME_PRIOR))
         _publish(conn, run, "elo", None, len(rows) // 2)
     return len(rows) // 2
 
@@ -2552,7 +2569,10 @@ def grade_reference_year(season, today):
 
 # A grade written again (write_match_grades, arrival_grades): only one that moved, or whose minutes, role, team,
 # reference year or award year changed, is rewritten; first_z keeps the first grade of the player-match.
-MATCH_GRADE_ENGINE_VERSION = "match-grade-v2"
+# Honest match-grade version tag: write_match_grades and arrival_grades still run the v1
+# contribution/quantile engine (`match_contribution` / `match_index`); reserve `match-grade-v2`
+# strictly for when the Anscombe/BLP v2 engine is wired live.
+MATCH_GRADE_ENGINE_VERSION = "match-grade-v1"
 GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET award_season = EXCLUDED.award_season, team_id = EXCLUDED.team_id,
              role = EXCLUDED.role, minutes = EXCLUDED.minutes, z = EXCLUDED.z, ref_season = EXCLUDED.ref_season, run_id = EXCLUDED.run_id,
              elo_own_pre = coalesce(EXCLUDED.elo_own_pre, g.elo_own_pre),
@@ -2697,19 +2717,24 @@ def write_award(conn, season, scored):
 # national teams it read. No row, or no national set, is a value of its own (a run from before 168, from before 170).
 # Without a published Elo run there is nothing to compare.
 NATION_STALE = """
-WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5
-                FROM agg.power_runs e LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5, c.version AS club_version
+                FROM agg.power_runs e
+                LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+                LEFT JOIN agg.club_elo_runs c ON c.run_id = e.id
                 WHERE e.kind = 'elo' AND e.status = 'published' ORDER BY e.id DESC LIMIT 1)
 SELECT p.season_id
 FROM agg.power_runs p
 CROSS JOIN served s
-LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5
-                   FROM agg.power_runs e LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5, c.version AS club_version
+                   FROM agg.power_runs e
+                   LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+                   LEFT JOIN agg.club_elo_runs c ON c.run_id = e.id
                    WHERE e.kind = 'elo' AND e.status IN ('published', 'superseded') AND e.finished_at <= p.started_at
                    ORDER BY e.finished_at DESC, e.id DESC LIMIT 1) r ON true
 WHERE p.kind = 'players' AND p.status = 'published' AND p.players > 0
   AND (r.version IS DISTINCT FROM s.version OR r.national_teams IS DISTINCT FROM s.national_teams
-       OR r.national_teams_md5 IS DISTINCT FROM s.national_teams_md5)
+       OR r.national_teams_md5 IS DISTINCT FROM s.national_teams_md5
+       OR r.club_version IS DISTINCT FROM s.club_version)
 ORDER BY 1"""
 
 

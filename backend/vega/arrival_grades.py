@@ -12,9 +12,9 @@ Nothing else of the ranking is written: no agg.player_power_matches, no ranking,
 
 from datetime import timedelta
 
-from . import power, unified_engine
+from . import power
 
-ENGINE_VERSION = "match-grade-v2"
+ENGINE_VERSION = power.MATCH_GRADE_ENGINE_VERSION
 
 WINDOW = timedelta(days=3)  # matches kicked off this long ago at most
 LIMIT = 40  # matches a pass, the oldest rows first
