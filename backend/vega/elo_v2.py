@@ -683,3 +683,103 @@ def rms_transfer_gate(match_contrasts, move_contrasts, variances) -> float:
     if not terms:
         return 0.0
     return sqrt(sum(terms) / len(terms))
+
+
+# ---------------------------------------------------------------------------
+# 8. Lot 5 Upgrades: Ternary Davidson Match Model, True RPS, and Glicko-2 RD
+# ---------------------------------------------------------------------------
+
+
+def davidson_outcome_probs(
+    elo_home: float,
+    elo_away: float,
+    *,
+    home_adv: float = 65.0,
+    nu: float = 0.80,
+) -> tuple[float, float, float]:
+    """Explicit ternary Davidson match outcome probabilities (p_home, p_draw, p_away).
+
+    With strength ratio `r = 10 ** ((elo_home - elo_away + home_adv) / 400)`:
+      p_home = r / (r + 1 + nu * sqrt(r))
+      p_draw = nu * sqrt(r) / (r + 1 + nu * sqrt(r))
+      p_away = 1 / (r + 1 + nu * sqrt(r))
+    Strictly sums to 1.0, maximizes draw probability at zero Elo gap, and decays smoothly to 0 on mismatches.
+    """
+    diff = max(-1200.0, min(1200.0, float(elo_home) - float(elo_away) + float(home_adv)))
+    r = 10.0 ** (diff / 400.0)
+    sr = sqrt(r)
+    nu_pos = max(0.0, float(nu))
+    denom = r + 1.0 + nu_pos * sr
+    return r / denom, (nu_pos * sr) / denom, 1.0 / denom
+
+
+def evaluate_elo_predictions_ternary(predictions) -> dict[str, float]:
+    """Evaluate ternary football predictions `((p_home, p_draw, p_away), outcome)` where
+    `outcome` is `0` (away win), `1` (draw), or `2` (home win).
+
+    Returns exact Ranked Probability Score (RPS), ternary log-loss, ternary Brier score,
+    and predicted vs observed draw rates.
+    """
+    eps = 1e-12
+    n = 0
+    rps_sum = ll_sum = brier_sum = pd_sum = yd_sum = 0.0
+    for probs, out in predictions:
+        p_h, p_d, p_a = (max(eps, float(probs[0])), max(eps, float(probs[1])), max(eps, float(probs[2])))
+        s = p_h + p_d + p_a
+        p_h, p_d, p_a = p_h / s, p_d / s, p_a / s
+        o = int(out)
+        y_a, y_d, y_h = (1.0 if o == 0 else 0.0, 1.0 if o == 1 else 0.0, 1.0 if o == 2 else 0.0)
+        # Exact ordered cumulative RPS: 0.5 * ((F_a - Y_a)^2 + (F_ad - Y_ad)^2)
+        rps_sum += 0.5 * ((p_a - y_a) ** 2 + ((p_a + p_d) - (y_a + y_d)) ** 2)
+        brier_sum += (p_a - y_a) ** 2 + (p_d - y_d) ** 2 + (p_h - y_h) ** 2
+        p_true = p_a if o == 0 else (p_d if o == 1 else p_h)
+        ll_sum += -log(max(eps, p_true))
+        pd_sum += p_d
+        yd_sum += y_d
+        n += 1
+    if n == 0:
+        return {"n": 0, "rps": 0.0, "log_loss": 0.0, "brier": 0.0, "pred_draw_rate": 0.0, "obs_draw_rate": 0.0}
+    return {
+        "n": n,
+        "rps": rps_sum / n,
+        "log_loss": ll_sum / n,
+        "brier": brier_sum / n,
+        "pred_draw_rate": pd_sum / n,
+        "obs_draw_rate": yd_sum / n,
+    }
+
+
+def elo_glicko_update(
+    r_i: float,
+    rd_i: float,
+    r_j: float,
+    rd_j: float,
+    score_i: float,
+    *,
+    k_base: float = 20.0,
+    rd_ref: float = 60.0,
+    rd_min: float = 30.0,
+    rd_max: float = 200.0,
+    home_adv: float = 0.0,
+    margin_mult: float = 1.0,
+) -> tuple[float, float]:
+    """Bayesian Glicko-style Elo update with team rating deviation (uncertainty RD).
+
+    High-uncertainty clubs (newly promoted teams, infrequent national teams) adapt faster
+    while established clubs remain stable. RD shrinks monotonically after each match and
+    stays cleanly clamped within `[rd_min, rd_max]`.
+    """
+    rd_i_c = max(float(rd_min), min(float(rd_max), float(rd_i)))
+    rd_j_c = max(float(rd_min), min(float(rd_max), float(rd_j)))
+    q = log(10.0) / 400.0
+    g_j = 1.0 / sqrt(1.0 + 3.0 * (q * q) * (rd_j_c * rd_j_c) / (3.141592653589793 ** 2))
+    e_i = 1.0 / (1.0 + 10.0 ** (-g_j * (float(r_i) - float(r_j) + float(home_adv)) / 400.0))
+    # Uncertainty-weighted effective K (equals k_base at rd_i == rd_ref)
+    k_eff = float(k_base) * ((rd_i_c / float(rd_ref)) ** 2) * g_j * float(margin_mult)
+    k_eff = max(0.25 * float(k_base), min(4.0 * float(k_base), k_eff))
+    new_r = float(r_i) + k_eff * (float(score_i) - e_i)
+    # Posterior variance shrinkage: 1 / rd'^2 = 1 / rd^2 + q^2 * g_j^2 * e_i * (1 - e_i)
+    info = (q * q) * (g_j * g_j) * max(1e-4, e_i * (1.0 - e_i))
+    new_rd = 1.0 / sqrt((1.0 / (rd_i_c * rd_i_c)) + info)
+    new_rd = max(float(rd_min), min(float(rd_max), new_rd))
+    return new_r, new_rd

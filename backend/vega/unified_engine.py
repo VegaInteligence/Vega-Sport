@@ -716,3 +716,124 @@ def arrival_grade_ready(
     if edition_has_advanced and advanced_players_status not in ("ok", "unavailable"):
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# 9. Lot 5 Quantitative Upgrades (PAdj Defence, Covariance Parity, EB GK v0, Transfer FE)
+# ---------------------------------------------------------------------------
+
+
+def possession_adjusted_defence(
+    count: float,
+    team_possession: float | None,
+    *,
+    beta: float = 0.60,
+    ref_possession: float = 0.50,
+    min_poss: float = 0.25,
+    max_poss: float = 0.78,
+) -> float:
+    """Possession-adjusted defensive action count (PAdj): corrects opportunity bias against
+    CB/DM in dominant high-possession teams without exploding at extreme possession shares.
+
+      count_adj = count * ((1 - ref_possession) / (1 - clip(team_possession, min_poss, max_poss))) ** beta
+    """
+    val = float(count)
+    if team_possession is None:
+        return val
+    p = max(float(min_poss), min(float(max_poss), float(team_possession)))
+    ratio = (1.0 - float(ref_possession)) / max(1e-6, 1.0 - p)
+    return val * (ratio ** float(beta))
+
+
+def covariance_normalized_blend(
+    block_z,
+    weights,
+    cov_matrix=None,
+) -> float:
+    """Combine standardized block scores with exact inter-block variance normalization:
+      score = (w^T z) / sqrt(w^T Sigma w)
+    Eliminates variance inflation on correlated hybrid roles (AM/W/FB) vs orthogonal roles (CB).
+    Falls back cleanly to Euclidean weight norm sqrt(sum w_i^2) when cov_matrix is None or non-PSD.
+    """
+    z = np.asarray(block_z, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if z.shape != w.shape or z.size == 0:
+        return 0.0
+    num = float(np.dot(w, z))
+    denom_sq = float(np.dot(w, w))
+    if cov_matrix is not None:
+        sigma = np.asarray(cov_matrix, dtype=float)
+        if sigma.shape == (w.size, w.size):
+            quad = float(w @ sigma @ w)
+            if quad > 1e-12:
+                denom_sq = quad
+    return num / sqrt(max(1e-12, denom_sq))
+
+
+def estimate_gk_eb_v0(
+    gk_observations,
+    *,
+    min_v0: float = 20.0,
+    max_v0: float = 120.0,
+    default_v0: float = GK_DEFAULT_V0,
+) -> dict[str, float]:
+    """Empirical Bayes (DerSimonian-Laird moment) estimator for the goalkeeper Fisher prior v_0.
+
+    `gk_observations`: iterable of `(goals_prevented_sum, fisher_variance_sum)` where under the
+    two-level model `gp_i | theta_i ~ N(V_i * theta_i, V_i)` and `theta_i ~ N(mu, tau^2)`,
+    the Bayes-optimal shrinkage prior is `v_0 = 1 / tau^2`.
+    """
+    valid = [(float(gp), float(v)) for gp, v in gk_observations if v is not None and float(v) > 0.5]
+    k = len(valid)
+    if k < 5:
+        return {"v0": float(default_v0), "tau_sq": 1.0 / float(default_v0), "n": float(k), "fallback": 1.0}
+    thetas = np.asarray([gp / v for gp, v in valid], dtype=float)
+    ws = np.asarray([v for _, v in valid], dtype=float)
+    w_sum = float(np.sum(ws))
+    w_sq_sum = float(np.sum(ws * ws))
+    mu_hat = float(np.dot(ws, thetas)) / w_sum
+    q_stat = float(np.dot(ws, (thetas - mu_hat) ** 2))
+    c_denom = w_sum - (w_sq_sum / w_sum)
+    if c_denom <= 1e-9:
+        return {"v0": float(default_v0), "tau_sq": 1.0 / float(default_v0), "n": float(k), "fallback": 1.0}
+    # Expected Q under tau^2 = 0 is (k - 1) because Var(theta_i | true) = 1 / V_i => w_i * Var = 1
+    tau_sq = max(1e-6, (q_stat - (k - 1)) / c_denom)
+    v0_raw = 1.0 / tau_sq
+    v0_clamped = max(float(min_v0), min(float(max_v0), v0_raw))
+    return {"v0": float(v0_clamped), "v0_raw": float(v0_raw), "tau_sq": float(tau_sq), "n": float(k), "fallback": 0.0}
+
+
+def estimate_transfer_psi_tau(movers) -> dict[str, float]:
+    """Within-player fixed-effects OLS on inter-club/inter-league transfers:
+      delta_y = alpha + beta_league * delta_league_c + beta_dom * delta_dom_c + eps
+    Identifies league-difficulty attenuation and club-context spillover free of player-selection bias.
+    """
+    rows = [
+        (float(m["delta_y"]), float(m["delta_league_c"]), float(m["delta_dom_c"]))
+        for m in movers
+        if m.get("delta_y") is not None and m.get("delta_league_c") is not None and m.get("delta_dom_c") is not None
+    ]
+    n = len(rows)
+    if n < 5:
+        return {"n": n, "intercept": 0.0, "beta_league": 0.0, "beta_dom": 0.0, "se_league": 0.0, "se_dom": 0.0, "r2": 0.0}
+    y = np.asarray([r[0] for r in rows], dtype=float)
+    X = np.asarray([[1.0, r[1], r[2]] for r in rows], dtype=float)
+    xtx = X.T @ X
+    reg = np.diag([1e-9, 1e-9, 1e-9])
+    xtx_inv = np.linalg.inv(xtx + reg)
+    coef = xtx_inv @ (X.T @ y)
+    resid = y - X @ coef
+    dof = max(1, n - 3)
+    s2 = float(np.dot(resid, resid)) / dof
+    cov = s2 * xtx_inv
+    ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
+    r2 = 1.0 - float(np.dot(resid, resid)) / ss_tot if ss_tot > 1e-12 else 0.0
+    return {
+        "n": n,
+        "intercept": float(coef[0]),
+        "beta_league": float(coef[1]),
+        "beta_dom": float(coef[2]),
+        "se_league": float(sqrt(max(0.0, cov[1, 1]))),
+        "se_dom": float(sqrt(max(0.0, cov[2, 2]))),
+        "r2": float(r2),
+    }

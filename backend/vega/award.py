@@ -335,6 +335,80 @@ def facteur_rivaux(team_id, club_elos_in_league, *, max_rivals_elo=DEFAULT_MAX_R
     return exp(-((gap / float(scale)) ** 2))
 
 
+def preseason_title_probabilities(
+    opening_club_elos,
+    *,
+    home_adv=65.0,
+    nu=0.80,
+    n_sims=4000,
+    seed=42,
+):
+    """Pre-season title probabilities p_champ(i) across a double round-robin league using the
+    exact ternary Davidson match model on opening club Elos (zero Top-3 heuristic cutoff).
+    """
+    import numpy as np
+    from . import elo_v2
+
+    teams = sorted(
+        ((tid, float(v)) for tid, v in opening_club_elos.items() if v is not None),
+        key=lambda kv: str(kv[0]),
+    )
+    n = len(teams)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {teams[0][0]: 1.0}
+    ids = [t[0] for t in teams]
+    elos = [t[1] for t in teams]
+    rng = np.random.default_rng(int(seed))
+    pts = np.zeros((int(n_sims), n), dtype=np.float64)
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            p_h, p_d, _ = elo_v2.davidson_outcome_probs(elos[i], elos[j], home_adv=home_adv, nu=nu)
+            u = rng.random(int(n_sims))
+            h_win = u < p_h
+            draw = (~h_win) & (u < (p_h + p_d))
+            a_win = ~(h_win | draw)
+            pts[:, i] += 3.0 * h_win + 1.0 * draw
+            pts[:, j] += 3.0 * a_win + 1.0 * draw
+    tie_score = pts + 1e-4 * np.asarray(elos, dtype=np.float64)[None, :] + rng.normal(0.0, 1e-5, size=pts.shape)
+    winners = np.argmax(tie_score, axis=1)
+    counts = np.bincount(winners, minlength=n)
+    return {ids[k]: float(counts[k]) / float(n_sims) for k in range(n)}
+
+
+def probabilistic_title_factor(
+    team_id,
+    opening_club_elos,
+    *,
+    max_league_elo=1826.0,
+    ref_p=0.35,
+    scale=LEAGUE_SCALE,
+    home_adv=65.0,
+    nu=0.80,
+    n_sims=4000,
+    seed=42,
+):
+    """Zero-cutoff probabilistic title difficulty factor combining league plateau strength and
+    pre-season log-surprise `-log(p_champ(team_id))` relative to a competitive benchmark (`ref_p`).
+    """
+    valid_elos = [float(v) for v in opening_club_elos.values() if v is not None]
+    if not valid_elos or team_id not in opening_club_elos:
+        return 1.0
+    league_mean = sum(valid_elos) / len(valid_elos)
+    probs = preseason_title_probabilities(
+        opening_club_elos, home_adv=home_adv, nu=nu, n_sims=n_sims, seed=seed
+    )
+    p_i = max(0.02, min(0.98, float(probs.get(team_id, ref_p))))
+    gap = max(0.0, float(max_league_elo) - league_mean)
+    base_factor = exp(-((gap / float(scale)) ** 2))
+    surprise_ratio = (-log(p_i)) / (-log(float(ref_p)))
+    competitive_mult = max(0.45, min(1.25, surprise_ratio ** 0.35))
+    return max(0.0, min(1.0, base_factor * competitive_mult))
+
+
 def back_to_back_bonus(share_prev):
     """Continuous individual back-to-back title bonus (02-ballon-dor.md §3.A):
       0.0 when share_prev < 0.15, else 0.15 * min(1.0, share_prev / 0.50)."""
@@ -580,6 +654,21 @@ def fair_play_score(z_f, covered=True):
     return 1.0 / (1.0 + exp(-x))
 
 
+def asymmetric_fair_play_score(z_f, covered=True, *, upside_cap=0.08, penalty_scale=FAIR_PLAY_SCALE_Z):
+    """Asymmetric Fair-Play curve F*: compresses zero-card upside into [0.50, 0.50 + upside_cap]
+    (avoiding over-rewarding forwards who rarely tackle) while keeping full sigmoid penalty on
+    repeated yellow/red cards (`z_f < 0`). Neutral 0.50 when card coverage is missing.
+    """
+    if not covered:
+        return 0.5
+    zf = float(z_f)
+    if zf >= 0.0:
+        s = 1.0 / (1.0 + exp(-min(30.0, zf / float(penalty_scale)))) - 0.5
+        return 0.5 + 2.0 * float(upside_cap) * s
+    x = max(-30.0, zf / float(penalty_scale))
+    return 1.0 / (1.0 + exp(-x))
+
+
 def combined(i_star, c_star, f_star):
     return WEIGHTS["individual"] * i_star + WEIGHTS["collective"] * c_star + WEIGHTS["fair_play"] * f_star
 
@@ -612,11 +701,98 @@ def race_reason(person):
     return None
 
 
-def individual(cells, refs, people, award_matches=None):
-    """Retrospective individual criterion I_p: cumulative Value Over Replacement (VOR) over
-    the award year alone (no previous season, no predictive shrinkage).
-    Uses `award_matches` (per-match realized stats with centered stakes) when available;
-    otherwise falls back cleanly to unshrunk cell-level VOR."""
+def individual(cells, refs, people, award_matches=None, *, mode="vor"):
+    """Retrospective individual criterion I_p over the award year alone (no previous season, no
+    predictive shrinkage).
+
+    - `mode="stationary_v3"`: executes the Ballon d'Or v3 stationary individual index `J_p`
+      (02-ballon-dor.md §2.G) anchored strictly at 0.0 (`V_pr == 0 => J_p == 0`, zero minutes
+      subsidy, zero `env_bonus`, season-stage invariant SD via `stationary_individual_index()`).
+    - `mode="vor"` (default): preserves existing cumulative VOR path for legacy callers/tests.
+    """
+    if mode == "stationary_v3" and award_matches is not None:
+        v_by_pr = defaultdict(lambda: defaultdict(float))
+        w_by_pr = defaultdict(lambda: defaultdict(float))
+        pos_mins = defaultdict(lambda: defaultdict(float))
+        team_mins = defaultdict(lambda: defaultdict(float))
+        gk_mins = defaultdict(lambda: [0.0, 0.0])
+        for m in award_matches:
+            p = m["player_id"]
+            if p not in people:
+                continue
+            pos = m["position"]
+            mins = float(m["minutes"])
+            if mins <= 0.0:
+                continue
+            stakes = float(m.get("stakes", 1.0))
+            env_elo = m.get("env_elo")
+            tau = unified_engine.league_translation(env_elo) if env_elo is not None else 1.0
+            pos_mins[p][pos] += mins
+            team_mins[p][m["team_id"]] += mins
+            w_by_pr[p][pos] += stakes * (mins / 90.0)
+            if pos == level.GOALKEEPER:
+                gp = m.get("goals_prevented")
+                gk_mins[p][0] += mins
+                if gp is not None:
+                    gk_mins[p][1] += mins
+                    raw_val = float(gp)
+                    v_by_pr[p][pos] += stakes * (tau * max(raw_val, 0.0) + min(raw_val, 0.0))
+            else:
+                scores = m.get("scores")
+                if scores is not None:
+                    prices = refs["prices"].get(pos, [level.E * w for w in level.announced(pos)])
+                    raw_elo = 0.0
+                    weight_seen = 0.0
+                    weight_total = sum(prices)
+                    for b, x in enumerate(scores):
+                        if x is None:
+                            continue
+                        sd = refs["sd"].get((pos, b), level.DEFAULT_SD) or level.DEFAULT_SD
+                        raw_elo += prices[b] * (float(x) / sd)
+                        weight_seen += prices[b]
+                    if weight_total > 0.0 and weight_seen >= MIN_BLOCK_WEIGHT_SHARE * weight_total:
+                        if weight_seen < weight_total:
+                            raw_elo *= weight_total / weight_seen
+                        v_by_pr[p][pos] += stakes * (tau * max(raw_elo, 0.0) + min(raw_elo, 0.0))
+        vols_by_pos = defaultdict(list)
+        for p, pm in w_by_pr.items():
+            for pos, vol in pm.items():
+                if vol > 0.0:
+                    vols_by_pos[pos].append(vol)
+        mean_w_by_role = {pos: max(3.0, sum(vs) / len(vs)) for pos, vs in vols_by_pos.items()}
+        mean_neff_by_role = dict(mean_w_by_role)
+        lambda_by_role = {pos: float(level.DEFAULT_LAMBDA) for pos in vols_by_pos}
+        s95_by_role = {}
+        for pos in vols_by_pos:
+            rates = sorted(
+                abs(v_by_pr[p][pos]) / max(1e-6, w_by_pr[p][pos])
+                for p in w_by_pr
+                if w_by_pr[p].get(pos, 0.0) > 0.0 and abs(v_by_pr[p][pos]) > 0.0
+            )
+            s95_by_role[pos] = rates[int(0.95 * (len(rates) - 1))] if rates else 1.0
+        out = {}
+        for p, person in people.items():
+            if p not in pos_mins:
+                continue
+            main_pos = max(sorted(pos_mins[p]), key=lambda r: pos_mins[p][r])
+            main_team = max(sorted(team_mins[p], key=str), key=lambda t: team_mins[p][t]) if team_mins[p] else None
+            j_val = stationary_individual_index(
+                v_by_pr[p],
+                mean_w_by_role=mean_w_by_role,
+                mean_neff_by_role=mean_neff_by_role,
+                s95_by_role=s95_by_role,
+                lambda_by_role=lambda_by_role,
+            )
+            measured = True if main_pos != level.GOALKEEPER else level.keeper_measured(*gk_mins[p])
+            out[p] = {
+                **person,
+                "position": main_pos,
+                "team": main_team,
+                "minutes": sum(pos_mins[p].values()),
+                "individual": j_val,
+                "measured": measured,
+            }
+        return out
     if award_matches is not None:
         vor_by_player = defaultdict(float)
         mins_by_player = defaultdict(float)

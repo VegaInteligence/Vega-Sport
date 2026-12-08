@@ -455,6 +455,49 @@ def _mixed(now, before, players=None):
     return out
 
 
+def mix_continuous_matches(match_rows, as_of_date):
+    """Continuous 24-month rolling match aggregation (Score Vega v11, 01 §1 & §2.D).
+
+    Eliminates the August-1st discrete season cliff via `unified_engine.time_weight(age_days)`
+    (H = 240 d, cosine taper on [545, 730] d) and applies per-match asymmetric league translation
+    with the explicit national-cup guard `rho_m = min(L, Elo_opp + 150)`.
+    """
+    from . import elo_v2
+
+    acc = {}
+    for m in match_rows:
+        md = m.get("match_date")
+        if md is None:
+            continue
+        age = float((as_of_date - md).days)
+        if age < 0.0:
+            continue
+        w = unified_engine.time_weight(age)
+        if w <= 0.0:
+            continue
+        pid = m["player_id"]
+        mins = float(m.get("minutes") or 0.0)
+        if mins <= 0.0:
+            continue
+        stakes = float(m.get("stakes", 1.0))
+        eff_w = w * stakes * (mins / 90.0)
+        rho_m = elo_v2.match_translation_rho(
+            float(m.get("opp_elo") or R_REF),
+            plateau_elo=m.get("plateau_elo"),
+            league_elo=m.get("league_elo"),
+            is_national_cup=bool(m.get("is_national_cup")),
+        )
+        tau_m = elo_v2.league_translation(rho_m)
+        raw_v = float(m.get("raw_value") or 0.0)
+        trans_v = tau_m * max(raw_v, 0.0) + min(raw_v, 0.0)
+        slot = acc.setdefault(pid, {"weight": 0.0, "minutes": 0.0, "raw_value": 0.0, "translated_value": 0.0})
+        slot["weight"] += eff_w
+        slot["minutes"] += mins
+        slot["raw_value"] += eff_w * raw_v
+        slot["translated_value"] += eff_w * trans_v
+    return acc
+
+
 def _acquired(mine):
     """A player's main position (most weighted minutes) and the positions he is judged at:
     the main one, then those of ACQUIRED_MINUTES over the two seasons. A keeper is a keeper."""
@@ -671,16 +714,36 @@ def _value(mine, refs, comp_mine=None, comp_scales=None):
             # Score Vega v11 Fisher/Bernoulli shot-variance shrinkage (01 §3.A)
             r_gp_sum, _, _, _, v_gk_sum = kexp[:5]
             theta = KEEPER_V90_REF * (r_gp_sum / (v_gk_sum + KEEPER_V0))
-            value = GOAL * theta
+            ledger_val = GOAL * theta
         elif kexp and len(kexp) >= 4 and kexp[3] > 0.0:
             r_gp_sum, q_sum, q_ref_sum, k_mins = kexp[:4]
             q0 = (q_ref_sum / (k_mins / 90.0)) if q_ref_sum > 0.0 else KEEPER_DEFAULT_Q0
             prior_q = q0 * (KEEPER_LAMBDA / 90.0)
             theta = q0 * r_gp_sum / (q_sum + prior_q) if (q_sum + prior_q) > 0.0 else 0.0
-            value = GOAL * theta
+            ledger_val = GOAL * theta
         else:
-            value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
-        return base, {base: [value, 1.0, mine[base][0], mine[base][1], [None] * NB]}, left
+            ledger_val = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
+        # Full 4-block GK integration (60% Fisher ledger + 20% distribution + 10% aerial + 10% depth):
+        # missing secondary blocks are imputed neutrally at 0.0 without re-scaling (01 §3.C).
+        gk_sec = comp_mine.get(base, {}).get("gk_secondary") if comp_mine else None
+        sec_talents = [None] * NB
+        if isinstance(gk_sec, dict) and gk_sec:
+            gk_w = unified_engine.ROLE_BLOCK_WEIGHTS[GOALKEEPER]
+            sec_z = (
+                gk_w["distribution"] * unified_engine.softcap(float(gk_sec.get("distribution") or 0.0), t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT)
+                + gk_w["aerial"] * unified_engine.softcap(float(gk_sec.get("aerial") or 0.0), t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT)
+                + gk_w["depth"] * unified_engine.softcap(float(gk_sec.get("depth") or 0.0), t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT)
+            )
+            value = ledger_val + E * sec_z
+            sec_talents = [
+                ledger_val / max(1e-6, E),
+                float(gk_sec.get("distribution") or 0.0),
+                float(gk_sec.get("aerial") or 0.0),
+                float(gk_sec.get("depth") or 0.0),
+            ][:NB]
+        else:
+            value = ledger_val
+        return base, {base: [value, 1.0, mine[base][0], mine[base][1], sec_talents]}, left
     z = _talents(mine, base, acquired, refs, comp_mine=comp_mine, comp_scales=comp_scales)
     i = 0 if sum(mine[r][0] for r in acquired) > 0 else 1  # no minute of the season at a judged position: the two seasons'
     total = sum(mine[r][i] for r in acquired)

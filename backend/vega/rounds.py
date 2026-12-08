@@ -358,10 +358,13 @@ def z_compat_from_level(level_val, scale=DEFAULT_RACE_SCALE):
     return float(level_val) / (float(scale) / 4.0)
 
 
-def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE):
+def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE, edition_meta=None):
     """Player of the Season race with v11 scale-compatible metadata (level, score, role, engine_version).
 
     Accepts 4-tuples (player, team, minutes, z) or 5-tuples (player, team, minutes, z, role).
+    When `edition_meta` is supplied (`planned_matches`, `closed_ko_rounds`, `eliminated_before`),
+    scales the prior continuously by `c_E = edition_prior_scale(planned_matches)` and adds
+    knockout missed-round padding `ko_missed_padding(...) * 90` for eliminated clubs (03 §2.B).
     Preserves exact ranking order and scale compatibility: grade(z) == score(level).
     """
     acc = defaultdict(lambda: [0.0, 0, 0, defaultdict(int), defaultdict(int)])
@@ -376,6 +379,14 @@ def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE):
             a[0] += minutes * z
             a[1] += minutes
             a[2] += 1
+    c_e = 1.0
+    closed_ko = ()
+    elim_map = {}
+    if isinstance(edition_meta, dict):
+        if edition_meta.get("planned_matches") is not None:
+            c_e = edition_prior_scale(edition_meta["planned_matches"])
+        closed_ko = edition_meta.get("closed_ko_rounds") or ()
+        elim_map = edition_meta.get("eliminated_before") or {}
     scale_f = float(scale)
     out = []
     for player, (zm, minutes, matches, teams, roles) in acc.items():
@@ -383,7 +394,9 @@ def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE):
         possible = club_matches.get(team, 0) * 90
         if matches < RACE_MATCHES or not possible or minutes < RACE_SHARE * possible:
             continue
-        z_star = zm / (minutes + PRIOR_MINUTES)
+        pad_matches = ko_missed_padding(closed_ko, eliminated_before=elim_map.get(team))
+        eff_prior = PRIOR_MINUTES * c_e + 90.0 * pad_matches
+        z_star = zm / (minutes + eff_prior)
         lvl = z_star * (scale_f / 4.0)
         sc = 100.0 / (1.0 + 10.0 ** (-lvl / scale_f))
         main_role = max(sorted(roles), key=lambda r: roles[r]) if roles else None
