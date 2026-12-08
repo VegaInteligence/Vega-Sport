@@ -58,8 +58,7 @@ MATCH_SPAN = timedelta(hours=3)  # standard span before timeout cut
 MAX_LIVE_SPAN = timedelta(hours=4, minutes=30)  # weather-delay ceiling when provider stays live
 WEATHER_CONTACT_WINDOW = timedelta(minutes=30)
 HANDOFF_MAX_WAIT = timedelta(hours=6)  # cap --until-idle wait when core never settles (#170)
-HANDOFF_CHECK_INTERVAL = 30.0  # fast initial handoff cadence for newly finished matches (P2-13)
-SETTLED_MISMATCH_CHECK_INTERVAL = 300.0  # 5-min re-check while a settled match has an open discrepancy
+HANDOFF_CHECK_INTERVAL = 30.0  # fast initial handoff cadence for newly finished matches & open mismatches (P2-13)
 SETTLED_HANDOFF_CHECK_INTERVAL = 1800.0  # 30-min audit cadence once core_complete_at is set and clean (60x less idle DDB/SQL)
 UNSETTLED_HANDOFF_FAST_CHECKS = 10  # keep 30s cadence for first ~5 min after finish, then back off to 10 min
 UNSETTLED_HANDOFF_MAX_INTERVAL = 600.0
@@ -3313,7 +3312,7 @@ class Ingestor:
         next_streak = 0 if (rev_changed or is_settled or state.get("pending_handoff_funnel")) else streak + 1
         if is_settled:
             has_open_mismatch = bool((state.get("handoff_audit") or {}).get("mismatched"))
-            delay_s = SETTLED_MISMATCH_CHECK_INTERVAL if has_open_mismatch else SETTLED_HANDOFF_CHECK_INTERVAL
+            delay_s = HANDOFF_CHECK_INTERVAL if has_open_mismatch else SETTLED_HANDOFF_CHECK_INTERVAL
         elif next_streak < UNSETTLED_HANDOFF_FAST_CHECKS:
             delay_s = HANDOFF_CHECK_INTERVAL
         else:
@@ -3512,7 +3511,7 @@ class Ingestor:
             )
             if state.get("core_complete_at"):
                 post_delay = (
-                    SETTLED_MISMATCH_CHECK_INTERVAL
+                    HANDOFF_CHECK_INTERVAL
                     if (state.get("handoff_audit") or {}).get("mismatched")
                     else SETTLED_HANDOFF_CHECK_INTERVAL
                 )
