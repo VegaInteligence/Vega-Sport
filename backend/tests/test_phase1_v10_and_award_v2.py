@@ -19,7 +19,7 @@ from vega import award, level, open_matchday_restore, power  # noqa: E402
 
 class ScoreVegaV10Test(unittest.TestCase):
     def test_v10_1_finishing_drops_big_chances_missed_and_separates_execution(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         fin = level.V10_OUTFIELD_BLOCKS["finishing"]
         names = [spec[0] for spec in fin]
         self.assertNotIn("big_chances_missed", names)

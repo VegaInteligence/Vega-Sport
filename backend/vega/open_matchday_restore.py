@@ -238,7 +238,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "221_match_preview_insights.sql",
                     "222_perf_and_role_fixes.sql",
                     "223_match_preview_bundle_perf.sql",
-                    "224_match_preview_league_detection.sql")
+                    "224_match_preview_league_detection.sql",
+                    "225_vega_models_v11_schema.sql")
 
 
 class Refusal(RuntimeError):

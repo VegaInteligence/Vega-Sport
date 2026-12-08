@@ -12,7 +12,9 @@ Nothing else of the ranking is written: no agg.player_power_matches, no ranking,
 
 from datetime import timedelta
 
-from . import power
+from . import power, unified_engine
+
+ENGINE_VERSION = "match-grade-v2"
 
 WINDOW = timedelta(days=3)  # matches kicked off this long ago at most
 LIMIT = 40  # matches a pass, the oldest rows first
@@ -176,7 +178,10 @@ def grade_match(conn, award, match, references, cache=None):
         _, c = power.match_contribution(r, contribution, block_cov=block_cov)
         z = power.match_index(r["role"], r.get("competition_id"), c, grade_refs)
         if z is not None:
-            grades.append((r["edition"], r["match_id"], r["player_id"], r["team_id"], r["role"], int(r["minutes_played"]), z))
+            grades.append((
+                r["edition"], r["match_id"], r["player_id"], r["team_id"], r["role"],
+                int(r["minutes_played"]), z, r.get("own_elo"), r.get("opponent_elo"),
+            ))
     return grades
 
 
@@ -204,17 +209,20 @@ def refresh(conn, now, *, window=WINDOW, limit=LIMIT):
         moved = set()
         if graded_matches:
             conn.execute("""CREATE TEMP TABLE arrival_grades_now (season_id smallint, match_id integer, player_id integer, team_id integer,
-                              role text, minutes smallint, z real, award_season smallint, ref_season smallint, run_id integer) ON COMMIT DROP""")
+                              role text, minutes smallint, z real, elo_own_pre real, elo_opp_pre real,
+                              award_season smallint, ref_season smallint, run_id integer) ON COMMIT DROP""")
             if grades:
-                with conn.cursor().copy("""COPY arrival_grades_now(season_id, match_id, player_id, team_id, role, minutes, z, award_season, ref_season, run_id)
-                                           FROM STDIN""") as copy:
+                with conn.cursor().copy("""COPY arrival_grades_now(season_id, match_id, player_id, team_id, role, minutes, z, elo_own_pre, elo_opp_pre,
+                                           award_season, ref_season, run_id) FROM STDIN""") as copy:
                     for row in grades:
                         copy.write_row(row)
                 moved |= {(s, m) for s, m in conn.execute(
-                    """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, ref_season, run_id)
-                       SELECT n.season_id, n.match_id, n.player_id, n.award_season, n.team_id, n.role, n.minutes, n.z, n.z, n.ref_season, n.run_id
+                    """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z,
+                         ref_season, run_id, elo_own_pre, elo_opp_pre, engine_version)
+                       SELECT n.season_id, n.match_id, n.player_id, n.award_season, n.team_id, n.role, n.minutes, n.z, n.z,
+                         n.ref_season, n.run_id, n.elo_own_pre, n.elo_opp_pre, %s
                        FROM arrival_grades_now n
-                       """ + power.GRADE_UPSERT + " RETURNING g.season_id, g.match_id").fetchall()}
+                       """ + power.GRADE_UPSERT + " RETURNING g.season_id, g.match_id", (ENGINE_VERSION,)).fetchall()}
             # Remove stale grades for players dropped from re-graded matches and refresh their edition sums too.
             removed = conn.execute(
                 """DELETE FROM agg.player_match_grades g

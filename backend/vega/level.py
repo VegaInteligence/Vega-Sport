@@ -35,9 +35,9 @@ from collections import defaultdict
 from math import exp, log, sqrt
 from statistics import NormalDist
 
-from . import power
+from . import power, unified_engine
 
-LEVEL_VERSION = "score-vega-v10.1"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = "score-vega-v11"  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -64,22 +64,26 @@ SCORE_ANCHOR = 0.0  # fixed inter-season /100 score anchor (no moving seasonal m
 E = 9.1  # Elo points for one standard deviation of a position's composition (study: 13.8 ± 1.7 per composition sd)
 E_STARTS = 13.4  # legacy v9.1 reference constant kept for diagnostics
 START_SHARE_SIGMA = 2.0  # Elo points per probit SD Φ⁻¹(start_share) centered on position's minute-weighted mean
-START_SHARE_CAP = 3.0  # maximum ± Elo contribution from start share
+START_SHARE_CAP = 2.5  # v11: maximum ±2.5 Elo contribution from start share (01 §4.3)
 START_SHARE_CLIP = (0.05, 0.95)
 GOAL = 163.0  # Elo points for one goal prevented per 90 minutes (before spread matching)
 KEEPER_LAMBDA = 13291.0
+KEEPER_V0 = unified_engine.GK_DEFAULT_V0  # v11 Fisher/Bernoulli shot-variance prior (01 §3.A)
+KEEPER_V90_REF = unified_engine.GK_DEFAULT_V90_REF
 KEEPER_MEASURED_SHARE = 0.5
 KEEPER_BIAS_PRIOR_SHOTS = 75.0  # empirical-Bayes prior shots (sigma^2/tau^2) for per-competition-season xGOT bias centering
 KEEPER_DEFAULT_Q0 = 3.5  # default average on-target shots faced per 90 when saves/goals_conceded absent
 KEEPER_SCALE_BOUNDS = (0.35, 1.5)  # bounds on reference spread-matching multiplier σ_out / σ_gk
 POSITION_OFFSETS = {"men": {FULL_BACK: -1.05}}
-PSI = 10.0  # uniform Elo points per 400 Elo context across all 9 positions (no defensive additive bias)
-DOM_CLUB_WEIGHT = 0.85  # weight of domestic dominance (club_elo - league_elo) relative to league strength
+PSI = 5.0  # v11: light uniform club context prior across all 9 positions (01 §4.2)
+DOM_CLUB_WEIGHT = 0.85  # upper weight of domestic dominance (club_elo - league_elo) at league_elo >= 1700
 PSI_BY_POSITION = {pos: PSI for pos in POSITIONS}
-PREVIOUS_WEIGHT = 0.5  # the season before, against the season
-ACQUIRED_MINUTES = 450  # over the two seasons, for a position other than the main one to be judged
-DEFENCE_BOUND = 2.0  # standard deviations (user's choice of 23 Nov 2026, § 12.3)
-BLOCK_BOUND = 3.5  # general outlier bound on all non-defence blocks (prevents sparse Opta spikes)
+PREVIOUS_WEIGHT = 0.5  # legacy cell-mix weight; v11 rolling temporal decay uses unified_engine.time_weight (H=240 d)
+ACQUIRED_MINUTES = 450  # weighted minutes for a secondary position to be judged (01 §1)
+SOFTCAP_THRESHOLD = unified_engine.SOFTCAP_THRESHOLD  # 2.5 SD linear core
+SOFTCAP_LIMIT = unified_engine.SOFTCAP_LIMIT  # 4.0 SD C1-smooth asymptotic limit
+DEFENCE_BOUND = SOFTCAP_LIMIT  # v11: symmetric softcap(2.5, 4.0) removes the ±2.0 CB/DM glass ceiling
+BLOCK_BOUND = SOFTCAP_LIMIT
 SCALE = 36.0  # Elo points of level for ten to one on the score's curve
 COMPETITION_EVENTS = 50.0  # events for which a competition's own effect counts half
 FULL_MATCH = 60  # minutes of a match that measures the noise and the spread
@@ -202,10 +206,12 @@ def conjugate_execution_score(diff_sum, npxg_sum, alpha_exec=EXECUTION_ALPHA_XG)
     return diff_sum / (npxg_sum + alpha_exec)
 
 
-def club_prior(position, league_c, dom_c=0.0):
-    """2-index club context prior in Elo points: ψ_pos · (league_c + DOM_CLUB_WEIGHT · dom_c)."""
+def club_prior(position, league_c, dom_c=0.0, *, league_elo=None, club_minute_share=1.0):
+    """Score Vega v11 light club context prior (01 §4.2): PSI=5.0 with league-gated positive
+    dominance (0.25 at league_elo <= 1400 linearly to 0.85 at >= 1700; negative always 0.85)."""
     psi = PSI_BY_POSITION.get(position, PSI)
-    return psi * (league_c + DOM_CLUB_WEIGHT * dom_c)
+    eff_elo = (R_REF + 400.0 * float(league_c)) if league_elo is None else float(league_elo)
+    return unified_engine.club_prior_v11(league_c, dom_c, eff_elo, club_minute_share, psi=psi)
 
 
 def _start_z(share):
@@ -648,8 +654,7 @@ def _talents(mine, base, acquired, refs, comp_mine=None, comp_scales=None):
                 obs[r] = rate
         mu = {r: 0.0 if r == base else refs["delta"].get((adjacent(base, r), b), 0.0) for r in acquired}
         z = shrunk(obs, acquired, lambda x, y, b=b: refs["rho"].get((adjacent(x, y), b), DEFAULT_RHO), mu)
-        bound = DEFENCE_BOUND if b == DEFENCE else BLOCK_BOUND
-        z = {r: max(-bound, min(bound, v)) for r, v in z.items()}
+        z = {r: unified_engine.softcap(v, t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT) for r, v in z.items()}
         out.append(z)
     return out
 
@@ -1520,11 +1525,14 @@ SETTINGS = {
     "start_share_cap": START_SHARE_CAP,
     "goal": GOAL,
     "keeper_lambda": KEEPER_LAMBDA,
+    "keeper_v0": KEEPER_V0,
+    "keeper_v90_ref": KEEPER_V90_REF,
     "keeper_measured_share": KEEPER_MEASURED_SHARE,
     "keeper_bias_prior_shots": KEEPER_BIAS_PRIOR_SHOTS,
     "keeper_default_q0": KEEPER_DEFAULT_Q0,
     "keeper_scale_bounds": list(KEEPER_SCALE_BOUNDS),
     "position_offsets": {universe: dict(offsets) for universe, offsets in POSITION_OFFSETS.items()},
+    "softcap_threshold": SOFTCAP_THRESHOLD,
     "defence_bound": DEFENCE_BOUND,
     "block_bound": BLOCK_BOUND,
     "execution_alpha_xg": EXECUTION_ALPHA_XG,
