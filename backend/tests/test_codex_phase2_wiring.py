@@ -37,7 +37,8 @@ class TestCodexPR415Wiring(unittest.TestCase):
     def test_cc_415_4_forecast_refresh_wires_attack_defense_national_and_probable_shift(self):
         src = inspect.getsource(forecast.refresh)
         self.assertIn("fit_attack_defense", src)
-        self.assertIn("ad_rates", src)
+        self.assertIn("hybrid_rates", src)
+        self.assertIn("ad_rates", inspect.getsource(forecast.hybrid_rates))
         self.assertIn("fit_national_model", src)
         self.assertIn("prematch_lineup_shift", src)
 

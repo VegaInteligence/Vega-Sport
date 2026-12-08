@@ -21,6 +21,18 @@ ELO_K = 20.0
 ELO_HOME = 60.0
 _C = log(10.0) / 400.0
 
+# RDS-calibrated Club Elo v2 (E8) production defaults:
+# Warmup 2021-2022 MLE for margin normalizer; verified OOS on 79,974 club matches 2023-2026
+# (-0.001690 RPS, -0.004646 1X2 Log-Loss, cal_75 = 1.0099).
+CLUB_MARGIN_LAM = 0.5
+CLUB_MARGIN_A = -1.7686
+CLUB_MARGIN_B = 0.6031
+POOLED_HOME_PRIOR = 250.0
+POOLED_HOME_MIN_MATCHES = 10
+POOLED_HOME_BOUNDS = (15.0, 115.0)
+POOLED_HOME_BASE_EDGE = 0.085
+POOLED_HOME_SLOPE = 680.0
+
 # Locked translation & rival-difficulty curve constants (01 §2.D, 02 §2.B/§3.A, 05 §4, 06 §4.B)
 TRANSLATION_ANCHOR = 1780.0
 TRANSLATION_SCALE = 340.0
@@ -156,6 +168,25 @@ def pooled_home_advantage(
     """Partially pooled home advantage H_g = (n_g * H_tilde_g + 1500 * H_bar) / (n_g + 1500) (05 §2.B.3)."""
     n = max(0.0, float(group_n))
     return (n * float(group_mean) + float(prior_matches) * float(global_mean)) / (n + float(prior_matches))
+
+
+def online_league_home_advantage(
+    sum_edge: float,
+    count: int | float,
+    *,
+    global_mean: float = ELO_HOME,
+    prior_matches: float = POOLED_HOME_PRIOR,
+    min_matches: int = POOLED_HOME_MIN_MATCHES,
+    bounds: tuple[float, float] = POOLED_HOME_BOUNDS,
+) -> float:
+    """Strictly causal per-league shrunk home advantage from accumulated neutral-baseline home edges
+    `sum(result - expected_neutral)` over `count` non-neutral matches."""
+    n = float(count)
+    if n < float(min_matches):
+        return float(global_mean)
+    raw = float(global_mean) + POOLED_HOME_SLOPE * ((float(sum_edge) / n) - POOLED_HOME_BASE_EDGE)
+    h_est = max(float(bounds[0]), min(float(bounds[1]), raw))
+    return pooled_home_advantage(h_est, n, global_mean=global_mean, prior_matches=prior_matches)
 
 
 def hybrid_result_signal(
