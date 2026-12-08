@@ -148,7 +148,7 @@ Resources:
       DBParameterGroupName: !Ref Parameters
       MasterUsername: vega_owner
       ManageMasterUserPassword: true
-      BackupRetentionPeriod: 7
+      BackupRetentionPeriod: 2
       # GH #182: off-peak UTC windows outside European/South American match nights (zero-downtime dynamic update).
       PreferredBackupWindow: '04:00-04:30'
       PreferredMaintenanceWindow: 'tue:05:00-tue:05:30'

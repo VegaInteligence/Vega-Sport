@@ -376,7 +376,7 @@ Resources:
             AwsvpcConfiguration:
               AssignPublicIp: ENABLED
               SecurityGroups: [!ImportValue vega-v2-worker-sg]
-              Subnets: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+              Subnets: [subnet-0233a9567335f56ce]
   RolloverSchedule:
     Type: AWS::Scheduler::Schedule
     Condition: HasRollover
@@ -401,7 +401,7 @@ Resources:
             AwsvpcConfiguration:
               AssignPublicIp: ENABLED
               SecurityGroups: [!ImportValue vega-v2-worker-sg]
-              Subnets: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+              Subnets: [subnet-0233a9567335f56ce]
 Outputs:
   ReadDomain: {Value: !Select [2, !Split ['/', !GetAtt ReadUrl.FunctionUrl]], Export: {Name: vega-v2-live-read-domain}}
   ReadFunction: {Value: !Ref Read, Export: {Name: vega-v2-live-read-function}}
