@@ -440,27 +440,20 @@ def run_sync(
                 continue
 
             # Only enable incremental skipping for assets whose previous import completed cleanly ('ok');
-            # retries after a crashed/errored run (or brand-new assets) reload fully so partial batch
-            # commits and fixture updates from a failed run are always recovered.
+            # retries after a crashed/errored run (or brand-new assets) reload fully. Always compare
+            # core.matches.updated_at against this run's sync_started_at (never prev_started_at, because
+            # later loaders like load_shot_events/load_xmetrics bump core.matches.updated_at after
+            # earlier assets started in the prior run).
             prev_row = (
                 conn.execute(
-                    "SELECT status, started_at FROM ops.panna_sync_state WHERE release_tag=%s AND asset_name=%s",
+                    "SELECT status FROM ops.panna_sync_state WHERE release_tag=%s AND asset_name=%s",
                     (tag, name),
                 ).fetchone()
                 if (eff_recent_days is not None and not dry_run)
                 else None
             )
-            if eff_recent_days is not None and prev_row and prev_row[0] == "ok":
-                asset_recent_days = eff_recent_days
-                prev_started_at = prev_row[1]
-                asset_cutoff = (
-                    min(sync_started_at, prev_started_at)
-                    if (sync_started_at is not None and prev_started_at is not None)
-                    else (prev_started_at or sync_started_at)
-                )
-            else:
-                asset_recent_days = None
-                asset_cutoff = sync_started_at
+            asset_recent_days = eff_recent_days if (eff_recent_days is not None and prev_row and prev_row[0] == "ok") else None
+            asset_cutoff = sync_started_at
 
             _log("asset_start", release=tag, asset=name, handler=handler, dry_run=dry_run)
             if not dry_run:

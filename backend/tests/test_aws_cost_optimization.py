@@ -519,6 +519,21 @@ class TestAwsCostOptimization(unittest.TestCase):
             self.assertIsNone(_resolve_recent_days(None, mode="sync", force=False))
             self.assertEqual(_resolve_recent_days(45, mode="sync", force=False), 45)
 
+    def test_FM_COST_9_worker_service_spot_and_waf_ssm_switch(self):
+        worker_yaml = (AWS_DIR / "worker.yaml").read_text()
+        deploy_sh = (AWS_DIR / "deploy.sh").read_text()
+
+        # Worker Service uses FARGATE_SPOT (Weight 4) with FARGATE On-Demand fallback (Weight 1)
+        svc_block = worker_yaml.split("\n  Service:\n", 1)[1].split("\n  BackfillService:\n", 1)[0]
+        self.assertIn("CapacityProviderStrategy:", svc_block)
+        self.assertIn("{CapacityProvider: FARGATE_SPOT, Weight: 4}", svc_block)
+        self.assertIn("{CapacityProvider: FARGATE, Weight: 1}", svc_block)
+        self.assertNotIn("LaunchType:", svc_block)
+
+        # deploy.sh honors SSM /vega/v2/waf-deploy=off so future deploys do not recreate WAF
+        self.assertIn("ssm_value /vega/v2/waf-deploy", deploy_sh)
+        self.assertIn('local_acl=""', deploy_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

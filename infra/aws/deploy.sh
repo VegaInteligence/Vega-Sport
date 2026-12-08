@@ -2148,12 +2148,19 @@ deploy_api_pkg_and_waf() {
   # The distribution's per-address limit (waf.yaml). A web ACL of CloudFront scope lives in
   # us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
   # (/vega/v2/edge-key) takes the site's own reads out of the counts.
-  echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept}, probes ${WAF_PROBES:-kept})"
-  waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
-  waf_probes=(); [ -n "${WAF_PROBES:-}" ] && waf_probes=(ProbeRules="$WAF_PROBES")
-  stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"} ${waf_probes[@]+"${waf_probes[@]}"}
-  local_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
-    --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
+  # Setting SSM /vega/v2/waf-deploy=off skips creating/attaching the Web ACL (WebAclArn="")
+  # unless WAF_MODE or WAF_PROBES is passed explicitly.
+  if [ "$(ssm_value /vega/v2/waf-deploy)" = off ] && [ -z "${WAF_MODE:-}" ] && [ -z "${WAF_PROBES:-}" ]; then
+    echo "== 7b. Web ACL of the distribution: off (SSM /vega/v2/waf-deploy is off; skipped)"
+    local_acl=""
+  else
+    echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept}, probes ${WAF_PROBES:-kept})"
+    waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
+    waf_probes=(); [ -n "${WAF_PROBES:-}" ] && waf_probes=(ProbeRules="$WAF_PROBES")
+    stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"} ${waf_probes[@]+"${waf_probes[@]}"}
+    local_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
+      --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
+  fi
   # END VI-35 web ACL
   printf '%s' "$local_key" >"$out_dir/api_key"
   printf '%s' "$local_acl" >"$out_dir/web_acl"

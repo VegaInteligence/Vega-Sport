@@ -389,7 +389,10 @@ class PannaIncrementalSyncE2ETest(unittest.TestCase):
             )
             self.assertEqual(set(mids.keys()), set(dates_by_match.keys()))
 
-            # Backdate core.matches.updated_at so Run 2's sync_started_at is strictly newer
+            # Backdate prior asset started_at older than core.matches.updated_at (both before Run 2's
+            # sync_started_at) to simulate downstream loaders (load_shot_events/load_xmetrics) bumping
+            # core.matches.updated_at after earlier assets started in the prior run — Run 2 MUST still skip!
+            self.db.execute("UPDATE ops.panna_sync_state SET started_at = now() - interval '2 hours'")
             self.db.execute("UPDATE core.matches SET updated_at = now() - interval '1 hour'")
 
             snap_loaded_r1 = self._match_snapshot(mids["m_hist_loaded"])
