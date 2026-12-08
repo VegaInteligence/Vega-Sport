@@ -437,7 +437,19 @@ class PannaIncrementalSyncE2ETest(unittest.TestCase):
                     self.assertIsNotNone(snap[tbl], f"{label} missing row in core.{tbl}")
                     self.assertEqual(float(snap[tbl][0]), float(want), f"{label} was not updated to v2 in core.{tbl}")
 
-            # 3) Run 3 with force=True ignores recent_days and reloads m_hist_loaded to v2
+            # 3) Run 3 simulating an interrupted/errored asset (status='error' on events_Ligue_1.parquet):
+            # ONLY the interrupted asset bypasses incremental skip and reloads m_hist_loaded, while clean 'ok'
+            # assets remain skipped.
+            self.db.execute(
+                "UPDATE ops.panna_sync_state SET status = 'error' WHERE release_tag = 'opta-latest' AND asset_name = 'events_Ligue_1.parquet'"
+            )
+            res_retry = run_sync(self.db, assets=cat2, scratch_dir=root / "sc_retry", recent_days=60)
+            self.assertEqual(res_retry["status"], "ok")
+            snap_after_retry = self._match_snapshot(mids["m_hist_loaded"])
+            self.assertEqual(float(snap_after_retry["match_actions"][0]), 25.0, "Errored asset retry must reload m_hist_loaded")
+            self.assertEqual(snap_after_retry["player_match_stats"], snap_loaded_r1["player_match_stats"], "Unchanged ok assets stay skipped")
+
+            # 4) Run 4 with force=True ignores recent_days and reloads m_hist_loaded to v2 across all tables
             res3 = run_sync(self.db, assets=cat2, scratch_dir=root / "sc3", force=True, recent_days=60)
             self.assertEqual(res3["status"], "ok")
             self.assertIsNone(res3["recent_days"])
