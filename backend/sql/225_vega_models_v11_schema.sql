@@ -125,3 +125,32 @@ SELECT s.competition_id AS competition_key, se.label AS season, s.season_id, s.l
 FROM agg.league_level_seasons s
 JOIN core.seasons se ON se.id = s.season_id;
 GRANT SELECT ON api.league_level_seasons TO vega_read;
+
+-- 6. Expose run settings on api.award_race so the Read API reads calibrated (c_I, s_I) dynamically (02 §2.F, §5 #6).
+CREATE OR REPLACE VIEW api.award_race AS
+SELECT se.label AS season, a.season_id, a.player_id AS player_key,
+  coalesce(pk.provider_key, 'p_v' || lpad(a.player_id::text, 7, '0')) AS player_id,
+  pl.name, ph.source_url AS image_url,
+  CASE WHEN a.team_id IS NOT NULL THEN coalesce(tk.provider_key, 't_v' || lpad(a.team_id::text, 7, '0')) END AS team_id,
+  t.name AS team, cr.source_url AS team_image_url,
+  a.position, a.universe, a.eligible, a.linked, a.top_division, a.measured,
+  a.individual::numeric::float8 AS individual, a.collective::numeric::float8 AS collective, a.card_points,
+  a.fair_play_minutes::numeric::float8 AS fair_play_minutes, a.fair_play::numeric::float8 AS fair_play,
+  a.z_individual::numeric::float8 AS z_individual, a.z_collective::numeric::float8 AS z_collective,
+  a.z_fair_play::numeric::float8 AS z_fair_play, a.level::numeric::float8 AS level, a.score::numeric::float8 AS score,
+  a.rank, a.reason, r.version, r.finished_at AS computed_at, r.reference_season,
+  a.fair_play_covered,
+  a.individual_score::numeric::float8 AS individual_score,
+  a.collective_score::numeric::float8 AS collective_score,
+  a.fair_play_score::numeric::float8 AS fair_play_score,
+  r.settings AS run_settings
+FROM agg.player_award a
+JOIN core.seasons se ON se.id = a.season_id
+JOIN core.players pl ON pl.id = a.player_id
+LEFT JOIN core.provider_ids pk ON pk.entity_type = 'player' AND pk.provider = 'pitchapi' AND pk.entity_id = a.player_id AND pk.is_current
+LEFT JOIN core.assets ph ON ph.id = pl.photo_asset_id
+LEFT JOIN core.teams t ON t.id = a.team_id
+LEFT JOIN core.provider_ids tk ON tk.entity_type = 'team' AND tk.provider = 'pitchapi' AND tk.entity_id = a.team_id AND tk.is_current
+LEFT JOIN core.assets cr ON cr.id = t.crest_asset_id
+JOIN agg.award_runs r ON r.id = a.run_id;
+GRANT SELECT ON api.award_race TO vega_read;

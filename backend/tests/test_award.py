@@ -178,11 +178,11 @@ class HonoursTest(unittest.TestCase):
         self.assertEqual(a.ROUND_VALUE, {"winner": 1.0, "final": 0.6, "semi_final": 0.4, "quarter_final": 0.25, "round_of_16": 0.15})
         self.assertEqual(a.LEAGUE_RANKS, {1: 1.0, 2: 0.4, 3: 0.2, 4: 0.1})
         self.assertEqual((a.LEAGUE_VALUE, a.CUP_VALUE, a.LEAGUE_SCALE), (0.5, 0.10, 240.0))
-        # Canonical family values on 0..1 (award v2.2) plus legacy numeric prestige scaling.
+        # Canonical family values on 0..1 (award v3) plus legacy numeric prestige scaling.
         self.assertAlmostEqual(a.competition_value("world_cup"), 1.0)
         self.assertAlmostEqual(a.competition_value("champions_league"), 0.78)
         self.assertAlmostEqual(a.competition_value("euro"), 0.75)
-        self.assertAlmostEqual(a.competition_value("europa_league"), 0.42)
+        self.assertAlmostEqual(a.competition_value("europa_league"), 0.36)
         self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_1XLtP0"]), 1.0)
         self.assertAlmostEqual(a.competition_value(1.0), 0.0)
         # The league factor: 1 for the strongest league, smooth Gaussian exp(-((gap / 240)^2)) below it.
@@ -197,7 +197,7 @@ class HonoursTest(unittest.TestCase):
         self.assertAlmostEqual(a.honour_value("league", league_rank=1, progress=0.5), 0.25)
         self.assertAlmostEqual(a.honour_value("league", league_rank=1, factor=0.5), 0.25)
         self.assertAlmostEqual(a.honour_value("national_cup", reached="winner", factor=0.5), 0.05)
-        self.assertAlmostEqual(a.honour_value("national_cup", reached="semi_final"), 0.04)
+        self.assertAlmostEqual(a.honour_value("national_cup", reached="semi_final"), 0.01)
         self.assertAlmostEqual(a.honour_value("international", reached="winner", family="champions_league"), 0.78)
         self.assertAlmostEqual(a.honour_value("international", reached="final", family="world_cup"), 0.6)
         self.assertAlmostEqual(a.honour_value("international", reached="quarter_final", family="euro"), 0.25 * 0.75)
@@ -722,7 +722,7 @@ class SettingsTest(unittest.TestCase):
 
     def test_60p_60u_the_version_and_the_settings(self):
         a = award()
-        self.assertEqual(a.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(a.AWARD_VERSION, "vega-award-v3")
         self.assertEqual(a.SETTINGS["weights"], {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
         self.assertEqual(a.SETTINGS["collective_scale"], "concave_bounded")
         self.assertEqual(a.SETTINGS["collective_scale_c"], 1.00)

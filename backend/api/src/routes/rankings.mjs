@@ -1316,8 +1316,26 @@ function awardCollectiveScaleC(version) {
 
 /** Bounded 0..100 sub-scores matching backend/vega/award.py (0.60 * I* + 0.30 * C* + 0.10 * F*).
  *  Prefers the persisted api.award_race columns (205_score_v10_and_award_v2.sql) when present,
- *  falling back cleanly to the bounded z_* formulas for legacy rows. */
-export function awardCriteriaScores(r = {}) {
+ *  falling back cleanly to the bounded z_* formulas using run-level (individual_center_z,
+ *  individual_scale_z, collective_scale_c, fair_play_scale_z) from run_settings/settings (02 §2.F, §5 #6). */
+export function awardCriteriaScores(r = {}, settings = null) {
+  const finiteNum = (v, { positive = false } = {}) => {
+    if (v == null || v === "") return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    if (positive && n <= 0) return null;
+    return n;
+  };
+  const meta = settings && typeof settings === "object"
+    ? settings
+    : (r.run_settings && typeof r.run_settings === "object"
+      ? r.run_settings
+      : (r.settings && typeof r.settings === "object" ? r.settings : null));
+  const centerZ = finiteNum(meta?.individual_center_z) ?? AWARD_INDIVIDUAL_CENTER_Z;
+  const scaleZ = finiteNum(meta?.individual_scale_z, { positive: true }) ?? AWARD_INDIVIDUAL_SCALE_Z;
+  const fpScaleZ = finiteNum(meta?.fair_play_scale_z, { positive: true }) ?? AWARD_FAIR_PLAY_SCALE_Z;
+  const scaleC = finiteNum(meta?.collective_scale_c, { positive: true }) ?? awardCollectiveScaleC(r.version);
+
   const persistedUnit = (v) => {
     if (v == null) return null;
     const n = Number(v);
@@ -1334,7 +1352,7 @@ export function awardCriteriaScores(r = {}) {
   if (individualScore === null) {
     const zI = r.z_individual == null ? null : Number(r.z_individual);
     if (zI != null && Number.isFinite(zI)) {
-      individualScore = round(100 / (1 + Math.exp(-clamp((zI - AWARD_INDIVIDUAL_CENTER_Z) / AWARD_INDIVIDUAL_SCALE_Z, -30, 30))), 1);
+      individualScore = round(100 / (1 + Math.exp(-clamp((zI - centerZ) / scaleZ, -30, 30))), 1);
     }
   }
 
@@ -1345,7 +1363,6 @@ export function awardCriteriaScores(r = {}) {
     if (zC != null && Number.isFinite(zC) && zC >= 0 && zC <= 1) {
       collectiveScore = round(100 * zC, 1);
     } else if (rawC != null && Number.isFinite(rawC)) {
-      const scaleC = awardCollectiveScaleC(r.version);
       collectiveScore = round(rawC > 0 ? 100 * (1 - Math.exp(-rawC / scaleC)) : 0, 1);
     }
   }
@@ -1364,7 +1381,7 @@ export function awardCriteriaScores(r = {}) {
     if ((hasPersisted && r.fair_play_covered === false) || (fpMin != null && Number.isFinite(fpMin) && !fairPlayCovered)) {
       fairPlayScore = 50;
     } else if (zF != null && Number.isFinite(zF)) {
-      fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / AWARD_FAIR_PLAY_SCALE_Z, -30, 30))), 1);
+      fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / fpScaleZ, -30, 30))), 1);
     }
   }
 
@@ -1562,7 +1579,7 @@ async function leagueRound(read, params) {
       ? { formation: team[0].formation, players: team.map((r) => ({ slot: r.slot, line: r.line, slotRole: r.slot_role, position: ROLE_LABEL[r.role] ?? r.role,
           ...person(r), matchId: r.match_id, minutes: r.minutes, grade: round(r.grade, 1) })) }
       : null,
-    race: served.rows.map((r) => ({ rank: r.rank, ...person(r), grade: round(r.grade, 1), matches: r.matches, minutes: r.minutes })),
+    race: served.rows.map((r) => ({ rank: r.rank, ...person(r), grade: round(r.score ?? r.grade, 1), matches: r.matches, minutes: r.minutes })),
     raceTotal: served.total,
   };
 }

@@ -30,8 +30,8 @@ import re
 
 from . import level, power
 
-AWARD_VERSION = "vega-award-v2.2"  # a race of another version is computed again (stale)
-COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({"vega-award-v2.1", AWARD_VERSION})
+AWARD_VERSION = "vega-award-v3"  # a race of another version is computed again (stale)
+COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({AWARD_VERSION})
 WEIGHTS = {"individual": 0.6, "collective": 0.3, "fair_play": 0.1}
 Z_CAP = 4.0  # standard deviations, for z_F
 REPLACEMENT_RATE = -6.0  # fixed global replacement level in Elo points per 90 minutes (reduced from -12 to remove minutes subsidy)
@@ -50,6 +50,14 @@ LEAGUE_SCALE = 240.0  # smooth Gaussian Elo scale for domestic league_factor: ex
 LEAGUE_RANKS = {1: 1.0, 2: 0.4, 3: 0.2, 4: 0.1}  # a league's value by final rank; any other rank 0
 ROUNDS = ("round_of_16", "quarter_final", "semi_final", "final", "winner")  # the best last
 ROUND_VALUE = {"winner": 1.0, "final": 0.6, "semi_final": 0.4, "quarter_final": 0.25, "round_of_16": 0.15}
+# Dedicated national-cup stage schedule (Ballon d'Or v3, 02-ballon-dor.md §3.A):
+# quarter-finals and earlier receive 0.0 (no free credit for early rounds vs amateur/lower-tier clubs).
+ROUND_VALUE_NATIONAL_CUP = {"winner": 1.0, "final": 0.35, "semi_final": 0.10}
+TOP_RIVALS_COUNT = 3
+DEFAULT_MAX_RIVALS_ELO = 1920.0
+B2B_MIN_SHARE = 0.15
+B2B_FULL_SHARE = 0.50
+B2B_MAX_BONUS = 0.15
 TOP_PRESTIGE = 1.30  # legacy prestige normalization anchor (decoupled from power.PRESTIGE)
 CARD_PRIOR_MINUTES = 900  # minutes of the position's mean a player's card rate is pulled with
 NATIONAL_MATCHES = True  # the national teams' matches enter I, with their stakes
@@ -57,7 +65,7 @@ NATIONAL_PROXY_SHARE = 0.0  # v2: no blind 50% participation gift without verifi
 KEEPER_IN_RACE = False  # a keeper not measured (level.keeper_measured) is computed, not ranked
 LEAGUE, NATIONAL_CUP, INTERNATIONAL = "league", "national_cup", "international"
 
-# Award v2.2 canonical competition-family trophy values (0..1, decoupled from power.PRESTIGE match stakes).
+# Award v3 canonical competition-family trophy values (0..1, decoupled from power.PRESTIGE match stakes).
 COMPETITION_VALUE = {
     # National teams
     "world_cup": 1.00,
@@ -69,7 +77,7 @@ COMPETITION_VALUE = {
     "nations_league": 0.15,
     # International club competitions
     "champions_league": 0.78,
-    "europa_league": 0.42,
+    "europa_league": 0.36,
     "club_world_cup": 0.36,           # 32-team expanded FIFA Club World Cup (award year >= 2024, i.e. 2025+)
     "copa_libertadores": 0.32,
     "conference_league": 0.20,
@@ -212,6 +220,8 @@ def settings():
         "competition_value": dict(COMPETITION_VALUE),
         "league_ranks": {str(rank): value for rank, value in sorted(LEAGUE_RANKS.items())},
         "round_value": dict(ROUND_VALUE),
+        "round_value_national_cup": dict(ROUND_VALUE_NATIONAL_CUP),
+        "league_factor_mode": "top3_rivals_gaussian",
         "card_prior_minutes": CARD_PRIOR_MINUTES,
         "national_matches": NATIONAL_MATCHES,
         "national_proxy_share": NATIONAL_PROXY_SHARE,
@@ -291,6 +301,119 @@ def league_factor(league, strongest):
     return exp(-((gap / LEAGUE_SCALE) ** 2))
 
 
+def facteur_rivaux(team_id, club_elos_in_league, *, max_rivals_elo=DEFAULT_MAX_RIVALS_ELO, scale=LEAGUE_SCALE):
+    """Title difficulty factor based on the top-3 *other* clubs in the league (02-ballon-dor.md §3.A).
+
+    Measures how strong the best domestic rivals are for a specific club without any hardcoded league
+    names: a dominant club cruising over weaker rivals gets a lower factor, while an outsider who
+    dethrones that dominant club faces it among its top-3 rivals and earns a higher factor.
+    """
+    items = club_elos_in_league.items() if hasattr(club_elos_in_league, "items") else club_elos_in_league
+    rivals = sorted((float(elo) for tid, elo in items if tid != team_id and elo is not None), reverse=True)
+    if not rivals:
+        return 0.0
+    top = rivals[:TOP_RIVALS_COUNT]
+    e_riv = sum(top) / len(top)
+    gap = max(0.0, float(max_rivals_elo) - e_riv)
+    return exp(-((gap / float(scale)) ** 2))
+
+
+def back_to_back_bonus(share_prev):
+    """Continuous individual back-to-back title bonus (02-ballon-dor.md §3.A):
+      0.0 when share_prev < 0.15, else 0.15 * min(1.0, share_prev / 0.50)."""
+    s = float(share_prev or 0.0)
+    if s < B2B_MIN_SHARE:
+        return 0.0
+    return B2B_MAX_BONUS * min(1.0, s / B2B_FULL_SHARE)
+
+
+def prev_won_digest_stale(stored_map, current_map):
+    """Return True if any canonical family's previous-edition winner digest changed (N-1 / N-2 / N-4)."""
+    stored = stored_map or {}
+    current = current_map or {}
+    if set(stored.keys()) != set(current.keys()):
+        return True
+    for fam in stored:
+        a = stored[fam] or {}
+        b = current[fam] or {}
+        if (a.get("season"), a.get("run_id"), a.get("digest")) != (b.get("season"), b.get("run_id"), b.get("digest")):
+            return True
+    return False
+
+
+def stakes_weighted_share(appearances):
+    """Stakes-weighted edition participation share: min(1.0, sum(a_m * l_pm) / sum(a_m * d_m)).
+
+    Identical to raw minutes/duration share in domestic leagues (a_m == 1.0) while rewarding
+    knockout starters over group-stage-only players in international tournaments (02-ballon-dor.md §3.A).
+    """
+    num = 0.0
+    den = 0.0
+    for app in appearances:
+        if isinstance(app, dict):
+            mins = float(app.get("minutes") or 0.0)
+            dur = float(app.get("duration") if app.get("duration") is not None else 90.0)
+            stake = float(app.get("stake") if app.get("stake") is not None else 1.0)
+        else:
+            mins, dur, stake = (float(app[0] or 0.0), float(app[1] or 90.0), float(app[2] or 1.0))
+        if stake <= 0.0 or dur <= 0.0:
+            continue
+        num += stake * max(0.0, mins)
+        den += stake * dur
+    return min(1.0, num / den) if den > 0.0 else 0.0
+
+
+def rank_secured(points_by_team, remaining_games_by_team, team_id):
+    """Worst-case mathematically guaranteed league rank (02-ballon-dor.md §3.B):
+      rank_secured(i) = 1 + #{j != i : P_j + 3 * g_j >= P_i}.
+
+    Uses the wide >= inequality so tie-breakers (GD vs H2H) can never produce fictitious
+    mid-season honours before a rank is genuinely locked.
+    """
+    p_i = int(points_by_team[team_id])
+    threats = 0
+    for other, p_j in points_by_team.items():
+        if other == team_id:
+            continue
+        g_j = max(0, int(remaining_games_by_team.get(other, 0)))
+        if int(p_j) + 3 * g_j >= p_i:
+            threats += 1
+    return 1 + threats
+
+
+def stationary_individual_index(
+    v_by_role,
+    *,
+    mean_w_by_role,
+    mean_neff_by_role,
+    s95_by_role,
+    lambda_by_role,
+    d0=30.0,
+):
+    """Stationary, zero-minutes-subsidy Ballon d'Or v3 individual index J_p (02-ballon-dor.md §2.F):
+      S_r(t) = s_{r,95}(D_0) * sqrt((1 + lambda_r / (90 * max(3, bar_n_r))) / (1 + lambda_r / (90 * D_0)))
+      J_p    = sum_r V_{pr} / (bar_N_r * S_r(t)).
+
+    Anchored strictly at neutral 0 so V_{pr} == 0 -> J_p == 0.0 exactly at any exposure.
+    """
+    d0_f = float(d0)
+    total = 0.0
+    for role, v_pr in v_by_role.items():
+        v = float(v_pr or 0.0)
+        if v == 0.0:
+            continue
+        bar_n_vol = float(mean_w_by_role.get(role, 0.0))
+        s95 = float(s95_by_role.get(role, 0.0))
+        if bar_n_vol <= 0.0 or s95 <= 0.0:
+            continue
+        lam = max(0.0, float(lambda_by_role.get(role, 0.0)))
+        bar_neff = max(3.0, float(mean_neff_by_role.get(role, 3.0)))
+        sr_t = s95 * sqrt((1.0 + lam / (90.0 * bar_neff)) / (1.0 + lam / (90.0 * d0_f)))
+        if sr_t > 0.0:
+            total += v / (bar_n_vol * sr_t)
+    return total
+
+
 def honour_value(kind, *, reached=None, league_rank=None, progress=1.0, factor=1.0, prestige=1.0, family=None):
     """The value of one honour, before the player's share."""
     if family in EXCLUDED_FAMILIES:
@@ -299,7 +422,7 @@ def honour_value(kind, *, reached=None, league_rank=None, progress=1.0, factor=1
     if kind == LEAGUE:
         return LEAGUE_VALUE * factor * LEAGUE_RANKS.get(league_rank, 0.0) * (1.0 if progress is None else progress)
     if kind == NATIONAL_CUP:
-        return CUP_VALUE * factor * ROUND_VALUE.get(reached, 0.0)
+        return CUP_VALUE * factor * ROUND_VALUE_NATIONAL_CUP.get(reached, 0.0)
     if kind == INTERNATIONAL:
         base = COMPETITION_VALUE.get(family, 0.0) if family is not None else competition_value(1.0 if prestige is None else prestige)
         return base * ROUND_VALUE.get(reached, 0.0)

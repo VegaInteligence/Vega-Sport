@@ -133,7 +133,7 @@ class ScoreVegaV10Test(unittest.TestCase):
 
 class AwardV2Test(unittest.TestCase):
     def test_aw2_1_retrospective_vor_no_predictive_shrinkage_and_centered_stakes(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
         self.assertLess(award.REPLACEMENT_RATE, 0.0)
         # Goalkeeper with +0.4 bias-centered goals prevented in a top league (env_elo = 1750)
         # uses the variance-matched GK_VOR_SCALE_DEFAULT (no predictive shrinkage, no 163.0 variance explosion).
@@ -243,7 +243,7 @@ class AwardV2Test(unittest.TestCase):
             ("AFC_Champions_League_Elite", "afc_champions_league", 0.16),
             ("CAF_Champions_League", "caf_champions_league", 0.16),
             ("Concacaf_Champions_Cup", "concacaf_champions", 0.12),
-            ("UEL", "europa_league", 0.42),
+            ("UEL", "europa_league", 0.36),
             ("Conference_League", "conference_league", 0.20),
         ):
             self.assertEqual(award.family_of(opta_key=key), family, msg=key)

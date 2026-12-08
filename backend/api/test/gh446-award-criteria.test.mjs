@@ -169,3 +169,47 @@ test("BD-1b: /api/rankings/award and /api/rankings/award/player expose 3-criteri
   assert.equal(playerBody.player.fairPlayScore, 57.4);
   assert.equal(playerBody.player.fairPlayCovered, true);
 });
+
+test("L3-6: awardCriteriaScores reads calibrated (c_I, s_I, c_C, s_F) from run_settings/settings dynamically", async () => {
+  const row = {
+    version: "vega-award-v3",
+    z_individual: 2.5,
+    collective: 1.2,
+    z_collective: 2.0,
+    z_fair_play: 1.0,
+    fair_play_minutes: 1800,
+    run_settings: {
+      individual_center_z: 2.5,
+      individual_scale_z: 1.2,
+      collective_scale_c: 1.2,
+      fair_play_scale_z: 1.0,
+    },
+  };
+  const dyn = awardCriteriaScores(row);
+  assert.equal(dyn.individualScore, 50); // z_I == centerZ (2.5) -> exact 50.0 (not default 63.5!)
+  assert.equal(dyn.collectiveScore, 63.2); // 1 - exp(-1.2 / 1.2) == 63.2%
+  assert.equal(dyn.fairPlayScore, 73.1); // sigmoid(1.0 / 1.0) == 73.1%
+
+  // Explicit settings argument overrides row.run_settings; null/invalid values fall back cleanly (never coerce null -> 0)
+  const override = awardCriteriaScores(row, { individual_center_z: null, individual_scale_z: -1, collective_scale_c: "", fair_play_scale_z: 0 });
+  assert.equal(override.individualScore, 63.5); // default center 1.5, scale 1.8 -> sigmoid(1/1.8) = 63.5%
+  assert.equal(override.collectiveScore, 69.9); // v3 default c=1.0 -> 1 - exp(-1.2) = 69.9%
+  assert.equal(override.fairPlayScore, 63.5); // default fp scale 1.8 -> sigmoid(1/1.8) = 63.5%
+
+  // Route response uses run_settings without leaking run_settings to client JSON
+  const sampleRow = {
+    rank: 1, player_id: "p_1xKTvn", name: "Star Test", image_url: null, team_id: "t_41iFW3", team: "Paris", team_image_url: null,
+    position: "winger", score: 75.0, individual: 100.0, collective: 1.2, fair_play: 0.0, level: 80.0,
+    z_individual: 2.5, z_collective: 2.0, z_fair_play: 1.0, card_points: 0, fair_play_minutes: 1800,
+    eligible: true, linked: true, top_division: true, measured: true,
+    version: "vega-award-v3", computed_at: "2026-12-08T00:00:00.000Z", total: 1, honour_rows: [],
+    run_settings: row.run_settings,
+  };
+  const read = async (sql) => (sql.includes("FROM api.award_race") ? [sampleRow] : [{ version: "v-test" }]);
+  const route = createRankingRoute(read);
+  const res = await route(new Request("https://api.test/api/rankings/award?season=2025/2026&limit=30"), "/api/rankings/award", new URLSearchParams("season=2025/2026&limit=30"));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.rows[0].individualScore, 50);
+  assert.equal("run_settings" in body.rows[0], false);
+});
