@@ -63,7 +63,7 @@ LEASE = timedelta(seconds=60)  # renewed every 20 s on a fresh clock
 LEASE_RENEW_INTERVAL = 20.0
 TRACK_INTERVAL = 60.0
 STATE_REFRESH_INTERVAL = 60.0
-DETAIL_VIEWS_REFRESH_INTERVAL = 15.0
+DETAIL_VIEWS_REFRESH_INTERVAL = 60.0
 SCHEDULE_CHECK_INTERVAL = 30.0
 ROLLOVER_GRACE_DEFAULT = 240.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
@@ -3269,11 +3269,24 @@ class Ingestor:
             expires = int(handoff.expiry(_when(state["kickoff_at"]), _when(state["core_complete_at"])).timestamp())
             if expires < state["expires_at"] or expires != state.get("children_expires_at"):
                 self._propagate_expiry(state, expires, now)
-            # P2-13: throttle core_view() to once per 30s per settled match (unless a funnel retry is pending)!
-            next_allowed = self._handoff_next_check.get(match)
-            if not state.get("pending_handoff_funnel") and next_allowed is not None and now < next_allowed:
-                return
-            self._handoff_next_check[match] = now + timedelta(seconds=HANDOFF_CHECK_INTERVAL)
+
+        # FM-COST-1: throttle hand_over() to once per HANDOFF_CHECK_INTERVAL (30s) for BOTH settled and
+        # unsettled finished matches (preventing 0.5s spin-loop DynamoDB UpdateItem/GetItem/Query & SQL burn),
+        # while still bypassing immediately on first check, revision change, or pending handoff funnel retry.
+        cur_rev = int(state.get("revision", 0) or 0)
+        prev_entry = self._handoff_next_check.get(match)
+        if isinstance(prev_entry, tuple):
+            next_allowed, last_rev = prev_entry
+        else:
+            next_allowed, last_rev = prev_entry, None
+        if (
+            not state.get("pending_handoff_funnel")
+            and next_allowed is not None
+            and now < next_allowed
+            and (last_rev is None or cur_rev == last_rev)
+        ):
+            return
+        self._handoff_next_check[match] = (now + timedelta(seconds=HANDOFF_CHECK_INTERVAL), cur_rev)
 
         if self.conn is None:
             return
@@ -3459,7 +3472,9 @@ class Ingestor:
             state.clear()
             state.update(candidate)
             if should_complete:
-                self._handoff_next_check[match] = now + timedelta(seconds=HANDOFF_CHECK_INTERVAL)
+                self._handoff_next_check[match] = (now + timedelta(seconds=HANDOFF_CHECK_INTERVAL), revision)
+            else:
+                self._handoff_next_check[match] = (now + timedelta(seconds=HANDOFF_CHECK_INTERVAL), revision)
             self._states_cache[match] = dict(state)
             if (families_changed or should_complete or core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed) and not self._should_stop():
                 payload = {"match": match, "revision": revision, "families": families}

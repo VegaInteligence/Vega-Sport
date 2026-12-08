@@ -2059,6 +2059,7 @@ class EcsDailyDispatcher:
         due_check=daily_work_due,
         started_by="vega-daily",
         schedule_windows=False,
+        capacity_provider=None,
     ):
         self.cluster = cluster
         self.task_definition = task_definition
@@ -2079,6 +2080,7 @@ class EcsDailyDispatcher:
         self.due_check = due_check
         self.started_by = started_by
         self.schedule_windows = bool(schedule_windows)
+        self.capacity_provider = (capacity_provider or "").strip() or None
 
     def _ecs(self):
         if self._client is None:
@@ -2213,20 +2215,29 @@ class EcsDailyDispatcher:
                 emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="already_running")
                 print(f"daily dispatch outcome=already_running family={self.family} tasks={len(active)}", flush=True)
                 return "already_running"
-            resp = self._ecs().run_task(
-                cluster=self.cluster,
-                taskDefinition=self.task_definition,
-                launchType="FARGATE",
-                count=1,
-                startedBy=self.started_by,
-                networkConfiguration={
+            base_req = {
+                "cluster": self.cluster,
+                "taskDefinition": self.task_definition,
+                "count": 1,
+                "startedBy": self.started_by,
+                "networkConfiguration": {
                     "awsvpcConfiguration": {
                         "subnets": list(self.subnets),
                         "securityGroups": list(self.security_groups),
                         "assignPublicIp": "ENABLED",
                     }
                 },
-            )
+            }
+            if self.capacity_provider == "FARGATE_SPOT":
+                resp = self._ecs().run_task(
+                    **base_req,
+                    capacityProviderStrategy=[{"capacityProvider": "FARGATE_SPOT", "weight": 1}],
+                )
+                if (resp.get("failures") or not resp.get("tasks")):
+                    # Immediate same-tick fallback to on-demand FARGATE when Spot capacity is unavailable.
+                    resp = self._ecs().run_task(**base_req, launchType="FARGATE")
+            else:
+                resp = self._ecs().run_task(**base_req, launchType="FARGATE")
             failures = resp.get("failures") or []
             tasks = resp.get("tasks") or []
             if failures or not tasks:
@@ -2535,6 +2546,7 @@ def main(argv=None):
             subnets=daily_subnets,
             security_groups=daily_sgs,
             schedule_windows=schedule_windows,
+            capacity_provider=(os.environ.get("VEGA_DAILY_CAPACITY_PROVIDER") or "").strip() or None,
         )
     calc_dsn = os.environ.get("V2_CALC_DATABASE_URL")
     bucket = os.environ.get("V2_MEDIA_BUCKET")

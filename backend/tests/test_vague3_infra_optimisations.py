@@ -341,8 +341,10 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         self.assertIn("iam:PassedToService", trole)
         self.assertNotIn("!GetAtt TaskRole.Arn", trole, "TaskRole must not self-reference (circular CFN dep)")
 
-        # Must not introduce FARGATE_SPOT (blocked by missing ecs:PutClusterCapacityProviders in deploy-roles.yaml).
-        self.assertNotIn("FARGATE_SPOT", worker)
+        # FARGATE_SPOT capacity provider enabled once deploy-roles.yaml grants ecs:PutClusterCapacityProviders.
+        self.assertIn("ecs:PutClusterCapacityProviders", tpl("deploy-roles.yaml"))
+        self.assertIn("CapacityProviders: [FARGATE, FARGATE_SPOT]", worker)
+        self.assertIn("FARGATE_SPOT", worker)
         self.assertIn("DailyTaskDefinition:", worker.split("\nOutputs:\n", 1)[1])
 
     def test_W11_deploy_sh_quiesces_daily_tasks_before_offline_migrations(self):

@@ -206,7 +206,7 @@ REGISTRY="$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
 RELEASES="vega-v2-releases-$ACCOUNT-$AWS_REGION"
 # The Deploy's state: the one object of a bucket the roles stack creates, before anything a Deploy creates (GH157.3).
 STATE_BUCKET="vega-v2-deploy-state-$ACCOUNT-$AWS_REGION"
-SUBNETS=subnet-0233a9567335f56ce,subnet-04c9af303f55d9718,subnet-0e72516f361932c15
+SUBNETS=subnet-0233a9567335f56ce
 TAG=${IMAGE_TAG:-$(git rev-parse HEAD)}
 COMPONENTS=${DEPLOY_COMPONENTS:-all}
 case "$COMPONENTS" in all|api|worker|alerts|auto) ;; *) echo "DEPLOY_COMPONENTS is all, api, worker, alerts or auto" >&2; exit 1 ;; esac
