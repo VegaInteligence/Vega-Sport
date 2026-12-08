@@ -21,14 +21,11 @@ class TestAwsCostOptimization(unittest.TestCase):
     def test_FM_COST_1_unsettled_finished_match_handoff_throttles_and_bypasses_on_revision_change(self):
         from vega.live.adapters import LiveAdapter
         from vega.live.broadcast import MemoryPublisher
-        from vega.live.ingestor import DETAIL_VIEWS_REFRESH_INTERVAL, Ingestor
+        from vega.live.ingestor import Ingestor
         from vega.live.store import INGESTOR, MemoryStore
 
-        # 1. DETAIL_VIEWS_REFRESH_INTERVAL aligned with 60s scan cadence.
-        self.assertGreaterEqual(DETAIL_VIEWS_REFRESH_INTERVAL, 60.0)
-
-        # 2. Unsettled finished match (core_complete_at is None) MUST throttle hand_over to <= 1/30s
-        #    instead of firing on every 0.5s tick (which caused 520k queries & 598k UpdateItems in 48h).
+        # Unsettled finished match (core_complete_at is None) MUST throttle hand_over to <= 1/30s
+        # instead of firing on every 0.5s tick (which caused 520k queries & 598k UpdateItems in 48h).
         sql_calls = [0]
 
         class CountingCur:

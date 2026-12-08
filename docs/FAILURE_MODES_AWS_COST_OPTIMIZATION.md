@@ -8,7 +8,7 @@ Cost Explorer + CloudWatch forensic audit on AWS account `361769570630` (Nov–D
 - **Expected outcome**:
   1. Throttle `hand_over()` to `HANDOFF_CHECK_INTERVAL` (30 s) for **both** unsettled (`core_complete_at is None`) and settled (`core_complete_at is not None`) finished matches.
   2. Immediately bypass throttle on: first check (`entry is None`), revision change (`state.get("revision") != last_rev`), pending funnel retry (`state.get("pending_handoff_funnel")`), or pending child expiry propagation.
-  3. Align `DETAIL_VIEWS_REFRESH_INTERVAL = 60.0` with `STATE_REFRESH_INTERVAL = 60.0` (eliminating 75 % of redundant 221 KB table `Scan` calls).
+  3. Preserve `DETAIL_VIEWS_REFRESH_INTERVAL = 15.0` so live viewer-driven polling responsiveness remains unchanged.
 
 ## FM-COST-2: Cross-AZ ECS -> RDS data transfer (`USE2-DataTransfer-Regional-Bytes`)
 - **Observed evidence**: `$1.07` in 7 days (`~$4.42/mo` HT). `vega-football-db-postgres` lives in `us-east-2a` (`subnet-0233a9567335f56ce`), whereas ECS services and scheduled tasks launch across all 3 AZs (`2a`, `2b`, `2c`), paying `$0.02/GB` inter-AZ transfer ~67 % of the time.
