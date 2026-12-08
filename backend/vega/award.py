@@ -1077,7 +1077,7 @@ GROUP BY 1, 2"""
 # Finished international matches with round metadata for stakes-weighted participation share (02-ballon-dor.md §3.A).
 INTL_TEAM_MATCH_STAKES = """
 SELECT m.competition_season_id, t.team_id, m.id, r.stage::text, r.name,
-  CASE WHEN m.home_score_et IS NOT NULL AND m.away_score_et IS NOT NULL THEN 120.0 ELSE 90.0 END
+  (m.home_score_et IS NOT NULL AND m.away_score_et IS NOT NULL)
 FROM core.matches m
 LEFT JOIN core.rounds r ON r.id = m.round_id
 CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
@@ -1525,19 +1525,29 @@ def read_inputs(conn, season):
     staked_shares = {}
     if intl_editions:
         team_match_info = defaultdict(dict)
-        for ed, tid, mid, stg, rname, dur in conn.execute(INTL_TEAM_MATCH_STAKES, {"editions": intl_editions}).fetchall():
+        for ed, tid, mid, stg, rname, has_et in conn.execute(INTL_TEAM_MATCH_STAKES, {"editions": intl_editions}).fetchall():
             fam = editions[ed][4]
             st = unified_engine.award_match_stake(fam, stg, rname)
-            team_match_info[(ed, tid)][mid] = (float(dur), float(st))
+            team_match_info[(ed, tid)][mid] = (bool(has_et), float(st))
         player_match_mins = defaultdict(lambda: defaultdict(dict))
         for ed, tid, pid, mid, mins in conn.execute(INTL_PLAYER_MINUTES, {"seasons": seasons, "editions": intl_editions}).fetchall():
             player_match_mins[(ed, tid)][pid][mid] = float(mins)
         for key, match_map in team_match_info.items():
             if not match_map or key not in player_match_mins:
                 continue
+            # Use 120 min denominator on ET matches only when the provider actually records >95 min;
+            # providers capping player_match_stats.minutes_played at 90 keep a 90 min denominator.
+            max_by_match = {}
+            for pmins in player_match_mins[key].values():
+                for mid, mv in pmins.items():
+                    if mv > max_by_match.get(mid, 0.0):
+                        max_by_match[mid] = mv
             by_p = {}
             for pid, pmins in player_match_mins[key].items():
-                apps = [(pmins.get(mid, 0.0), dur, st) for mid, (dur, st) in match_map.items()]
+                apps = [
+                    (pmins.get(mid, 0.0), 120.0 if (has_et and max_by_match.get(mid, 0.0) > 95.0) else 90.0, st)
+                    for mid, (has_et, st) in match_map.items()
+                ]
                 sh_val = stakes_weighted_share(apps)
                 if sh_val > 0.0:
                     by_p[pid] = sh_val

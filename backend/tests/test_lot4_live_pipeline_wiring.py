@@ -371,8 +371,8 @@ class Lot4LivePgE2ETest(unittest.TestCase):
                 ).fetchone()[0]
                 m_fin = cur.execute(
                     """INSERT INTO core.matches(competition_season_id, season_id, round_id, match_date, kickoff_at, status,
-                         home_team_id, away_team_id, home_score, away_score, source)
-                       VALUES (%s, 2025, %s, '2026-05-30', '2026-05-30T19:00:00Z', 'finished', %s, %s, 1, 0, 'pitchapi') RETURNING id""",
+                         home_team_id, away_team_id, home_score, away_score, home_score_et, away_score_et, source)
+                       VALUES (%s, 2025, %s, '2026-05-30', '2026-05-30T19:00:00Z', 'finished', %s, %s, 1, 1, 2, 1, 'pitchapi') RETURNING id""",
                     (cs_ucl, r_fin, t1, t2),
                 ).fetchone()[0]
                 cur.execute(
@@ -382,6 +382,9 @@ class Lot4LivePgE2ETest(unittest.TestCase):
                 )
                 inputs_live = award.read_inputs(conn, 2025)
                 sh_ucl = inputs_live["staked_shares"].get((cs_ucl, t1), {})
+                # Final (ET with provider-capped 90 min) stake 2.5 vs Group stake 1.0 -> 2.5/3.5 vs 1.0/3.5!
+                self.assertAlmostEqual(sh_ucl.get(p1, 0.0), 2.5 / 3.5, places=6)
+                self.assertAlmostEqual(sh_ucl.get(p2, 0.0), 1.0 / 3.5, places=6)
                 self.assertGreater(sh_ucl.get(p1, 0.0), sh_ucl.get(p2, 0.0))
             finally:
                 conn.rollback()
