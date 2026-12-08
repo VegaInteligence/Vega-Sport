@@ -97,7 +97,12 @@ DAILY_ONCE_STEPS = ("scope", "archive twins", "analyze", "fetch log purge", "arc
 
 
 def emit_metric(step, ms, *, outcome="ok", lane=None, lag_seconds=None, jobs_done=None):
-    """Log step duration and, when VEGA_EMF_METRICS=1, emit low-cardinality CloudWatch EMF (#168)."""
+    """Log step duration and, when VEGA_EMF_METRICS=alerts|1, emit CloudWatch EMF (#168).
+
+    In 'alerts' mode (production default), emit ONLY the alarmed metric Vega/Worker:JobLagSeconds
+    (Dimension Lane=score) so total custom metrics stay inside the 10-metric CloudWatch Free Tier.
+    In '1' mode, emit the full diagnostic EMF set (StepDuration, JobLagSeconds, JobsDone).
+    """
     ms_int = max(0, int(round(ms)))
     parts = [f"step={step}", f"ms={ms_int}", f"outcome={outcome}"]
     if lane:
@@ -105,7 +110,27 @@ def emit_metric(step, ms, *, outcome="ok", lane=None, lag_seconds=None, jobs_don
     if lag_seconds is not None:
         parts.append(f"lag_s={lag_seconds:.1f}")
     print(" ".join(parts), flush=True)
-    if os.environ.get("VEGA_EMF_METRICS") != "1":
+    emf_mode = (os.environ.get("VEGA_EMF_METRICS") or "").strip().lower()
+    if emf_mode == "alerts":
+        if str(lane or "") != "score" or lag_seconds is None:
+            return
+        payload = {
+            "Lane": "score",
+            "JobLagSeconds": round(max(0.0, float(lag_seconds)), 3),
+            "_aws": {
+                "Timestamp": int(time.time() * 1000),
+                "CloudWatchMetrics": [
+                    {
+                        "Namespace": "Vega/Worker",
+                        "Dimensions": [["Lane"]],
+                        "Metrics": [{"Name": "JobLagSeconds", "Unit": "Seconds"}],
+                    }
+                ],
+            },
+        }
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+        return
+    if emf_mode != "1":
         return
     step_dim = str(step).split()[0].replace(" ", "_")[:40]
     metrics = [{"Name": "StepDuration", "Unit": "Milliseconds"}]
@@ -2229,12 +2254,15 @@ class EcsDailyDispatcher:
                 },
             }
             if self.capacity_provider == "FARGATE_SPOT":
-                resp = self._ecs().run_task(
-                    **base_req,
-                    capacityProviderStrategy=[{"capacityProvider": "FARGATE_SPOT", "weight": 1}],
-                )
-                if (resp.get("failures") or not resp.get("tasks")):
-                    # Immediate same-tick fallback to on-demand FARGATE when Spot capacity is unavailable.
+                try:
+                    resp = self._ecs().run_task(
+                        **base_req,
+                        capacityProviderStrategy=[{"capacityProvider": "FARGATE_SPOT", "weight": 1}],
+                    )
+                except Exception:
+                    resp = {}
+                if resp.get("failures") or not resp.get("tasks"):
+                    # Immediate same-tick fallback to on-demand FARGATE when Spot capacity is unavailable or errors.
                     resp = self._ecs().run_task(**base_req, launchType="FARGATE")
             else:
                 resp = self._ecs().run_task(**base_req, launchType="FARGATE")

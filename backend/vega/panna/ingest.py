@@ -291,6 +291,125 @@ def _bulk_delete_by_season_match(conn, table: str, pairs: list[tuple[int, int]])
         )
 
 
+_PARTITIONED_MATCH_TABLES = frozenset({"match_actions", "opta_shot_aggregates", "opta_player_xmetrics"})
+
+
+def _settled_historical_matches(conn, recent_days: int | None, *, sync_started_at=None) -> set[int]:
+    """Return finished match IDs older than `recent_days` and untouched since `sync_started_at`."""
+    if not recent_days or int(recent_days) <= 0:
+        return set()
+    if sync_started_at is not None:
+        rows = conn.execute(
+            """SELECT id FROM core.matches
+               WHERE status = 'finished'
+                 AND match_date IS NOT NULL
+                 AND match_date < current_date - (%s::integer)
+                 AND (updated_at IS NULL OR updated_at < %s)""",
+            (int(recent_days), sync_started_at),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT id FROM core.matches
+               WHERE status = 'finished'
+                 AND match_date IS NOT NULL
+                 AND match_date < current_date - (%s::integer)""",
+            (int(recent_days),),
+        ).fetchall()
+    return {int(r[0]) for r in rows}
+
+
+def _settled_skip_mids_by_provenance(
+    conn,
+    recent_days: int | None,
+    family: str,
+    *,
+    sync_started_at=None,
+) -> set[int]:
+    """Return finished historical match IDs that ALREADY carry Opta provenance for `family`."""
+    if not recent_days or int(recent_days) <= 0:
+        return set()
+    if sync_started_at is not None:
+        rows = conn.execute(
+            """SELECT m.id
+               FROM core.matches m
+               JOIN ops.family_provenance fp
+                 ON fp.match_id = m.id
+                AND fp.family = %s::ops.fetch_family
+                AND fp.provider = 'opta'::core.provider
+               WHERE m.status = 'finished'
+                 AND m.match_date IS NOT NULL
+                 AND m.match_date < current_date - (%s::integer)
+                 AND (m.updated_at IS NULL OR m.updated_at < %s)""",
+            (family, int(recent_days), sync_started_at),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT m.id
+               FROM core.matches m
+               JOIN ops.family_provenance fp
+                 ON fp.match_id = m.id
+                AND fp.family = %s::ops.fetch_family
+                AND fp.provider = 'opta'::core.provider
+               WHERE m.status = 'finished'
+                 AND m.match_date IS NOT NULL
+                 AND m.match_date < current_date - (%s::integer)""",
+            (family, int(recent_days)),
+        ).fetchall()
+    return {int(r[0]) for r in rows}
+
+
+def _mark_present_in_partitioned_table(
+    conn,
+    table: str,
+    unseen_by_sid: dict[int, set[int]],
+    checked_present: dict[int, bool],
+) -> None:
+    """Probe partitioned PK (season_id, match_id) via EXISTS LIMIT 1 and cache presence per match_id."""
+    if table not in _PARTITIONED_MATCH_TABLES:
+        raise ValueError(f"unsupported partitioned match table: {table}")
+    q = sql.SQL(
+        """SELECT u.mid
+           FROM unnest(%s::integer[]) AS u(mid)
+           WHERE EXISTS (
+             SELECT 1 FROM core.{tbl} t
+             WHERE t.season_id = %s::smallint AND t.match_id = u.mid
+             LIMIT 1
+           )"""
+    ).format(tbl=sql.Identifier(table))
+    for sid, mids in unseen_by_sid.items():
+        mid_list = sorted(mids)
+        if not mid_list:
+            continue
+        present = {int(r[0]) for r in conn.execute(q, (mid_list, int(sid))).fetchall()}
+        for mid in mid_list:
+            checked_present[mid] = mid in present
+
+
+def _probe_batch_settled_presence(
+    conn,
+    table: str,
+    raw_match_ids,
+    match_map: dict[str, tuple[int, int]],
+    candidate_settled: set[int],
+    checked_present: dict[int, bool],
+) -> None:
+    if not candidate_settled:
+        return
+    unseen_by_sid: dict[int, set[int]] = defaultdict(set)
+    for raw in raw_match_ids:
+        omid = safe_str(raw)
+        if not omid:
+            continue
+        entry = match_map.get(omid)
+        if entry is None:
+            continue
+        vmid, sid = entry
+        if vmid in candidate_settled and vmid not in checked_present:
+            unseen_by_sid[sid].add(vmid)
+    if unseen_by_sid:
+        _mark_present_in_partitioned_table(conn, table, unseen_by_sid, checked_present)
+
+
 def _resolve_coach(conn, raw_official: str | None, cache: dict[str, int]) -> int | None:
     if not raw_official:
         return None
@@ -695,8 +814,20 @@ def _reconcile_players_two_pass(
     return res_map
 
 
-def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str], *, reep_index=None) -> tuple[int, int]:
+def load_lineups(
+    conn,
+    path: Path,
+    bio_map: dict[str, dict],
+    country_cache: set[str],
+    *,
+    reep_index=None,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map = _opta_effective_match_map(conn)
+    skip_mids = _settled_skip_mids_by_provenance(conn, recent_days, "lineups", sync_started_at=sync_started_at)
+    if skip_mids:
+        match_map = {k: v for k, v in match_map.items() if v[0] not in skip_mids}
     team_map = _opta_team_map(conn)
     pf = pq.ParquetFile(path)
     # PN-36: Global Pass 1 reconciles all players across all competitions before writing any lineup row.
@@ -1155,8 +1286,18 @@ def _dedupe_retired_observations(
     return accepted, []
 
 
-def load_events(conn, path: Path, *, allow_retired_replay: bool = False) -> tuple[int, int]:
+def load_events(
+    conn,
+    path: Path,
+    *,
+    allow_retired_replay: bool = False,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map, retired_match_keys = _opta_match_map_with_status(conn)
+    skip_mids = _settled_skip_mids_by_provenance(conn, recent_days, "events", sync_started_at=sync_started_at)
+    if skip_mids:
+        match_map = {k: v for k, v in match_map.items() if v[0] not in skip_mids}
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     et_mids = {
@@ -1737,8 +1878,19 @@ def _map_situation(raw: str | None) -> str | None:
     return "regular_play"
 
 
-def load_shot_events(conn, path: Path, *, allow_retired_replay: bool = False, calc_conn=None) -> tuple[int, int]:
+def load_shot_events(
+    conn,
+    path: Path,
+    *,
+    allow_retired_replay: bool = False,
+    calc_conn=None,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map, retired_match_keys = _opta_match_map_with_status(conn)
+    skip_mids = _settled_skip_mids_by_provenance(conn, recent_days, "shots", sync_started_at=sync_started_at)
+    if skip_mids:
+        match_map = {k: v for k, v in match_map.items() if v[0] not in skip_mids}
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     et_mids = {
@@ -2576,8 +2728,16 @@ def repair_shot_situations(
             shutil.rmtree(ephemeral_scratch, ignore_errors=True)
 
 
-def load_shot_aggregates(conn, path: Path) -> tuple[int, int]:
+def load_shot_aggregates(
+    conn,
+    path: Path,
+    *,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map = _opta_effective_match_map(conn)
+    candidate_settled = _settled_historical_matches(conn, recent_days, sync_started_at=sync_started_at)
+    checked_present: dict[int, bool] = {}
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
@@ -2591,15 +2751,22 @@ def load_shot_aggregates(conn, path: Path) -> tuple[int, int]:
         "big_chance_scored",
     ]
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
-        cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
+        if candidate_settled:
+            raw_mids = batch.column("match_id").to_pylist()
+            _probe_batch_settled_presence(conn, "opta_shot_aggregates", raw_mids, match_map, candidate_settled, checked_present)
+            if not any((omid := safe_str(m)) and omid in match_map and not checked_present.get(match_map[omid][0]) for m in raw_mids):
+                continue
+        cols = batch.to_pydict()
         raw_rows = []
         for i in range(n):
             omid = safe_str(cols["match_id"][i])
             if not omid or omid not in match_map:
                 continue
             vmid, sid = match_map[omid]
+            if checked_present.get(vmid):
+                continue
             vpid = player_map.get(safe_str(cols["player_id"][i]) or "")
             if not vpid:
                 continue
@@ -2622,8 +2789,20 @@ def load_shot_aggregates(conn, path: Path) -> tuple[int, int]:
     return total_rows, written
 
 
-def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str], *, reep_index=None) -> tuple[int, int]:
+def load_player_stats(
+    conn,
+    path: Path,
+    bio_map: dict[str, dict],
+    country_cache: set[str],
+    *,
+    reep_index=None,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map = _opta_effective_match_map(conn)
+    skip_mids = _settled_skip_mids_by_provenance(conn, recent_days, "player_stats", sync_started_at=sync_started_at)
+    if skip_mids:
+        match_map = {k: v for k, v in match_map.items() if v[0] not in skip_mids}
     team_map = _opta_team_map(conn)
     extra_db_cols = set(_table_columns(conn, "core", "opta_player_match_extra")) - {
         "season_id", "match_id", "team_id", "player_id", "updated_at",
@@ -2676,9 +2855,13 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
     team_formations: dict[tuple[int, int, int], str] = {}
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
-        cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
+        if skip_mids:
+            raw_mids = batch.column("match_id").to_pylist()
+            if not any((omid := safe_str(m)) and omid in match_map for m in raw_mids):
+                continue
+        cols = batch.to_pydict()
         eligible_idx = []
         for i in range(n):
             omid = safe_str(cols["match_id"][i])
@@ -3127,8 +3310,16 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
     return total_rows, written
 
 
-def load_xmetrics(conn, path: Path) -> tuple[int, int]:
+def load_xmetrics(
+    conn,
+    path: Path,
+    *,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map = _opta_effective_match_map(conn)
+    candidate_settled = _settled_historical_matches(conn, recent_days, sync_started_at=sync_started_at)
+    checked_present: dict[int, bool] = {}
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
@@ -3158,15 +3349,22 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
     touched_xm_matches: dict[tuple[int, int], set[str]] = defaultdict(set)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
-        cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
+        if candidate_settled:
+            raw_mids = batch.column("match_id").to_pylist()
+            _probe_batch_settled_presence(conn, "opta_player_xmetrics", raw_mids, match_map, candidate_settled, checked_present)
+            if not any((omid := safe_str(m)) and omid in match_map and not checked_present.get(match_map[omid][0]) for m in raw_mids):
+                continue
+        cols = batch.to_pydict()
         raw_xm = []
         for i in range(n):
             omid = safe_str(cols["match_id"][i])
             if not omid or omid not in match_map:
                 continue
             vmid, sid = match_map[omid]
+            if checked_present.get(vmid):
+                continue
             vpid = player_map.get(safe_str(cols["player_id"][i]) or "")
             if not vpid:
                 continue
@@ -3566,8 +3764,17 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
 # BLOC C: Full Opta Event-Stream Actions (events_<competition>.parquet)
 # ---------------------------------------------------------------------------
 
-def load_match_actions(conn, path: Path, *, allow_retired_replay: bool = False) -> tuple[int, int]:
+def load_match_actions(
+    conn,
+    path: Path,
+    *,
+    allow_retired_replay: bool = False,
+    recent_days: int | None = None,
+    sync_started_at=None,
+) -> tuple[int, int]:
     match_map, retired_match_keys = _opta_match_map_with_status(conn)
+    candidate_settled = _settled_historical_matches(conn, recent_days, sync_started_at=sync_started_at)
+    checked_present: dict[int, bool] = {}
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
@@ -3591,9 +3798,14 @@ def load_match_actions(conn, path: Path, *, allow_retired_replay: bool = False) 
         )
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
-        cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
+        if candidate_settled:
+            raw_mids = batch.column("match_id").to_pylist()
+            _probe_batch_settled_presence(conn, "match_actions", raw_mids, match_map, candidate_settled, checked_present)
+            if not any((omid := safe_str(m)) and omid in match_map and not checked_present.get(match_map[omid][0]) for m in raw_mids):
+                continue
+        cols = batch.to_pydict()
         rows = []
         row_is_retired: list[bool] = []
         batch_matches: set[tuple[int, int]] = set()
@@ -3603,6 +3815,8 @@ def load_match_actions(conn, path: Path, *, allow_retired_replay: bool = False) 
             if not omid or omid not in match_map:
                 continue
             vmid, sid = match_map[omid]
+            if checked_present.get(vmid):
+                continue
             is_ret = omid in retired_match_keys
             if is_ret and not allow_retired_replay:
                 continue

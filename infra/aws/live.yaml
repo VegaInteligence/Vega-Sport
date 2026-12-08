@@ -318,7 +318,7 @@ Resources:
             - {Name: V2_LIVE_QUOTA_RESERVE, Value: !Sub '${LiveQuotaReserve}'}
             - {Name: V2_LIVE_STREAM, Value: !Ref LiveStream}
             - {Name: V2_LIVE_SCHEDULE_NAME, Value: vega-v2-live-ingestor}
-            - {Name: VEGA_EMF_METRICS, Value: '1'}
+            - {Name: VEGA_EMF_METRICS, Value: 'alerts'}
             - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}

@@ -311,6 +311,7 @@ def run_sync(
     reep_expected_sha256: str = REEP_RELEASE_JSON_SHA256,
     replay_external: bool = False,
     reep_reverse_tm: bool = False,
+    recent_days: int | None = None,
 ) -> dict:
     """Discover (or consume) A+B+C+D PannaData assets and sync them incrementally into core.*."""
     t0 = time.monotonic()
@@ -336,6 +337,8 @@ def run_sync(
     ephemeral_scratch: Path | None = None
     discovered_from_github = assets is None
     eff_token = token or os.environ.get("GITHUB_TOKEN")
+    eff_recent_days = int(recent_days) if (recent_days is not None and int(recent_days) > 0 and not force) else None
+    sync_started_at = conn.execute("SELECT now()").fetchone()[0] if eff_recent_days is not None else None
     try:
         if assets is None:
             assets = discover_github_assets(token=eff_token)
@@ -436,6 +439,29 @@ def run_sync(
                 skipped += 1
                 continue
 
+            # Only enable incremental skipping for assets whose previous import completed cleanly ('ok');
+            # retries after a crashed/errored run (or brand-new assets) reload fully so partial batch
+            # commits and fixture updates from a failed run are always recovered.
+            prev_row = (
+                conn.execute(
+                    "SELECT status, started_at FROM ops.panna_sync_state WHERE release_tag=%s AND asset_name=%s",
+                    (tag, name),
+                ).fetchone()
+                if (eff_recent_days is not None and not dry_run)
+                else None
+            )
+            if eff_recent_days is not None and prev_row and prev_row[0] == "ok":
+                asset_recent_days = eff_recent_days
+                prev_started_at = prev_row[1]
+                asset_cutoff = (
+                    min(sync_started_at, prev_started_at)
+                    if (sync_started_at is not None and prev_started_at is not None)
+                    else (prev_started_at or sync_started_at)
+                )
+            else:
+                asset_recent_days = None
+                asset_cutoff = sync_started_at
+
             _log("asset_start", release=tag, asset=name, handler=handler, dry_run=dry_run)
             if not dry_run:
                 _set_state(conn, asset, "running")
@@ -482,22 +508,52 @@ def run_sync(
                     r_proc, r_writ = load_squads(conn, local_path, country_cache, season_cache)
                 elif handler == "opta_lineups":
                     _ensure_bio_map()
-                    r_proc, r_writ = load_lineups(conn, local_path, bio_map, country_cache, reep_index=reep_index)
+                    r_proc, r_writ = load_lineups(
+                        conn,
+                        local_path,
+                        bio_map,
+                        country_cache,
+                        reep_index=reep_index,
+                        recent_days=asset_recent_days,
+                        sync_started_at=asset_cutoff,
+                    )
                     opta_keys_added = True
                 elif handler == "opta_events":
-                    r_proc, r_writ = load_events(conn, local_path)
+                    r_proc, r_writ = load_events(
+                        conn, local_path, recent_days=asset_recent_days, sync_started_at=asset_cutoff,
+                    )
                 elif handler == "opta_shot_events":
-                    r_proc, r_writ = load_shot_events(conn, local_path, calc_conn=calc_conn)
+                    r_proc, r_writ = load_shot_events(
+                        conn,
+                        local_path,
+                        calc_conn=calc_conn,
+                        recent_days=asset_recent_days,
+                        sync_started_at=asset_cutoff,
+                    )
                 elif handler == "opta_shots":
-                    r_proc, r_writ = load_shot_aggregates(conn, local_path)
+                    r_proc, r_writ = load_shot_aggregates(
+                        conn, local_path, recent_days=asset_recent_days, sync_started_at=asset_cutoff,
+                    )
                 elif handler == "opta_player_stats":
                     _ensure_bio_map()
-                    r_proc, r_writ = load_player_stats(conn, local_path, bio_map, country_cache, reep_index=reep_index)
+                    r_proc, r_writ = load_player_stats(
+                        conn,
+                        local_path,
+                        bio_map,
+                        country_cache,
+                        reep_index=reep_index,
+                        recent_days=asset_recent_days,
+                        sync_started_at=asset_cutoff,
+                    )
                     opta_keys_added = True
                 elif handler == "opta_xmetrics_bymatch":
-                    r_proc, r_writ = load_xmetrics(conn, local_path)
+                    r_proc, r_writ = load_xmetrics(
+                        conn, local_path, recent_days=asset_recent_days, sync_started_at=asset_cutoff,
+                    )
                 elif handler == "opta_match_actions":
-                    r_proc, r_writ = load_match_actions(conn, local_path)
+                    r_proc, r_writ = load_match_actions(
+                        conn, local_path, recent_days=asset_recent_days, sync_started_at=asset_cutoff,
+                    )
                 elif tag == "fbref-latest":
                     r_proc, r_writ = load_fbref_asset(conn, name, local_path, reep_index=reep_index)
                 elif tag == "understat-latest":
@@ -561,6 +617,7 @@ def run_sync(
             "rows_written": total_written,
             "errors": errors,
             "seconds": round(time.monotonic() - t0, 2),
+            "recent_days": eff_recent_days,
             "details": details,
         }
         if reep_error is not None:

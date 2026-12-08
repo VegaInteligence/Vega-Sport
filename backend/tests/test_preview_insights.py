@@ -182,6 +182,19 @@ class PreviewInsightsUnitTest(unittest.TestCase):
         self.assertIn("o.stage IN ('playoffs', 'apertura', 'clausura')", fn_body)
         self.assertNotIn("core.match_actions", fn_body)
 
+    def test_sql_clamps_negative_stats_and_heatmap_cells(self):
+        from vega.preview_insights import ATTACKING_ZONES_SQL, CONCEDED_BY_POSITION_SQL
+
+        # Prevents DATABASE_23514 on team_conceded_by_position_*_check when upstream player_match_stats has negative values
+        self.assertIn("greatest(coalesce(ps.goals, 0), 0)::integer AS goals", CONCEDED_BY_POSITION_SQL)
+        self.assertIn("greatest(coalesce(ps.assists, 0), 0)::integer AS assists", CONCEDED_BY_POSITION_SQL)
+        self.assertIn("greatest(coalesce(ps.xg, 0), 0)::double precision AS xg", CONCEDED_BY_POSITION_SQL)
+        self.assertIn("greatest(coalesce(ps.xa, 0), 0)::double precision AS xa", CONCEDED_BY_POSITION_SQL)
+        # xT can legitimately be negative and has no >= 0 check constraint
+        self.assertIn("pa.xt_total::double precision AS xt_total", CONCEDED_BY_POSITION_SQL)
+        # Heatmap cells clamped to >= 0 before summing into attacking zones
+        self.assertIn("greatest(u.v::double precision, 0)", ATTACKING_ZONES_SQL)
+
 
 if __name__ == "__main__":
     unittest.main()

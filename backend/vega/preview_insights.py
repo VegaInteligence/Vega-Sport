@@ -145,12 +145,12 @@ team_matches AS MATERIALIZED (
 hm AS MATERIALIZED (
   SELECT
     tm.team_id, tm.match_id,
-    coalesce(sum(CASE WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
-                      WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS left_a,
-    coalesce(sum(CASE WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
-                      WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS centre_a,
-    coalesce(sum(CASE WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 >= 11 THEN u.v::double precision
-                      WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 = 10 THEN u.v::double precision / 3.0 ELSE 0 END), 0) AS right_a,
+    coalesce(sum(CASE WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 >= 11 THEN greatest(u.v::double precision, 0)
+                      WHEN (u.i - 1) / 16 >= 8 AND (u.i - 1) %% 16 = 10 THEN greatest(u.v::double precision, 0) / 3.0 ELSE 0 END), 0) AS left_a,
+    coalesce(sum(CASE WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 >= 11 THEN greatest(u.v::double precision, 0)
+                      WHEN (u.i - 1) / 16 BETWEEN 4 AND 7 AND (u.i - 1) %% 16 = 10 THEN greatest(u.v::double precision, 0) / 3.0 ELSE 0 END), 0) AS centre_a,
+    coalesce(sum(CASE WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 >= 11 THEN greatest(u.v::double precision, 0)
+                      WHEN (u.i - 1) / 16 <= 3 AND (u.i - 1) %% 16 = 10 THEN greatest(u.v::double precision, 0) / 3.0 ELSE 0 END), 0) AS right_a,
     'heatmaps'::text AS src
   FROM team_matches tm
   JOIN core.team_heatmaps h
@@ -324,11 +324,11 @@ opp_raw AS MATERIALIZED (
     ps.position_id AS ps_pos,
     l.formation,
     ot.top_pos,
-    coalesce(ps.goals, 0)::integer AS goals,
-    coalesce(ps.assists, 0)::integer AS assists,
+    greatest(coalesce(ps.goals, 0), 0)::integer AS goals,
+    greatest(coalesce(ps.assists, 0), 0)::integer AS assists,
     (ps.xg IS NOT NULL) AS has_xg,
-    coalesce(ps.xg, 0)::double precision AS xg,
-    coalesce(ps.xa, 0)::double precision AS xa,
+    greatest(coalesce(ps.xg, 0), 0)::double precision AS xg,
+    greatest(coalesce(ps.xa, 0), 0)::double precision AS xa,
     (pa.xt_total IS NOT NULL) AS has_xt,
     pa.xt_total::double precision AS xt_total
   FROM team_matches tm

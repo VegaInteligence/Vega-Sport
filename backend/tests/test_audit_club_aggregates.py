@@ -1246,6 +1246,35 @@ class Lot3PerfAndParityTest(unittest.TestCase):
             opta_rows = sum(n.get("Actual Rows", 0) * n.get("Actual Loops", 1) for n in opta_nodes)
             self.assertEqual(opta_rows, 0, f"PitchAPI-only CONCEDED_BY_POSITION_SQL read {opta_rows} opta_lineup_details rows")
 
+            # Upstream negative assists/goals/xg/xa or heatmap cell must clamp per-row to >= 0 instead of
+            # crashing with CheckViolation (23514) or subtracting from valid sibling players in the same slot.
+            x("""UPDATE core.player_match_stats
+                 SET assists = -1, goals = -1, xg = -0.25, xa = -0.10
+                 WHERE season_id = 2025 AND match_id = 1002 AND player_id = 7004""")
+            neg_cells = [0] * 192
+            neg_cells[11 * 16 + 15] = 4
+            neg_cells[0 * 16 + 15] = -5
+            x("""UPDATE core.team_heatmaps
+                 SET cells = %s
+                 WHERE season_id = 2025 AND match_id = 1001 AND team_id = 701""", (neg_cells,))
+            preview_insights.refresh_competition_season(self.db, 1, 2025)
+            cb_701_clamped = x(
+                """SELECT goals, assists, xg, xa
+                   FROM agg.team_conceded_by_position
+                   WHERE competition_season_id = 1 AND team_id = 701 AND slot = 'CB'"""
+            ).fetchone()
+            self.assertEqual(cb_701_clamped[0], 1, "negative sibling goals must not subtract from valid CB goal")
+            self.assertEqual(cb_701_clamped[1], 0, "negative assists must clamp to 0 without CheckViolation")
+            self.assertGreaterEqual(cb_701_clamped[2], 0.0)
+            self.assertGreaterEqual(cb_701_clamped[3], 0.0)
+            az_701_clamped = x(
+                """SELECT left_actions, centre_actions, right_actions
+                   FROM agg.team_attacking_zones
+                   WHERE competition_season_id = 1 AND team_id = 701"""
+            ).fetchone()
+            self.assertIsNotNone(az_701_clamped)
+            self.assertTrue(all(v >= 0 for v in az_701_clamped))
+
     def test_3_save_matches_gates_dirty_scopes_without_dropping_versions_or_dirty_editions(self):
         from datetime import datetime, timezone
         from vega.normalize import NormalizedFamily
