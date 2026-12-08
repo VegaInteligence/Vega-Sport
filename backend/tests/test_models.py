@@ -331,7 +331,6 @@ class ModelsTest(unittest.TestCase):
                 self.assertAlmostEqual(value, level.GOAL * q0 * r_gp_sum / (q_sum + prior_q), places=3)
                 self.assertEqual(talents, [None] * 5)
                 continue
-            expected = 0.0
             for b, name in enumerate(blocks):
                 self.assertTrue(0 <= cell[1][b] <= 1260)  # the minutes of the matches that measure the block
                 if not cell[1][b]:
@@ -339,7 +338,8 @@ class ModelsTest(unittest.TestCase):
                     continue
                 bound = level.DEFENCE_BOUND if name == "defence" else level.BLOCK_BOUND
                 self.assertTrue(-bound - 1e-6 <= talents[b] <= bound + 1e-6)
-                expected += measured["prices"][position][b] * talents[b]
+            corr_r = (measured.get("block_corr") or {}).get("men", {}).get(position)
+            expected = level._apply_block_covariance(talents, measured["prices"][position], corr_r)
             self.assertAlmostEqual(value, expected, places=2)
         mean = {position: sum(values) / len(values) for position, values in by_position.items()}
         of = {r[0]: r for r in rows}
