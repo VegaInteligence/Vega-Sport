@@ -438,8 +438,10 @@ class RestoreTest(WindowBase):
         from psycopg import sql
         from psycopg.types.json import Jsonb
 
+        present = {k for doc in documents for k in doc}
         columns = [c for (c,) in self.x("""SELECT attname FROM pg_attribute WHERE attrelid=%s::regclass AND attnum>0
-                                            AND NOT attisdropped AND attgenerated='' ORDER BY attnum""", (table,))]
+                                            AND NOT attisdropped AND attgenerated='' ORDER BY attnum""", (table,))
+                   if c in present]
         names = sql.SQL(", ").join(map(sql.Identifier, columns))
         target = sql.Identifier(*table.split("."))
         self.x(sql.SQL("INSERT INTO {} ({}) SELECT {} FROM jsonb_populate_recordset(NULL::{}, %s)").format(target, names, names, target),

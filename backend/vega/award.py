@@ -1738,7 +1738,7 @@ def reread(conn, season):
     if run is None or run[4] not in COMPATIBLE_INDIVIDUAL_VERSIONS:
         return 0
     _, level_run, reference_season, _, run_version, run_settings = run
-    if run_version != AWARD_VERSION and not _compatible_individual_settings(run_settings):
+    if not _compatible_individual_settings(run_settings):
         return 0
     started = conn.execute("SELECT clock_timestamp()").fetchone()[0]
     inputs = read_inputs(conn, season)

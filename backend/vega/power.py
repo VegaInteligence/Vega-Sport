@@ -816,10 +816,13 @@ def league_seasons_opening(rows, matches):
     return out
 
 
-def is_measured_league(se, *, links, movers, was_measured=False):
+def is_measured_league(se, *, links, movers, was_measured=False, is_anchor=False):
     """Hysteresis measured/provisional gate (06 §3.A.5): a league is measured iff it has data
-    evidence (inter-league matches or transfer movers) AND its SE meets the 45/52 Elo bound."""
-    if se is None or (links <= 0 and movers <= 0):
+    evidence (inter-league matches or transfer movers, or is the exact gauge anchor with se == 0)
+    AND its SE meets the 45/52 Elo bound."""
+    if se is None:
+        return False
+    if not is_anchor and links <= 0 and movers <= 0:
         return False
     return se <= MEASURED_SE or (was_measured and se <= MEASURED_SE_KEEP)
 
@@ -1384,7 +1387,13 @@ def refresh_elo(conn):
                 """INSERT INTO agg.league_levels(competition_id, entry_level, level, teams, links, linked, run_id, level_se, tier,
                      confederation, movers, universe) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (league, seeds.get(league, ELO_INITIAL), mean, teams, league_link_count,
-                 is_measured_league(se, links=league_link_count, movers=league_mover_count, was_measured=league in was_measured),
+                 is_measured_league(
+                     se,
+                     links=league_link_count,
+                     movers=league_mover_count,
+                     was_measured=league in was_measured,
+                     is_anchor=(se == 0.0),
+                 ),
                  run, se, tiers.get(league, 1), CONFEDERATIONS.get(countries.get(league)), league_mover_count,
                  "women" if league in women else "men"),
             )

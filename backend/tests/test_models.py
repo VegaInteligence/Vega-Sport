@@ -258,8 +258,8 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual((version, players), ("score-vega-v11", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
         self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
-                         {"psi": 10.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0,
-                          "block_bound": 3.5, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
+                         {"psi": 5.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 4.0,
+                          "block_bound": 4.0, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
         self.assertEqual((settings["keeper_measured_share"], settings["position_offsets"]), (0.5, {"men": {"full_back": -1.05}}))
         self.assertEqual(settings, level.SETTINGS)
         self.assertEqual(set(measured["lam"]), set(level.OUTFIELD))
@@ -1204,7 +1204,7 @@ class ModelsTest(unittest.TestCase):
         cup = self.honours(70)
         self.assertEqual(len(cup), 22)
         self.assertTrue(all(abs(h["share"] - 1.0) < 1e-9 for h in cup))
-        self.assertTrue(all(abs(h["value"] - (award.CUP_VALUE if h["team"] == 1 else award.CUP_VALUE * 0.6)) < 1e-6 for h in cup))
+        self.assertTrue(all(abs(h["value"] - (award.CUP_VALUE if h["team"] == 1 else award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["final"])) < 1e-6 for h in cup))
 
     def test_60g_quarter_finalists_eliminated_or_still_to_play(self):
         from vega import award
@@ -1316,7 +1316,7 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual({(h["team"], h["reached"]) for h in self.honours(73)}, {(1, "winner"), (3, "final")})
         rows = self.award_rows()
         for p, r in rows.items():
-            gained = {1: award.CUP_VALUE, 3: award.CUP_VALUE * 0.6}.get(p // 100, 0.0)
+            gained = {1: award.CUP_VALUE, 3: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["final"]}.get(p // 100, 0.0)
             self.assertAlmostEqual(r["collective"], collective[p] + gained, places=6)
         self.assertEqual(self.snapshot(self.LEVEL_TABLES), before)
         self.assertNotEqual(self.award_run()[0], run)  # a new run of the race, published
@@ -1738,8 +1738,13 @@ class ModelsTest(unittest.TestCase):
                                    (8, "national_cup", "semi_final", None), (3, "national_cup", "quarter_final", None),
                                    (4, "national_cup", "quarter_final", None), (5, "national_cup", "quarter_final", None),
                                    (7, "national_cup", "quarter_final", None)})
-        values = {1: award.CUP_VALUE, 2: award.CUP_VALUE * 0.6, 6: award.CUP_VALUE * 0.4, 8: award.CUP_VALUE * 0.4}
-        self.assertTrue(all(abs(h["value"] - values.get(h["team"], award.CUP_VALUE * 0.25)) < 1e-6 for h in self.honours(84)))
+        values = {
+            1: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["winner"],
+            2: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["final"],
+            6: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["semi_final"],
+            8: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["semi_final"],
+        }
+        self.assertTrue(all(abs(h["value"] - values.get(h["team"], 0.0)) < 1e-6 for h in self.honours(84)))
         self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
 
     def test_60al_the_fa_cup_archive_written_as_openfootball_writes_it(self):

@@ -81,11 +81,18 @@ WHERE NOT t.is_women
       AND c.is_women
   );
 
--- 2. Two-legged knockout tie metadata on core.matches for Ballon d'Or v3 aggregate momentum (02 §2.C).
-ALTER TABLE core.matches
-  ADD COLUMN IF NOT EXISTS tie_format text CHECK (tie_format IN ('single_leg', 'two_leg')),
-  ADD COLUMN IF NOT EXISTS tie_leg smallint CHECK (tie_leg IN (1, 2)),
-  ADD COLUMN IF NOT EXISTS tie_key text;
+-- 2. Two-legged knockout tie metadata in dedicated sidecar core.match_ties for Ballon d'Or v3 aggregate momentum (02 §2.C).
+-- Keeps core.matches physical layout untouched (zero lock on hot table, preserves open_matchday_restore preimage parity).
+CREATE TABLE IF NOT EXISTS core.match_ties (
+  match_id integer PRIMARY KEY REFERENCES core.matches(id) ON DELETE CASCADE,
+  tie_format text NOT NULL CHECK (tie_format IN ('single_leg', 'two_leg')),
+  tie_leg smallint CHECK (tie_leg IN (1, 2)),
+  tie_key text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS match_ties_key_idx ON core.match_ties(tie_key);
+GRANT SELECT, INSERT, UPDATE, DELETE ON core.match_ties TO vega_collect;
+GRANT SELECT ON core.match_ties TO vega_calc;
 
 -- 3. Match grade v2 frozen pre-match Elo inputs and engine/reference versioning (04 §3.D).
 ALTER TABLE agg.player_match_grades
