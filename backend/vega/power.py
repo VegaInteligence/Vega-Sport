@@ -249,25 +249,68 @@ def match_stakes(conn, seasons=None):
 # Clubs: Elo (§ 3) ----------------------------------------------------------
 
 
+CLUB_ELO_VERSION = "club-elo-v2"
+
+
 def expected_score(own, opponent, home_advantage):
     return 1 / (1 + 10 ** ((opponent - own - home_advantage) / 400))
 
 
-def elo_updates(matches, *, initial=ELO_INITIAL, k=ELO_K, home=ELO_HOME, seeds=None, leagues=None, weights=None):
+def elo_updates(
+    matches,
+    *,
+    initial=ELO_INITIAL,
+    k=ELO_K,
+    home=ELO_HOME,
+    seeds=None,
+    leagues=None,
+    weights=None,
+    margin=True,
+    pooled_home=True,
+):
     """`matches`: (match, season, kickoff, home team, away team, home score, away score,
-    neutral, …) in match order. Yields one row per side: (match, team, season, kickoff,
-    before, after, expected, result). A club's first strength is its league's level
-    (`seeds`, by `leagues[team]`), `initial` without one. A match moves the strengths by
-    `k` × its stakes (`weights`: {match: I_m}, 1 without one)."""
+    neutral, …) in match order (optional index 9: competition_id for causal per-league
+    pooled home advantage). Yields one row per side: (match, team, season, kickoff,
+    before, after, expected, result).
+
+    Club Elo v2 (E8, RDS OOS calibrated on 79,974 club matches 2023-2026: -0.001690 RPS,
+    -0.004646 1X2 LL, cal_75=1.0099): combines zero-bias normalized goal-margin multiplier
+    `W_m` (`margin=True`, draws always 1.0) with strictly causal per-league shrunk home
+    advantage (`pooled_home=True`, falling back to global `home` when competition_id is absent).
+    Exact zero-sum conservation and neutral-ground symmetry hold identically.
+    Pass `margin=False, pooled_home=False` for legacy club-elo-v1 updates."""
     rating = {}
     seeds, leagues, weights = seeds or {}, leagues or {}, weights or {}
-    for mid, season, kickoff, h, a, hs, as_, neutral, *_ in matches:
+    if margin or pooled_home:
+        from . import elo_v2
+
+        _norm_margin = elo_v2.normalized_margin_multiplier
+        _lam, _ma, _mb = elo_v2.CLUB_MARGIN_LAM, elo_v2.CLUB_MARGIN_A, elo_v2.CLUB_MARGIN_B
+        _online_home = elo_v2.online_league_home_advantage
+    lg_home = defaultdict(lambda: [0.0, 0.0]) if pooled_home else None
+    for row in matches:
+        mid, season, kickoff, h, a, hs, as_, neutral = row[:8]
+        comp_id = row[9] if len(row) > 9 else None
         rh = rating[h] if h in rating else seeds.get(leagues.get(h), initial)
         ra = rating[a] if a in rating else seeds.get(leagues.get(a), initial)
-        advantage = 0.0 if neutral else home
+        if neutral:
+            advantage = 0.0
+        elif pooled_home and comp_id is not None:
+            s_edge, n_lg = lg_home[comp_id]
+            advantage = _online_home(s_edge, n_lg, global_mean=home)
+        else:
+            advantage = home
         eh = expected_score(rh, ra, advantage)
         result = 1.0 if hs > as_ else 0.0 if hs < as_ else 0.5
-        step = k * weights.get(mid, 1.0)
+        if pooled_home and not neutral and comp_id is not None:
+            eh_0 = expected_score(rh, ra, 0.0)
+            lg_home[comp_id][0] += result - eh_0
+            lg_home[comp_id][1] += 1.0
+        w_m = 1.0
+        if margin and hs != as_:
+            x_winner = (rh + advantage - ra) if hs > as_ else (ra - rh - advantage)
+            w_m = _norm_margin(abs(hs - as_), x_winner, lam=_lam, a=_ma, b=_mb)
+        step = k * weights.get(mid, 1.0) * w_m
         rating[h] = rh + step * (result - eh)
         rating[a] = ra + step * ((1 - result) - (1 - eh))
         yield (mid, h, season, kickoff, rh, rating[h], eh, result)

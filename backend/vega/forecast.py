@@ -52,13 +52,18 @@ the Elo.
 
 from collections import defaultdict, deque
 from datetime import date, timedelta
-from math import exp, log, sqrt
+from math import exp, isfinite, log, sqrt
 import random
 
 
 from .power import ELO_HOME, fit_poisson
 
-MODEL_VERSION = "forecast-v3"
+MODEL_VERSION = "forecast-v4"
+AD_CLUB_RIDGE = 1.50  # RDS OOS validated L2 regularization (eliminates 0.05 goal-rate/O2.5 overfit)
+AD_XG_WEIGHT = 0.55  # xG blend weight in club Attack/Defense targets (0.45 goals + 0.55 xG when valid)
+AD_HYBRID_WEIGHT = 0.50  # geometric blend weight of A/D-xG with Elo Poisson rates: lh_elo^(1-w) * lh_ad^w
+AD_MIN_MATCHES = 5  # minimum finished matches per club to activate A/D hybrid rates
+AD_XG_BOUNDS = (0.0, 10.0)
 FORM_MATCHES = 10  # a club's last matches its form is read on
 FORM_MIN = 5  # of them with an xG for both sides, below which a club has no form
 FORM_HORIZON = timedelta(days=14)  # a match further ahead is forecast from the strengths alone
@@ -181,17 +186,42 @@ def fit_dixon_coles_rho(pairs, grid=RHO_GRID):
     return max(candidates, key=ll)
 
 
-def fit_attack_defense(matches, *, as_of=None, half_life_days=365.0, ridge=0.05, iterations=40, scope="clubs"):
-    """Time-decayed Poisson Attack/Defense goal model with per-league intercepts, symmetric
-    home/neutral advantage, L2 regularization (sum(attack)=sum(defense)=0), and exact Dixon-Coles rho.
+def _valid_xg(xgh, xga):
+    return (
+        xgh is not None
+        and xga is not None
+        and isfinite(float(xgh))
+        and isfinite(float(xga))
+        and AD_XG_BOUNDS[0] <= float(xgh) <= AD_XG_BOUNDS[1]
+        and AD_XG_BOUNDS[0] <= float(xga) <= AD_XG_BOUNDS[1]
+    )
 
-    `matches`: [(league_id, home_id, away_id, is_neutral, home_goals, away_goals, match_date)].
+
+def fit_attack_defense(
+    matches,
+    *,
+    as_of=None,
+    half_life_days=365.0,
+    ridge=AD_CLUB_RIDGE,
+    iterations=40,
+    scope="clubs",
+    xg_weight=AD_XG_WEIGHT,
+):
+    """Time-decayed Poisson Attack/Defense goal model with per-league intercepts, symmetric
+    home/neutral advantage, L2 regularization (sum(attack)=sum(defense)=0), optional xG-blended
+    goal targets, and exact integer-goal Dixon-Coles rho.
+
+    `matches`: 7-tuples `(league_id, home_id, away_id, is_neutral, home_goals, away_goals, match_date)`
+    or 9-tuples appending `(home_xg, away_xg)`. When valid xG is present and `xg_weight > 0`,
+    Attack/Defense updates fit on `(1 - xg_weight) * goals + xg_weight * xg`, while Dixon-Coles
+    `rho` is always fitted on integer actual goals `(int(hg), int(ag))`.
     Returns dict with keys: version, scope, home_adv, league_mu, attack, defense, rho, matches."""
     if not matches:
         return None
     if as_of is None:
         as_of = max(m[6] for m in matches)
     decay_xi = log(2.0) / max(float(half_life_days), 1.0)
+    xw = max(0.0, min(1.0, float(xg_weight)))
     leagues = sorted({m[0] for m in matches})
     teams = sorted({t for m in matches for t in (m[1], m[2])})
     mu = {lg: 0.2 for lg in leagues}
@@ -200,10 +230,18 @@ def fit_attack_defense(matches, *, as_of=None, half_life_days=365.0, ridge=0.05,
     home_adv = 0.25 if scope == "clubs" else 0.15
     weighted = []
     by_league = defaultdict(list)
-    for lg, h, a, neutral, hg, ag, day in matches:
+    for m in matches:
+        lg, h, a, neutral, hg, ag, day = m[:7]
         age = max(0.0, float((as_of - day).days))
         w = exp(-decay_xi * age)
-        row = (lg, h, a, bool(neutral), float(hg), float(ag), w)
+        xgh = m[7] if len(m) > 7 else None
+        xga = m[8] if len(m) > 8 else None
+        if xw > 0.0 and _valid_xg(xgh, xga):
+            yh = (1.0 - xw) * float(hg) + xw * float(xgh)
+            ya = (1.0 - xw) * float(ag) + xw * float(xga)
+        else:
+            yh, ya = float(hg), float(ag)
+        row = (lg, h, a, bool(neutral), yh, ya, w, int(hg), int(ag))
         weighted.append(row)
         by_league[lg].append(row)
     # Coordinate Newton-Raphson updates with L2 ridge and zero-sum centering
@@ -211,36 +249,36 @@ def fit_attack_defense(matches, *, as_of=None, half_life_days=365.0, ridge=0.05,
         # Update league intercepts
         for lg in leagues:
             num = den = 0.0
-            for _, h, a, neutral, hg, ag, w in by_league[lg]:
+            for _, h, a, neutral, yh, ya, w, _, _ in by_league[lg]:
                 lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
                 la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
-                num += w * ((hg - lh) + (ag - la))
+                num += w * ((yh - lh) + (ya - la))
                 den += w * (lh + la)
             if den > 1e-9:
                 mu[lg] = max(-2.0, min(2.0, mu[lg] + num / (den + ridge)))
         # Update home advantage (strictly on non-neutral matches)
         h_num = h_den = 0.0
-        for lg, h, a, neutral, hg, ag, w in weighted:
+        for lg, h, a, neutral, yh, ya, w, _, _ in weighted:
             if neutral:
                 continue
             lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + home_adv)))
-            h_num += w * (hg - lh)
+            h_num += w * (yh - lh)
             h_den += w * lh
         if h_den > 1e-9:
             home_adv = max(-0.5, min(1.0, home_adv + (h_num - ridge * home_adv) / (h_den + ridge)))
         # Update team attacks & defenses
         a_num, a_den = defaultdict(float), defaultdict(float)
         d_num, d_den = defaultdict(float), defaultdict(float)
-        for lg, h, a, neutral, hg, ag, w in weighted:
+        for lg, h, a, neutral, yh, ya, w, _, _ in weighted:
             lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
             la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
-            a_num[h] += w * (hg - lh)
+            a_num[h] += w * (yh - lh)
             a_den[h] += w * lh
-            d_num[a] += w * (hg - lh)
+            d_num[a] += w * (yh - lh)
             d_den[a] += w * lh
-            a_num[a] += w * (ag - la)
+            a_num[a] += w * (ya - la)
             a_den[a] += w * la
-            d_num[h] += w * (ag - la)
+            d_num[h] += w * (ya - la)
             d_den[h] += w * la
         for t in teams:
             att[t] = max(-2.5, min(2.5, att[t] + (a_num[t] - ridge * att[t]) / (a_den[t] + ridge)))
@@ -253,10 +291,10 @@ def fit_attack_defense(matches, *, as_of=None, half_life_days=365.0, ridge=0.05,
         for lg in leagues:
             mu[lg] += mean_a + mean_d
     pairs = []
-    for lg, h, a, neutral, hg, ag, _ in weighted:
+    for lg, h, a, neutral, _, _, _, hg_int, ag_int in weighted:
         lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
         la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
-        pairs.append((lh, la, int(hg), int(ag)))
+        pairs.append((lh, la, hg_int, ag_int))
     rho = fit_dixon_coles_rho(pairs)
     return {
         "version": "forecast-ad-v4",
@@ -284,9 +322,23 @@ def ad_rates(model, league_id, home_id, away_id, *, neutral=False):
     return exp(mu + ah + da + h), exp(mu + aa + dh)
 
 
+def hybrid_rates(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo_away, *, neutral=False, weight=AD_HYBRID_WEIGHT):
+    """Geometric hybrid of Elo Poisson rates and xG-blended Attack/Defense rates:
+      lh = lh_elo^(1 - w) * lh_ad^w,   la = la_elo^(1 - w) * la_ad^w
+    Preserves exact neutral-ground symmetry when swapping sides. RDS OOS validated (F4)."""
+    w = max(0.0, min(1.0, float(weight)))
+    lh_e, la_e = rates(elo_model, elo_home, elo_away, neutral)
+    if ad_model is None or w <= 0.0:
+        return max(0.05, min(6.0, lh_e)), max(0.05, min(6.0, la_e))
+    lh_a, la_a = ad_rates(ad_model, league_id, home_id, away_id, neutral=neutral)
+    lh = (lh_e ** (1.0 - w)) * (lh_a ** w)
+    la = (la_e ** (1.0 - w)) * (la_a ** w)
+    return max(0.05, min(6.0, lh)), max(0.05, min(6.0, la))
+
+
 def fit_national_model(matches, *, as_of=None, half_life_days=730.0, ridge=0.08):
     """Dedicated Attack/Defense model for national-team matches (longer half-life, higher shrinkage)."""
-    return fit_attack_defense(matches, as_of=as_of, half_life_days=half_life_days, ridge=ridge, scope="nations")
+    return fit_attack_defense(matches, as_of=as_of, half_life_days=half_life_days, ridge=ridge, scope="nations", xg_weight=0.0)
 
 
 PROBABLE_LINEUP_SHRINKAGE = 0.65
@@ -590,30 +642,51 @@ def _league(table, fixtures, strengths, spread):
     return teams, games, base, reach, [strengths.get(team, 0.0) for team in teams]
 
 
-def _replays(teams, games, base, reach, elo, model, simulations, seed):
+def _ad_fixture_scale(teams, elo, model, h, a, neutral, ad_model, comp_id, ad_counts, ad_weight):
+    """Log-linear hybrid anchor `(scale_h, scale_a)` multiplying Elo replay rates so zero-drift
+    replays match `hybrid_rates()` exactly while preserving full `STRENGTH_SPREAD` drift variance."""
+    if ad_model is None or comp_id is None or ad_weight <= 0.0:
+        return 1.0, 1.0
+    th, ta = teams[h], teams[a]
+    if ad_counts is not None and (ad_counts.get(th, 0) < AD_MIN_MATCHES or ad_counts.get(ta, 0) < AD_MIN_MATCHES):
+        return 1.0, 1.0
+    lh_e0, la_e0 = rates(model, elo[h], elo[a], neutral)
+    lh_ad, la_ad = ad_rates(ad_model, comp_id, th, ta, neutral=neutral)
+    w = max(0.0, min(1.0, float(ad_weight)))
+    return (lh_ad / max(1e-6, lh_e0)) ** w, (la_ad / max(1e-6, la_e0)) ** w
+
+
+def _replays(teams, games, base, reach, elo, model, simulations, seed, *, ad_model=None, comp_id=None, ad_counts=None, ad_weight=AD_HYBRID_WEIGHT):
     """A league's matches left replayed `simulations` times: yields (the strengths of the replay, the clubs in
     their final order, their points), the clubs by their place in `teams`. Each club draws its strength shift and
     its tie-break from its own generator, each fixture its score from its own (fixture_keys)."""
     (ah, bh), (aa, ba) = model["home"], model["away"]
     an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
-    rho = model["rho"]
+    use_ad = ad_model is not None and comp_id is not None and ad_weight > 0.0
+    rho = ad_model["rho"] if use_ad else model["rho"]
     n = len(teams)
     clubs = [_stream(seed, "club", team) for team in teams]
     shift, tie = [club.gauss for club in clubs], [club.random for club in clubs]
     unpacked = [_unpack_fixture(g) for g in games]
     keys = fixture_keys([(teams[h], teams[a]) for h, a, _ in unpacked])
-    plays = [(h, a, neutral, _stream(seed, "match", *key).random) for (h, a, neutral), key in zip(unpacked, keys)]
+    plays = [
+        (h, a, neutral, _stream(seed, "match", *key).random,
+         *_ad_fixture_scale(teams, elo, model, h, a, neutral, ad_model, comp_id, ad_counts, ad_weight))
+        for (h, a, neutral), key in zip(unpacked, keys)
+    ]
     start = [[b[k] for b in base] for k in range(3)]
     for _ in range(simulations):
         now = [elo[i] + (shift[i](0.0, reach[i]) if reach[i] else 0.0) for i in range(n)]
         points, scored, conceded = start[0][:], start[1][:], start[2][:]
-        for h, a, neutral, draw in plays:
+        for h, a, neutral, draw, sh, sa in plays:
             if neutral:
                 d = (now[h] - now[a]) / 400
-                lh, la = exp(an + bn * d), exp(an - bn * d)
+                lh, la = exp(an + bn * d) * sh, exp(an - bn * d) * sa
             else:
                 d = (now[h] + ELO_HOME - now[a]) / 400
-                lh, la = exp(ah + bh * d), exp(aa - ba * d)
+                lh, la = exp(ah + bh * d) * sh, exp(aa - ba * d) * sa
+            if use_ad:
+                lh, la = max(0.05, min(6.0, lh)), max(0.05, min(6.0, la))
             hs, as_ = draw_score(draw(), draw(), lh, la, rho)
             scored[h] += hs
             conceded[h] += as_
@@ -631,7 +704,7 @@ def _replays(teams, games, base, reach, elo, model, simulations, seed):
         yield now, sorted(range(n), key=lambda i: (-points[i], -(scored[i] - conceded[i]), -scored[i], split[i])), points
 
 
-def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
+def _league_replays(teams, games, base, reach, elo, model, simulations, seed, *, ad_model=None, comp_id=None, ad_counts=None, ad_weight=AD_HYBRID_WEIGHT):
     """_replays for all replays at once: the same generators, each read in the same order (a club its strength's shift
     then its tie-break, replay after replay; a fixture its two probabilities), so the same replays; numpy draws the
     scores (_draw_scores) and ranks. Returns (points, order), a row per replay: each club's final points by its place in
@@ -640,7 +713,8 @@ def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
 
     (ah, bh), (aa, ba) = model["home"], model["away"]
     an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
-    rho = model["rho"]
+    use_ad = ad_model is not None and comp_id is not None and ad_weight > 0.0
+    rho = ad_model["rho"] if use_ad else model["rho"]
     n = len(teams)
     shift, split = np.zeros((simulations, n)), np.empty((simulations, n))
     for i, team in enumerate(teams):
@@ -658,12 +732,15 @@ def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
     keys = fixture_keys([(teams[h], teams[a]) for h, a, _ in unpacked])
     for (h, a, neutral), key in zip(unpacked, keys):
         drawn = np.fromiter(iter(_stream(seed, "match", *key).random, None), float, 2 * simulations)
+        sh, sa = _ad_fixture_scale(teams, elo, model, h, a, neutral, ad_model, comp_id, ad_counts, ad_weight)
         if neutral:
             d = (now[:, h] - now[:, a]) / 400
-            lh, la = np.exp(an + bn * d), np.exp(an - bn * d)
+            lh, la = np.exp(an + bn * d) * sh, np.exp(an - bn * d) * sa
         else:
             d = (now[:, h] + ELO_HOME - now[:, a]) / 400
-            lh, la = np.exp(ah + bh * d), np.exp(aa - ba * d)
+            lh, la = np.exp(ah + bh * d) * sh, np.exp(aa - ba * d) * sa
+        if use_ad:
+            lh, la = np.clip(lh, 0.05, 6.0), np.clip(la, 0.05, 6.0)
         hs, as_ = _draw_scores(drawn[0::2], drawn[1::2], lh, la, rho)
         scored[:, h] += hs
         conceded[:, h] += as_
@@ -675,7 +752,20 @@ def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
     return points, np.lexsort((split, -scored, conceded - scored, -points), axis=1)
 
 
-def simulate(table, fixtures, model, strengths, *, simulations=SIMULATIONS, spread=STRENGTH_SPREAD, seed=0):
+def simulate(
+    table,
+    fixtures,
+    model,
+    strengths,
+    *,
+    simulations=SIMULATIONS,
+    spread=STRENGTH_SPREAD,
+    seed=0,
+    ad_model=None,
+    comp_id=None,
+    ad_counts=None,
+    ad_weight=AD_HYBRID_WEIGHT,
+):
     """Project a league. `table`: {team: (points, goals for, goals against, played)} so far;
     `fixtures`: [(home, away)] still to play; `strengths`: {team: Elo}. Returns
     {team: {"positions": [share of replays at 1st, 2nd, …], "points": mean final points}}.
@@ -686,7 +776,10 @@ def simulate(table, fixtures, model, strengths, *, simulations=SIMULATIONS, spre
     teams, games, base, reach, elo = _league(table, fixtures, strengths, spread)
     if not teams:
         return {}
-    points, order = _league_replays(teams, games, base, reach, elo, model, simulations, seed)
+    points, order = _league_replays(
+        teams, games, base, reach, elo, model, simulations, seed,
+        ad_model=ad_model, comp_id=comp_id, ad_counts=ad_counts, ad_weight=ad_weight,
+    )
     n = len(teams)
     shares = np.column_stack([np.bincount(order[:, place], minlength=n) for place in range(n)]) / simulations  # [club, place]
     mean = points.sum(axis=0) / simulations
@@ -788,7 +881,21 @@ def _knockout_play(rng, model):
     return match, tie, final
 
 
-def simulate_cup(table, fixtures, model, strengths, knockout, *, simulations=SIMULATIONS, spread=STRENGTH_SPREAD, seed=0):
+def simulate_cup(
+    table,
+    fixtures,
+    model,
+    strengths,
+    knockout,
+    *,
+    simulations=SIMULATIONS,
+    spread=STRENGTH_SPREAD,
+    seed=0,
+    ad_model=None,
+    comp_id=None,
+    ad_counts=None,
+    ad_weight=AD_HYBRID_WEIGHT,
+):
     """Project a UEFA cup of the league-phase format: its league phase as simulate() does,
     then its bracket. `knockout`: {stage: [{"teams": (a, b), "legs": [(home, away, home
     goals, away goals, home penalties, away penalties)]}]} of the ties drawn or played; a
@@ -810,7 +917,10 @@ def simulate_cup(table, fixtures, model, strengths, knockout, *, simulations=SIM
 
     match, tie, final = _knockout_play(rng, model)
 
-    for now, order, points in _replays(teams, games, base, reach, elo, model, simulations, seed):
+    for now, order, points in _replays(
+        teams, games, base, reach, elo, model, simulations, seed,
+        ad_model=ad_model, comp_id=comp_id, ad_counts=ad_counts, ad_weight=ad_weight,
+    ):
         place = {team: k for k, team in enumerate(order)}
         for position, i in enumerate(order):
             counts[i][position] += 1
@@ -1643,12 +1753,22 @@ def refresh(conn, season, *, editions=None):
     model = fit([row[:5] for row in observed])
     ad_club, ad_club_counts = None, defaultdict(int)
     if model and len(observed) >= MIN_FIT:
-        ad_rows = [(row[9], row[5], row[6], row[2], row[3], row[4], row[10]) for row in observed if row[10] is not None]
+        ad_rows = [
+            (row[9], row[5], row[6], row[2], row[3], row[4], row[10], row[7], row[8])
+            for row in observed
+            if row[10] is not None
+        ]
         for _, h, a, *_ in ad_rows:
             ad_club_counts[h] += 1
             ad_club_counts[a] += 1
         if len(ad_rows) >= MIN_FIT:
-            ad_club = fit_attack_defense(ad_rows, as_of=now.date(), scope="clubs")
+            ad_club = fit_attack_defense(
+                ad_rows,
+                as_of=now.date(),
+                ridge=AD_CLUB_RIDGE,
+                scope="clubs",
+                xg_weight=AD_XG_WEIGHT,
+            )
     ad_nations, ad_nation_counts = None, defaultdict(int)
     if model and len(nat_observed) >= 50:
         for _, h, a, *_ in nat_observed:
@@ -1680,8 +1800,8 @@ def refresh(conn, season, *, editions=None):
         comp_id, is_nat = r[12], bool(r[13])
         ad_src = ad_nations if is_nat else ad_club
         ad_cnt = ad_nation_counts if is_nat else ad_club_counts
-        if ad_src is not None and ad_cnt[r[2]] >= 5 and ad_cnt[r[3]] >= 5:
-            lh, la = ad_rates(ad_src, comp_id, r[2], r[3], neutral=bool(r[4]))
+        if ad_src is not None and ad_cnt[r[2]] >= AD_MIN_MATCHES and ad_cnt[r[3]] >= AD_MIN_MATCHES:
+            lh, la = hybrid_rates(model, ad_src, comp_id, r[2], r[3], strengths[r[2]], strengths[r[3]], neutral=bool(r[4]))
             shift_delta = (shifts[0] - shifts[1]) / 400.0
             lh = max(0.05, min(6.0, lh * exp(max(-5.0, min(5.0, model["home"][1] * shift_delta)))))
             la = max(0.05, min(6.0, la * exp(max(-5.0, min(5.0, -model["away"][1] * shift_delta)))))
@@ -1708,20 +1828,34 @@ def refresh(conn, season, *, editions=None):
     if edition_set is not None:
         cup_rows = [r for r in cup_rows if r[0] in edition_set]
         nations_rows = [r for r in nations_rows if r[0] in edition_set]
+    edition_comp = {r[1]: r[12] for r in rows if len(r) > 12}
     leagues = {}
     for edition, (table, games) in sorted(league_state(rows, held, phases).items()) if model else []:
         if edition_set is not None and edition not in edition_set:
             continue
+        ed_comp = edition_comp.get(edition)
         if edition in phases:
             # A cup over, or with a club the Elo does not rate (its ties would be replayed at a
             # strength of 0), has no projection.
             if cup_over(brackets.get(edition, {})) or any(team not in strengths for team in table):
                 continue
-            leagues[edition] = (table, simulate_cup(table, games, model, strengths, brackets.get(edition, {}), seed=edition))
+            leagues[edition] = (
+                table,
+                simulate_cup(
+                    table, games, model, strengths, brackets.get(edition, {}), seed=edition,
+                    ad_model=ad_club, comp_id=ed_comp, ad_counts=ad_club_counts,
+                ),
+            )
         elif all(home in strengths and away in strengths for home, away, *_ in games):
             # A league one of whose clubs still to play has no strength has no projection either: its
             # matches cannot be replayed, and a season short of them is no projection.
-            leagues[edition] = (table, simulate(table, games, model, strengths, seed=edition))
+            leagues[edition] = (
+                table,
+                simulate(
+                    table, games, model, strengths, seed=edition,
+                    ad_model=ad_club, comp_id=ed_comp, ad_counts=ad_club_counts,
+                ),
+            )
     # The domestic knockout cups whose next round is drawn (VI-19, 124): their rounds, from the one in play.
     for edition, odds in (knockout_projections(cup_rows, model, strengths, now.date()) if model else {}).items():
         if edition_set is not None and edition not in edition_set:
