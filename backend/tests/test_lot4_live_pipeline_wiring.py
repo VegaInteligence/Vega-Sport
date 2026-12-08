@@ -341,6 +341,48 @@ class Lot4LivePgE2ETest(unittest.TestCase):
                     ),
                 )
                 self.assertIn(2025, award.due(conn))
+
+                # 4. award.read_inputs executes INTL_TEAM_MATCH_STAKES + unified_engine.award_match_stake live!
+                p2 = cur.execute("INSERT INTO core.players(name) VALUES ('Lot4 GroupSub') RETURNING id").fetchone()[0]
+                c_ucl = cur.execute(
+                    "INSERT INTO core.competitions(name, country_code, kind, is_international) VALUES ('UEFA Champions League', NULL, 'cup', TRUE) RETURNING id"
+                ).fetchone()[0]
+                cs_ucl = cur.execute(
+                    "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+                    (c_ucl,),
+                ).fetchone()[0]
+                cur.execute(
+                    "INSERT INTO core.competition_prestige(competition_id, prestige, family) VALUES (%s, 1.234, 'champions_league')",
+                    (c_ucl,),
+                )
+                r_grp = cur.execute(
+                    "INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, 'Matchday 1', 'group') RETURNING id",
+                    (cs_ucl,),
+                ).fetchone()[0]
+                r_fin = cur.execute(
+                    "INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, 'Final', 'knockout') RETURNING id",
+                    (cs_ucl,),
+                ).fetchone()[0]
+                m_grp = cur.execute(
+                    """INSERT INTO core.matches(competition_season_id, season_id, round_id, match_date, kickoff_at, status,
+                         home_team_id, away_team_id, home_score, away_score, source)
+                       VALUES (%s, 2025, %s, '2025-10-01', '2025-10-01T19:00:00Z', 'finished', %s, %s, 2, 0, 'pitchapi') RETURNING id""",
+                    (cs_ucl, r_grp, t1, t2),
+                ).fetchone()[0]
+                m_fin = cur.execute(
+                    """INSERT INTO core.matches(competition_season_id, season_id, round_id, match_date, kickoff_at, status,
+                         home_team_id, away_team_id, home_score, away_score, source)
+                       VALUES (%s, 2025, %s, '2026-05-30', '2026-05-30T19:00:00Z', 'finished', %s, %s, 1, 0, 'pitchapi') RETURNING id""",
+                    (cs_ucl, r_fin, t1, t2),
+                ).fetchone()[0]
+                cur.execute(
+                    """INSERT INTO core.player_match_stats(season_id, match_id, player_id, team_id, minutes_played)
+                       VALUES (2025, %s, %s, %s, 90), (2025, %s, %s, %s, 90)""",
+                    (m_grp, p2, t1, m_fin, p1, t1),
+                )
+                inputs_live = award.read_inputs(conn, 2025)
+                sh_ucl = inputs_live["staked_shares"].get((cs_ucl, t1), {})
+                self.assertGreater(sh_ucl.get(p1, 0.0), sh_ucl.get(p2, 0.0))
             finally:
                 conn.rollback()
 

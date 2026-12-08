@@ -1527,7 +1527,7 @@ def read_inputs(conn, season):
         team_match_info = defaultdict(dict)
         for ed, tid, mid, stg, rname, dur in conn.execute(INTL_TEAM_MATCH_STAKES, {"editions": intl_editions}).fetchall():
             fam = editions[ed][4]
-            st = unified_engine.award_stake(fam, stg, rname)
+            st = unified_engine.award_match_stake(fam, stg, rname)
             team_match_info[(ed, tid)][mid] = (float(dur), float(st))
         player_match_mins = defaultdict(lambda: defaultdict(dict))
         for ed, tid, pid, mid, mins in conn.execute(INTL_PLAYER_MINUTES, {"seasons": seasons, "editions": intl_editions}).fetchall():
