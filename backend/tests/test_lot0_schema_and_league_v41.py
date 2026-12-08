@@ -259,11 +259,17 @@ class Lot0LivePgE2ETest(unittest.TestCase):
                     for mid, csid, sid, mdate, ko, h, a, hs, as_ in fixtures:
                         conn.execute(
                             """INSERT INTO core.matches(id, competition_season_id, season_id, match_date, kickoff_at, status,
-                                 home_team_id, away_team_id, home_score, away_score, source, tie_format, tie_leg, tie_key)
-                               VALUES (%s,%s,%s,%s,%s,'finished',%s,%s,%s,%s,'pitchapi','single_leg',NULL,NULL)
+                                 home_team_id, away_team_id, home_score, away_score, source)
+                               VALUES (%s,%s,%s,%s,%s,'finished',%s,%s,%s,%s,'pitchapi')
                                ON CONFLICT (id) DO NOTHING""",
                             (mid, csid, sid, mdate, ko, h, a, hs, as_),
                         )
+                    conn.execute(
+                        """INSERT INTO core.match_ties(match_id, tie_format, tie_leg, tie_key)
+                           VALUES (%s, 'single_leg', NULL, 'lot0-cup-tie')
+                           ON CONFLICT (match_id) DO NOTHING""",
+                        (98306,),
+                    )
 
                 # Execute full refresh_elo against PostgreSQL!
                 power.refresh_elo(conn)

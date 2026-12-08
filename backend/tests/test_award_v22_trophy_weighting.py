@@ -579,8 +579,12 @@ class AwardV22PostgresTest(unittest.TestCase):
         sp_missing = x("SELECT spreads FROM agg.award_runs WHERE season_id=2025 AND status='published'").fetchone()[0]
         self.assertIs(sp_missing.get("reference_used"), False)
         self.assertEqual(award.stale(self.db), [2024])  # 2025 does NOT loop while 2024 is unpublished
-        # Restore 2024's v2.2 run -> 2025 immediately becomes stale & upgradeable!
-        x("UPDATE agg.award_runs SET status = 'published' WHERE season_id = 2024 AND version = %s", (award.AWARD_VERSION,))
+        # Restore 2024's latest published v3 run -> 2025 immediately becomes stale & upgradeable!
+        x(
+            "UPDATE agg.award_runs SET status = 'published' "
+            "WHERE id = (SELECT max(id) FROM agg.award_runs WHERE season_id = 2024 AND version = %s)",
+            (award.AWARD_VERSION,),
+        )
         self.assertEqual(award.stale(self.db), [2025])
         self.assertEqual(award.upgradeable(self.db), [2025])
         self.assertEqual(award.reread(self.db, 2025), 1)
