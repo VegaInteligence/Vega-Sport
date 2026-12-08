@@ -35,9 +35,9 @@ from collections import defaultdict
 from math import exp, log, sqrt
 from statistics import NormalDist
 
-from . import power
+from . import power, unified_engine
 
-LEVEL_VERSION = "score-vega-v10.1"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = "score-vega-v11"  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -64,22 +64,26 @@ SCORE_ANCHOR = 0.0  # fixed inter-season /100 score anchor (no moving seasonal m
 E = 9.1  # Elo points for one standard deviation of a position's composition (study: 13.8 ± 1.7 per composition sd)
 E_STARTS = 13.4  # legacy v9.1 reference constant kept for diagnostics
 START_SHARE_SIGMA = 2.0  # Elo points per probit SD Φ⁻¹(start_share) centered on position's minute-weighted mean
-START_SHARE_CAP = 3.0  # maximum ± Elo contribution from start share
+START_SHARE_CAP = 2.5  # v11: maximum ±2.5 Elo contribution from start share (01 §4.3)
 START_SHARE_CLIP = (0.05, 0.95)
 GOAL = 163.0  # Elo points for one goal prevented per 90 minutes (before spread matching)
 KEEPER_LAMBDA = 13291.0
+KEEPER_V0 = unified_engine.GK_DEFAULT_V0  # v11 Fisher/Bernoulli shot-variance prior (01 §3.A)
+KEEPER_V90_REF = unified_engine.GK_DEFAULT_V90_REF
 KEEPER_MEASURED_SHARE = 0.5
 KEEPER_BIAS_PRIOR_SHOTS = 75.0  # empirical-Bayes prior shots (sigma^2/tau^2) for per-competition-season xGOT bias centering
 KEEPER_DEFAULT_Q0 = 3.5  # default average on-target shots faced per 90 when saves/goals_conceded absent
 KEEPER_SCALE_BOUNDS = (0.35, 1.5)  # bounds on reference spread-matching multiplier σ_out / σ_gk
 POSITION_OFFSETS = {"men": {FULL_BACK: -1.05}}
-PSI = 10.0  # uniform Elo points per 400 Elo context across all 9 positions (no defensive additive bias)
-DOM_CLUB_WEIGHT = 0.85  # weight of domestic dominance (club_elo - league_elo) relative to league strength
+PSI = 5.0  # v11: light uniform club context prior across all 9 positions (01 §4.2)
+DOM_CLUB_WEIGHT = 0.85  # upper weight of domestic dominance (club_elo - league_elo) at league_elo >= 1700
 PSI_BY_POSITION = {pos: PSI for pos in POSITIONS}
-PREVIOUS_WEIGHT = 0.5  # the season before, against the season
-ACQUIRED_MINUTES = 450  # over the two seasons, for a position other than the main one to be judged
-DEFENCE_BOUND = 2.0  # standard deviations (user's choice of 23 Nov 2026, § 12.3)
-BLOCK_BOUND = 3.5  # general outlier bound on all non-defence blocks (prevents sparse Opta spikes)
+PREVIOUS_WEIGHT = 0.5  # legacy cell-mix weight; v11 rolling temporal decay uses unified_engine.time_weight (H=240 d)
+ACQUIRED_MINUTES = 450  # weighted minutes for a secondary position to be judged (01 §1)
+SOFTCAP_THRESHOLD = unified_engine.SOFTCAP_THRESHOLD  # 2.5 SD linear core
+SOFTCAP_LIMIT = unified_engine.SOFTCAP_LIMIT  # 4.0 SD C1-smooth asymptotic limit
+DEFENCE_BOUND = SOFTCAP_LIMIT  # v11: symmetric softcap(2.5, 4.0) removes the ±2.0 CB/DM glass ceiling
+BLOCK_BOUND = SOFTCAP_LIMIT
 SCALE = 36.0  # Elo points of level for ten to one on the score's curve
 COMPETITION_EVENTS = 50.0  # events for which a competition's own effect counts half
 FULL_MATCH = 60  # minutes of a match that measures the noise and the spread
@@ -202,10 +206,12 @@ def conjugate_execution_score(diff_sum, npxg_sum, alpha_exec=EXECUTION_ALPHA_XG)
     return diff_sum / (npxg_sum + alpha_exec)
 
 
-def club_prior(position, league_c, dom_c=0.0):
-    """2-index club context prior in Elo points: ψ_pos · (league_c + DOM_CLUB_WEIGHT · dom_c)."""
+def club_prior(position, league_c, dom_c=0.0, *, league_elo=None, club_minute_share=1.0):
+    """Score Vega v11 light club context prior (01 §4.2): PSI=5.0 with league-gated positive
+    dominance (0.25 at league_elo <= 1400 linearly to 0.85 at >= 1700; negative always 0.85)."""
     psi = PSI_BY_POSITION.get(position, PSI)
-    return psi * (league_c + DOM_CLUB_WEIGHT * dom_c)
+    eff_elo = (R_REF + 400.0 * float(league_c)) if league_elo is None else float(league_elo)
+    return unified_engine.club_prior_v11(league_c, dom_c, eff_elo, club_minute_share, psi=psi)
 
 
 def _start_z(share):
@@ -449,6 +455,49 @@ def _mixed(now, before, players=None):
     return out
 
 
+def mix_continuous_matches(match_rows, as_of_date):
+    """Continuous 24-month rolling match aggregation (Score Vega v11, 01 §1 & §2.D).
+
+    Eliminates the August-1st discrete season cliff via `unified_engine.time_weight(age_days)`
+    (H = 240 d, cosine taper on [545, 730] d) and applies per-match asymmetric league translation
+    with the explicit national-cup guard `rho_m = min(L, Elo_opp + 150)`.
+    """
+    from . import elo_v2
+
+    acc = {}
+    for m in match_rows:
+        md = m.get("match_date")
+        if md is None:
+            continue
+        age = float((as_of_date - md).days)
+        if age < 0.0:
+            continue
+        w = unified_engine.time_weight(age)
+        if w <= 0.0:
+            continue
+        pid = m["player_id"]
+        mins = float(m.get("minutes") or 0.0)
+        if mins <= 0.0:
+            continue
+        stakes = float(m.get("stakes", 1.0))
+        eff_w = w * stakes * (mins / 90.0)
+        rho_m = elo_v2.match_translation_rho(
+            float(m.get("opp_elo") or R_REF),
+            plateau_elo=m.get("plateau_elo"),
+            league_elo=m.get("league_elo"),
+            is_national_cup=bool(m.get("is_national_cup")),
+        )
+        tau_m = elo_v2.league_translation(rho_m)
+        raw_v = float(m.get("raw_value") or 0.0)
+        trans_v = tau_m * max(raw_v, 0.0) + min(raw_v, 0.0)
+        slot = acc.setdefault(pid, {"weight": 0.0, "minutes": 0.0, "raw_value": 0.0, "translated_value": 0.0})
+        slot["weight"] += eff_w
+        slot["minutes"] += mins
+        slot["raw_value"] += eff_w * raw_v
+        slot["translated_value"] += eff_w * trans_v
+    return acc
+
+
 def _acquired(mine):
     """A player's main position (most weighted minutes) and the positions he is judged at:
     the main one, then those of ACQUIRED_MINUTES over the two seasons. A keeper is a keeper."""
@@ -648,8 +697,7 @@ def _talents(mine, base, acquired, refs, comp_mine=None, comp_scales=None):
                 obs[r] = rate
         mu = {r: 0.0 if r == base else refs["delta"].get((adjacent(base, r), b), 0.0) for r in acquired}
         z = shrunk(obs, acquired, lambda x, y, b=b: refs["rho"].get((adjacent(x, y), b), DEFAULT_RHO), mu)
-        bound = DEFENCE_BOUND if b == DEFENCE else BLOCK_BOUND
-        z = {r: max(-bound, min(bound, v)) for r, v in z.items()}
+        z = {r: unified_engine.softcap(v, t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT) for r, v in z.items()}
         out.append(z)
     return out
 
@@ -662,15 +710,40 @@ def _value(mine, refs, comp_mine=None, comp_scales=None):
     if base == GOALKEEPER:
         c = mine[base][2]
         kexp = comp_mine.get(base, {}).get("keeper_exposure") if comp_mine else None
-        if kexp and len(kexp) >= 4 and kexp[3] > 0.0:
+        if kexp and len(kexp) >= 5 and kexp[4] > 0.0:
+            # Score Vega v11 Fisher/Bernoulli shot-variance shrinkage (01 §3.A)
+            r_gp_sum, _, _, _, v_gk_sum = kexp[:5]
+            theta = KEEPER_V90_REF * (r_gp_sum / (v_gk_sum + KEEPER_V0))
+            ledger_val = GOAL * theta
+        elif kexp and len(kexp) >= 4 and kexp[3] > 0.0:
             r_gp_sum, q_sum, q_ref_sum, k_mins = kexp[:4]
             q0 = (q_ref_sum / (k_mins / 90.0)) if q_ref_sum > 0.0 else KEEPER_DEFAULT_Q0
             prior_q = q0 * (KEEPER_LAMBDA / 90.0)
             theta = q0 * r_gp_sum / (q_sum + prior_q) if (q_sum + prior_q) > 0.0 else 0.0
-            value = GOAL * theta
+            ledger_val = GOAL * theta
         else:
-            value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
-        return base, {base: [value, 1.0, mine[base][0], mine[base][1], [None] * NB]}, left
+            ledger_val = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
+        # Full 4-block GK integration (60% Fisher ledger + 20% distribution + 10% aerial + 10% depth):
+        # missing secondary blocks are imputed neutrally at 0.0 without re-scaling (01 §3.C).
+        gk_sec = comp_mine.get(base, {}).get("gk_secondary") if comp_mine else None
+        sec_talents = [None] * NB
+        if isinstance(gk_sec, dict) and gk_sec:
+            gk_w = unified_engine.ROLE_BLOCK_WEIGHTS[GOALKEEPER]
+            sec_z = (
+                gk_w["distribution"] * unified_engine.softcap(float(gk_sec.get("distribution") or 0.0), t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT)
+                + gk_w["aerial"] * unified_engine.softcap(float(gk_sec.get("aerial") or 0.0), t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT)
+                + gk_w["depth"] * unified_engine.softcap(float(gk_sec.get("depth") or 0.0), t=SOFTCAP_THRESHOLD, limit=SOFTCAP_LIMIT)
+            )
+            value = ledger_val + E * sec_z
+            sec_talents = [
+                ledger_val / max(1e-6, E),
+                float(gk_sec.get("distribution") or 0.0),
+                float(gk_sec.get("aerial") or 0.0),
+                float(gk_sec.get("depth") or 0.0),
+            ][:NB]
+        else:
+            value = ledger_val
+        return base, {base: [value, 1.0, mine[base][0], mine[base][1], sec_talents]}, left
     z = _talents(mine, base, acquired, refs, comp_mine=comp_mine, comp_scales=comp_scales)
     i = 0 if sum(mine[r][0] for r in acquired) > 0 else 1  # no minute of the season at a judged position: the two seasons'
     total = sum(mine[r][i] for r in acquired)
@@ -799,21 +872,30 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
             base, positions, left = valued[p]
             person = people[p]
             is_measured = base != GOALKEEPER or keeper_measured(*in_goal[p])
+            league_elo = person.get("league_elo")
+            tau = unified_engine.league_translation(league_elo) if league_elo is not None else 1.0
             raw_blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
             if base == GOALKEEPER and not is_measured:
                 blocks = 0.0
             else:
-                blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
+                scaled_blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
+                # Score Vega v11 asymmetric competition translation (01 §2.D): scales positive excess only, never forgives negative.
+                blocks = tau * max(scaled_blocks, 0.0) + min(scaled_blocks, 0.0)
             league_c = float(person.get("league_level", person.get("club", 0.0)))
             dom_c = float(person.get("dominance", 0.0))
             share_val = person.get("share") if person.get("share_known", True) else None
             starts = start_share_prior(share_val, league_c, pos_mean_z=start_z.get(base))
-            club = club_prior(base, league_c, dom_c)
+            club = club_prior(base, league_c, dom_c, league_elo=league_elo)
             by_team = teams[p]
+            def _pos_blk(r, val):
+                if r == GOALKEEPER and not is_measured:
+                    return 0.0
+                v = (val - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)
+                return tau * max(v, 0.0) + min(v, 0.0)
             out[p] = {"position": base, "universe": universe, "team": max(sorted(by_team, key=str), key=lambda t: by_team[t]) if by_team else None,
                       "minutes": sum(x[2] for x in positions.values()) + sum(mixed[p][r][0] for r in left),
                       "positions": {r: {"value": x[0], "share": x[1], "minutes": x[2], "minutes_two_seasons": x[3], "talents": x[4],
-                                        "level": (0.0 if (r == GOALKEEPER and not is_measured) else (x[0] - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)) + starts + club}
+                                        "level": _pos_blk(r, x[0]) + starts + club}
                                     for r, x in positions.items()},
                       "unjudged": left, "unjudged_minutes": {r: mixed[p][r][0] for r in left}, "blocks": blocks, "starts": starts, "own": blocks + starts,
                       "club": club, "league_level": league_c, "dominance": dom_c, "level": blocks + starts + club,
@@ -1520,11 +1602,14 @@ SETTINGS = {
     "start_share_cap": START_SHARE_CAP,
     "goal": GOAL,
     "keeper_lambda": KEEPER_LAMBDA,
+    "keeper_v0": KEEPER_V0,
+    "keeper_v90_ref": KEEPER_V90_REF,
     "keeper_measured_share": KEEPER_MEASURED_SHARE,
     "keeper_bias_prior_shots": KEEPER_BIAS_PRIOR_SHOTS,
     "keeper_default_q0": KEEPER_DEFAULT_Q0,
     "keeper_scale_bounds": list(KEEPER_SCALE_BOUNDS),
     "position_offsets": {universe: dict(offsets) for universe, offsets in POSITION_OFFSETS.items()},
+    "softcap_threshold": SOFTCAP_THRESHOLD,
     "defence_bound": DEFENCE_BOUND,
     "block_bound": BLOCK_BOUND,
     "execution_alpha_xg": EXECUTION_ALPHA_XG,

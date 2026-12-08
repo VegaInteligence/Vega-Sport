@@ -144,9 +144,33 @@ const LONG_RANKING_PATHS = new Set([
 export const RANKING_SPECS = Object.fromEntries(
   Object.entries(READS).map(([path, reads]) => [
     path,
-    { family: "catalog", reads, ttl: path === "/api/forecasts/live" ? 60 : LONG_RANKING_PATHS.has(path) ? 180 : 120 },
+    { family: "catalog", reads, ttl: path === "/api/forecasts/live" ? 60 : LONG_RANKING_PATHS.has(path) ? 600 : 120 },
   ]),
 );
+
+// Publication-keyed bounded LRU cache for levelRanking & awardRanking total counts (OPT-5C).
+// Every hit is validated against the page query's live (version, computedAt) tuple, so a new
+// publication invalidates the cached total atomically on the very first request.
+const RANKING_COUNT_CACHE_MAX = 512;
+const rankingCountCache = new Map();
+function getCachedTotal(key) {
+  const entry = rankingCountCache.get(key);
+  if (!entry) return null;
+  rankingCountCache.delete(key);
+  rankingCountCache.set(key, entry);
+  return entry;
+}
+function setCachedTotal(key, entry) {
+  if (!entry || !Number.isFinite(entry.total) || !entry.version || !entry.computedAt) return;
+  if (rankingCountCache.has(key)) rankingCountCache.delete(key);
+  else if (rankingCountCache.size >= RANKING_COUNT_CACHE_MAX) {
+    rankingCountCache.delete(rankingCountCache.keys().next().value);
+  }
+  rankingCountCache.set(key, entry);
+}
+export function __resetRankingCountCacheForTests() {
+  rankingCountCache.clear();
+}
 
 export const indexEdition = (e) => ({
   edition: e.edition,
@@ -1133,6 +1157,8 @@ async function levelRanking(read, params) {
   const limit = Number(limitRaw), page = Number(pageRaw);
   const keyWhere = `season_id=(SELECT season_id FROM sk) AND universe=$2${position ? " AND position=$3" : ""}`;
   const values = [season, universe, ...(position ? [position] : [])];
+  const cacheKey = `level|${season}|${universe}|${position || ""}`;
+  const cached = getCachedTotal(cacheKey);
   const rows = await read(
     `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
      page_keys AS MATERIALIZED (
@@ -1140,7 +1166,7 @@ async function levelRanking(read, params) {
        WHERE ${keyWhere}
        ORDER BY rank, player_key LIMIT $${values.length + 1} OFFSET $${values.length + 2}
      )
-     SELECT p.*, (SELECT count(*)::int FROM api.player_levels_keys WHERE ${keyWhere}) AS total
+     SELECT p.*${cached ? "" : `, (SELECT count(*)::int FROM api.player_levels_keys WHERE ${keyWhere}) AS total`}
      FROM api.player_levels p
      JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
      ORDER BY p.rank, p.player_key`,
@@ -1148,9 +1174,24 @@ async function levelRanking(read, params) {
   );
   let total, version, computedAt;
   if (rows.length) {
-    total = rows[0].total;
     version = rows[0].version;
     computedAt = iso(rows[0].computed_at);
+    if (cached) {
+      if (cached.version === version && cached.computedAt === computedAt) {
+        total = cached.total;
+      } else {
+        const [fresh] = await read(
+          `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+           SELECT count(*)::int AS total FROM api.player_levels_keys WHERE ${keyWhere}`,
+          values,
+        );
+        total = fresh?.total ?? rows.length;
+        setCachedTotal(cacheKey, { total, version, computedAt });
+      }
+    } else {
+      total = rows[0].total;
+      setCachedTotal(cacheKey, { total, version, computedAt });
+    }
   } else {
     if (page === 1) reject(404, "Donnée indisponible.");
     const [count] = await read(
@@ -1167,6 +1208,7 @@ async function levelRanking(read, params) {
     total = count.total;
     version = count.version;
     computedAt = iso(count.computed_at);
+    setCachedTotal(cacheKey, { total, version, computedAt });
   }
   return {
     season, universe, position: position ?? null, page, limit, total,
@@ -1274,8 +1316,26 @@ function awardCollectiveScaleC(version) {
 
 /** Bounded 0..100 sub-scores matching backend/vega/award.py (0.60 * I* + 0.30 * C* + 0.10 * F*).
  *  Prefers the persisted api.award_race columns (205_score_v10_and_award_v2.sql) when present,
- *  falling back cleanly to the bounded z_* formulas for legacy rows. */
-export function awardCriteriaScores(r = {}) {
+ *  falling back cleanly to the bounded z_* formulas using run-level (individual_center_z,
+ *  individual_scale_z, collective_scale_c, fair_play_scale_z) from run_settings/settings (02 §2.F, §5 #6). */
+export function awardCriteriaScores(r = {}, settings = null) {
+  const finiteNum = (v, { positive = false } = {}) => {
+    if (v == null || v === "") return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    if (positive && n <= 0) return null;
+    return n;
+  };
+  const meta = settings && typeof settings === "object"
+    ? settings
+    : (r.run_settings && typeof r.run_settings === "object"
+      ? r.run_settings
+      : (r.settings && typeof r.settings === "object" ? r.settings : null));
+  const centerZ = finiteNum(meta?.individual_center_z) ?? AWARD_INDIVIDUAL_CENTER_Z;
+  const scaleZ = finiteNum(meta?.individual_scale_z, { positive: true }) ?? AWARD_INDIVIDUAL_SCALE_Z;
+  const fpScaleZ = finiteNum(meta?.fair_play_scale_z, { positive: true }) ?? AWARD_FAIR_PLAY_SCALE_Z;
+  const scaleC = finiteNum(meta?.collective_scale_c, { positive: true }) ?? awardCollectiveScaleC(r.version);
+
   const persistedUnit = (v) => {
     if (v == null) return null;
     const n = Number(v);
@@ -1292,7 +1352,7 @@ export function awardCriteriaScores(r = {}) {
   if (individualScore === null) {
     const zI = r.z_individual == null ? null : Number(r.z_individual);
     if (zI != null && Number.isFinite(zI)) {
-      individualScore = round(100 / (1 + Math.exp(-clamp((zI - AWARD_INDIVIDUAL_CENTER_Z) / AWARD_INDIVIDUAL_SCALE_Z, -30, 30))), 1);
+      individualScore = round(100 / (1 + Math.exp(-clamp((zI - centerZ) / scaleZ, -30, 30))), 1);
     }
   }
 
@@ -1303,7 +1363,6 @@ export function awardCriteriaScores(r = {}) {
     if (zC != null && Number.isFinite(zC) && zC >= 0 && zC <= 1) {
       collectiveScore = round(100 * zC, 1);
     } else if (rawC != null && Number.isFinite(rawC)) {
-      const scaleC = awardCollectiveScaleC(r.version);
       collectiveScore = round(rawC > 0 ? 100 * (1 - Math.exp(-rawC / scaleC)) : 0, 1);
     }
   }
@@ -1322,7 +1381,7 @@ export function awardCriteriaScores(r = {}) {
     if ((hasPersisted && r.fair_play_covered === false) || (fpMin != null && Number.isFinite(fpMin) && !fairPlayCovered)) {
       fairPlayScore = 50;
     } else if (zF != null && Number.isFinite(zF)) {
-      fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / AWARD_FAIR_PLAY_SCALE_Z, -30, 30))), 1);
+      fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / fpScaleZ, -30, 30))), 1);
     }
   }
 
@@ -1337,6 +1396,8 @@ async function awardRanking(read, params) {
     reject(400, "Paramètre invalide.");
   const limit = Number(limitRaw), page = Number(pageRaw);
   const keyWhere = "season_id=(SELECT season_id FROM sk) AND rank IS NOT NULL";
+  const cacheKey = `award|${season}`;
+  const cached = getCachedTotal(cacheKey);
   const rows = await read(
     `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
      page_keys AS MATERIALIZED (
@@ -1344,7 +1405,7 @@ async function awardRanking(read, params) {
        WHERE ${keyWhere}
        ORDER BY rank, player_key LIMIT $2 OFFSET $3
      )
-     SELECT p.*, (SELECT count(*)::int FROM api.award_race_keys WHERE ${keyWhere}) AS total
+     SELECT p.*${cached ? "" : `, (SELECT count(*)::int FROM api.award_race_keys WHERE ${keyWhere}) AS total`}
      FROM api.award_race p
      JOIN page_keys pk ON pk.season_id=p.season_id AND pk.player_key=p.player_key
      ORDER BY p.rank, p.player_key`,
@@ -1352,9 +1413,24 @@ async function awardRanking(read, params) {
   );
   let total, version, computedAt;
   if (rows.length) {
-    total = rows[0].total;
     version = rows[0].version;
     computedAt = iso(rows[0].computed_at);
+    if (cached) {
+      if (cached.version === version && cached.computedAt === computedAt) {
+        total = cached.total;
+      } else {
+        const [fresh] = await read(
+          `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+           SELECT count(*)::int AS total FROM api.award_race_keys WHERE ${keyWhere}`,
+          [season],
+        );
+        total = fresh?.total ?? rows.length;
+        setCachedTotal(cacheKey, { total, version, computedAt });
+      }
+    } else {
+      total = rows[0].total;
+      setCachedTotal(cacheKey, { total, version, computedAt });
+    }
   } else {
     if (page === 1) reject(404, "Donnée indisponible.");
     const [count] = await read(
@@ -1371,6 +1447,7 @@ async function awardRanking(read, params) {
     total = count.total;
     version = count.version;
     computedAt = iso(count.computed_at);
+    setCachedTotal(cacheKey, { total, version, computedAt });
   }
   return {
     season, page, limit, total, method: { version, computedAt },
@@ -1502,7 +1579,7 @@ async function leagueRound(read, params) {
       ? { formation: team[0].formation, players: team.map((r) => ({ slot: r.slot, line: r.line, slotRole: r.slot_role, position: ROLE_LABEL[r.role] ?? r.role,
           ...person(r), matchId: r.match_id, minutes: r.minutes, grade: round(r.grade, 1) })) }
       : null,
-    race: served.rows.map((r) => ({ rank: r.rank, ...person(r), grade: round(r.grade, 1), matches: r.matches, minutes: r.minutes })),
+    race: served.rows.map((r) => ({ rank: r.rank, ...person(r), grade: round(r.score ?? r.grade, 1), matches: r.matches, minutes: r.minutes })),
     raceTotal: served.total,
   };
 }

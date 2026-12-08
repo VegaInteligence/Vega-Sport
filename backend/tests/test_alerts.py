@@ -577,7 +577,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
             self.assertIn(needle, body, needle)
         template_str = re.search(r"DashboardBody: !Sub\n\s+- \|\n((?: {10}.*\n)+)", body)[1]
         base = {k: f"arn:aws:cloudwatch:us-east-2:361769570630:alarm:{k}" for k in
-                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Swap", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus", "PannaLaunch", "PannaCrash")}
+                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Swap", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus", "EbsByte", "EbsIo", "PannaLaunch", "PannaCrash")}
         worker_crit_sub = ',"arn:w-down","arn:w-rest","arn:d-launch","arn:d-crash","arn:d-miss"'
         worker_warn_sub = ',"arn:w-lag","arn:w-defer"'
         live_crit_sub = ',"arn:l-read","arn:l-launch","arn:l-crash","arn:l-crit","arn:l-sched","arn:l-drop"'
@@ -603,7 +603,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
                         self.assertEqual(set(alarm_widgets), {"Critical alarms (email)", "Warning alarms (dashboard only)"})
                         crit = alarm_widgets["Critical alarms (email)"]
                         warn = alarm_widgets["Warning alarms (dashboard only)"]
-                        expected_crit = 11 + (5 if w_on else 0) + (2 if b_on else 0) + (1 if ps_on else 0) + (6 if lv_on else 0)
+                        expected_crit = 13 + (5 if w_on else 0) + (2 if b_on else 0) + (1 if ps_on else 0) + (6 if lv_on else 0)
                         expected_warn = 6 + (2 if w_on else 0) + (1 if lv_on else 0)
                         self.assertEqual(len(crit), expected_crit)
                         self.assertEqual(len(warn), expected_warn)
@@ -1010,6 +1010,8 @@ class AntiFlapAndLiveFreshnessTest(unittest.TestCase):
         cases = (
             ("vega-v2-db-high-cpu", 25.0, [99.0] * 2, [96.0] * 25 + [70.0] * 3 + [96.0] * 15, None),
             ("vega-v2-db-cpu-credits", 200.0, [20.0] * 2, [25.0] * 15 + [42.0] * 5 + [25.0] * 15, None),
+            ("vega-v2-db-ebs-byte-balance", 90.0, [5.0] * 2, [10.0] * 15 + [22.0] * 5 + [10.0] * 15, None),
+            ("vega-v2-db-ebs-io-balance", 90.0, [5.0] * 2, [10.0] * 15 + [22.0] * 5 + [10.0] * 15, None),
             ("vega-v2-db-low-memory", 1500 * MIB, [200 * MIB] * 2, [220 * MIB] * 15 + [350 * MIB] * 5 + [220 * MIB] * 15, None),
             ("vega-v2-db-connections", 15.0, [130.0] * 2, [130.0] * 15 + [90.0] * 5 + [130.0] * 15, 114.0),
             ("vega-v2-api-copies", 4.0, [32.0] * 2, [32.0] * 15 + [25.0] * 5 + [32.0] * 15, None),
@@ -1090,7 +1092,7 @@ class SeverityTieringTest(unittest.TestCase):
                 self.assertIn("dashboard only", prop(block, "AlarmDescription").lower())
 
     def test_GH459_b_critical_alarms_keep_alarm_and_ok_email_actions_fail_closed(self):
-        # FM-ST-2: all 27 critical alarms (25 in alerts.yaml + 2 in alerts-edge.yaml) send ALARM + OK to Topic.
+        # FM-ST-2: all 29 critical alarms (27 in alerts.yaml incl. EBS byte/IO balance + 2 in alerts-edge.yaml) send ALARM + OK to Topic.
         critical_main = [
             prop(block, "AlarmName")
             for block in alarms(self.alerts).values()
@@ -1098,7 +1100,7 @@ class SeverityTieringTest(unittest.TestCase):
         ]
         critical_edge = [prop(block, "AlarmName") for block in alarms(self.edge).values()]
         self.assertEqual(len(WARNING_DASHBOARD_ONLY_ALARMS), 9)
-        self.assertEqual(len(critical_main), 25)
+        self.assertEqual(len(critical_main), 27)
         self.assertEqual(len(critical_edge), 2)
         for body, names in ((self.alerts, critical_main), (self.edge, critical_edge)):
             for name in names:

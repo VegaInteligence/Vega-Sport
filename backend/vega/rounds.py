@@ -29,6 +29,7 @@ cumulative race takes it in at the next closure. The Team of the Round is never 
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from math import sqrt
 
 ON_TIME = timedelta(days=4)
 MATCH_LENGTH = timedelta(hours=2)
@@ -57,15 +58,16 @@ RACE_MATCHES = 3
 LEGACY_RACE = 10
 
 # Formations, by their roles (slot, accepted roles). The order breaks ties.
+# Covers all 9 unified positions (03-joueur-de-la-saison.md §3, L3-4).
 SLOT_ROLES = {
     "GK": ("goalkeeper",),
     "CB": ("centre_back",),
     "FB": ("full_back",),
-    "WB": ("full_back",),
+    "WB": ("full_back", "wide_midfielder"),
     "DM": ("defensive_midfielder",),
     "CM": ("central_midfielder", "defensive_midfielder"),
-    "AM": ("central_midfielder", "winger"),
-    "W": ("winger",),
+    "AM": ("attacking_midfielder", "central_midfielder", "winger"),
+    "W": ("winger", "wide_midfielder"),
     "CF": ("centre_forward",),
 }
 # Each formation's slots, back to front and left to right within a line ("/" between lines).
@@ -237,6 +239,236 @@ def season_race(rows, club_matches):
         out.append((player, team, zm / (minutes + PRIOR_MINUTES), matches, minutes))
     out.sort(key=lambda r: (-r[2], -r[4], r[0]))
     return out
+
+
+# Player of the Season v11 (isolated competition engine, 03-joueur-de-la-saison.md) --------
+
+EDITION_PRIOR_ANCHOR = 34.0
+SEASON_RACE_ENGINE_VERSION = "season-race-v11"
+DEFAULT_RACE_SCALE = 36.0
+EARLY_RAMP_K = 4.0
+
+
+def edition_prior_scale(planned_matches):
+    """Continuous edition prior scale c_E = min(1.0, M_plan / 34.0) (03-joueur-de-la-saison.md §2.B)."""
+    m = max(0.0, float(planned_matches or 0.0))
+    return min(1.0, m / EDITION_PRIOR_ANCHOR)
+
+
+def ko_missed_padding(closed_ko_rounds, *, eliminated_before=None):
+    """Continuous KO missed-round padding pad_T(t) = sum_{R >= eliminated_before} legs_R * a_R^SV.
+
+    Returns 0.0 for leagues and for teams still alive (including top-8 teams exempted from a bye
+    playoff round — they are never penalized for playing fewer matches than playoff entrants).
+    """
+    if eliminated_before is None:
+        return 0.0
+    pad = 0.0
+    counting = False
+    for rnd in closed_ko_rounds:
+        name = rnd.get("round")
+        if name == eliminated_before:
+            counting = True
+        if not counting:
+            continue
+        legs = max(0, int(rnd.get("legs") or 0))
+        stake = float(rnd.get("stake") if rnd.get("stake") is not None else 1.0)
+        pad += legs * stake
+    return pad
+
+
+def split_role_prior(n_pr, n_p, *, base_prior, c_e=1.0, pad=0.0):
+    """Proportional prior budget per role for versatile players (03-joueur-de-la-saison.md §2.B):
+      N_{k,pr}^{(E)} = (n_pr / n_p) * (c_E * base_prior + pad)."""
+    n_pr_f = float(n_pr or 0.0)
+    n_p_f = float(n_p or 0.0)
+    if n_pr_f <= 0.0 or n_p_f <= 0.0:
+        return 0.0
+    return (n_pr_f / n_p_f) * (float(c_e) * float(base_prior) + float(pad))
+
+
+def analytic_sd_scale_single(s_sv, n_star, n_ref, n_k, c_e=1.0):
+    """Analytic single-prior SD adaptation from frozen Score Vega v11 reference (03 §2.C):
+      s_k^E(t) = s_k^SV * sqrt((n*(n* + N_k) / (n* + c_E N_k)^2) / (n_ref / (n_ref + N_k)))."""
+    s_sv_f = float(s_sv)
+    n_s = float(n_star)
+    n_r = float(n_ref)
+    nk = max(0.0, float(n_k))
+    ce = max(0.0, float(c_e))
+    if n_s <= 0.0 or n_r <= 0.0:
+        return s_sv_f
+    num = n_s * (n_s + nk) / ((n_s + ce * nk) ** 2)
+    den = n_r / (n_r + nk)
+    if num <= 0.0 or den <= 0.0:
+        return s_sv_f
+    return s_sv_f * sqrt(num / den)
+
+
+def analytic_sd_scale_two_speed(
+    h_sv,
+    n_star,
+    n_ref,
+    *,
+    var_x,
+    var_y,
+    cov_xy=0.0,
+    c_e=1.0,
+    n_x=6.0,
+    n_y=35.0,
+):
+    """Analytic two-speed Ledger SD adaptation h_r^E(t) from frozen (var_x, var_y, cov_xy) (03 §2.C)."""
+    h_sv_f = float(h_sv)
+    n_s = float(n_star)
+    n_r = float(n_ref)
+    if n_s <= 0.0 or n_r <= 0.0:
+        return h_sv_f
+    vx = float(var_x)
+    vy = float(var_y)
+    cxy = float(cov_xy)
+    nx = float(n_x)
+    ny = float(n_y)
+
+    def _v_l(n, c):
+        dx = n + c * nx
+        dy = n + c * ny
+        return (
+            vx * (n * (n + nx) / (dx * dx))
+            + vy * (n * (n + ny) / (dy * dy))
+            + 2.0 * cxy * ((n * n) / (dx * dy))
+        )
+
+    v_cur = _v_l(n_s, float(c_e))
+    v_ref = _v_l(n_r, 1.0)
+    if v_cur <= 0.0 or v_ref <= 0.0:
+        return h_sv_f
+    return h_sv_f * sqrt(v_cur / v_ref)
+
+
+def early_season_ramp(n_star, *, k=EARLY_RAMP_K):
+    """Common early-season temporal credibility ramp psi(n*) = sqrt(n* / (n* + k)) (03 §2.C)."""
+    n_s = max(0.0, float(n_star or 0.0))
+    k_f = max(0.0, float(k))
+    if n_s == 0.0 and k_f == 0.0:
+        return 1.0
+    return sqrt(n_s / (n_s + k_f)) if (n_s + k_f) > 0.0 else 0.0
+
+
+def z_compat_from_level(level_val, scale=DEFAULT_RACE_SCALE):
+    """Scale-compatible z_compat = level / (SCALE / 4) so 100 / (1 + 10^(-z_compat/4)) == score (03 §3)."""
+    return float(level_val) / (float(scale) / 4.0)
+
+
+def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE, edition_meta=None):
+    """Player of the Season race with v11 scale-compatible metadata (level, score, role, engine_version).
+
+    Accepts 4-tuples (player, team, minutes, z) or 5-tuples (player, team, minutes, z, role).
+    When `edition_meta` is supplied (`planned_matches`, `closed_ko_rounds`, `eliminated_before`),
+    scales the prior continuously by `c_E = edition_prior_scale(planned_matches)` and adds
+    knockout missed-round padding `ko_missed_padding(...) * 90` for eliminated clubs (03 §2.B).
+    Preserves exact ranking order and scale compatibility: grade(z) == score(level).
+    """
+    acc = defaultdict(lambda: [0.0, 0, 0, defaultdict(int), defaultdict(int)])
+    for row in rows:
+        player, team, minutes, z = row[:4]
+        role = row[4] if len(row) > 4 else None
+        a = acc[player]
+        a[3][team] += minutes
+        if role:
+            a[4][role] += minutes
+        if minutes >= SEASON_MATCH_MINUTES and z is not None:
+            a[0] += minutes * z
+            a[1] += minutes
+            a[2] += 1
+    c_e = 1.0
+    closed_ko = ()
+    elim_map = {}
+    if isinstance(edition_meta, dict):
+        if edition_meta.get("planned_matches") is not None:
+            c_e = edition_prior_scale(edition_meta["planned_matches"])
+        closed_ko = edition_meta.get("closed_ko_rounds") or ()
+        elim_map = edition_meta.get("eliminated_before") or {}
+    scale_f = float(scale)
+    out = []
+    for player, (zm, minutes, matches, teams, roles) in acc.items():
+        team = max(sorted(teams, key=str), key=lambda t: teams[t])
+        possible = club_matches.get(team, 0) * 90
+        if matches < RACE_MATCHES or not possible or minutes < RACE_SHARE * possible:
+            continue
+        pad_matches = ko_missed_padding(closed_ko, eliminated_before=elim_map.get(team))
+        eff_prior = PRIOR_MINUTES * c_e + 90.0 * pad_matches
+        z_star = zm / (minutes + eff_prior)
+        lvl = z_star * (scale_f / 4.0)
+        sc = 100.0 / (1.0 + 10.0 ** (-lvl / scale_f))
+        main_role = max(sorted(roles), key=lambda r: roles[r]) if roles else None
+        out.append({
+            "player_id": player,
+            "team_id": team,
+            "z": z_star,
+            "level": lvl,
+            "score": sc,
+            "role": main_role,
+            "matches": matches,
+            "minutes": minutes,
+            "engine_version": SEASON_RACE_ENGINE_VERSION,
+        })
+    out.sort(key=lambda r: (-r["z"], -r["minutes"], r["player_id"]))
+    return out
+
+
+def season_race_v11(
+    edition_players,
+    *,
+    ko_phase_closed=False,
+    scale=DEFAULT_RACE_SCALE,
+    apply_ramp=False,
+    n_star=None,
+):
+    """Isolated v11 Player of the Season ranking for one competition edition (03-joueur-de-la-saison.md).
+
+    Enforces all 5 eligibility gates:
+      1. matches_20 >= RACE_MATCHES (3 appearances >= 20 min)
+      2. minutes >= RACE_SHARE (50%) of possible_minutes
+      3. GK goals_prevented coverage >= 50% (when provided for goalkeepers)
+      4. Knockout guard: >= 1 KO appearance (>= 20 min) once ko_phase_closed=True
+      5. Deterministic ranking by unrounded level DESC, minutes DESC, player_id ASC.
+    """
+    ramp = early_season_ramp(n_star) if (apply_ramp and n_star is not None) else 1.0
+    scale_f = float(scale)
+    eligible = []
+    for p in edition_players:
+        matches_20 = int(p.get("matches_20") if p.get("matches_20") is not None else p.get("matches", 0))
+        minutes = float(p.get("minutes") or 0.0)
+        possible = float(p.get("possible_minutes") or 0.0)
+        if matches_20 < RACE_MATCHES or possible <= 0.0 or minutes < RACE_SHARE * possible:
+            continue
+        role = p.get("role")
+        if role == "goalkeeper":
+            if "gk_coverage" in p and p["gk_coverage"] is not None:
+                if float(p["gk_coverage"]) < RACE_SHARE:
+                    continue
+            elif "gk_covered_minutes" in p and "gk_minutes" in p:
+                gk_m = float(p.get("gk_minutes") or 0.0)
+                if gk_m <= 0.0 or float(p.get("gk_covered_minutes") or 0.0) < RACE_SHARE * gk_m:
+                    continue
+        if ko_phase_closed and int(p.get("ko_apps_20") or 0) < 1:
+            continue
+        lvl = float(p.get("level") or 0.0) * ramp
+        sc = 100.0 / (1.0 + 10.0 ** (-lvl / scale_f))
+        eligible.append({
+            "player_id": p["player_id"],
+            "team_id": p.get("team_id"),
+            "role": role,
+            "level": lvl,
+            "score": sc,
+            "z_compat": z_compat_from_level(lvl, scale=scale_f),
+            "matches": matches_20,
+            "minutes": minutes,
+            "engine_version": SEASON_RACE_ENGINE_VERSION,
+        })
+    eligible.sort(key=lambda r: (-r["level"], -r["minutes"], r["player_id"]))
+    for rank, row in enumerate(eligible, 1):
+        row["rank"] = rank
+    return eligible
 
 
 # The league editions of a season and their matches: (edition, match, round id, round name,
@@ -508,15 +740,19 @@ def complete_races(conn, season, *, editions=None):
             continue
         kept = {p for (p,) in conn.execute(
             "SELECT player_id FROM agg.round_season_race WHERE competition_season_id = %s AND round_key = %s", (edition, key)).fetchall()}
-        rest = [r for r in race_after(conn, edition, key, season) if r[0] not in kept]
+        rest = [r for r in _race_after_enriched(conn, edition, key, season) if r["player_id"] not in kept]
         if not rest:
             continue
+        cutoff = datetime.now(timezone.utc)
         with conn.transaction():
             with conn.cursor().copy(
-                "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes) FROM STDIN"
+                "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes, level, score, role, engine_version, cutoff_at) FROM STDIN"
             ) as copy:
-                for rank, (player, team, z, matches, minutes) in enumerate(rest, LEGACY_RACE + 1):
-                    copy.write_row((edition, key, rank, player, team, z, matches, minutes))
+                for rank, row in enumerate(rest, LEGACY_RACE + 1):
+                    copy.write_row((
+                        edition, key, rank, row["player_id"], row["team_id"], row["z"], row["matches"], row["minutes"],
+                        row["level"], row["score"], row["role"], row["engine_version"], cutoff,
+                    ))
         added[(edition, key)] = len(rest)
     return added
 
@@ -535,20 +771,22 @@ def publish(conn, season, edition, key, played):
             ) as copy:
                 for index, line, slot, (player, role, minutes, z, team, match, *_) in slots:
                     copy.write_row((edition, key, index, line, slot, formation, player, team, match, season, role, minutes, z))
-    race = race_after(conn, edition, key, season)
+    race = _race_after_enriched(conn, edition, key, season)
+    cutoff = datetime.now(timezone.utc)
     with conn.cursor().copy(
-        "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes) FROM STDIN"
+        "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes, level, score, role, engine_version, cutoff_at) FROM STDIN"
     ) as copy:
-        for rank, (player, team, z, matches, minutes) in enumerate(race, 1):
-            copy.write_row((edition, key, rank, player, team, z, matches, minutes))
+        for rank, row in enumerate(race, 1):
+            copy.write_row((
+                edition, key, rank, row["player_id"], row["team_id"], row["z"], row["matches"], row["minutes"],
+                row["level"], row["score"], row["role"], row["engine_version"], cutoff,
+            ))
 
 
-def race_after(conn, edition, key, season):
-    """The edition's whole Player of the Season race after round `key`: every eligible
-    player, best first (season_race)."""
-    # The race over the edition's closed rounds, this one included.
+def _race_after_enriched(conn, edition, key, season):
+    """The edition's whole Player of the Season race after round `key` with v11 columns."""
     rows = conn.execute(
-        """SELECT g.player_id, g.team_id, g.minutes, g.z FROM agg.player_match_grades g
+        """SELECT g.player_id, g.team_id, g.minutes, g.z, g.role FROM agg.player_match_grades g
            JOIN agg.league_round_matches rm ON rm.match_id = g.match_id
            JOIN agg.league_rounds r ON r.competition_season_id = rm.competition_season_id AND r.round_key = rm.round_key
            WHERE g.season_id = %s AND rm.competition_season_id = %s AND (r.status <> 'open' OR r.round_key = %s)
@@ -563,7 +801,16 @@ def race_after(conn, edition, key, season):
         {"s": season, "ids": list(closed_matches(conn, edition, key))},
     ).fetchall():
         club_matches[team] = n
-    return season_race(rows, club_matches)
+    return season_race_enriched(rows, club_matches)
+
+
+def race_after(conn, edition, key, season):
+    """The edition's whole Player of the Season race after round `key`: every eligible
+    player, best first (season_race legacy 5-tuple view)."""
+    return [
+        (r["player_id"], r["team_id"], r["z"], r["matches"], r["minutes"])
+        for r in _race_after_enriched(conn, edition, key, season)
+    ]
 
 
 def closed_matches(conn, edition, key):

@@ -646,3 +646,9 @@ html[data-theme="light"] {
   }
 }
 
+/* OPT-5D: defer off-screen club directory cards below the initial viewport grid. */
+.club-directory-grid > :nth-child(n + 13) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+

@@ -29,6 +29,7 @@ import { toContract } from "../services/user-preferences.js";
 import { readPreferredCompetition, readTheme } from "../services/local-preferences.js";
 import { normalizeText } from "../model.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useI18nExtra } from "../i18n/extra-client.js";
 import { localizeCompetitionCountry, localizeCountry } from "../i18n/countries.js";
 
 const STEPS = 4;
@@ -45,6 +46,7 @@ function formatClubSubtitle(subtitle, lang) {
 }
 
 export default function AccountOnboardingDialog() {
+  useI18nExtra();
   const f = useFootball();
   const { lang, t } = useI18n();
   const research = useResearch();

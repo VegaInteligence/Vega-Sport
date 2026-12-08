@@ -25,6 +25,7 @@ import {
   requestPasswordReset,
 } from "../services/account-code.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useI18nExtra } from "../i18n/extra-client.js";
 import { localizeAuthError, localizeReturnError } from "../i18n/domain.js";
 
 const STEP_KEYS = {
@@ -41,6 +42,7 @@ const CODE_ERRORS = ["INVALID_OTP", "OTP_EXPIRED", "TOO_MANY_ATTEMPTS"];
 const codeRefused = (error) => CODE_ERRORS.includes(error?.error?.code ?? error?.code);
 
 export default function SignInPage() {
+  useI18nExtra();
   const { lang, t } = useI18n();
   const params = useSearchParams();
   const router = useRouter();

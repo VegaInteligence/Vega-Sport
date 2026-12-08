@@ -48,7 +48,7 @@ DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
 
 class AwardV22TrophyWeightingTest(unittest.TestCase):
     def test_aw22_1_locked_competition_value_hierarchy_and_power_decoupling(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
         self.assertEqual(award.COLLECTIVE_SCALE_C, 1.00)
         self.assertEqual(award.LEAGUE_VALUE, 0.50)
         self.assertEqual(award.CUP_VALUE, 0.10)
@@ -59,7 +59,7 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
             "champions_league": 0.78,
             "euro": 0.75,
             "copa_america": 0.55,
-            "europa_league": 0.42,
+            "europa_league": 0.36,
             "club_world_cup": 0.36,
             "afcon": 0.35,
             "copa_libertadores": 0.32,
@@ -400,11 +400,12 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
         self.assertEqual(s["league_scale"], 240.0)
         self.assertEqual(s["cup_value"], 0.10)
         self.assertEqual(s["competition_value"]["champions_league"], 0.78)
-        self.assertEqual(s["competition_value"]["europa_league"], 0.42)
+        self.assertEqual(s["competition_value"]["europa_league"], 0.36)
 
     def test_aw22_7_compatible_v21_upgrade_versions_and_migration_214(self):
-        self.assertIn("vega-award-v2.1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertIn("vega-award-v2.2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        self.assertIn("vega-award-v3", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        self.assertNotIn("vega-award-v2.2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        self.assertNotIn("vega-award-v2.1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
         self.assertNotIn("vega-award-v2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
         self.assertNotIn("vega-award-v1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
 
@@ -509,16 +510,16 @@ class AwardV22PostgresTest(unittest.TestCase):
         self.assertNotIn((cs_ec, t_nat1), inputs["teams"], "Duplicate open-cups Euro must be deduplicated in favour of Opta")
         self.assertEqual(inputs["honoured"][(cs_eo, t_nat1)], ("winner", None), "Cross-provider shootout must resolve Euro winner (0.75, not no_winner 0.45)")
 
-        # 3. Verify fast v2.1 -> v2.2 award-only reread upgrade, settings guard, and mixed-version reference_spreads
+        # 3. Verify fast v3 trophy-weight reread upgrade, settings guard, and incompatible v2.1 rejection
         from psycopg.types.json import Jsonb
 
-        v21_settings = {
+        old_trophy_settings = {
             **award.settings(),
             "collective_scale_c": 0.85,
             "cup_value": 0.15,
             "national_cups_mode": "auto_league_factor",
         }
-        v21_spreads = {
+        v3_spreads = {
             "individual": [0.0, 10.0],
             "collective": [0.0, 0.2],
             "fair_play": {"winger": [0.0, 1.0, 0.0]},
@@ -528,40 +529,40 @@ class AwardV22PostgresTest(unittest.TestCase):
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2024, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2024, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2024, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr, Jsonb(old_trophy_settings), Jsonb(v3_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
              VALUES (2024, %s, %s, 'winger', 'men', true, true, true, true, 15.0, 0.0, 0, 90.0, 0.0, 1.5, 0.0, 0.0, 15.0, 50.0, 1, %s)""",
           (p1, t_fr1, ar))
 
-        # 3a. Mixed-version dependent season 2025 (referencing 2024 while 2024 is still v2.1)
+        # 3a. Dependent season 2025 (referencing 2024 while 2024 has old trophy settings)
         lr25 = x("INSERT INTO agg.level_runs(season_id, version, status, players, settings) VALUES (2025, %s, 'published', 1, '{}'::jsonb) RETURNING id", (level.LEVEL_VERSION,)).fetchone()[0]
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2025, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar25 = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2025, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2025, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr25, Jsonb(old_trophy_settings), Jsonb(v3_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
              VALUES (2025, %s, %s, 'winger', 'men', true, true, true, true, 15.0, 0.0, 0, 90.0, 0.0, 1.5, 0.0, 0.0, 15.0, 50.0, 1, %s)""",
           (p1, t_fr1, ar25))
 
-        # Upgrading 2025 BEFORE 2024 must reuse compatible v2.1 reference spreads -> z_individual stays 1.5 (NOT 0.0)!
+        # Upgrading 2025 BEFORE 2024 must reuse compatible reference spreads -> z_individual stays 1.5 (NOT 0.0)!
         self.assertEqual(award.reread(self.db, 2025), 1)
         zi_25 = float(x("SELECT z_individual FROM agg.player_award WHERE season_id=2025 AND player_id=%s", (p1,)).fetchone()[0])
-        self.assertAlmostEqual(zi_25, 1.5, places=4, msg="Mixed-version upgrade must reuse compatible v2.1 reference spreads")
+        self.assertAlmostEqual(zi_25, 1.5, places=4, msg="Trophy upgrade must reuse compatible reference spreads")
 
-        # 3b. Incompatible individual settings on v2.1 must be rejected by upgradeable() & reread()
-        bad_settings = {**v21_settings, "replacement_rate": -12.0}
+        # 3b. Incompatible individual settings on v3 must be rejected by upgradeable() & reread()
+        bad_settings = {**old_trophy_settings, "replacement_rate": -12.0}
         x("UPDATE agg.award_runs SET settings = %s WHERE id = %s", (Jsonb(bad_settings), ar))
         self.assertEqual(award.upgradeable(self.db), [])
         self.assertEqual(award.reread(self.db, 2024), 0)
-        x("UPDATE agg.award_runs SET settings = %s WHERE id = %s", (Jsonb(v21_settings), ar))
+        x("UPDATE agg.award_runs SET settings = %s WHERE id = %s", (Jsonb(old_trophy_settings), ar))
 
-        # 3c. Now upgrade 2024 cleanly and verify v2.2 honours (Euro 0.75 via shootout + Coupe de France)
+        # 3c. Now upgrade 2024 cleanly and verify v3 honours (Euro 0.75 via shootout + Coupe de France)
         self.assertEqual(award.upgradeable(self.db), [2024])
         upgraded = award.reread(self.db, 2024)
         self.assertEqual(upgraded, 1)
@@ -578,8 +579,12 @@ class AwardV22PostgresTest(unittest.TestCase):
         sp_missing = x("SELECT spreads FROM agg.award_runs WHERE season_id=2025 AND status='published'").fetchone()[0]
         self.assertIs(sp_missing.get("reference_used"), False)
         self.assertEqual(award.stale(self.db), [2024])  # 2025 does NOT loop while 2024 is unpublished
-        # Restore 2024's v2.2 run -> 2025 immediately becomes stale & upgradeable!
-        x("UPDATE agg.award_runs SET status = 'published' WHERE season_id = 2024 AND version = %s", (award.AWARD_VERSION,))
+        # Restore 2024's latest published v3 run -> 2025 immediately becomes stale & upgradeable!
+        x(
+            "UPDATE agg.award_runs SET status = 'published' "
+            "WHERE id = (SELECT max(id) FROM agg.award_runs WHERE season_id = 2024 AND version = %s)",
+            (award.AWARD_VERSION,),
+        )
         self.assertEqual(award.stale(self.db), [2025])
         self.assertEqual(award.upgradeable(self.db), [2025])
         self.assertEqual(award.reread(self.db, 2025), 1)

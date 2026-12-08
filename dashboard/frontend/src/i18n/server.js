@@ -1,6 +1,7 @@
 import { cookies, headers } from "next/headers";
 import { LANG_COOKIE, LANG_HEADER, normalizeLanguage, resolveLanguage } from "./config.js";
-import { loadMessages, translate } from "./engine.js";
+import { translate } from "./engine.js";
+import { loadServerMessages } from "./server-messages.js";
 
 /** Resolves the active UI language on the server for dynamic App Router routes. */
 export async function getServerLanguage() {
@@ -23,7 +24,7 @@ export async function getServerLanguage() {
 export async function localizedPageMetadata(titleKey, canonical, fallbackTitle, explicitLang = null) {
   const lang = normalizeLanguage(explicitLang) || (await getServerLanguage());
   try {
-    const messages = await loadMessages(lang);
+    const messages = await loadServerMessages(lang);
     return {
       title: translate(messages, titleKey),
       alternates: { canonical },

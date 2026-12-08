@@ -116,6 +116,8 @@ Resources:
         # GH #181: gp3 SSD planner & async prefetch tuning (both dynamic, zero restart).
         random_page_cost: '1.1'
         effective_io_concurrency: '200'
+        # Lot 3B: cap autovacuum worker memory at 64 MB (dynamic, zero restart) vs RDS 128 MB default on 4 GB db.t4g.medium.
+        autovacuum_work_mem: '65536'
       Tags: [{Key: project, Value: vega-v2}]
   # The log the instance exports (GH171), created first with a retention: an export creates its group without one.
   PostgresqlLog:

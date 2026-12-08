@@ -1,9 +1,9 @@
 import {
-  compactCatalogue,
   compactGeneration,
   compactQuery,
   compactScope,
 } from "../services/compact-reads.js";
+import { slimBootstrapManifest } from "../services/bootstrap-manifest.js";
 import { europeFocusIds } from "../../../shared/competition-scope.js";
 import { archiveSeason } from "../services/home-insights.js";
 import { API_ORIGIN } from "../api-origin.js";
@@ -134,7 +134,12 @@ export async function prepareHomeBootstrap(
         : null;
 
       const manifest = await manifestPromise;
-      const resources = { manifest };
+      const resources = {
+        manifest: slimBootstrapManifest(manifest, {
+          activeSeason: state.season || manifest?.defaultSeason || "",
+          preserveClubIds: state.personalTeams,
+        }),
+      };
       const result = {
         resources,
         state,
@@ -249,15 +254,11 @@ export async function prepareHomeBootstrap(
       if (!summaryValid) return result;
       if (versionedHome && generation && summary.meta)
         summary.meta = { ...summary.meta, generation: String(generation) };
-      resources[`compact-catalogue:${season}:home:${generation}`] = {
-        meta: { retrievedAt: manifest.retrievedAt, storage: manifest.storage },
-        competitions: compactCatalogue(manifest, season),
-        teams: [],
-        matches: [],
-        appearances: [],
-        fixtures: [],
-        metrics: [],
-      };
+      resources.manifest = slimBootstrapManifest(manifest, {
+        activeSeason: season,
+        preserveClubIds: state.personalTeams,
+      });
+      result.compactCatalogueSeed = { season, kind: "home", generation };
       const homeClock = versionedHome
         ? parisDay(now)
         : Math.floor(now / 300_000);

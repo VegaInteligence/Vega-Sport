@@ -198,19 +198,21 @@ class LevelsTest(unittest.TestCase):
     def test_49k_the_defence_talent_is_bounded(self):
         refs = references(lam=1375.0)
         high, plain = [0.0] * NB, [0.0] * NB
-        high[DEFENCE] = 6.0 * 1250 / 90  # + 6 sd per 90 over 1,250 minutes
+        high[DEFENCE] = 6.0 * 1250 / 90  # + 6 sd per 90 over 1,250 minutes -> raw 2.857 SD (above softcap t=2.5)
         plain[DEFENCE] = 1.5 * 1250 / 90
         now = {(1, CB, 1): cell(1250.0, high), (2, CB, 1): cell(1250.0, plain), (3, CB, 1): cell(1250.0)}
         out = level.levels(now, {}, refs, {p: person() for p in (1, 2, 3)})
         kept = 1250 / (1250 + 1375.0)
-        self.assertGreater(6.0 * kept, level.DEFENCE_BOUND)
-        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][DEFENCE], level.DEFENCE_BOUND)
+        raw_high = 6.0 * kept
+        self.assertGreater(raw_high, level.SOFTCAP_THRESHOLD)
+        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][DEFENCE], level.unified_engine.softcap(raw_high))
+        self.assertLess(out[1]["positions"][CB]["talents"][DEFENCE], level.DEFENCE_BOUND)
         self.assertAlmostEqual(out[2]["positions"][CB]["talents"][DEFENCE], 1.5 * kept)
-        # The bound is the defence's alone: the same rate in creation is kept whole.
+        # v11: symmetric softcap(2.5, 4.0) applies identically to defence and creation (no ±2.0 CB glass ceiling).
         creation = [0.0] * NB
         creation[1] = 6.0 * 1250 / 90
         out = level.levels({(1, CB, 1): cell(1250.0, creation), (3, CB, 1): cell(1250.0)}, {}, refs, {1: person(), 3: person()})
-        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][1], 6.0 * kept)
+        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][1], level.unified_engine.softcap(raw_high))
 
     def test_49l_a_second_position_is_acquired_at_450_minutes_over_two_seasons(self):
         refs = references()
@@ -253,7 +255,7 @@ class LevelsTest(unittest.TestCase):
         # At neutral start share (0.5), starts = 0 so club gap equals PSI_BY_POSITION[CM] and score is anchored at SCORE_ANCHOR = 0.0.
         out = level.levels(now, {}, refs, {1: person(share=0.5, club=1.0, team=1), 2: person(share=0.5, club=0.0, team=2), 3: person(share=0.5, club=-1.0, team=3)})
         psi_cm = level.PSI_BY_POSITION[CM]
-        self.assertEqual(level.PSI, 10.0)
+        self.assertEqual(level.PSI, 5.0)
         self.assertAlmostEqual(out[1]["level"] - out[2]["level"], psi_cm)
         self.assertAlmostEqual(out[1]["club"], psi_cm)
         self.assertAlmostEqual(out[2]["score"], 50.0)  # fixed inter-season anchor at level 0.0
@@ -407,14 +409,15 @@ class LevelsTest(unittest.TestCase):
         self.assertGreater(out[2]["score"], out[3]["score"])
 
     def test_54g_the_version_and_the_settings_of_the_v9_1(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         self.assertEqual((level.SETTINGS["keeper_lambda"], level.SETTINGS["keeper_measured_share"]), (13291.0, 0.5))
         self.assertEqual(level.SETTINGS["position_offsets"], {"men": {"full_back": -1.05}})
         self.assertEqual(level.SETTINGS["score_anchor"], 0.0)
         self.assertEqual(level.SETTINGS["dom_club_weight"], 0.85)
-        self.assertEqual(level.SETTINGS["start_share_cap"], 3.0)
+        self.assertEqual(level.SETTINGS["start_share_cap"], 2.5)
         self.assertEqual(level.SETTINGS["keeper_bias_prior_shots"], 75.0)
-        self.assertEqual(level.SETTINGS["block_bound"], 3.5)
+        self.assertEqual(level.SETTINGS["softcap_threshold"], 2.5)
+        self.assertEqual(level.SETTINGS["block_bound"], 4.0)
         # As the base keeps and compares them (agg.level_runs.settings, stale).
         self.assertEqual(json.loads(json.dumps(level.SETTINGS)), level.SETTINGS)
 

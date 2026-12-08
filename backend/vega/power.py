@@ -507,8 +507,10 @@ WITH nations AS (
 SELECT m.id, m.season_id, coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS kickoff,
   m.home_team_id, m.away_team_id, m.home_score, m.away_score, coalesce(m.is_neutral, false),
   m.match_date, cs.competition_id, cs.cup_key IS NOT NULL,
-  coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false), cs.cup_key,
-  coalesce(c.kind::text IN ('cup', 'international'), false)
+  coalesce(c.is_international, false) OR coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false),
+  cs.cup_key,
+  coalesce(c.kind::text IN ('cup', 'international'), false) OR coalesce(c.is_international, false),
+  CASE WHEN c.kind IS NULL THEN c.name ELSE NULL END
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN core.competitions c ON c.id = cs.competition_id
@@ -567,9 +569,51 @@ def elo_matches(rows):
     return kept
 
 
+# Dedicated domestic-cup / international-tournament name guard used when core.competitions.kind IS NULL
+# (League Levels v4.1, 06-elo-championnats.md §1). Carefully excludes cups, league cups, supercups,
+# continental/world tournaments, qualifiers, and friendlies while never matching domestic leagues.
+_NON_LEAGUE_NAME_RE = re.compile(
+    r"(?:^|[^a-zA-ZÀ-ÿ0-9])("
+    r"fa\s+cup|efl\s+cup|carabao\s+cup|league\s+cup|checkatrade|efl\s+trophy|"
+    r"dfb[- ]?pokal|pokal|coupe|coppa|copa|ta[cç]a|beker|kupa|kupas[iı]|"
+    r"poh[aá]r|puchar|cupa|cupen|nm\s+cup|scottish\s+cup|"
+    r"super\s*cup|supercup|supercopa|supercoppa|superta[cç]a|supercoupe|"
+    r"community\s+shield|troph[eé]e\s+des\s+champions|johan\s+cru(?:ij|y)ff|finalissima|"
+    r"champions\s+league|europa\s+league|conference\s+league|nations\s+league|"
+    r"champions\s+cup|world\s+cup|club\s+world\s+cup|intercontinental\s+cup|"
+    r"libertadores|sudamericana|recopa|gold\s+cup|asian\s+cup|africa\s+cup|afcon|"
+    r"uefa\s+euro|european\s+championship|qualif\w*|friendl\w*"
+    r")(?:$|[^a-zA-ZÀ-ÿ0-9])",
+    re.I,
+)
+
+
+def is_non_league_competition(name, *, kind=None, cup_key=None, is_international=False, country_code=None):
+    """Whether a competition is a cup, supercup, or international tournament (never a domestic league).
+
+    Respects explicit `kind` when set (unless `is_international` is True), and guards against
+    `core.competitions.kind IS NULL` in production so domestic cups (FA Cup, Coupe de France,
+    Coppa Italia, Taça da Liga, DFB-Pokal, etc.) never leak into `agg.league_levels`."""
+    if is_international or str(country_code or "").upper().startswith("INT"):
+        return True
+    if kind in ("cup", "international"):
+        return True
+    if kind == "league":
+        return False
+    if cup_key:
+        folder = _folder(cup_key)
+        if folder is None or "_CUP_" in folder:
+            return True
+    return bool(name and _NON_LEAGUE_NAME_RE.search(str(name)))
+
+
 def _is_non_league(m):
-    """Whether an ELO_MATCHES row belongs to a cup or international competition (PC-1, GH #401)."""
-    return len(m) > 13 and bool(m[13])
+    """Whether an ELO_MATCHES row belongs to a cup or international competition (PC-1, GH #401, v4.1)."""
+    if len(m) > 13 and bool(m[13]):
+        return True
+    if len(m) > 14 and m[14]:
+        return is_non_league_competition(m[14], is_international=bool(m[11]))
+    return False
 
 
 def home_leagues(matches, countries=None):
@@ -710,6 +754,31 @@ def league_means(strengths, leagues):
     return {league: (total / n, n) for league, (total, n) in sums.items()}
 
 
+def current_league_means(strengths, matches, *, fallback_leagues=None):
+    """League Levels v4.1 current league level L_j(u): mean current Elo of each domestic
+    league's actual latest-season participants M_j(u) (fixes the ~-35 Elo home_leagues drag
+    from clubs relegated in earlier seasons). Falls back to `fallback_leagues` only for native
+    leagues that have no latest-season member present in `strengths`."""
+    latest_season = {}
+    members = defaultdict(set)
+    for m in matches:
+        if not m[10] and not m[11] and not _is_non_league(m):
+            league, season = m[9], m[1]
+            if league not in latest_season or season > latest_season[league]:
+                latest_season[league] = season
+            members[(league, season)].update((m[3], m[4]))
+    out = {}
+    for league, season in latest_season.items():
+        values = [strengths[team] for team in members[(league, season)] if team in strengths]
+        if values:
+            out[league] = (sum(values) / len(values), len(values))
+    if fallback_leagues is not None:
+        for league, entry in league_means(strengths, fallback_leagues).items():
+            if not isinstance(league, tuple) and league not in out:
+                out[league] = entry
+    return out
+
+
 def league_seasons(rows, matches):
     """Each league's level at the end of each season: {(league, season): (mean, clubs)},
     the mean strength, after their last match of the season, of the clubs that played the
@@ -728,6 +797,34 @@ def league_seasons(rows, matches):
         if values:
             out[(league, season)] = (sum(values) / len(values), len(values))
     return out
+
+
+def league_seasons_opening(rows, matches):
+    """Anti-leakage opening level L_{j,s}^open of each domestic league-season: mean `elo_before`
+    at each club's first match of season `s` across the actual domestic participants of `(league, s)`."""
+    first, members = {}, defaultdict(set)
+    for _, team, season, _, before, _, _, _ in rows:
+        first.setdefault((season, team), before)
+    for m in matches:
+        if not m[10] and not m[11] and not _is_non_league(m):
+            members[(m[9], m[1])].update((m[3], m[4]))
+    out = {}
+    for (league, season), teams in members.items():
+        values = [first[(season, team)] for team in teams if (season, team) in first]
+        if values:
+            out[(league, season)] = (sum(values) / len(values), len(values))
+    return out
+
+
+def is_measured_league(se, *, links, movers, was_measured=False, is_anchor=False):
+    """Hysteresis measured/provisional gate (06 §3.A.5): a league is measured iff it has data
+    evidence (inter-league matches or transfer movers, or is the exact gauge anchor with se == 0)
+    AND its SE meets the 45/52 Elo bound."""
+    if se is None:
+        return False
+    if not is_anchor and links <= 0 and movers <= 0:
+        return False
+    return se <= MEASURED_SE or (was_measured and se <= MEASURED_SE_KEEP)
 
 
 # League levels (version 4) --------------------------------------------------
@@ -1135,15 +1232,16 @@ def elo_groups(conn, matches):
     ).fetchall():
         clubs[team], names[team] = country, name
     leagues = complementary_leagues(matches, home_leagues(matches, clubs), names)
-    facts = {league: (country, key) for league, country, key in conn.execute(
+    facts = {league: (country, key, bool(is_w) or gender == "women") for league, country, key, is_w, gender in conn.execute(
         """SELECT c.id, c.country_code, (SELECT p.provider_key FROM core.provider_ids p WHERE p.entity_type = 'competition'
-             AND p.entity_id = c.id AND p.provider = 'pitchapi' AND p.is_current LIMIT 1)
+             AND p.entity_id = c.id AND p.provider = 'pitchapi' AND p.is_current LIMIT 1),
+             coalesce(c.is_women, false), c.gender
            FROM core.competitions c WHERE c.id = ANY(%s)""", (sorted(l for l in set(leagues.values()) if not isinstance(l, tuple)),)
     ).fetchall()}
-    facts.update({l: (l[1], None) for l in set(leagues.values()) if isinstance(l, tuple)})
-    women = {league for league, (_, key) in facts.items() if key in WOMEN}
-    tiers = {league: TIERS.get(key, 1) for league, (_, key) in facts.items()}
-    countries = {league: country for league, (country, _) in facts.items()}
+    facts.update({l: (l[1], None, False) for l in set(leagues.values()) if isinstance(l, tuple)})
+    women = {league for league, (_, key, is_w) in facts.items() if key in WOMEN or is_w}
+    tiers = {league: TIERS.get(key, 1) for league, (_, key, _) in facts.items()}
+    countries = {league: country for league, (country, _, _) in facts.items()}
     for group in [l for l in facts if isinstance(l, tuple) and l[0] == COMPLEMENTARY_LEAGUE]:
         countries[group], tiers[group] = group_facts(group)
     tiers.update(cup_tiers([l for l in facts if isinstance(l, tuple) and l[0] == CUP_CLUBS], tiers, countries))
@@ -1280,22 +1378,33 @@ def refresh_elo(conn):
         links = links_of(league_links(matches, leagues))
         conn.execute("DELETE FROM agg.league_levels")
         # A country's league the base does not hold has no row: its clubs only enter at its level.
-        for league, (mean, teams) in sorted((k, v) for k, v in league_means(strengths, leagues).items() if not isinstance(k, tuple)):
+        # League Levels v4.1: agg.league_levels.level reflects current domestic members M_j(u), never stale 2021 home_leagues.
+        for league, (mean, teams) in sorted(current_league_means(strengths, matches, fallback_leagues=leagues).items()):
             se = errors.get(league)
+            league_link_count = links.get(league, 0)
+            league_mover_count = movers.get(league, 0)
             conn.execute(
                 """INSERT INTO agg.league_levels(competition_id, entry_level, level, teams, links, linked, run_id, level_se, tier,
                      confederation, movers, universe) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (league, seeds.get(league, ELO_INITIAL), mean, teams, links.get(league, 0),
-                 se is not None and (se <= MEASURED_SE or (league in was_measured and se <= MEASURED_SE_KEEP)), run, se,
-                 tiers.get(league, 1), CONFEDERATIONS.get(countries.get(league)), movers.get(league, 0),
+                (league, seeds.get(league, ELO_INITIAL), mean, teams, league_link_count,
+                 is_measured_league(
+                     se,
+                     links=league_link_count,
+                     movers=league_mover_count,
+                     was_measured=league in was_measured,
+                     is_anchor=(se == 0.0),
+                 ),
+                 run, se, tiers.get(league, 1), CONFEDERATIONS.get(countries.get(league)), league_mover_count,
                  "women" if league in women else "men"),
             )
-        # The same level season by season (the site's league strength index and its trend).
+        # The same level season by season (end-of-season level + anti-leakage opening_level).
+        opening_seasons = league_seasons_opening(rows, matches)
         conn.execute("DELETE FROM agg.league_level_seasons")
         for (league, season), (mean, teams) in sorted(league_seasons(rows, matches).items()):
+            opening_entry = opening_seasons.get((league, season))
             conn.execute(
-                "INSERT INTO agg.league_level_seasons(competition_id, season_id, level, teams, run_id) VALUES (%s,%s,%s,%s,%s)",
-                (league, season, mean, teams, run),
+                "INSERT INTO agg.league_level_seasons(competition_id, season_id, level, teams, run_id, opening_level) VALUES (%s,%s,%s,%s,%s,%s)",
+                (league, season, mean, teams, run, opening_entry[0] if opening_entry else None),
             )
         conn.execute(
             """UPDATE agg.power_runs SET seed_rounds=%s, level_exchange=%s, tier_gap=%s, tier_gap_sd=%s, top_sd=%s, pair_sd=%s,
@@ -2148,6 +2257,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     matches = []
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades
     editions = []  # the edition's season of each player-match: where its grade is kept
+    own_elos = []  # frozen pre-match own team Elo for Match Grade v2 metadata
     detailed = defaultdict(list)
     for i, r in enumerate(rows):
         scores, c = match_contribution(r, refs, block_cov=block_cov)
@@ -2155,6 +2265,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         weight = weights.get(r["match_id"], 1.0)
         graded.append((r["role"], r.get("competition_id"), r["minutes_played"], c))
         editions.append(r["edition"])
+        own_elos.append(r["own_elo"])
         matches.append((r["match_id"], r["player_id"], r["team_id"], r["role"], int(r["minutes_played"]), r["opponent_elo"],
                         *[scores.get(b) for b in BLOCK_COLUMNS], c, level, weight))
         if c is not None:
@@ -2249,8 +2360,14 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
             # No year is graded against a partial year's own references (an earlier rule's run kept them).
             for table in ("agg.match_grade_roles", "agg.match_grade_spreads", "agg.match_grade_quantiles"):
                 conn.execute(f"DELETE FROM {table} WHERE ref_season = %s", (season,))
-        write_match_grades(conn, season, [(edition, match[0], match[1], match[2], match[3], match[4], match[-1])
-                                          for edition, match in zip(editions, matches) if match[-1] is not None], graded_against, run)
+        write_match_grades(
+            conn,
+            season,
+            [(edition, match[0], match[1], match[2], match[3], match[4], match[-1], own_elo, match[5])
+             for edition, own_elo, match in zip(editions, own_elos, matches) if match[-1] is not None],
+            graded_against,
+            run,
+        )
         write_grade_exclusions(conn, season, excluded, run)
         _publish(conn, run, "players", season, count, len(scored))
         write_award(conn, season, scored)
@@ -2386,8 +2503,12 @@ def grade_reference_year(season, today):
 
 # A grade written again (write_match_grades, arrival_grades): only one that moved, or whose minutes, role, team,
 # reference year or award year changed, is rewritten; first_z keeps the first grade of the player-match.
+MATCH_GRADE_ENGINE_VERSION = "match-grade-v2"
 GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET award_season = EXCLUDED.award_season, team_id = EXCLUDED.team_id,
              role = EXCLUDED.role, minutes = EXCLUDED.minutes, z = EXCLUDED.z, ref_season = EXCLUDED.ref_season, run_id = EXCLUDED.run_id,
+             elo_own_pre = coalesce(EXCLUDED.elo_own_pre, g.elo_own_pre),
+             elo_opp_pre = coalesce(EXCLUDED.elo_opp_pre, g.elo_opp_pre),
+             engine_version = coalesce(EXCLUDED.engine_version, g.engine_version),
              changed_at = now()
            WHERE abs(g.z - EXCLUDED.z) > 1e-4 OR g.minutes <> EXCLUDED.minutes OR g.role <> EXCLUDED.role
              OR g.team_id IS DISTINCT FROM EXCLUDED.team_id OR g.ref_season IS DISTINCT FROM EXCLUDED.ref_season
@@ -2397,20 +2518,25 @@ GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET awa
 def write_match_grades(conn, season, grades, ref_season, run):
     """The award year's grades where the statistics are (agg.player_match_grades), then the
     season sums of the editions it reads (agg.player_grade_editions). grades: [(edition,
-    match, player, team, role, minutes, z)]. Only a grade that moved (or whose match changed)
-    is rewritten, so changed_at and first_z show the drift between runs; a player-match no
-    longer graded this year is removed, unless its grade changed after the run started: the grade
-    arrival_grades gave a match whose rows came after the run's read (§69)."""
+    match, player, team, role, minutes, z)] or 9-tuples with optional (elo_own_pre, elo_opp_pre).
+    Only a grade that moved (or whose match changed) is rewritten, so changed_at and first_z show
+    the drift between runs; a player-match no longer graded this year is removed, unless its grade
+    changed after the run started: the grade arrival_grades gave a match whose rows came after the run's read (§69)."""
     conn.execute("""CREATE TEMP TABLE grades_now (season_id smallint, match_id integer, player_id integer, team_id integer,
-                      role text, minutes smallint, z real) ON COMMIT DROP""")
-    with conn.cursor().copy("COPY grades_now(season_id, match_id, player_id, team_id, role, minutes, z) FROM STDIN") as copy:
+                      role text, minutes smallint, z real, elo_own_pre real, elo_opp_pre real) ON COMMIT DROP""")
+    with conn.cursor().copy("COPY grades_now(season_id, match_id, player_id, team_id, role, minutes, z, elo_own_pre, elo_opp_pre) FROM STDIN") as copy:
         for row in grades:
-            copy.write_row(row)
+            if len(row) >= 9:
+                copy.write_row(row[:9])
+            else:
+                copy.write_row((*row[:7], None, None))
     conn.execute(
-        """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, ref_season, run_id)
-           SELECT n.season_id, n.match_id, n.player_id, %(season)s, n.team_id, n.role, n.minutes, n.z, n.z, %(ref)s, %(run)s FROM grades_now n
+        """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z,
+             ref_season, run_id, elo_own_pre, elo_opp_pre, engine_version)
+           SELECT n.season_id, n.match_id, n.player_id, %(season)s, n.team_id, n.role, n.minutes, n.z, n.z,
+             %(ref)s, %(run)s, n.elo_own_pre, n.elo_opp_pre, %(engine)s FROM grades_now n
            """ + GRADE_UPSERT,
-        {"season": season, "ref": ref_season, "run": run},
+        {"season": season, "ref": ref_season, "run": run, "engine": MATCH_GRADE_ENGINE_VERSION},
     )
     conn.execute(
         """DELETE FROM agg.player_match_grades g WHERE g.award_season = %s

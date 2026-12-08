@@ -103,6 +103,24 @@ const config = {
           },
         ],
       },
+      {
+        source: "/sitemap.xml",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400",
+          },
+        ],
+      },
+      {
+        source: "/robots.txt",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400",
+          },
+        ],
+      },
     ];
   },
   reactStrictMode: true,
@@ -119,7 +137,7 @@ const config = {
   // The report and Open Graph images read their fonts from disk (app/api/rapport/image, app/api/og),
   // and SSR RootLayout reads the active non-FR detail dictionary from public/i18n/details/.
   outputFileTracingIncludes: {
-    "/*": ["./public/i18n/details/**"],
+    "/*": ["./public/i18n/**"],
     "/api/rapport/image": ["./src/server/fonts/**"],
     "/api/og": ["./src/server/fonts/**"],
   },
