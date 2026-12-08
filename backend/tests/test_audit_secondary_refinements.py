@@ -109,7 +109,7 @@ class MatchGradeRefinementsTest(unittest.TestCase):
 class RoundsRefinementsTest(unittest.TestCase):
     def test_ref5_slot_roles_differentiate_dm_and_wb(self):
         self.assertEqual(rounds.SLOT_ROLES["DM"], ("defensive_midfielder",))
-        self.assertEqual(rounds.SLOT_ROLES["WB"], ("full_back",))
+        self.assertEqual(rounds.SLOT_ROLES["WB"], ("full_back", "wide_midfielder"))
         self.assertNotIn("central_midfielder", rounds.SLOT_ROLES["DM"])
         self.assertNotIn("winger", rounds.SLOT_ROLES["WB"])
 

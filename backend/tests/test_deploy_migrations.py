@@ -166,7 +166,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Partition-pruned PL/pgSQL rewrite of api.match_preview_bundle (-- vega:online).
          "223_match_preview_bundle_perf.sql",
          # League detection fallback when core.competitions.kind IS NULL (-- vega:online).
-         "224_match_preview_league_detection.sql"]
+         "224_match_preview_league_detection.sql",
+         # Lot 0 additive schema prerequisites for the 6 unified Vega v11/v3/v2 models (offline ALTER TABLE).
+         "225_vega_models_v11_schema.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
