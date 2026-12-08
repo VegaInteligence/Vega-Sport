@@ -556,8 +556,8 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: vega-v2-panna-daily
-      Description: Daily PannaData A+B+C+D sync into Vega RDS (16:00 UTC, after upstream build)
-      ScheduleExpression: cron(0 16 * * ? *)
+      Description: Daily PannaData A+B+C+D sync into Vega RDS (22:00 UTC, after upstream build and EU prime time)
+      ScheduleExpression: cron(0 22 * * ? *)
       State: !Ref PannaScheduleState
       Targets:
         - Id: vega-v2-panna-sync

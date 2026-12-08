@@ -46,7 +46,8 @@ ACCOUNT_MARGIN = 2
 # again after a lost link while the server may still hold the old one: 4 (backend/panna/FAILURE_MODES.md GH278-ah).
 PANNA_CONNECTIONS = 4
 # collect: worker(4) + backfill(1) + panna-sync(1) + live(1) = peak 7; 10 leaves 3-slot reconnect headroom (GH #348 Option A).
-CONNECTION_LIMITS = {"collect": 10, "calc": 4, "read": 2 * 32 + READ_MARGIN, "account": 2 * 8 + ACCOUNT_MARGIN,
+# calc: worker(1) + daily(1) + panna-sync(1) + ad-hoc/reconnect headroom = 6 (was 4; bumped after Dec 6 panna-sync overlap).
+CONNECTION_LIMITS = {"collect": 10, "calc": 6, "read": 2 * 32 + READ_MARGIN, "account": 2 * 8 + ACCOUNT_MARGIN,
                      "panna": PANNA_CONNECTIONS}
 # Per-login work_mem (GH #181, updated in GH #340 / PERF-BDD-1): set on the login role (vega_v2_*),
 # never on group roles (which PostgreSQL ignores at login). Keeps Vague 3's spill-safe budgets for

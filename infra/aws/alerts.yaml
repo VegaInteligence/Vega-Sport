@@ -344,10 +344,10 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # The three logins together hold at most 82 connections (vega/migrate.py: collect 10,
-  # calc 4, read 68), 100 with the account's (18) once the account is on, 4 more with PannaData's
-  # once it is on (86 or 104); owner's margin: 10 (migrations, a psql session, RDS's own).
-  # Above 92 (110 with the account, 96 with PannaData, 114 with both) on average over 15 minutes,
+  # The three logins together hold at most 84 connections (vega/migrate.py: collect 10,
+  # calc 6, read 68), 102 with the account's (18) once the account is on, 4 more with PannaData's
+  # once it is on (88 or 106); owner's margin: 10 (migrations, a psql session, RDS's own).
+  # Above 94 (112 with the account, 98 with PannaData, 116 with both) on average over 15 minutes,
   # something holds connections no login limit bounds (the owner's),
   # long before the instance's ~400 run out. The read login's own limit shows as
   # vega-v2-api-db-refused (53300), not here: the metric counts all logins together.
@@ -355,10 +355,10 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-connections
-      AlarmDescription: !If [Account, !If [Panna, "More than the logins' 104 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
-                                                 "More than the logins' 100 connections plus 10 on average over 15 minutes on vega-football-db-postgres"],
-                                      !If [Panna, "More than the logins' 86 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
-                                                 "More than the logins' 82 connections plus 10 on average over 15 minutes on vega-football-db-postgres"]]
+      AlarmDescription: !If [Account, !If [Panna, "More than the logins' 106 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
+                                                 "More than the logins' 102 connections plus 10 on average over 15 minutes on vega-football-db-postgres"],
+                                      !If [Panna, "More than the logins' 88 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
+                                                 "More than the logins' 84 connections plus 10 on average over 15 minutes on vega-football-db-postgres"]]
       Namespace: AWS/RDS
       MetricName: DatabaseConnections
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
@@ -366,7 +366,7 @@ Resources:
       Period: 900
       EvaluationPeriods: 1
       DatapointsToAlarm: 1
-      Threshold: !If [Account, !If [Panna, 114, 110], !If [Panna, 96, 92]]
+      Threshold: !If [Account, !If [Panna, 116, 112], !If [Panna, 98, 94]]
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]

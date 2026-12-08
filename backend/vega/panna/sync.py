@@ -141,6 +141,75 @@ def _materialize_ephemeral(
     return tmp_path, True, actual_sha, bytes_written
 
 
+def _is_refreshable_integrity_error(exc: PannaIntegrityError) -> bool:
+    """True only for size/digest drift that can result from an upstream mid-sync re-upload."""
+    msg = str(exc)
+    return msg.startswith(("SIZE_MISMATCH:", "SHA256_MISMATCH:"))
+
+
+def _is_remote_asset(asset: dict) -> bool:
+    if asset.get("path"):
+        return False
+    url = (asset.get("url") or "").strip().lower()
+    return url.startswith(("http://", "https://"))
+
+
+def _refresh_remote_asset(asset: dict, *, token: str | None = None) -> dict | None:
+    """Re-query GitHub release metadata for a single asset's release tag."""
+    tag = asset["release_tag"]
+    name = asset["name"]
+    for candidate in discover_github_assets(token=token, releases=(tag,)):
+        if candidate.get("release_tag") == tag and candidate.get("name") == name:
+            return candidate
+    return None
+
+
+def _materialize_with_metadata_retry(
+    asset: dict,
+    scratch_dir: Path,
+    *,
+    token: str | None = None,
+    allow_refresh: bool = False,
+) -> tuple[dict, tuple[Path, bool, str, int]]:
+    """Materialize an asset, retrying once with fresh GitHub metadata if upstream updated it mid-sync.
+
+    Fails closed (re-raises the original PannaIntegrityError) when refresh is disabled, the asset is
+    local, the error is malformed metadata, GitHub cannot be queried, or upstream metadata is unchanged.
+    """
+    try:
+        return asset, _materialize_ephemeral(asset, scratch_dir, token=token)
+    except PannaIntegrityError as exc:
+        if not allow_refresh or not _is_remote_asset(asset) or not _is_refreshable_integrity_error(exc):
+            raise
+        try:
+            refreshed = _refresh_remote_asset(asset, token=token)
+        except Exception as refresh_exc:
+            _log(
+                "asset_metadata_refresh_warn",
+                release=asset.get("release_tag"),
+                asset=asset.get("name"),
+                detail=f"{type(refresh_exc).__name__}: {str(refresh_exc)[:200]}",
+            )
+            raise exc from refresh_exc
+        if refreshed is None:
+            raise
+        old_sig = (asset.get("sha256"), asset.get("size"), asset.get("updated_at"), asset.get("url"))
+        new_sig = (refreshed.get("sha256"), refreshed.get("size"), refreshed.get("updated_at"), refreshed.get("url"))
+        if new_sig == old_sig:
+            raise
+        _log(
+            "asset_metadata_refreshed",
+            release=asset["release_tag"],
+            asset=asset["name"],
+            reason=str(exc)[:200],
+            old_size=asset.get("size"),
+            new_size=refreshed.get("size"),
+            old_sha256=asset.get("sha256"),
+            new_sha256=refreshed.get("sha256"),
+        )
+        return refreshed, _materialize_ephemeral(refreshed, scratch_dir, token=token)
+
+
 def _asset_is_current(
     conn,
     release_tag: str,
@@ -265,9 +334,11 @@ def run_sync(
     reep_projected = False
     opta_keys_added = False
     ephemeral_scratch: Path | None = None
+    discovered_from_github = assets is None
+    eff_token = token or os.environ.get("GITHUB_TOKEN")
     try:
         if assets is None:
-            assets = discover_github_assets(token=token or os.environ.get("GITHUB_TOKEN"))
+            assets = discover_github_assets(token=eff_token)
         else:
             assets = sorted([a for a in assets if classify_asset(a["release_tag"], a["name"]) is not None], key=asset_sort_key)
 
@@ -314,13 +385,18 @@ def run_sync(
                 reep_index = None
 
         def _ensure_bio_map():
-            nonlocal bio_map
+            nonlocal bio_map, players_bio_asset
             if bio_map or players_bio_asset is None:
                 return
             p_path = None
             p_del = False
             try:
-                mat = _materialize_ephemeral(players_bio_asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                players_bio_asset, mat = _materialize_with_metadata_retry(
+                    players_bio_asset,
+                    scratch,
+                    token=eff_token,
+                    allow_refresh=discovered_from_github,
+                )
                 p_path, p_del = mat[0], mat[1]
                 _, _, bio_map = read_players_bio_map(p_path)
             except PannaIntegrityError:
@@ -368,8 +444,14 @@ def run_sync(
             should_delete = False
             verified_asset = asset
             try:
-                mat = _materialize_ephemeral(asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                asset, mat = _materialize_with_metadata_retry(
+                    asset,
+                    scratch,
+                    token=eff_token,
+                    allow_refresh=discovered_from_github,
+                )
                 local_path, should_delete = mat[0], mat[1]
+                verified_asset = asset
                 if len(mat) >= 4:
                     raw_sha = (asset.get("sha256") or "").strip().lower().removeprefix("sha256:")
                     persisted_sha = mat[2] if (should_delete or not raw_sha or _HEX_SHA256_RE.match(raw_sha)) else asset["sha256"]
