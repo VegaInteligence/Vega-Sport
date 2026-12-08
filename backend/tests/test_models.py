@@ -1226,9 +1226,11 @@ class ModelsTest(unittest.TestCase):
             award.reread(self.db, 2025)
             league = self.honours(1)
             self.assertEqual(len(league), 88)
-            self.assertTrue(all(abs(h["progress"] - 56 / 57) < 1e-9 for h in league))
-            champion = [h for h in league if h["league_rank"] == 1]
-            self.assertTrue(all(abs(h["value"] - 0.5 * 56 / 57) < 1e-6 for h in champion))
+            # Ballon d'Or v3 (02 §3.B): unfinished league uses worst-case rank_secured (no fictitious title while rivals can catch up).
+            # Teams 6 & 8 lead on 21 pts while team 2 (20 pts, 1 game left -> 23) and team 1 (18 pts, 1 game left -> 21) can catch/tie -> secured rank = 4!
+            top_secured = [h for h in league if h["team"] in (6, 8)]
+            self.assertTrue(all(h["league_rank"] == 4 and abs(h["value"] - 0.5 * 0.1) < 1e-6 for h in top_secured))
+            self.assertTrue(all(h["league_rank"] > 4 and h["value"] == 0.0 for h in league if h["team"] not in (6, 8)))
             self.assertEqual(sorted(r["rank"] for r in self.award_rows().values()), list(range(1, 89)))  # the race exists
         finally:
             x("DELETE FROM core.matches WHERE id = 9057")

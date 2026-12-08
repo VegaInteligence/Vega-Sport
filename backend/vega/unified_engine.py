@@ -18,6 +18,8 @@ from statistics import NormalDist
 
 import numpy as np
 
+from .elo_v2 import league_translation  # noqa: F401 — re-exported for unified engine callers
+
 _NORMAL = NormalDist()
 
 # ---------------------------------------------------------------------------

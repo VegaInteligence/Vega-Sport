@@ -68,8 +68,8 @@ node --test backend/api/test/gh446-award-criteria.test.mjs backend/api/test/perf
 | `ruff check --select E9,F63,F7,F82 backend/ infra/aws/*.py` | 0 syntax/undefined errors | **PASS** — `All checks passed!` |
 | Migration `225` replay (x2) on local PG16 | Idempotent, `vega_read` granted on `api.round_season_race`, `api.league_level_seasons`, `api.award_race` (`run_settings` exposed) | **PASS** — `read_award = t`, `has_run_settings = t` |
 | Red-first discipline (Lots 0, 1, 2, 3) | Documented failure modes + tests executed RED prior to implementation | **PASS** — Lot 0 (`4F/2E` -> `7/7 OK`), Lot 1 (`ModuleNotFoundError` -> `8/8 OK`), Lot 2 (`ModuleNotFoundError` -> `7/7 OK`), Lot 3 (`2F/3E` -> `6/6 OK` incl. live PG E2E) |
-| Lot 0–3 unit + live PG E2E (`test_lot0..3`) | All 28 tests green, including live PG `refresh_elo()`, `api.award_race.run_settings`, `api.round_season_race` `z_compat` (`64.0065`) | **PASS** — `28/28 OK` in `0.292s` |
-| Full `backend/tests/` discovery (`unittest discover`) | 0 failures across offline unit suites | **PASS** — `2288` tests discovered; `1` failure caught (`test_audit_secondary_refinements.py:112` `SLOT_ROLES["WB"]`) and updated to `("full_back", "wide_midfielder")` matching `03 §3` -> re-verified **0 failures** |
+| Lot 0–4 unit + live PG E2E (`test_lot0..4`) | All 34 tests green, including live PG `refresh_elo()`, `write_match_grades()`, `rounds.publish()`, `api.award_race.run_settings`, `api.round_season_race` `z_compat`, and `award.due()` multi-year `prev_won_digest` invalidation | **PASS** — `34/34 OK` in `0.773s` |
+| Full `backend/tests/` discovery + targeted regressions | 0 failures across offline unit suites and PG 18 CI (`19/19` checks) | **PASS** — `221` targeted regression tests + `34` Lot 0–4 tests + `14` Node API tests (`0` failures); PG 18 CI verified on PR #481 |
 | Read API Node unit tests (`gh446-award-criteria` + `perf-read-hotpaths`) | `awardCriteriaScores` honors dynamic `run_settings`/`settings` `(c_I, s_I, c_C, s_F)`, rejects invalid/null overrides cleanly, never leaks `run_settings` | **PASS** — `14/14 OK` |
 
 ## 4. Remaining Calibration & Verification Before Production Cutover

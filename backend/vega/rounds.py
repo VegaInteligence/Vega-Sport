@@ -358,6 +358,50 @@ def z_compat_from_level(level_val, scale=DEFAULT_RACE_SCALE):
     return float(level_val) / (float(scale) / 4.0)
 
 
+def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE):
+    """Player of the Season race with v11 scale-compatible metadata (level, score, role, engine_version).
+
+    Accepts 4-tuples (player, team, minutes, z) or 5-tuples (player, team, minutes, z, role).
+    Preserves exact ranking order and scale compatibility: grade(z) == score(level).
+    """
+    acc = defaultdict(lambda: [0.0, 0, 0, defaultdict(int), defaultdict(int)])
+    for row in rows:
+        player, team, minutes, z = row[:4]
+        role = row[4] if len(row) > 4 else None
+        a = acc[player]
+        a[3][team] += minutes
+        if role:
+            a[4][role] += minutes
+        if minutes >= SEASON_MATCH_MINUTES and z is not None:
+            a[0] += minutes * z
+            a[1] += minutes
+            a[2] += 1
+    scale_f = float(scale)
+    out = []
+    for player, (zm, minutes, matches, teams, roles) in acc.items():
+        team = max(sorted(teams, key=str), key=lambda t: teams[t])
+        possible = club_matches.get(team, 0) * 90
+        if matches < RACE_MATCHES or not possible or minutes < RACE_SHARE * possible:
+            continue
+        z_star = zm / (minutes + PRIOR_MINUTES)
+        lvl = z_star * (scale_f / 4.0)
+        sc = 100.0 / (1.0 + 10.0 ** (-lvl / scale_f))
+        main_role = max(sorted(roles), key=lambda r: roles[r]) if roles else None
+        out.append({
+            "player_id": player,
+            "team_id": team,
+            "z": z_star,
+            "level": lvl,
+            "score": sc,
+            "role": main_role,
+            "matches": matches,
+            "minutes": minutes,
+            "engine_version": SEASON_RACE_ENGINE_VERSION,
+        })
+    out.sort(key=lambda r: (-r["z"], -r["minutes"], r["player_id"]))
+    return out
+
+
 def season_race_v11(
     edition_players,
     *,
@@ -683,15 +727,19 @@ def complete_races(conn, season, *, editions=None):
             continue
         kept = {p for (p,) in conn.execute(
             "SELECT player_id FROM agg.round_season_race WHERE competition_season_id = %s AND round_key = %s", (edition, key)).fetchall()}
-        rest = [r for r in race_after(conn, edition, key, season) if r[0] not in kept]
+        rest = [r for r in _race_after_enriched(conn, edition, key, season) if r["player_id"] not in kept]
         if not rest:
             continue
+        cutoff = datetime.now(timezone.utc)
         with conn.transaction():
             with conn.cursor().copy(
-                "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes) FROM STDIN"
+                "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes, level, score, role, engine_version, cutoff_at) FROM STDIN"
             ) as copy:
-                for rank, (player, team, z, matches, minutes) in enumerate(rest, LEGACY_RACE + 1):
-                    copy.write_row((edition, key, rank, player, team, z, matches, minutes))
+                for rank, row in enumerate(rest, LEGACY_RACE + 1):
+                    copy.write_row((
+                        edition, key, rank, row["player_id"], row["team_id"], row["z"], row["matches"], row["minutes"],
+                        row["level"], row["score"], row["role"], row["engine_version"], cutoff,
+                    ))
         added[(edition, key)] = len(rest)
     return added
 
@@ -710,20 +758,22 @@ def publish(conn, season, edition, key, played):
             ) as copy:
                 for index, line, slot, (player, role, minutes, z, team, match, *_) in slots:
                     copy.write_row((edition, key, index, line, slot, formation, player, team, match, season, role, minutes, z))
-    race = race_after(conn, edition, key, season)
+    race = _race_after_enriched(conn, edition, key, season)
+    cutoff = datetime.now(timezone.utc)
     with conn.cursor().copy(
-        "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes) FROM STDIN"
+        "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes, level, score, role, engine_version, cutoff_at) FROM STDIN"
     ) as copy:
-        for rank, (player, team, z, matches, minutes) in enumerate(race, 1):
-            copy.write_row((edition, key, rank, player, team, z, matches, minutes))
+        for rank, row in enumerate(race, 1):
+            copy.write_row((
+                edition, key, rank, row["player_id"], row["team_id"], row["z"], row["matches"], row["minutes"],
+                row["level"], row["score"], row["role"], row["engine_version"], cutoff,
+            ))
 
 
-def race_after(conn, edition, key, season):
-    """The edition's whole Player of the Season race after round `key`: every eligible
-    player, best first (season_race)."""
-    # The race over the edition's closed rounds, this one included.
+def _race_after_enriched(conn, edition, key, season):
+    """The edition's whole Player of the Season race after round `key` with v11 columns."""
     rows = conn.execute(
-        """SELECT g.player_id, g.team_id, g.minutes, g.z FROM agg.player_match_grades g
+        """SELECT g.player_id, g.team_id, g.minutes, g.z, g.role FROM agg.player_match_grades g
            JOIN agg.league_round_matches rm ON rm.match_id = g.match_id
            JOIN agg.league_rounds r ON r.competition_season_id = rm.competition_season_id AND r.round_key = rm.round_key
            WHERE g.season_id = %s AND rm.competition_season_id = %s AND (r.status <> 'open' OR r.round_key = %s)
@@ -738,7 +788,16 @@ def race_after(conn, edition, key, season):
         {"s": season, "ids": list(closed_matches(conn, edition, key))},
     ).fetchall():
         club_matches[team] = n
-    return season_race(rows, club_matches)
+    return season_race_enriched(rows, club_matches)
+
+
+def race_after(conn, edition, key, season):
+    """The edition's whole Player of the Season race after round `key`: every eligible
+    player, best first (season_race legacy 5-tuple view)."""
+    return [
+        (r["player_id"], r["team_id"], r["z"], r["matches"], r["minutes"])
+        for r in _race_after_enriched(conn, edition, key, season)
+    ]
 
 
 def closed_matches(conn, edition, key):

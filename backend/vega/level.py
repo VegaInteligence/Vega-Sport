@@ -667,7 +667,12 @@ def _value(mine, refs, comp_mine=None, comp_scales=None):
     if base == GOALKEEPER:
         c = mine[base][2]
         kexp = comp_mine.get(base, {}).get("keeper_exposure") if comp_mine else None
-        if kexp and len(kexp) >= 4 and kexp[3] > 0.0:
+        if kexp and len(kexp) >= 5 and kexp[4] > 0.0:
+            # Score Vega v11 Fisher/Bernoulli shot-variance shrinkage (01 §3.A)
+            r_gp_sum, _, _, _, v_gk_sum = kexp[:5]
+            theta = KEEPER_V90_REF * (r_gp_sum / (v_gk_sum + KEEPER_V0))
+            value = GOAL * theta
+        elif kexp and len(kexp) >= 4 and kexp[3] > 0.0:
             r_gp_sum, q_sum, q_ref_sum, k_mins = kexp[:4]
             q0 = (q_ref_sum / (k_mins / 90.0)) if q_ref_sum > 0.0 else KEEPER_DEFAULT_Q0
             prior_q = q0 * (KEEPER_LAMBDA / 90.0)
@@ -804,21 +809,30 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
             base, positions, left = valued[p]
             person = people[p]
             is_measured = base != GOALKEEPER or keeper_measured(*in_goal[p])
+            league_elo = person.get("league_elo")
+            tau = unified_engine.league_translation(league_elo) if league_elo is not None else 1.0
             raw_blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
             if base == GOALKEEPER and not is_measured:
                 blocks = 0.0
             else:
-                blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
+                scaled_blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
+                # Score Vega v11 asymmetric competition translation (01 §2.D): scales positive excess only, never forgives negative.
+                blocks = tau * max(scaled_blocks, 0.0) + min(scaled_blocks, 0.0)
             league_c = float(person.get("league_level", person.get("club", 0.0)))
             dom_c = float(person.get("dominance", 0.0))
             share_val = person.get("share") if person.get("share_known", True) else None
             starts = start_share_prior(share_val, league_c, pos_mean_z=start_z.get(base))
-            club = club_prior(base, league_c, dom_c)
+            club = club_prior(base, league_c, dom_c, league_elo=league_elo)
             by_team = teams[p]
+            def _pos_blk(r, val):
+                if r == GOALKEEPER and not is_measured:
+                    return 0.0
+                v = (val - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)
+                return tau * max(v, 0.0) + min(v, 0.0)
             out[p] = {"position": base, "universe": universe, "team": max(sorted(by_team, key=str), key=lambda t: by_team[t]) if by_team else None,
                       "minutes": sum(x[2] for x in positions.values()) + sum(mixed[p][r][0] for r in left),
                       "positions": {r: {"value": x[0], "share": x[1], "minutes": x[2], "minutes_two_seasons": x[3], "talents": x[4],
-                                        "level": (0.0 if (r == GOALKEEPER and not is_measured) else (x[0] - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)) + starts + club}
+                                        "level": _pos_blk(r, x[0]) + starts + club}
                                     for r, x in positions.items()},
                       "unjudged": left, "unjudged_minutes": {r: mixed[p][r][0] for r in left}, "blocks": blocks, "starts": starts, "own": blocks + starts,
                       "club": club, "league_level": league_c, "dominance": dom_c, "level": blocks + starts + club,

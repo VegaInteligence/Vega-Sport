@@ -25,10 +25,11 @@ whose editions changed after their race; stale() the years whose race is missing
 
 from collections import defaultdict
 from datetime import date
+from hashlib import sha256
 from math import exp, log, sqrt
 import re
 
-from . import level, power
+from . import level, power, unified_engine
 
 AWARD_VERSION = "vega-award-v3"  # a race of another version is computed again (stale)
 COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({AWARD_VERSION})
@@ -299,6 +300,22 @@ def league_factor(league, strongest):
     """A league's weight against the strongest men's top division: smooth Gaussian exp(-((gap / 240)^2))."""
     gap = max(0.0, float(strongest) - float(league))
     return exp(-((gap / LEAGUE_SCALE) ** 2))
+
+
+def max_rivals_reference(league_club_elos):
+    """Reference top-3 rivals Elo across men's top divisions (02-ballon-dor.md §3.A).
+
+    For each league with >= 4 clubs, computes what its #1 club faces: mean(elos[1:4]).
+    Takes the maximum across leagues (naturally ~1920 Elo for Premier League in production,
+    and guarantees factor == 1.0 for every club in the strongest or sole league).
+    """
+    refs = []
+    for club_elos in (league_club_elos or {}).values():
+        vals = sorted((float(e) for e in club_elos.values() if e is not None), reverse=True)
+        if len(vals) >= TOP_RIVALS_COUNT + 1:
+            top3 = vals[1 : 1 + TOP_RIVALS_COUNT]
+            refs.append(sum(top3) / len(top3))
+    return max(refs) if refs else DEFAULT_MAX_RIVALS_ELO
 
 
 def facteur_rivaux(team_id, club_elos_in_league, *, max_rivals_elo=DEFAULT_MAX_RIVALS_ELO, scale=LEAGUE_SCALE):
@@ -885,8 +902,19 @@ def evaluate(people, honours, cards, spreads=None):
     own, each position's mean card rate third)."""
     collective = defaultdict(float)
     for h in honours:
-        h["value"] = h["share"] * honour_value(h["kind"], reached=h["reached"], league_rank=h["league_rank"], progress=h["progress"],
-                                               factor=h["factor"], prestige=h["prestige"], family=h.get("family"))
+        base_val = honour_value(
+            h["kind"],
+            reached=h["reached"],
+            league_rank=h["league_rank"],
+            progress=h["progress"],
+            factor=h["factor"],
+            prestige=h["prestige"],
+            family=h.get("family"),
+        )
+        b2b = float(h.get("b2b_bonus") or 0.0)
+        if h["kind"] == INTERNATIONAL and h["reached"] == "winner" and b2b > 0.0:
+            base_val *= 1.0 + b2b
+        h["value"] = h["share"] * base_val
         collective[h["player"]] += h["value"]
     own_means = card_means(people, cards)
     given = (spreads or {}).get("fair_play") or {}
@@ -1020,6 +1048,89 @@ WHERE m.season_id = ANY(%(seasons)s) AND m.status = 'finished' AND m.match_date 
   AND t.team = ANY(%(teams)s)
 GROUP BY t.team, cs.competition_id, ls.level, l.level
 ORDER BY t.team, count(*) DESC, cs.competition_id"""
+# Club Elo ratings of top-flight league editions for live facteur_rivaux (02-ballon-dor.md §3.A).
+LEAGUE_CLUB_ELOS = """
+SELECT m.competition_season_id, tp.team_id, tp.elo::float8
+FROM agg.team_power tp
+JOIN (
+  SELECT DISTINCT m.competition_season_id, t.team_id
+  FROM core.matches m
+  CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
+  WHERE m.competition_season_id = ANY(%(editions)s) AND m.status = 'finished'
+) m ON m.team_id = tp.team_id
+WHERE tp.season_id = %(season)s AND tp.scope = 'clubs' AND tp.elo IS NOT NULL"""
+# Live points and remaining games per team for unfinished leagues (rank_secured, 02-ballon-dor.md §3.B).
+LEAGUE_POINTS_REMAINING = """
+SELECT m.competition_season_id, t.team_id,
+  sum(CASE
+    WHEN m.status IN ('finished', 'awarded') AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL THEN
+      CASE WHEN t.won THEN 3 WHEN m.home_score = m.away_score THEN 1 ELSE 0 END
+    ELSE 0 END)::int AS pts,
+  count(*) FILTER (WHERE m.status NOT IN ('finished', 'awarded', 'canceled'))::int AS rem
+FROM core.matches m
+CROSS JOIN LATERAL (VALUES
+  (m.home_team_id, m.home_score > m.away_score),
+  (m.away_team_id, m.away_score > m.home_score)
+) t(team_id, won)
+WHERE m.competition_season_id = ANY(%(editions)s) AND m.status <> 'canceled'
+GROUP BY 1, 2"""
+# Finished international matches with round metadata for stakes-weighted participation share (02-ballon-dor.md §3.A).
+INTL_TEAM_MATCH_STAKES = """
+SELECT m.competition_season_id, t.team_id, m.id, r.stage::text, r.name,
+  CASE WHEN m.home_score_et IS NOT NULL AND m.away_score_et IS NOT NULL THEN 120.0 ELSE 90.0 END
+FROM core.matches m
+LEFT JOIN core.rounds r ON r.id = m.round_id
+CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
+WHERE m.competition_season_id = ANY(%(editions)s) AND m.status = 'finished'"""
+INTL_PLAYER_MINUTES = """
+SELECT m.competition_season_id, s.team_id, s.player_id, m.id, s.minutes_played::float8
+FROM core.player_match_stats s
+JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
+WHERE s.season_id = ANY(%(seasons)s) AND m.competition_season_id = ANY(%(editions)s) AND s.minutes_played > 0"""
+# Latest published international winner honours before `season` per canonical family (N-1 / N-2 / N-4 back-to-back).
+PREV_WON_HONOURS = """
+WITH latest AS (
+  SELECT DISTINCT ON (h.family) h.family, h.season_id, h.run_id
+  FROM agg.player_award_honours h
+  JOIN agg.award_runs r ON r.id = h.run_id AND r.status = 'published'
+  WHERE h.kind = 'international' AND h.reached = 'winner'
+    AND h.family IS NOT NULL AND h.season_id < %(season)s
+  ORDER BY h.family, h.season_id DESC, h.run_id DESC
+)
+SELECT l.family, l.season_id, l.run_id, h.player_id, h.share::float8
+FROM latest l
+JOIN agg.player_award_honours h
+  ON h.run_id = l.run_id AND h.season_id = l.season_id
+ AND h.family = l.family AND h.kind = 'international' AND h.reached = 'winner'
+ORDER BY l.family, h.player_id"""
+
+
+def _read_prev_won(conn, season):
+    """Read latest published previous-edition international winners per canonical family (N-1/N-2/N-4).
+    Returns (prev_won_shares {(family, player_id): share}, prev_won_digest {family: {season, run_id, digest}})."""
+    rows = conn.execute(PREV_WON_HONOURS, {"season": season}).fetchall()
+    by_fam = defaultdict(list)
+    meta = {}
+    shares = {}
+    for fam, prev_season, run_id, player_id, sh in rows:
+        sh_f = float(sh or 0.0)
+        by_fam[fam].append((int(player_id), sh_f))
+        meta[fam] = (int(prev_season), int(run_id))
+        key = (fam, int(player_id))
+        if sh_f > shares.get(key, 0.0):
+            shares[key] = sh_f
+    digest_map = {}
+    for fam, entries in sorted(by_fam.items()):
+        payload = "|".join(f"{pid}:{sh:.6f}" for pid, sh in sorted(entries))
+        prev_season, run_id = meta[fam]
+        digest_map[fam] = {
+            "season": prev_season,
+            "run_id": run_id,
+            "digest": sha256(payload.encode("utf-8")).hexdigest()[:16],
+        }
+    return shares, digest_map
+
+
 # Each player's minutes for his team in the editions' player rows.
 EDITION_MINUTES = """
 SELECT m.competition_season_id, s.team_id, s.player_id, sum(s.minutes_played)::float8
@@ -1382,6 +1493,57 @@ def read_inputs(conn, season):
             "WHERE competition_season_id = ANY(%s) AND status <> 'canceled' GROUP BY 1", (leagues,)).fetchall():
         progress[edition] = [finished, total]
     ranks = {(e, t): pos for e, t, pos in conn.execute(STANDINGS, {"editions": leagues}).fetchall()} if leagues else {}
+    # Unfinished league editions: read points and remaining games for worst-case rank_secured (02 §3.B).
+    unfinished_leagues = [e for e in leagues if progress.get(e, [0, 0])[0] < progress.get(e, [0, 0])[1]]
+    league_tables = {}
+    if unfinished_leagues:
+        pts_by_ed = defaultdict(dict)
+        rem_by_ed = defaultdict(dict)
+        for ed, tid, pts, rem in conn.execute(LEAGUE_POINTS_REMAINING, {"editions": unfinished_leagues}).fetchall():
+            pts_by_ed[ed][tid] = int(pts)
+            rem_by_ed[ed][tid] = int(rem)
+        for ed in unfinished_leagues:
+            if pts_by_ed[ed]:
+                league_tables[ed] = (dict(pts_by_ed[ed]), dict(rem_by_ed[ed]))
+    # Top-flight club Elo maps for facteur_rivaux (02 §3.A).
+    league_club_elos = defaultdict(dict)
+    if leagues:
+        for ed, tid, elo_val in conn.execute(LEAGUE_CLUB_ELOS, {"editions": leagues, "season": season}).fetchall():
+            league_club_elos[ed][tid] = float(elo_val)
+    country_club_elos = {}
+    for ed in leagues:
+        cc = editions[ed][5]
+        if cc and len(league_club_elos.get(ed, {})) >= TOP_RIVALS_COUNT + 1:
+            cur_ref = max_rivals_reference({ed: league_club_elos[ed]})
+            prev_ed = country_club_elos.get(cc)
+            if prev_ed is None or cur_ref > prev_ed[0]:
+                country_club_elos[cc] = (cur_ref, league_club_elos[ed])
+    country_club_elos = {cc: elos for cc, (_, elos) in country_club_elos.items()}
+    max_rivals_elo = max_rivals_reference(league_club_elos) if league_club_elos else DEFAULT_MAX_RIVALS_ELO
+    # Stakes-weighted participation share for international knockout competitions (02 §3.A).
+    intl_editions = [e for e in ids if editions[e][0] == INTERNATIONAL]
+    staked_shares = {}
+    if intl_editions:
+        team_match_info = defaultdict(dict)
+        for ed, tid, mid, stg, rname, dur in conn.execute(INTL_TEAM_MATCH_STAKES, {"editions": intl_editions}).fetchall():
+            fam = editions[ed][4]
+            st = unified_engine.award_stake(fam, stg, rname)
+            team_match_info[(ed, tid)][mid] = (float(dur), float(st))
+        player_match_mins = defaultdict(lambda: defaultdict(dict))
+        for ed, tid, pid, mid, mins in conn.execute(INTL_PLAYER_MINUTES, {"seasons": seasons, "editions": intl_editions}).fetchall():
+            player_match_mins[(ed, tid)][pid][mid] = float(mins)
+        for key, match_map in team_match_info.items():
+            if not match_map or key not in player_match_mins:
+                continue
+            by_p = {}
+            for pid, pmins in player_match_mins[key].items():
+                apps = [(pmins.get(mid, 0.0), dur, st) for mid, (dur, st) in match_map.items()]
+                sh_val = stakes_weighted_share(apps)
+                if sh_val > 0.0:
+                    by_p[pid] = sh_val
+            if by_p:
+                staked_shares[key] = by_p
+    prev_won_shares, prev_won_digest = _read_prev_won(conn, season)
     strongest = conn.execute(
         """SELECT coalesce(
              (SELECT max(ls.level) FROM agg.league_level_seasons ls
@@ -1413,6 +1575,9 @@ def read_inputs(conn, season):
     covered = dict(conn.execute(COVERED, window).fetchall())
     return {"editions": editions, "teams": teams, "progress": dict(progress), "ranks": ranks, "strongest": strongest,
             "country_leagues": country_leagues, "club_leagues": club_leagues,
+            "league_club_elos": dict(league_club_elos), "country_club_elos": country_club_elos,
+            "max_rivals_elo": max_rivals_elo, "league_tables": league_tables,
+            "staked_shares": staked_shares, "prev_won_shares": prev_won_shares, "prev_won_digest": prev_won_digest,
             "minutes": dict(minutes), "honoured": honoured, "windows": windows, "seen": seen, "national_cups": cups,
             "cards": {p: (cards.get(p, 0), covered.get(p, 0.0)) for p in set(cards) | set(covered)}}
 
@@ -1544,6 +1709,14 @@ def honours_of(inputs, players):
     editions, teams = inputs["editions"], inputs["teams"]
     strongest = inputs["strongest"]
     country_leagues = inputs.get("country_leagues") or {}
+    league_club_elos = inputs.get("league_club_elos") or {}
+    country_club_elos = inputs.get("country_club_elos") or {}
+    max_rivals_elo = inputs.get("max_rivals_elo")
+    if max_rivals_elo is None and league_club_elos:
+        max_rivals_elo = max_rivals_reference(league_club_elos)
+    league_tables = inputs.get("league_tables") or {}
+    staked_shares = inputs.get("staked_shares") or {}
+    prev_won_shares = inputs.get("prev_won_shares") or {}
     for (edition, team), facts in sorted(teams.items()):
         ed = editions[edition]
         kind, league_level, prestige = ed[0], ed[1], ed[2]
@@ -1552,8 +1725,22 @@ def honours_of(inputs, players):
         reason, reached, rank, progress, factor = None, None, None, None, None
         if kind == LEAGUE:
             finished, total = inputs["progress"].get(edition, (0, 0))
-            rank, progress = inputs["ranks"].get((edition, team)), (finished / total if total else 0.0)
-            factor = league_factor(league_level, strongest) if strongest is not None else 1.0
+            raw_progress = finished / total if total else 0.0
+            if finished < total and edition in league_tables:
+                pts_map, rem_map = league_tables[edition]
+                if team in pts_map:
+                    secured = rank_secured(pts_map, rem_map, team)
+                    rank = secured
+                    progress = 1.0 if secured <= 4 else 0.0
+                else:
+                    rank, progress = None, 0.0
+            else:
+                rank, progress = inputs["ranks"].get((edition, team)), raw_progress
+            club_elos = league_club_elos.get(edition)
+            if club_elos and len(club_elos) >= TOP_RIVALS_COUNT + 1 and team in club_elos:
+                factor = facteur_rivaux(team, club_elos, max_rivals_elo=max_rivals_elo or DEFAULT_MAX_RIVALS_ELO)
+            else:
+                factor = league_factor(league_level, strongest) if strongest is not None else 1.0
         else:
             if (edition, team) not in inputs["honoured"]:
                 continue
@@ -1561,15 +1748,23 @@ def honours_of(inputs, players):
             if kind == NATIONAL_CUP:
                 if facts["national"]:
                     continue
-                top_flight = country_leagues.get(cup_country) if cup_country else None
-                lvl = top_flight if top_flight is not None else inputs["club_leagues"].get(team)
-                factor = league_factor(float(lvl), strongest) if lvl is not None and strongest is not None else 0.0
-                if lvl is None:
-                    reason = reason or "no_league"
+                c_elos = country_club_elos.get(cup_country) if cup_country else None
+                if c_elos and len(c_elos) >= TOP_RIVALS_COUNT + 1:
+                    # Top-flight fairness: if winner is a lower-tier club, evaluate against top-flight #1 rivals reference.
+                    ref_team = team if team in c_elos else max(c_elos, key=lambda t: c_elos[t])
+                    factor = facteur_rivaux(ref_team, c_elos, max_rivals_elo=max_rivals_elo or DEFAULT_MAX_RIVALS_ELO)
+                else:
+                    top_flight = country_leagues.get(cup_country) if cup_country else None
+                    lvl = top_flight if top_flight is not None else inputs["club_leagues"].get(team)
+                    factor = league_factor(float(lvl), strongest) if lvl is not None and strongest is not None else 0.0
+                    if lvl is None:
+                        reason = reason or "no_league"
             else:
                 factor = 1.0
         shares = {}
-        if (edition, team) in inputs["minutes"]:
+        if kind == INTERNATIONAL and (edition, team) in staked_shares:
+            shares = {p: s for p, s in staked_shares[(edition, team)].items() if p in players}
+        elif (edition, team) in inputs["minutes"]:
             shares = {p: share(m, facts["played"]) for p, m in inputs["minutes"][(edition, team)].items() if p in players}
         elif facts["national"]:
             shares = {p: national_share(True) for t, p in inputs["seen"] if t == team and p in players}
@@ -1578,8 +1773,14 @@ def honours_of(inputs, players):
             shares = {p: share(m, games) for p, m in mins.items() if p in players}
         for p, s in sorted(shares.items()):
             if s > 0:
+                b2b = (
+                    back_to_back_bonus(prev_won_shares.get((family, p), 0.0))
+                    if kind == INTERNATIONAL and reached == "winner" and family
+                    else 0.0
+                )
                 out.append({"player": p, "team": team, "edition": edition, "kind": kind, "reached": reached, "league_rank": rank, "progress": progress,
-                            "factor": factor, "prestige": prestige, "family": family, "share": s, "value": None, "reason": reason})
+                            "factor": factor, "prestige": prestige, "family": family, "share": s, "value": None, "reason": reason,
+                            "b2b_bonus": b2b})
     return out
 
 
@@ -1677,6 +1878,8 @@ def compute(people, inputs, spreads):
     rows, honours, used = evaluate(people, honours_of(inputs, set(people)), {p: inputs["cards"].get(p, (0, 0.0)) for p in people}, spreads)
     if inputs.get("national_cups") is not None:
         used = {**used, "national_cups": inputs["national_cups"]}
+    if inputs.get("prev_won_digest"):
+        used = {**used, "prev_won_digest": inputs["prev_won_digest"]}
     return rows, honours, used
 
 
@@ -1779,11 +1982,29 @@ def upgradeable(conn):
     return [season_id for season_id, old_settings in rows if _compatible_individual_settings(old_settings, cur)]
 
 
+def prev_won_stale_seasons(conn):
+    """Published award seasons whose multi-year (N-1 / N-2 / N-4) previous-winner digest drifted."""
+    stale_seasons = []
+    rows = conn.execute(
+        """SELECT r.season_id, r.spreads -> 'prev_won_digest'
+           FROM agg.award_runs r
+           WHERE r.status = 'published' AND r.version = %s AND r.players > 0
+           ORDER BY r.season_id""",
+        (AWARD_VERSION,),
+    ).fetchall()
+    for season_id, stored in rows:
+        _, current = _read_prev_won(conn, int(season_id))
+        if (stored or current) and prev_won_digest_stale(stored or {}, current):
+            stale_seasons.append(int(season_id))
+    return stale_seasons
+
+
 def due(conn):
     """The years whose published race has players and a match of the award year (of its season or the
     next, dated from 1 August to 31 July: power.award_year) or an event of such a match changed after
-    the race started: their honours and cards are read again (§60, 60y)."""
-    return [s for (s,) in conn.execute(
+    the race started, or whose previous-edition international winner digest (N-1/N-2/N-4) changed:
+    their honours and cards are read again (§60, 60y; 02-ballon-dor.md §3.A)."""
+    match_due = {int(s) for (s,) in conn.execute(
         """SELECT r.season_id FROM agg.award_runs r
            CROSS JOIN LATERAL (SELECT make_date(r.season_id, 8, 1) AS start, make_date(r.season_id + 1, 8, 1) AS stop) y
            WHERE r.status = 'published' AND r.version = %s AND r.players > 0
@@ -1793,7 +2014,8 @@ def due(conn):
                              JOIN core.matches m ON m.season_id = e.season_id AND m.id = e.match_id
                                AND m.match_date >= y.start AND m.match_date < y.stop
                              WHERE e.season_id IN (r.season_id, r.season_id + 1) AND e.updated_at > r.started_at))
-           ORDER BY 1""", (AWARD_VERSION,)).fetchall()]
+           ORDER BY 1""", (AWARD_VERSION,)).fetchall()}
+    return sorted(match_due | set(prev_won_stale_seasons(conn)))
 
 
 def stale(conn):

@@ -2257,6 +2257,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     matches = []
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades
     editions = []  # the edition's season of each player-match: where its grade is kept
+    own_elos = []  # frozen pre-match own team Elo for Match Grade v2 metadata
     detailed = defaultdict(list)
     for i, r in enumerate(rows):
         scores, c = match_contribution(r, refs, block_cov=block_cov)
@@ -2264,6 +2265,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         weight = weights.get(r["match_id"], 1.0)
         graded.append((r["role"], r.get("competition_id"), r["minutes_played"], c))
         editions.append(r["edition"])
+        own_elos.append(r["own_elo"])
         matches.append((r["match_id"], r["player_id"], r["team_id"], r["role"], int(r["minutes_played"]), r["opponent_elo"],
                         *[scores.get(b) for b in BLOCK_COLUMNS], c, level, weight))
         if c is not None:
@@ -2358,8 +2360,14 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
             # No year is graded against a partial year's own references (an earlier rule's run kept them).
             for table in ("agg.match_grade_roles", "agg.match_grade_spreads", "agg.match_grade_quantiles"):
                 conn.execute(f"DELETE FROM {table} WHERE ref_season = %s", (season,))
-        write_match_grades(conn, season, [(edition, match[0], match[1], match[2], match[3], match[4], match[-1])
-                                          for edition, match in zip(editions, matches) if match[-1] is not None], graded_against, run)
+        write_match_grades(
+            conn,
+            season,
+            [(edition, match[0], match[1], match[2], match[3], match[4], match[-1], own_elo, match[5])
+             for edition, own_elo, match in zip(editions, own_elos, matches) if match[-1] is not None],
+            graded_against,
+            run,
+        )
         write_grade_exclusions(conn, season, excluded, run)
         _publish(conn, run, "players", season, count, len(scored))
         write_award(conn, season, scored)
@@ -2495,8 +2503,12 @@ def grade_reference_year(season, today):
 
 # A grade written again (write_match_grades, arrival_grades): only one that moved, or whose minutes, role, team,
 # reference year or award year changed, is rewritten; first_z keeps the first grade of the player-match.
+MATCH_GRADE_ENGINE_VERSION = "match-grade-v2"
 GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET award_season = EXCLUDED.award_season, team_id = EXCLUDED.team_id,
              role = EXCLUDED.role, minutes = EXCLUDED.minutes, z = EXCLUDED.z, ref_season = EXCLUDED.ref_season, run_id = EXCLUDED.run_id,
+             elo_own_pre = coalesce(EXCLUDED.elo_own_pre, g.elo_own_pre),
+             elo_opp_pre = coalesce(EXCLUDED.elo_opp_pre, g.elo_opp_pre),
+             engine_version = coalesce(EXCLUDED.engine_version, g.engine_version),
              changed_at = now()
            WHERE abs(g.z - EXCLUDED.z) > 1e-4 OR g.minutes <> EXCLUDED.minutes OR g.role <> EXCLUDED.role
              OR g.team_id IS DISTINCT FROM EXCLUDED.team_id OR g.ref_season IS DISTINCT FROM EXCLUDED.ref_season
@@ -2506,20 +2518,25 @@ GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET awa
 def write_match_grades(conn, season, grades, ref_season, run):
     """The award year's grades where the statistics are (agg.player_match_grades), then the
     season sums of the editions it reads (agg.player_grade_editions). grades: [(edition,
-    match, player, team, role, minutes, z)]. Only a grade that moved (or whose match changed)
-    is rewritten, so changed_at and first_z show the drift between runs; a player-match no
-    longer graded this year is removed, unless its grade changed after the run started: the grade
-    arrival_grades gave a match whose rows came after the run's read (§69)."""
+    match, player, team, role, minutes, z)] or 9-tuples with optional (elo_own_pre, elo_opp_pre).
+    Only a grade that moved (or whose match changed) is rewritten, so changed_at and first_z show
+    the drift between runs; a player-match no longer graded this year is removed, unless its grade
+    changed after the run started: the grade arrival_grades gave a match whose rows came after the run's read (§69)."""
     conn.execute("""CREATE TEMP TABLE grades_now (season_id smallint, match_id integer, player_id integer, team_id integer,
-                      role text, minutes smallint, z real) ON COMMIT DROP""")
-    with conn.cursor().copy("COPY grades_now(season_id, match_id, player_id, team_id, role, minutes, z) FROM STDIN") as copy:
+                      role text, minutes smallint, z real, elo_own_pre real, elo_opp_pre real) ON COMMIT DROP""")
+    with conn.cursor().copy("COPY grades_now(season_id, match_id, player_id, team_id, role, minutes, z, elo_own_pre, elo_opp_pre) FROM STDIN") as copy:
         for row in grades:
-            copy.write_row(row)
+            if len(row) >= 9:
+                copy.write_row(row[:9])
+            else:
+                copy.write_row((*row[:7], None, None))
     conn.execute(
-        """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, ref_season, run_id)
-           SELECT n.season_id, n.match_id, n.player_id, %(season)s, n.team_id, n.role, n.minutes, n.z, n.z, %(ref)s, %(run)s FROM grades_now n
+        """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z,
+             ref_season, run_id, elo_own_pre, elo_opp_pre, engine_version)
+           SELECT n.season_id, n.match_id, n.player_id, %(season)s, n.team_id, n.role, n.minutes, n.z, n.z,
+             %(ref)s, %(run)s, n.elo_own_pre, n.elo_opp_pre, %(engine)s FROM grades_now n
            """ + GRADE_UPSERT,
-        {"season": season, "ref": ref_season, "run": run},
+        {"season": season, "ref": ref_season, "run": run, "engine": MATCH_GRADE_ENGINE_VERSION},
     )
     conn.execute(
         """DELETE FROM agg.player_match_grades g WHERE g.award_season = %s
