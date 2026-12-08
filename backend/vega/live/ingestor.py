@@ -58,7 +58,10 @@ MATCH_SPAN = timedelta(hours=3)  # standard span before timeout cut
 MAX_LIVE_SPAN = timedelta(hours=4, minutes=30)  # weather-delay ceiling when provider stays live
 WEATHER_CONTACT_WINDOW = timedelta(minutes=30)
 HANDOFF_MAX_WAIT = timedelta(hours=6)  # cap --until-idle wait when core never settles (#170)
-HANDOFF_CHECK_INTERVAL = 30.0  # throttle core_view() per settled match (P2-13)
+HANDOFF_CHECK_INTERVAL = 30.0  # fast initial handoff cadence for newly finished matches (P2-13)
+SETTLED_HANDOFF_CHECK_INTERVAL = 1800.0  # 30-min audit cadence once core_complete_at is set (60x less idle DDB/SQL)
+UNSETTLED_HANDOFF_FAST_CHECKS = 10  # keep 30s cadence for first ~5 min after finish, then back off to 10 min
+UNSETTLED_HANDOFF_MAX_INTERVAL = 600.0
 LEASE = timedelta(seconds=60)  # renewed every 20 s on a fresh clock
 LEASE_RENEW_INTERVAL = 20.0
 TRACK_INTERVAL = 60.0
@@ -286,12 +289,27 @@ def _merge_state_cache(loaded, cached):
     return merged
 
 
+_LIVE_ALERT_EMF_METRICS = frozenset({"MaxFreshnessAgeSeconds"})
+
+
 def _emit_live_emf(metrics, now, log=safe_log, *, env=None):
-    """Emit structured CloudWatch EMF metrics under Namespace Vega/Live when VEGA_EMF_METRICS=1 (PL-51, PL-60)."""
+    """Emit structured CloudWatch EMF metrics under Namespace Vega/Live when VEGA_EMF_METRICS=alerts|1 (PL-51, PL-60).
+
+    In 'alerts' mode (production default), emit ONLY the alarmed metric MaxFreshnessAgeSeconds so
+    total custom metrics stay inside the 10-metric CloudWatch Free Tier.
+    """
     source = os.environ if env is None else env
-    if source.get("VEGA_EMF_METRICS") != "1" or not metrics:
+    emf_mode = (source.get("VEGA_EMF_METRICS") or "").strip().lower()
+    if emf_mode not in ("alerts", "1") or not metrics:
         return
-    metric_defs = [{"Name": name, "Unit": unit} for name, (_, unit) in metrics.items()]
+    selected = (
+        {k: v for k, v in metrics.items() if k in _LIVE_ALERT_EMF_METRICS}
+        if emf_mode == "alerts"
+        else metrics
+    )
+    if not selected:
+        return
+    metric_defs = [{"Name": name, "Unit": unit} for name, (_, unit) in selected.items()]
     payload = {
         "_aws": {
             "Timestamp": int(now.timestamp() * 1000),
@@ -303,7 +321,7 @@ def _emit_live_emf(metrics, now, log=safe_log, *, env=None):
                 }
             ],
         },
-        **{name: value for name, (value, _) in metrics.items()},
+        **{name: value for name, (value, _) in selected.items()},
     }
     emit = safe_log if log is print else log
     emit(json.dumps(payload, separators=(",", ":")))
@@ -3264,29 +3282,44 @@ class Ingestor:
         match_id = state["match_id"]
 
         # Always finish pending child expiry propagation even when core_view() is throttled!
-        # PL-54: also bypass the 30s core throttle whenever a failed handoff funnel update awaits retry.
-        if state.get("core_complete_at"):
+        # PL-54: also bypass the core throttle whenever a failed handoff funnel update awaits retry.
+        is_settled = bool(state.get("core_complete_at"))
+        if is_settled:
             expires = int(handoff.expiry(_when(state["kickoff_at"]), _when(state["core_complete_at"])).timestamp())
             if expires < state["expires_at"] or expires != state.get("children_expires_at"):
                 self._propagate_expiry(state, expires, now)
 
-        # FM-COST-1: throttle hand_over() to once per HANDOFF_CHECK_INTERVAL (30s) for BOTH settled and
-        # unsettled finished matches (preventing 0.5s spin-loop DynamoDB UpdateItem/GetItem/Query & SQL burn),
-        # while still bypassing immediately on first check, revision change, or pending handoff funnel retry.
+        # Throttle hand_over() for both settled and unsettled finished matches, while bypassing immediately on
+        # first check, revision change, or pending handoff funnel retry. Settled matches (core_complete_at set)
+        # use a 30-min cadence instead of 30 s; long-unsettled matches keep 30 s for the first ~5 min then back
+        # off exponentially up to 10 min so idle finished matches do not burn DynamoDB WRU/RRU or Postgres locks.
         cur_rev = int(state.get("revision", 0) or 0)
         prev_entry = self._handoff_next_check.get(match)
         if isinstance(prev_entry, tuple):
-            next_allowed, last_rev = prev_entry
+            next_allowed = prev_entry[0]
+            last_rev = prev_entry[1] if len(prev_entry) > 1 else None
+            streak = prev_entry[2] if len(prev_entry) > 2 else 0
         else:
-            next_allowed, last_rev = prev_entry, None
+            next_allowed, last_rev, streak = prev_entry, None, 0
+        rev_changed = last_rev is not None and cur_rev != last_rev
         if (
             not state.get("pending_handoff_funnel")
             and next_allowed is not None
             and now < next_allowed
-            and (last_rev is None or cur_rev == last_rev)
+            and not rev_changed
         ):
             return
-        self._handoff_next_check[match] = (now + timedelta(seconds=HANDOFF_CHECK_INTERVAL), cur_rev)
+        next_streak = 0 if (rev_changed or is_settled or state.get("pending_handoff_funnel")) else streak + 1
+        if is_settled:
+            delay_s = SETTLED_HANDOFF_CHECK_INTERVAL
+        elif next_streak < UNSETTLED_HANDOFF_FAST_CHECKS:
+            delay_s = HANDOFF_CHECK_INTERVAL
+        else:
+            delay_s = min(
+                UNSETTLED_HANDOFF_MAX_INTERVAL,
+                HANDOFF_CHECK_INTERVAL * (2 ** min(next_streak - UNSETTLED_HANDOFF_FAST_CHECKS + 1, 6)),
+            )
+        self._handoff_next_check[match] = (now + timedelta(seconds=delay_s), cur_rev, next_streak)
 
         if self.conn is None:
             return
@@ -3471,10 +3504,17 @@ class Ingestor:
                 return
             state.clear()
             state.update(candidate)
-            if should_complete:
-                self._handoff_next_check[match] = (now + timedelta(seconds=HANDOFF_CHECK_INTERVAL), revision)
+            made_progress = bool(
+                families_changed or should_complete or core_settled_status
+                or core_score_corrected or core_penalty_corrected or core_reason_changed
+            )
+            if state.get("core_complete_at"):
+                post_delay, post_streak = SETTLED_HANDOFF_CHECK_INTERVAL, 0
+            elif made_progress:
+                post_delay, post_streak = HANDOFF_CHECK_INTERVAL, 0
             else:
-                self._handoff_next_check[match] = (now + timedelta(seconds=HANDOFF_CHECK_INTERVAL), revision)
+                post_delay, post_streak = delay_s, next_streak
+            self._handoff_next_check[match] = (now + timedelta(seconds=post_delay), revision, post_streak)
             self._states_cache[match] = dict(state)
             if (families_changed or should_complete or core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed) and not self._should_stop():
                 payload = {"match": match, "revision": revision, "families": families}

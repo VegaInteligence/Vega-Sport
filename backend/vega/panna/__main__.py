@@ -145,6 +145,22 @@ def _fail_missing_agg_privilege(mode: str, *, is_calc_conn: bool) -> int:
     return 1
 
 
+def _resolve_recent_days(cli_recent_days: int | None, *, mode: str, force: bool) -> int | None:
+    """Resolve incremental sync window (days) for --mode sync; disabled on --force and --mode backfill."""
+    if force or mode != "sync":
+        return None
+    if cli_recent_days is not None:
+        return int(cli_recent_days) if int(cli_recent_days) > 0 else None
+    raw = (os.environ.get("VEGA_PANNA_RECENT_DAYS") or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
     parser.add_argument(
@@ -181,6 +197,7 @@ def main(argv=None) -> int:
     parser.add_argument("--tm-max-players", type=int, default=2000, help="Daily cap on priority-9 staged reverse TM player profile reads")
     parser.add_argument("--tm-max-clubs", type=int, default=200, help="Daily cap on priority-9 staged reverse TM club reads")
     parser.add_argument("--only", action="append", default=None, help="Restrict to specific release tags, handlers, or asset names")
+    parser.add_argument("--recent-days", type=int, default=None, help="Skip already-loaded finished Opta matches older than N days during --mode sync (0 disables VEGA_PANNA_RECENT_DAYS)")
     parser.add_argument("--force", action="store_true", help="Reprocess assets even if already marked ok (or override already-resolved review)")
     parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players, reep-bridge, sync, resolve-item, or entity-alias)")
     # Operator review buffer & entity-alias management flags (PN-104..PN-105)
@@ -868,6 +885,8 @@ def main(argv=None) -> int:
         eff_with_reep = bool(args.with_reep or eff_reep_dir is not None or env_reep_enabled)
         eff_reverse_tm = bool(eff_with_reep and not args.no_reverse_tm and not env_no_reverse_tm)
         reset_last_reep_load_state()
+        eff_force = args.force or (args.mode == "backfill")
+        eff_recent_days = _resolve_recent_days(args.recent_days, mode=args.mode, force=eff_force)
         calc_url_sync = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
         if calc_url_sync:
             with _LazyCalcConn(calc_url_sync) as sync_calc_conn:
@@ -876,24 +895,26 @@ def main(argv=None) -> int:
                     calc_conn=sync_calc_conn,
                     scratch_dir=Path(args.scratch) if args.scratch else None,
                     only=only,
-                    force=args.force or (args.mode == "backfill"),
+                    force=eff_force,
                     dry_run=args.dry_run or (args.mode == "dry-run"),
                     with_reep=eff_with_reep,
                     reep_dir=eff_reep_dir,
                     replay_external=args.replay_external,
                     reep_reverse_tm=eff_reverse_tm,
+                    recent_days=eff_recent_days,
                 )
         else:
             result = run_sync(
                 conn,
                 scratch_dir=Path(args.scratch) if args.scratch else None,
                 only=only,
-                force=args.force or (args.mode == "backfill"),
+                force=eff_force,
                 dry_run=args.dry_run or (args.mode == "dry-run"),
                 with_reep=eff_with_reep,
                 reep_dir=eff_reep_dir,
                 replay_external=args.replay_external,
                 reep_reverse_tm=eff_reverse_tm,
+                recent_days=eff_recent_days,
             )
         if isinstance(result, dict):
             if eff_with_reep:
