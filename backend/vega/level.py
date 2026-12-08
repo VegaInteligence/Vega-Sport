@@ -74,6 +74,9 @@ KEEPER_MEASURED_SHARE = 0.5
 KEEPER_BIAS_PRIOR_SHOTS = 75.0  # empirical-Bayes prior shots (sigma^2/tau^2) for per-competition-season xGOT bias centering
 KEEPER_DEFAULT_Q0 = 3.5  # default average on-target shots faced per 90 when saves/goals_conceded absent
 KEEPER_SCALE_BOUNDS = (0.35, 1.5)  # bounds on reference spread-matching multiplier σ_out / σ_gk
+MIN_CORR_PLAYERS = 15  # minimum reference players per role to estimate inter-block correlation R_r
+CORR_SHRINK_N = 15.0  # Ledoit-Wolf shrinkage weight toward identity I_5: alpha = shrink_n / (shrink_n + n)
+CORR_SCALE_BOUNDS = (0.75, 1.50)  # conservative clamp on sqrt((p^T R_r p) / (p^T p))
 POSITION_OFFSETS = {"men": {FULL_BACK: -1.05}}
 PSI = 5.0  # v11: light uniform club context prior across all 9 positions (01 §4.2)
 DOM_CLUB_WEIGHT = 0.85  # upper weight of domestic dominance (club_elo - league_elo) at league_elo >= 1700
@@ -757,6 +760,106 @@ def keeper_measured(minutes, covered):
     return covered > 0 and covered >= KEEPER_MEASURED_SHARE * minutes
 
 
+def _role_block_correlations(valued, group, *, min_players=MIN_CORR_PLAYERS, shrink_n=CORR_SHRINK_N):
+    """Estimate shrunk 5x5 inter-block correlation matrices R_r per outfield role from `group`.
+
+    Shrinks toward identity I_5 (`alpha = shrink_n / (shrink_n + n)`) so sparse roles stay strictly
+    well-conditioned and roles with < min_players fall back cleanly to identity (no perturbation).
+    """
+    by_role = defaultdict(list)
+    for p in group:
+        base, positions, _ = valued[p]
+        if base == GOALKEEPER:
+            continue
+        entry = positions.get(base)
+        if entry is None:
+            continue
+        talents = entry[4]
+        if talents and len(talents) == NB and all(v is not None for v in talents):
+            by_role[base].append([float(v) for v in talents])
+    out = {}
+    for role, rows in by_role.items():
+        n = len(rows)
+        if n < int(min_players):
+            continue
+        means = [sum(row[b] for row in rows) / n for b in range(NB)]
+        sds = [sqrt(sum((row[b] - means[b]) ** 2 for row in rows) / (n - 1)) for b in range(NB)]
+        alpha = float(shrink_n) / (float(shrink_n) + n)
+        mat = []
+        for i in range(NB):
+            r_row = []
+            for j in range(NB):
+                if i == j:
+                    r_row.append(1.0)
+                elif sds[i] <= 1e-6 or sds[j] <= 1e-6:
+                    r_row.append(0.0)
+                else:
+                    cov_ij = sum((row[i] - means[i]) * (row[j] - means[j]) for row in rows) / (n - 1)
+                    corr_ij = max(-0.99, min(0.99, cov_ij / (sds[i] * sds[j])))
+                    r_row.append((1.0 - alpha) * corr_ij)
+            mat.append(r_row)
+        out[role] = mat
+    return out
+
+
+def _apply_block_covariance(talents, prices, corr_matrix, *, bounds=CORR_SCALE_BOUNDS):
+    """Apply exact inter-block covariance normalization preserving the Euclidean Elo price norm ||p||_2:
+      value = ||p||_2 * covariance_normalized_blend(z, p, R_r) = (p^T z) / sqrt((p^T R_r p) / (p^T p)).
+    """
+    euclid = sqrt(sum(float(w) * float(w) for w in prices))
+    if corr_matrix is None or euclid <= 1e-12:
+        return sum(float(p) * float(z) for p, z in zip(prices, talents))
+    quad = 0.0
+    for i, pi in enumerate(prices):
+        row = corr_matrix[i]
+        for j, pj in enumerate(prices):
+            quad += float(pi) * float(row[j]) * float(pj)
+    if quad <= 1e-12:
+        return sum(float(p) * float(z) for p, z in zip(prices, talents))
+    ratio = sqrt(quad / (euclid * euclid))
+    lo, hi = bounds
+    clamped = max(float(lo), min(float(hi), ratio))
+    if abs(clamped - ratio) <= 1e-9:
+        return unified_engine.covariance_normalized_blend(talents, prices, corr_matrix) * euclid
+    return sum(float(p) * float(z) for p, z in zip(prices, talents)) / clamped
+
+
+def measure_block_correlations(
+    now,
+    before,
+    refs,
+    people,
+    *,
+    now_components=None,
+    before_components=None,
+    min_players=MIN_CORR_PLAYERS,
+    shrink_n=CORR_SHRINK_N,
+):
+    """Estimate per-universe shrunk 5x5 inter-block correlation matrices R_r for outfield roles
+    from a reference season's players (stored in `refs['block_corr']` by `measure()` so `levels()`
+    stays pure and invariant to adding non-reference / weak-league players)."""
+    mixed = _mixed(now, before, people)
+    mixed_comp = _mixed_components(now_components, before_components, people, active_players=mixed)
+    if mixed_comp and before:
+        before_comp_keys = {(p, pos) for (p, pos, _) in (before_components or {})}
+        for (p, pos, _), c in before.items():
+            if pos == GOALKEEPER:
+                continue
+            if c[MINUTES] > 0 and (p, pos) not in before_comp_keys and p in mixed_comp:
+                mixed_comp[p].pop(pos, None)
+    by_universe = {}
+    for universe in sorted({people[p].get("universe", "men") for p in mixed}):
+        members = [p for p in mixed if people[p].get("universe", "men") == universe]
+        univ_comp = {p: mixed_comp[p] for p in members if p in mixed_comp} if mixed_comp else {}
+        comp_scales = _component_scales(univ_comp) if univ_comp else {}
+        valued = {p: _value(mixed[p], refs, comp_mine=univ_comp.get(p), comp_scales=comp_scales) for p in members}
+        reference = ([p for p in members if people[p].get("reference")] or [p for p in members if people[p].get("eligible")] or members)
+        corr = _role_block_correlations(valued, reference, min_players=min_players, shrink_n=shrink_n)
+        if corr:
+            by_universe[universe] = corr
+    return by_universe
+
+
 def levels(now, before, refs, people, *, now_components=None, before_components=None):
     """The level of every player of `people` who has a cell this season.
 
@@ -794,6 +897,26 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
         comp_scales = _component_scales(univ_comp) if univ_comp else {}
         valued = {p: _value(mixed[p], refs, comp_mine=univ_comp.get(p), comp_scales=comp_scales) for p in members}
         reference = ([p for p in members if people[p].get("reference")] or [p for p in members if people[p].get("eligible")] or members)
+
+        # Lot 6: Live inter-block covariance normalization sqrt(w_r^T R_r w_r) per outfield role (01 §2.C),
+        # using frozen reference-season correlations from refs["block_corr"] so levels() stays pure and
+        # strictly invariant to adding weak-league players (applied BEFORE centering and GK spread matching).
+        stored_bc = refs.get("block_corr") if isinstance(refs, dict) else None
+        block_corr = None
+        if isinstance(stored_bc, dict):
+            if isinstance(stored_bc.get(universe), dict):
+                block_corr = stored_bc[universe]
+            elif any(r in stored_bc for r in OUTFIELD):
+                block_corr = stored_bc
+        if block_corr:
+            for p in members:
+                base, positions, _ = valued[p]
+                if base == GOALKEEPER:
+                    continue
+                for r, x in positions.items():
+                    corr_r = block_corr.get(r)
+                    if corr_r is not None:
+                        x[0] = _apply_block_covariance(x[4], refs["prices"][r], corr_r)
 
         def centres(group):
             value, share_z = defaultdict(lambda: [0.0, 0.0]), defaultdict(lambda: [0.0, 0.0])
@@ -1486,10 +1609,10 @@ def correlations(now, before, refs, people):
     return rho, delta
 
 
-def measure(reading, before, people):
+def measure(reading, before, people, *, before_components=None):
     """The references of a year, from its own player-matches (read, with samples): λ and σ
-    per position and block, the prices, ρ and δ. `full_matches`: the full
-    matches of each position, the weights of the attack's price list."""
+    per position and block, the prices, ρ and δ, and shrunk inter-block correlations R_r.
+    `full_matches`: the full matches of each position, the weights of the attack's price list."""
     lam, sd = {}, {}
     for key, by_player in reading["samples"].items():
         fit = noise_and_spread(list(by_player.values()))
@@ -1512,6 +1635,16 @@ def measure(reading, before, people):
             prices[position] = [listed[b] * sigma[position][b] for b in range(NB)]
     refs = {"lam": lam, "sd": sd, "prices": prices, "full_matches": full}
     refs["rho"], refs["delta"] = correlations(reading["cells"], before, refs, people)
+    block_corr = measure_block_correlations(
+        reading["cells"],
+        before,
+        refs,
+        people,
+        now_components=reading.get("components"),
+        before_components=before_components,
+    )
+    if block_corr:
+        refs["block_corr"] = block_corr
     return refs
 
 
@@ -1529,6 +1662,15 @@ def pack(refs):
             if isinstance(ks, dict)
             else {"men": float(ks)}
         )
+    if refs.get("block_corr"):
+        out["block_corr"] = {
+            str(u): {
+                str(r): [[round(float(v), 6) for v in row] for row in mat]
+                for r, mat in by_role.items()
+            }
+            for u, by_role in refs["block_corr"].items()
+            if isinstance(by_role, dict) and by_role
+        }
     return out
 
 
@@ -1549,6 +1691,15 @@ def unpack(kept):
             if isinstance(ks, dict)
             else {"men": float(ks)}
         )
+    if isinstance(kept.get("block_corr"), dict) and kept["block_corr"]:
+        out["block_corr"] = {
+            str(u): {
+                str(r): [[float(v) for v in row] for row in mat]
+                for r, mat in by_role.items()
+            }
+            for u, by_role in kept["block_corr"].items()
+            if isinstance(by_role, dict) and by_role
+        }
     return out
 
 
@@ -1573,7 +1724,7 @@ def season(reading, before, kept, scored, *, before_components=None):
     people = people_of(reading, scored)
     before = {key: c for key, c in before.items() if key[0] in people}
     before_comp = {key: c for key, c in (before_components or {}).items() if key[0] in people}
-    refs = kept or measure(reading, before, people)
+    refs = kept or measure(reading, before, people, before_components=before_comp or None)
     out = levels(
         reading["cells"],
         before,
@@ -1622,6 +1773,7 @@ SETTINGS = {
     "min_players": MIN_PLAYERS,
     "default_lambda": DEFAULT_LAMBDA,
     "default_sd": DEFAULT_SD,
+    "covariance_normalization": True,
 }
 _CELL_COLUMNS = ("minutes", *(b + "_minutes" for b in BLOCKS), *(b + "_sum" for b in BLOCKS), "keeper_minutes", "goals_prevented")
 assert len(_CELL_COLUMNS) == CELL

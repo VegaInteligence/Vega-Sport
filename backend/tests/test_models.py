@@ -1126,14 +1126,16 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*) FROM api.award_race WHERE season_id = 2025")[0], 88)
 
     def test_60b_the_individual_part_is_the_year_s_level_without_the_year_before(self):
-        # Award v2: individual is cumulative Value Over Replacement (VOR) on the award year alone, decoupled from predictive shrinkage.
+        # Award v3 (stationary_v3): individual is zero-minutes-subsidy stationary index J_p on the award year alone,
+        # centered at 0.0 (both positive & negative values across the league) and decoupled from predictive shrinkage.
         from vega import award  # noqa: F401
 
         level = dict(self.db.execute("SELECT player_id, level FROM agg.player_level WHERE season_id = 2025").fetchall())
         rows = self.award_rows()
         self.assertEqual(set(rows), set(level))
-        self.assertTrue(all(r["individual"] > 0 for r in rows.values()))  # 14 full matches above replacement
-        self.assertTrue(any(abs(r["individual"] - level[p]) > 10.0 for p, r in rows.items()))
+        self.assertTrue(any(r["individual"] > 0 for r in rows.values()))
+        self.assertTrue(any(r["individual"] < 0 for r in rows.values()))
+        self.assertTrue(any(abs(r["individual"] - level[p]) > 1.0 for p, r in rows.items()))
 
     def test_60d_league_honours_by_the_final_table(self):
         from vega import award
