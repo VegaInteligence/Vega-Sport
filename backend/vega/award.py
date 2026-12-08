@@ -29,7 +29,7 @@ from hashlib import sha256
 from math import exp, log, sqrt
 import re
 
-from . import level, power, unified_engine
+from . import elo_v2, level, power, unified_engine
 
 AWARD_VERSION = "vega-award-v3"  # a race of another version is computed again (stale)
 COMPATIBLE_INDIVIDUAL_VERSIONS = frozenset({AWARD_VERSION})
@@ -206,7 +206,7 @@ def settings():
         "z_cap": Z_CAP,
         "collective_scale": "concave_bounded",
         "collective_scale_c": COLLECTIVE_SCALE_C,
-        "individual_mode": "cumulative_vor",
+        "individual_mode": "stationary_v3",
         "replacement_rate": REPLACEMENT_RATE,
         "gk_vor_scale_default": GK_VOR_SCALE_DEFAULT,
         "gk_vor_scale_bounds": list(GK_VOR_SCALE_BOUNDS),
@@ -214,6 +214,8 @@ def settings():
         "individual_center_z": INDIVIDUAL_CENTER_Z,
         "individual_scale_z": INDIVIDUAL_SCALE_Z,
         "fair_play_scale_z": FAIR_PLAY_SCALE_Z,
+        "fair_play_mode": "asymmetric_v3",
+        "fair_play_upside_cap": 0.08,
         "national_cups_mode": "country_top_flight_gaussian",
         "league_value": LEAGUE_VALUE,
         "cup_value": CUP_VALUE,
@@ -222,7 +224,8 @@ def settings():
         "league_ranks": {str(rank): value for rank, value in sorted(LEAGUE_RANKS.items())},
         "round_value": dict(ROUND_VALUE),
         "round_value_national_cup": dict(ROUND_VALUE_NATIONAL_CUP),
-        "league_factor_mode": "top3_rivals_gaussian",
+        "league_factor_mode": "probabilistic_davidson_v3",
+        "davidson_nu": elo_v2.DAVIDSON_DEFAULT_NU,
         "card_prior_minutes": CARD_PRIOR_MINUTES,
         "national_matches": NATIONAL_MATCHES,
         "national_proxy_share": NATIONAL_PROXY_SHARE,
@@ -339,7 +342,7 @@ def preseason_title_probabilities(
     opening_club_elos,
     *,
     home_adv=65.0,
-    nu=0.80,
+    nu=None,
     n_sims=4000,
     seed=42,
 ):
@@ -347,8 +350,8 @@ def preseason_title_probabilities(
     exact ternary Davidson match model on opening club Elos (zero Top-3 heuristic cutoff).
     """
     import numpy as np
-    from . import elo_v2
 
+    nu_eff = elo_v2.DAVIDSON_DEFAULT_NU if nu is None else float(nu)
     teams = sorted(
         ((tid, float(v)) for tid, v in opening_club_elos.items() if v is not None),
         key=lambda kv: str(kv[0]),
@@ -366,7 +369,7 @@ def preseason_title_probabilities(
         for j in range(n):
             if i == j:
                 continue
-            p_h, p_d, _ = elo_v2.davidson_outcome_probs(elos[i], elos[j], home_adv=home_adv, nu=nu)
+            p_h, p_d, _ = elo_v2.davidson_outcome_probs(elos[i], elos[j], home_adv=home_adv, nu=nu_eff)
             u = rng.random(int(n_sims))
             h_win = u < p_h
             draw = (~h_win) & (u < (p_h + p_d))
@@ -384,12 +387,14 @@ def probabilistic_title_factor(
     opening_club_elos,
     *,
     max_league_elo=1826.0,
+    league_elo=None,
     ref_p=0.35,
     scale=LEAGUE_SCALE,
     home_adv=65.0,
-    nu=0.80,
+    nu=None,
     n_sims=4000,
     seed=42,
+    probs=None,
 ):
     """Zero-cutoff probabilistic title difficulty factor combining league plateau strength and
     pre-season log-surprise `-log(p_champ(team_id))` relative to a competitive benchmark (`ref_p`).
@@ -397,10 +402,11 @@ def probabilistic_title_factor(
     valid_elos = [float(v) for v in opening_club_elos.values() if v is not None]
     if not valid_elos or team_id not in opening_club_elos:
         return 1.0
-    league_mean = sum(valid_elos) / len(valid_elos)
-    probs = preseason_title_probabilities(
-        opening_club_elos, home_adv=home_adv, nu=nu, n_sims=n_sims, seed=seed
-    )
+    league_mean = float(league_elo) if league_elo is not None else (sum(valid_elos) / len(valid_elos))
+    if probs is None:
+        probs = preseason_title_probabilities(
+            opening_club_elos, home_adv=home_adv, nu=nu, n_sims=n_sims, seed=seed
+        )
     p_i = max(0.02, min(0.98, float(probs.get(team_id, ref_p))))
     gap = max(0.0, float(max_league_elo) - league_mean)
     base_factor = exp(-((gap / float(scale)) ** 2))
@@ -701,14 +707,15 @@ def race_reason(person):
     return None
 
 
-def individual(cells, refs, people, award_matches=None, *, mode="vor"):
+def individual(cells, refs, people, award_matches=None, *, mode="stationary_v3"):
     """Retrospective individual criterion I_p over the award year alone (no previous season, no
     predictive shrinkage).
 
-    - `mode="stationary_v3"`: executes the Ballon d'Or v3 stationary individual index `J_p`
-      (02-ballon-dor.md §2.G) anchored strictly at 0.0 (`V_pr == 0 => J_p == 0`, zero minutes
-      subsidy, zero `env_bonus`, season-stage invariant SD via `stationary_individual_index()`).
-    - `mode="vor"` (default): preserves existing cumulative VOR path for legacy callers/tests.
+    - `mode="stationary_v3"` (default when `award_matches` is provided): executes the Ballon d'Or v3
+      stationary individual index `J_p` (02-ballon-dor.md §2.G) anchored strictly at 0.0
+      (`V_pr == 0 => J_p == 0`, zero minutes subsidy, zero `env_bonus`, season-stage invariant SD via
+      `stationary_individual_index()`, men-only reference calibration for strict universe isolation).
+    - `mode="vor"`: preserves legacy cumulative VOR path when explicitly requested.
     """
     if mode == "stationary_v3" and award_matches is not None:
         v_by_pr = defaultdict(lambda: defaultdict(float))
@@ -735,8 +742,9 @@ def individual(cells, refs, people, award_matches=None, *, mode="vor"):
                 gk_mins[p][0] += mins
                 if gp is not None:
                     gk_mins[p][1] += mins
-                    raw_val = float(gp)
-                    v_by_pr[p][pos] += stakes * (tau * max(raw_val, 0.0) + min(raw_val, 0.0))
+                    raw_val = _gk_dampened_residual(gp, mins, shots_faced=m.get("shots_faced"), q0=m.get("q0"))
+                    if raw_val is not None:
+                        v_by_pr[p][pos] += stakes * (tau * max(raw_val, 0.0) + min(raw_val, 0.0))
             else:
                 scores = m.get("scores")
                 if scores is not None:
@@ -754,22 +762,39 @@ def individual(cells, refs, people, award_matches=None, *, mode="vor"):
                         if weight_seen < weight_total:
                             raw_elo *= weight_total / weight_seen
                         v_by_pr[p][pos] += stakes * (tau * max(raw_elo, 0.0) + min(raw_elo, 0.0))
-        vols_by_pos = defaultdict(list)
+        # Calibrate role denominators strictly on men's reference pool (falling back to all men,
+        # then all players only when a role has no men) so women's matches never shift men's scores.
+        men_ref_vols, men_vols, all_vols = defaultdict(list), defaultdict(list), defaultdict(list)
+        men_ref_rates, men_rates, all_rates = defaultdict(list), defaultdict(list), defaultdict(list)
         for p, pm in w_by_pr.items():
+            is_men = people[p].get("universe", "men") == "men"
+            is_ref = is_men and bool(people[p].get("reference"))
             for pos, vol in pm.items():
-                if vol > 0.0:
-                    vols_by_pos[pos].append(vol)
-        mean_w_by_role = {pos: max(3.0, sum(vs) / len(vs)) for pos, vs in vols_by_pos.items()}
-        mean_neff_by_role = dict(mean_w_by_role)
-        lambda_by_role = {pos: float(level.DEFAULT_LAMBDA) for pos in vols_by_pos}
+                if vol <= 0.0:
+                    continue
+                all_vols[pos].append(vol)
+                if is_men:
+                    men_vols[pos].append(vol)
+                if is_ref:
+                    men_ref_vols[pos].append(vol)
+                v_abs = abs(v_by_pr[p][pos])
+                if v_abs > 0.0:
+                    rate = v_abs / max(1e-6, vol)
+                    all_rates[pos].append(rate)
+                    if is_men:
+                        men_rates[pos].append(rate)
+                    if is_ref:
+                        men_ref_rates[pos].append(rate)
+        mean_w_by_role = {}
         s95_by_role = {}
-        for pos in vols_by_pos:
-            rates = sorted(
-                abs(v_by_pr[p][pos]) / max(1e-6, w_by_pr[p][pos])
-                for p in w_by_pr
-                if w_by_pr[p].get(pos, 0.0) > 0.0 and abs(v_by_pr[p][pos]) > 0.0
-            )
-            s95_by_role[pos] = rates[int(0.95 * (len(rates) - 1))] if rates else 1.0
+        lambda_by_role = {}
+        for pos in all_vols:
+            vs = men_ref_vols.get(pos) or men_vols.get(pos) or all_vols[pos]
+            mean_w_by_role[pos] = max(3.0, sum(vs) / len(vs))
+            lambda_by_role[pos] = float(level.DEFAULT_LAMBDA)
+            rs = sorted(men_ref_rates.get(pos) or men_rates.get(pos) or all_rates.get(pos) or [])
+            s95_by_role[pos] = rs[int(0.95 * (len(rs) - 1))] if rs else 1.0
+        mean_neff_by_role = dict(mean_w_by_role)
         out = {}
         for p, person in people.items():
             if p not in pos_mins:
@@ -789,6 +814,7 @@ def individual(cells, refs, people, award_matches=None, *, mode="vor"):
                 "position": main_pos,
                 "team": main_team,
                 "minutes": sum(pos_mins[p].values()),
+                "level": j_val,
                 "individual": j_val,
                 "measured": measured,
             }
@@ -1012,7 +1038,7 @@ def combine(people, spreads=None):
         zf = zscore(r["fair_play"], fair[0], fair[1], cap=Z_CAP) if covered else 0.0
         i_star = individual_score(zi)
         c_star = collective_score(r["collective"])
-        f_star = fair_play_score(zf, covered=covered)
+        f_star = asymmetric_fair_play_score(zf, covered=covered)
         b = combined(i_star, c_star, f_star)
         lvl = award_level(b, individual_spread[0], individual_spread[1])
         out[p] = {
@@ -1903,6 +1929,16 @@ def honours_of(inputs, players):
     league_tables = inputs.get("league_tables") or {}
     staked_shares = inputs.get("staked_shares") or {}
     prev_won_shares = inputs.get("prev_won_shares") or {}
+    # Pre-compute pre-season Davidson title probabilities ONCE per league/country (zero Top-3 cutoff).
+    max_league_elo = (
+        float(strongest)
+        if strongest is not None
+        else (
+            max((sum(e.values()) / len(e) for e in league_club_elos.values() if e), default=1826.0)
+        )
+    )
+    title_probs_by_edition = {}
+    title_probs_by_country = {}
     for (edition, team), facts in sorted(teams.items()):
         ed = editions[edition]
         kind, league_level, prestige = ed[0], ed[1], ed[2]
@@ -1924,7 +1960,24 @@ def honours_of(inputs, players):
                 rank, progress = inputs["ranks"].get((edition, team)), raw_progress
             club_elos = league_club_elos.get(edition)
             if club_elos and len(club_elos) >= TOP_RIVALS_COUNT + 1 and team in club_elos:
-                factor = facteur_rivaux(team, club_elos, max_rivals_elo=max_rivals_elo or DEFAULT_MAX_RIVALS_ELO)
+                if (
+                    len(league_club_elos) == 1
+                    and league_level is not None
+                    and abs(max_league_elo - float(league_level)) < 1e-6
+                ):
+                    factor = 1.0
+                else:
+                    if edition not in title_probs_by_edition:
+                        title_probs_by_edition[edition] = preseason_title_probabilities(
+                            club_elos, nu=elo_v2.DAVIDSON_DEFAULT_NU, n_sims=2000, seed=42
+                        )
+                    factor = probabilistic_title_factor(
+                        team,
+                        club_elos,
+                        max_league_elo=max_league_elo,
+                        league_elo=league_level,
+                        probs=title_probs_by_edition[edition],
+                    )
             else:
                 factor = league_factor(league_level, strongest) if strongest is not None else 1.0
         else:
@@ -1936,9 +1989,28 @@ def honours_of(inputs, players):
                     continue
                 c_elos = country_club_elos.get(cup_country) if cup_country else None
                 if c_elos and len(c_elos) >= TOP_RIVALS_COUNT + 1:
-                    # Top-flight fairness: if winner is a lower-tier club, evaluate against top-flight #1 rivals reference.
-                    ref_team = team if team in c_elos else max(c_elos, key=lambda t: c_elos[t])
-                    factor = facteur_rivaux(ref_team, c_elos, max_rivals_elo=max_rivals_elo or DEFAULT_MAX_RIVALS_ELO)
+                    top_flight = country_leagues.get(cup_country) if cup_country else None
+                    if (
+                        len(country_club_elos) == 1
+                        and len(league_club_elos) <= 1
+                        and top_flight is not None
+                        and abs(max_league_elo - float(top_flight)) < 1e-6
+                    ):
+                        factor = 1.0
+                    else:
+                        # Top-flight fairness: if winner is a lower-tier club, evaluate against top-flight #1 club.
+                        ref_team = team if team in c_elos else max(c_elos, key=lambda t: c_elos[t])
+                        if cup_country not in title_probs_by_country:
+                            title_probs_by_country[cup_country] = preseason_title_probabilities(
+                                c_elos, nu=elo_v2.DAVIDSON_DEFAULT_NU, n_sims=2000, seed=42
+                            )
+                        factor = probabilistic_title_factor(
+                            ref_team,
+                            c_elos,
+                            max_league_elo=max_league_elo,
+                            league_elo=top_flight,
+                            probs=title_probs_by_country[cup_country],
+                        )
                 else:
                     top_flight = country_leagues.get(cup_country) if cup_country else None
                     lvl = top_flight if top_flight is not None else inputs["club_leagues"].get(team)

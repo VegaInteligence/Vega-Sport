@@ -331,7 +331,6 @@ class ModelsTest(unittest.TestCase):
                 self.assertAlmostEqual(value, level.GOAL * q0 * r_gp_sum / (q_sum + prior_q), places=3)
                 self.assertEqual(talents, [None] * 5)
                 continue
-            expected = 0.0
             for b, name in enumerate(blocks):
                 self.assertTrue(0 <= cell[1][b] <= 1260)  # the minutes of the matches that measure the block
                 if not cell[1][b]:
@@ -339,7 +338,8 @@ class ModelsTest(unittest.TestCase):
                     continue
                 bound = level.DEFENCE_BOUND if name == "defence" else level.BLOCK_BOUND
                 self.assertTrue(-bound - 1e-6 <= talents[b] <= bound + 1e-6)
-                expected += measured["prices"][position][b] * talents[b]
+            corr_r = (measured.get("block_corr") or {}).get("men", {}).get(position)
+            expected = level._apply_block_covariance(talents, measured["prices"][position], corr_r)
             self.assertAlmostEqual(value, expected, places=2)
         mean = {position: sum(values) / len(values) for position, values in by_position.items()}
         of = {r[0]: r for r in rows}
@@ -1126,14 +1126,16 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*) FROM api.award_race WHERE season_id = 2025")[0], 88)
 
     def test_60b_the_individual_part_is_the_year_s_level_without_the_year_before(self):
-        # Award v2: individual is cumulative Value Over Replacement (VOR) on the award year alone, decoupled from predictive shrinkage.
+        # Award v3 (stationary_v3): individual is zero-minutes-subsidy stationary index J_p on the award year alone,
+        # centered at 0.0 (both positive & negative values across the league) and decoupled from predictive shrinkage.
         from vega import award  # noqa: F401
 
         level = dict(self.db.execute("SELECT player_id, level FROM agg.player_level WHERE season_id = 2025").fetchall())
         rows = self.award_rows()
         self.assertEqual(set(rows), set(level))
-        self.assertTrue(all(r["individual"] > 0 for r in rows.values()))  # 14 full matches above replacement
-        self.assertTrue(any(abs(r["individual"] - level[p]) > 10.0 for p, r in rows.items()))
+        self.assertTrue(any(r["individual"] > 0 for r in rows.values()))
+        self.assertTrue(any(r["individual"] < 0 for r in rows.values()))
+        self.assertTrue(any(abs(r["individual"] - level[p]) > 1.0 for p, r in rows.items()))
 
     def test_60d_league_honours_by_the_final_table(self):
         from vega import award

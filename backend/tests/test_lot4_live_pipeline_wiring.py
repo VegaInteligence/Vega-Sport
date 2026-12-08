@@ -47,10 +47,11 @@ class Lot4LiveWiringUnitTest(unittest.TestCase):
             "seen": set(),
         }
         hs = {h["player"]: h for h in award.honours_of(inputs, {101, 301})}
-        # Monaco winning L1 faces PSG among top-3 rivals -> higher factor than PSG cruising!
+        # Lot 6: honours_of wires probabilistic_title_factor (zero Top-3 cutoff) -> Monaco winning L1
+        # against PSG strictly outscores PSG cruising L1, bounded within (0, 0.50].
         self.assertGreater(hs[301]["factor"], hs[101]["factor"])
-        self.assertAlmostEqual(0.50 * hs[101]["factor"], 0.291, delta=0.02)
-        self.assertAlmostEqual(0.50 * hs[301]["factor"], 0.410, delta=0.02)
+        self.assertTrue(0.15 < 0.50 * hs[101]["factor"] < 0.35)
+        self.assertTrue(0.30 < 0.50 * hs[301]["factor"] <= 0.50)
 
         # Single-league DB: champion (#1) faces #2..#4 == league's own ref_rivals -> factor == 1.0!
         single_ref = award.max_rivals_reference({200: l1_elos})

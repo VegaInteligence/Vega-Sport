@@ -2310,7 +2310,13 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     if award_failed is None:
         try:
             award_people = {} if partial or not level_rows else award.people_of(
-                award.individual(reading["award_cells"], level_refs, levels.people_of(reading, scored), award_matches=reading.get("award_matches")),
+                award.individual(
+                    reading["award_cells"],
+                    level_refs,
+                    levels.people_of(reading, scored),
+                    award_matches=reading.get("award_matches"),
+                    mode="stationary_v3",
+                ),
                 level_rows, scored)
             award_race_rows = award.compute(award_people, award_inputs, award_spreads)
         except MemoryError:
