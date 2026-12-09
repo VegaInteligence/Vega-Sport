@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from typing import Any
@@ -28,24 +29,15 @@ MAX_ANCHOR_DRIFT_ELO = 5.0
 OWN_TO_ELO_SCALE = 15.0     # Converts Score Vega own-delta (Elo-unit scale) -> league difficulty gap
 
 
-def solve_effective_resistance_bridge(
+def _solve_universe_bridge(
     leagues_v41: dict[int, dict[str, Any]],
     transfer_obs: list[dict[str, Any]],
     *,
-    anchor_elo: float = ANCHOR_ELO,
-    obs_sd_elo: float = TRANSFER_OBS_SD_ELO,
-    prior_sd_elo: float = V41_PRIOR_SD_ELO,
+    universe: str,
+    anchor_elo: float,
+    obs_sd_elo: float,
+    prior_sd_elo: float,
 ) -> tuple[dict[int, dict[str, Any]], float]:
-    """Solve Bayesian graph-Laplacian transfer bridge & compute Theorem 1 Effective Resistances.
-
-    Each cross-league player observation `(from_comp, to_comp, delta_own_elo, weight)` implies:
-        `E[own_after - own_before] = level(from_comp) - level(to_comp)`
-    (moving to a harder league lowers observed `own` by `level(to) - level(from)`).
-    Normal equations:
-        `(L_transfers + diag(tau_prior^{-2})) * x = b_transfers + diag(tau_prior^{-2}) * x_v41`
-    Effective resistance uncertainty:
-        `R_eff(i, anchor) = (e_i - e_anchor)^T (L + diag(tau_prior^{-2}))^{-1} (e_i - e_anchor)`
-    """
     comp_ids = sorted(leagues_v41.keys())
     if not comp_ids:
         return {}, 0.0
@@ -81,35 +73,35 @@ def solve_effective_resistance_bridge(
     x_raw = np.linalg.solve(A, rhs)
     cov_mat = np.linalg.inv(A)
 
-    # Anchor top-5 linked men's leagues mean (or highest-rated linked cohort) to preserve 1780 gauge within ±5 Elo
-    linked_men = [
-        i for i, cid in enumerate(comp_ids)
-        if leagues_v41[cid].get("linked") and leagues_v41[cid].get("universe", "men") == "men"
-    ]
+    # Anchor top-5 linked leagues in this universe: men's gauge preserves 1780.0 within ±5 Elo of v4.1;
+    # women's (or non-men's) universes preserve their own live v4.1 anchor mean independently.
+    linked_u = [i for i, cid in enumerate(comp_ids) if leagues_v41[cid].get("linked")]
     anchor_idxs = (
-        sorted(linked_men, key=lambda i: -float(leagues_v41[comp_ids[i]]["level_v41"]))[:5]
-        if linked_men
+        sorted(linked_u, key=lambda i: -float(leagues_v41[comp_ids[i]]["level_v41"]))[:5]
+        if linked_u
         else list(range(min(5, n)))
     )
     v41_anchor_mean = float(np.mean([leagues_v41[comp_ids[i]]["level_v41"] for i in anchor_idxs]))
     raw_anchor_mean = float(np.mean([x_raw[i] for i in anchor_idxs]))
-    target_anchor = anchor_elo if abs(v41_anchor_mean - anchor_elo) <= 40.0 else v41_anchor_mean
+    if universe == "men" and abs(v41_anchor_mean - anchor_elo) <= MAX_ANCHOR_DRIFT_ELO:
+        target_anchor = anchor_elo
+    else:
+        target_anchor = v41_anchor_mean
     raw_drift = raw_anchor_mean - target_anchor
-    # Clamp total gauge shift so anchor drift stays strictly <= MAX_ANCHOR_DRIFT_ELO
     x_solved = x_raw - raw_drift
     post_drift = float(np.mean([x_solved[i] for i in anchor_idxs])) - target_anchor
 
     anchor_ref_i = anchor_idxs[0]
     out: dict[int, dict[str, Any]] = {}
     for i, cid in enumerate(comp_ids):
-        # Exact Theorem 1 effective resistance relative to anchor league
+        # Exact Theorem 1 effective resistance relative to this universe's anchor league
         r_eff = float(max(0.0, cov_mat[i, i] + cov_mat[anchor_ref_i, anchor_ref_i] - 2.0 * cov_mat[i, anchor_ref_i]))
         se_elo = math.sqrt(max(1e-6, cov_mat[i, i]))
         v41 = float(leagues_v41[cid]["level_v41"])
         v5 = float(x_solved[i])
         out[cid] = {
             "competition_id": cid,
-            "universe": str(leagues_v41[cid].get("universe", "men")),
+            "universe": universe,
             "level_v5": round(v5, 3),
             "level_v41": round(v41, 3),
             "delta_elo": round(v5 - v41, 3),
@@ -121,8 +113,49 @@ def solve_effective_resistance_bridge(
     return out, round(abs(post_drift), 4)
 
 
+def solve_effective_resistance_bridge(
+    leagues_v41: dict[int, dict[str, Any]],
+    transfer_obs: list[dict[str, Any]],
+    *,
+    anchor_elo: float = ANCHOR_ELO,
+    obs_sd_elo: float = TRANSFER_OBS_SD_ELO,
+    prior_sd_elo: float = V41_PRIOR_SD_ELO,
+) -> tuple[dict[int, dict[str, Any]], float]:
+    """Solve Bayesian graph-Laplacian transfer bridge per universe & compute Theorem 1 Effective Resistances.
+
+    Each cross-league player observation `(from_comp, to_comp, implied_gap_elo, weight)` implies:
+        `E[own_after - own_before] = level(from_comp) - level(to_comp)`
+    Normal equations (solved strictly within each universe so men's & women's gauges stay isolated):
+        `(L_transfers + diag(tau_prior^{-2})) * x = b_transfers + diag(tau_prior^{-2}) * x_v41`
+    Effective resistance uncertainty:
+        `R_eff(i, anchor) = (e_i - e_anchor)^T (L + diag(tau_prior^{-2}))^{-1} (e_i - e_anchor)`
+    """
+    if not leagues_v41:
+        return {}, 0.0
+    by_univ: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
+    for cid, meta in leagues_v41.items():
+        by_univ[str(meta.get("universe", "men"))][int(cid)] = meta
+
+    merged: dict[int, dict[str, Any]] = {}
+    max_drift = 0.0
+    for univ, u_leagues in sorted(by_univ.items()):
+        u_obs = [
+            ob for ob in transfer_obs
+            if int(ob["from_comp"]) in u_leagues and int(ob["to_comp"]) in u_leagues
+        ]
+        u_out, u_drift = _solve_universe_bridge(
+            u_leagues, u_obs,
+            universe=univ, anchor_elo=anchor_elo, obs_sd_elo=obs_sd_elo, prior_sd_elo=prior_sd_elo,
+        )
+        merged.update(u_out)
+        max_drift = max(max_drift, u_drift)
+    return merged, round(max_drift, 4)
+
+
 def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
     """Solve cross-league Effective-Resistance bridge from historical player moves and persist shadow v5."""
+    from psycopg.types.json import Jsonb
+
     now_utc = now or datetime.now(timezone.utc)
     leagues_v41: dict[int, dict[str, Any]] = {}
     for cid, lvl, linked, univ in conn.execute(
@@ -133,22 +166,34 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
     if not leagues_v41:
         return {"run_id": None, "leagues_solved": 0, "transfer_edges": 0, "anchor_drift_elo": 0.0}
 
-    # Gather consecutive-season cross-league player moves with >= MIN_TRANSFER_MINUTES on both sides
-    # Derive primary league per (season_id, team_id) from core.matches (domestic leagues only)
+    # Fetch distinct seasons in agg.player_level first so core.matches is strictly partition-pruned
+    pl_seasons = [
+        int(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT season_id FROM agg.player_level WHERE team_id IS NOT NULL AND minutes >= %s AND own IS NOT NULL ORDER BY 1",
+            (MIN_TRANSFER_MINUTES,),
+        ).fetchall()
+    ]
+
+    # Derive primary league per (season_id, team_id) from partition-pruned core.matches (domestic leagues only)
     team_league: dict[tuple[int, int], int] = {}
-    for sid, tid, cid in conn.execute(
-        """SELECT DISTINCT ON (m.season_id, t.team_id)
-                  m.season_id, t.team_id, cs.competition_id
-           FROM core.matches m
-           JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
-             AND cs.archive_key IS NULL AND cs.cup_key IS NULL
-           JOIN core.competitions c ON c.id = cs.competition_id AND c.kind = 'league'
-           CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
-           WHERE m.status = 'finished' AND t.team_id IS NOT NULL
-           GROUP BY m.season_id, t.team_id, cs.competition_id
-           ORDER BY m.season_id, t.team_id, count(*) DESC"""
-    ).fetchall():
-        team_league[(int(sid), int(tid))] = int(cid)
+    if pl_seasons:
+        for sid, tid, cid in conn.execute(
+            """SELECT DISTINCT ON (m.season_id, t.team_id)
+                      m.season_id, t.team_id, cs.competition_id
+               FROM core.matches m
+               JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                 AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+               JOIN core.competitions c ON c.id = cs.competition_id AND c.kind = 'league'
+               CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) t(team_id)
+               WHERE m.season_id = ANY(%s::smallint[])
+                 AND m.status = 'finished'
+                 AND t.team_id IS NOT NULL
+               GROUP BY m.season_id, t.team_id, cs.competition_id
+               ORDER BY m.season_id, t.team_id, count(*) DESC""",
+            (pl_seasons,),
+        ).fetchall():
+            team_league[(int(sid), int(tid))] = int(cid)
 
     player_hist: dict[int, list[tuple[int, int, float, float]]] = defaultdict(list)
     for pid, sid, tid, mins, own in conn.execute(
@@ -165,7 +210,7 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
     transfer_obs: list[dict[str, Any]] = []
     for rows in player_hist.values():
         for (s0, c0, m0, o0), (s1, c1, m1, o1) in zip(rows, rows[1:]):
-            if s1 - s0 == 1 and c0 != c1:
+            if s1 - s0 == 1 and c0 != c1 and leagues_v41[c0]["universe"] == leagues_v41[c1]["universe"]:
                 w = min(m0, m1) / 1800.0
                 transfer_obs.append({
                     "from_comp": c0,
@@ -175,10 +220,16 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
                 })
 
     solved, drift = solve_effective_resistance_bridge(leagues_v41, transfer_obs)
+    fp_hasher = hashlib.sha256()
+    fp_hasher.update(json.dumps({"anchor_elo": ANCHOR_ELO, "drift": drift, "edges": len(transfer_obs)}, sort_keys=True).encode("utf-8"))
+    for cid in sorted(solved.keys()):
+        fp_hasher.update((json.dumps(solved[cid], sort_keys=True) + "\n").encode("utf-8"))
+    content_fingerprint = fp_hasher.hexdigest()
+    meta_cfg = {"content_fingerprint": content_fingerprint, "obs_sd_elo": TRANSFER_OBS_SD_ELO, "prior_sd_elo": V41_PRIOR_SD_ELO}
 
     with conn.transaction():
         existing = conn.execute(
-            """SELECT id, leagues_solved, transfer_edges
+            """SELECT id, leagues_solved, transfer_edges, config_json ->> 'content_fingerprint'
                FROM agg.league_v5_shadow_runs
                WHERE version = %s AND status = 'published'
                ORDER BY id DESC LIMIT 1""",
@@ -188,6 +239,7 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
             existing is not None
             and existing[1] == len(solved)
             and existing[2] == len(transfer_obs)
+            and existing[3] == content_fingerprint
         )
         if same_run:
             run_id = int(existing[0])
@@ -199,10 +251,10 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
             run_id = int(
                 conn.execute(
                     """INSERT INTO agg.league_v5_shadow_runs
-                         (version, status, anchor_elo, leagues_solved, transfer_edges, anchor_drift_elo, started_at, finished_at)
-                       VALUES (%s, 'published', %s, %s, %s, %s, %s, clock_timestamp())
+                         (version, status, anchor_elo, leagues_solved, transfer_edges, anchor_drift_elo, config_json, started_at, finished_at)
+                       VALUES (%s, 'published', %s, %s, %s, %s, %s, %s, clock_timestamp())
                        RETURNING id""",
-                    (MODEL_VERSION, ANCHOR_ELO, len(solved), len(transfer_obs), drift, now_utc),
+                    (MODEL_VERSION, ANCHOR_ELO, len(solved), len(transfer_obs), drift, Jsonb(meta_cfg), now_utc),
                 ).fetchone()[0]
             )
 
@@ -218,9 +270,11 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
                      effective_resistance = EXCLUDED.effective_resistance,
                      se_elo = EXCLUDED.se_elo, transfer_links = EXCLUDED.transfer_links,
                      linked = EXCLUDED.linked, run_id = EXCLUDED.run_id, updated_at = now()
-                   WHERE l.level_v5 IS DISTINCT FROM EXCLUDED.level_v5
-                      OR l.se_elo IS DISTINCT FROM EXCLUDED.se_elo
-                      OR l.transfer_links IS DISTINCT FROM EXCLUDED.transfer_links""",
+                   WHERE (l.universe, l.level_v5, l.level_v41, l.delta_elo,
+                          l.effective_resistance, l.se_elo, l.transfer_links, l.linked)
+                      IS DISTINCT FROM
+                         (EXCLUDED.universe, EXCLUDED.level_v5, EXCLUDED.level_v41, EXCLUDED.delta_elo,
+                          EXCLUDED.effective_resistance, EXCLUDED.se_elo, EXCLUDED.transfer_links, EXCLUDED.linked)""",
                 [
                     (
                         r["competition_id"], r["universe"], r["level_v5"], r["level_v41"], r["delta_elo"],
@@ -233,6 +287,7 @@ def refresh_shadow(conn, *, now: datetime | None = None) -> dict[str, Any]:
     return {
         "run_id": run_id,
         "reused_run": same_run,
+        "content_fingerprint": content_fingerprint,
         "leagues_solved": len(solved),
         "transfer_edges": len(transfer_obs),
         "anchor_drift_elo": drift,

@@ -69,6 +69,21 @@ class ScoreV12AndLeagueV5UnitTest(unittest.TestCase):
         self.assertGreater(gap_rich, gap_sparse)
         self.assertGreater(gap_rich, 130.0)
 
+    def test_universe_isolation_and_tie_aware_spearman(self):
+        # Women's league gauge must stay completely isolated from men's transfer bridge
+        leagues = {
+            1: {"level_v41": 1820.0, "linked": True, "universe": "men"},
+            2: {"level_v41": 1740.0, "linked": True, "universe": "men"},
+            10: {"level_v41": 1520.0, "linked": True, "universe": "women"},
+        }
+        obs = [{"from_comp": 2, "to_comp": 1, "implied_gap_elo": 220.0, "weight": 1.0} for _ in range(15)]
+        sol, drift = league_v5_shadow.solve_effective_resistance_bridge(leagues, obs)
+        self.assertLessEqual(drift, league_v5_shadow.MAX_ANCHOR_DRIFT_ELO)
+        self.assertAlmostEqual(sol[10]["level_v5"], 1520.0, places=3)
+        self.assertEqual(sol[10]["delta_elo"], 0.0)
+        # Exact tie-aware Spearman
+        self.assertEqual(score_v12_shadow._spearman_corr([1.0, 2.0, 2.0, 4.0], [1.0, 2.0, 2.0, 4.0]), 1.0)
+
 
 DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
 
@@ -176,6 +191,23 @@ class ScoreV12LeagueV5PgE2ETest(unittest.TestCase):
         self.assertAlmostEqual(float(self.x("SELECT level FROM agg.league_levels WHERE competition_id = %s", (c1,)).fetchone()[0]), 1820.0, places=3)
         rep_lv = league_v5_shadow.compare_league_v5_vs_v41(self.db)
         self.assertEqual(len(rep_lv["leagues"]), 2)
+
+        # Changing a value with identical player/league counts must mint a new run via content_fingerprint
+        # and update changed rows while preserving xmin on untouched rows.
+        xmin_p3_before = self.x("SELECT xmin::text FROM agg.player_level_v12_shadow WHERE season_id = 2024 AND player_id = %s", (p3,)).fetchone()[0]
+        self.x("UPDATE agg.player_lem_season SET epv_def_eb_per_100 = 0.25 WHERE season_id = 2024 AND player_id = %s", (p1,))
+        sv3 = score_v12_shadow.refresh_shadow(self.db, 2024, now=now_t)
+        self.assertFalse(sv3["reused_run"])
+        self.assertNotEqual(sv3["run_id"], sv1["run_id"])
+        self.assertEqual(
+            xmin_p3_before,
+            self.x("SELECT xmin::text FROM agg.player_level_v12_shadow WHERE season_id = 2024 AND player_id = %s", (p3,)).fetchone()[0],
+        )
+
+        self.x("UPDATE agg.player_level SET own = 0.5 WHERE season_id = 2024 AND player_id = %s", (p1,))
+        lv3 = league_v5_shadow.refresh_shadow(self.db, now=now_t)
+        self.assertFalse(lv3["reused_run"])
+        self.assertNotEqual(lv3["run_id"], lv1["run_id"])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from typing import Any
@@ -70,11 +71,28 @@ def _zscore_by_group(
     return out
 
 
+def _avg_ranks(vals: np.ndarray) -> np.ndarray:
+    """Exact tie-aware average ranks in pure NumPy."""
+    n = len(vals)
+    order = np.argsort(vals, kind="mergesort")
+    sorted_v = vals[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_v[j] == sorted_v[i]:
+            j += 1
+        avg_r = 0.5 * (i + j - 1)
+        ranks[order[i:j]] = avg_r
+        i = j
+    return ranks
+
+
 def _spearman_corr(a: list[float], b: list[float]) -> float | None:
     if len(a) < 3:
         return None
-    ra = np.argsort(np.argsort(np.asarray(a, dtype=np.float64))).astype(np.float64)
-    rb = np.argsort(np.argsort(np.asarray(b, dtype=np.float64))).astype(np.float64)
+    ra = _avg_ranks(np.asarray(a, dtype=np.float64))
+    rb = _avg_ranks(np.asarray(b, dtype=np.float64))
     if float(np.std(ra)) < 1e-12 or float(np.std(rb)) < 1e-12:
         return None
     return round(float(np.corrcoef(ra, rb)[0, 1]), 5)
@@ -166,7 +184,11 @@ def compute_shadow_v12_scores(
             # Pillar 1 blends non-shot Arrival EB (0.65) + PLR xG per 90 (0.35) — zero shot double-counting!
             p_arr_z = 0.65 * z_ns_arr[pid] + 0.35 * z_plr_xg.get(pid, 0.0)
             p_exec_z = z_exec.get(pid, 0.0)
-            p_def_z = z_def.get(pid, 0.0)
+            live_def_z = r.get("live_def_z")
+            if live_def_z is not None and math.isfinite(float(live_def_z)):
+                p_def_z = 0.50 * z_def.get(pid, 0.0) + 0.50 * float(np.clip(float(live_def_z), -3.5, 3.5))
+            else:
+                p_def_z = z_def.get(pid, 0.0)
             w_a, w_e, w_d = PILLAR_WEIGHTS.get(pos, (0.50, 0.15, 0.35))
             comb_z = w_a * p_arr_z + w_e * p_exec_z + w_d * p_def_z
             lem_own_equiv = grp_own_mu[grp] + comb_z * grp_own_sd[grp]
@@ -175,7 +197,7 @@ def compute_shadow_v12_scores(
             # Zero-cliff fallback to exact live Score Vega v11
             own_v12 = live_own
 
-        level_v12 = own_v12 + club_v11 if has_lem else live_lvl
+        level_v12 = (live_lvl + (own_v12 - live_own)) if has_lem else live_lvl
         score_v12 = _score_from_level(level_v12) if has_lem else live_score
         computed.append({
             "player_id": pid,
@@ -240,12 +262,16 @@ def refresh_shadow(conn, season_id: int, *, now: datetime | None = None) -> dict
             "eligible": bool(r[4]), "linked": bool(r[5]), "minutes": float(r[6]),
             "own": float(r[7]), "club": float(r[8]), "level": float(r[9]),
             "score": float(r[10]), "rank": int(r[11]),
+            "live_def_z": float(r[12]) if r[12] is not None else None,
         }
         for r in conn.execute(
-            """SELECT player_id, team_id, position, universe, eligible, linked, minutes::float8,
-                      own::float8, club::float8, level::float8, score::float8, rank
-               FROM agg.player_level
-               WHERE season_id = %s::smallint""",
+            """SELECT pl.player_id, pl.team_id, pl.position, pl.universe, pl.eligible, pl.linked, pl.minutes::float8,
+                      pl.own::float8, pl.club::float8, pl.level::float8, pl.score::float8, pl.rank,
+                      plp.defence::float8
+               FROM agg.player_level pl
+               LEFT JOIN agg.player_level_positions plp
+                 ON plp.season_id = pl.season_id AND plp.player_id = pl.player_id AND plp.position = pl.position
+               WHERE pl.season_id = %s::smallint""",
             (sid,),
         ).fetchall()
     ]
@@ -287,11 +313,34 @@ def refresh_shadow(conn, season_id: int, *, now: datetime | None = None) -> dict
 
     rows_v12, spearman = compute_shadow_v12_scores(live_rows, lem_by_pid, shot_by_pid)
     lem_covered = sum(1 for r in rows_v12 if r["has_lem_coverage"])
-    cfg_payload = {"lem_blend_alpha": LEM_BLEND_ALPHA, "min_lem_actions": MIN_LEM_ACTIONS, "finishing_prior_shots": FINISHING_RESIDUAL_PRIOR_SHOTS}
+    sorted_rows = sorted(rows_v12, key=lambda r: int(r["player_id"]))
+    fp_hasher = hashlib.sha256()
+    fp_hasher.update(
+        json.dumps(
+            {
+                "lem_run_id": lem_run_id,
+                "lem_blend_alpha": LEM_BLEND_ALPHA,
+                "min_lem_actions": MIN_LEM_ACTIONS,
+                "finishing_prior_shots": FINISHING_RESIDUAL_PRIOR_SHOTS,
+                "spearman": spearman,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    for r in sorted_rows:
+        fp_hasher.update((json.dumps(r, sort_keys=True) + "\n").encode("utf-8"))
+    content_fingerprint = fp_hasher.hexdigest()
+    cfg_payload = {
+        "lem_blend_alpha": LEM_BLEND_ALPHA,
+        "min_lem_actions": MIN_LEM_ACTIONS,
+        "finishing_prior_shots": FINISHING_RESIDUAL_PRIOR_SHOTS,
+        "content_fingerprint": content_fingerprint,
+    }
 
     with conn.transaction():
         existing = conn.execute(
-            """SELECT id, lem_run_id, players_scored, lem_covered_players
+            """SELECT id, lem_run_id, players_scored, lem_covered_players,
+                      config_json ->> 'content_fingerprint'
                FROM agg.level_v12_shadow_runs
                WHERE season_id = %s::smallint AND version = %s AND status = 'published'
                ORDER BY id DESC LIMIT 1""",
@@ -302,6 +351,7 @@ def refresh_shadow(conn, season_id: int, *, now: datetime | None = None) -> dict
             and existing[1] == lem_run_id
             and existing[2] == len(rows_v12)
             and existing[3] == lem_covered
+            and existing[4] == content_fingerprint
         )
         if same_run:
             run_id = int(existing[0])
@@ -343,10 +393,17 @@ def refresh_shadow(conn, season_id: int, *, now: datetime | None = None) -> dict
                      live_score_v11 = EXCLUDED.live_score_v11, live_rank_v11 = EXCLUDED.live_rank_v11,
                      score_delta = EXCLUDED.score_delta, rank_delta = EXCLUDED.rank_delta,
                      run_id = EXCLUDED.run_id, updated_at = now()
-                   WHERE s.score_v12 IS DISTINCT FROM EXCLUDED.score_v12
-                      OR s.rank_v12 IS DISTINCT FROM EXCLUDED.rank_v12
-                      OR s.has_lem_coverage IS DISTINCT FROM EXCLUDED.has_lem_coverage
-                      OR s.live_score_v11 IS DISTINCT FROM EXCLUDED.live_score_v11""",
+                   WHERE (s.team_id, s.position, s.universe, s.eligible, s.linked, s.minutes,
+                          s.has_lem_coverage, s.pillar_arrival_z, s.pillar_execution_z, s.pillar_defence_z,
+                          s.gk_psxg_fisher_z, s.own_v12, s.club_v11, s.level_v12, s.score_v12,
+                          s.rank_v12, s.position_rank_v12, s.live_score_v11, s.live_rank_v11,
+                          s.score_delta, s.rank_delta)
+                      IS DISTINCT FROM
+                         (EXCLUDED.team_id, EXCLUDED.position, EXCLUDED.universe, EXCLUDED.eligible, EXCLUDED.linked, EXCLUDED.minutes,
+                          EXCLUDED.has_lem_coverage, EXCLUDED.pillar_arrival_z, EXCLUDED.pillar_execution_z, EXCLUDED.pillar_defence_z,
+                          EXCLUDED.gk_psxg_fisher_z, EXCLUDED.own_v12, EXCLUDED.club_v11, EXCLUDED.level_v12, EXCLUDED.score_v12,
+                          EXCLUDED.rank_v12, EXCLUDED.position_rank_v12, EXCLUDED.live_score_v11, EXCLUDED.live_rank_v11,
+                          EXCLUDED.score_delta, EXCLUDED.rank_delta)""",
                 [
                     (
                         sid, r["player_id"], r["team_id"], r["position"], r["universe"], r["eligible"], r["linked"],
@@ -362,6 +419,7 @@ def refresh_shadow(conn, season_id: int, *, now: datetime | None = None) -> dict
     return {
         "run_id": run_id,
         "reused_run": same_run,
+        "content_fingerprint": content_fingerprint,
         "players_scored": len(rows_v12),
         "lem_covered_players": lem_covered,
         "spearman_vs_v11": spearman,

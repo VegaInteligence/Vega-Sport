@@ -62,6 +62,7 @@ CREATE TABLE agg.league_v5_shadow_runs (
   leagues_solved integer NOT NULL DEFAULT 0,
   transfer_edges integer NOT NULL DEFAULT 0,
   anchor_drift_elo real NOT NULL DEFAULT 0.0,
+  config_json jsonb NOT NULL DEFAULT '{}'::jsonb,
   started_at timestamptz NOT NULL DEFAULT now(),
   finished_at timestamptz
 );
