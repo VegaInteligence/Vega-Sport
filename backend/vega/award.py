@@ -730,7 +730,7 @@ def individual(cells, refs, people, award_matches=None, *, mode="stationary_v3")
         # so positive/negative matches in the same translation band cancel neutrally without Jensen drag
         # (02-ballon-dor.md §2.B & §2.E). Track sum(w) and sum(w^2) for true Kish n_eff = (sum w)^2 / sum(w^2).
         v_by_prg = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
-        tau_by_group = {}
+        tau_acc_by_prg = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0.0])))
         w_by_pr = defaultdict(lambda: defaultdict(float))
         w_sq_by_pr = defaultdict(lambda: defaultdict(float))
         pos_mins = defaultdict(lambda: defaultdict(float))
@@ -747,16 +747,20 @@ def individual(cells, refs, people, award_matches=None, *, mode="stationary_v3")
             stakes = float(m.get("stakes", 1.0))
             env_elo = m.get("env_elo")
             if env_elo is not None:
-                grp = round(float(env_elo) / 25.0) * 25.0
-                tau_by_group.setdefault(grp, unified_engine.league_translation(grp))
+                ef = float(env_elo)
+                grp = round(ef / 25.0) * 25.0
+                tau_m = unified_engine.league_translation(ef)
             else:
                 grp = None
-                tau_by_group.setdefault(None, 1.0)
+                tau_m = 1.0
             pos_mins[p][pos] += mins
             team_mins[p][m["team_id"]] += mins
             wm = stakes * (mins / 90.0)
             w_by_pr[p][pos] += wm
             w_sq_by_pr[p][pos] += wm * wm
+            t_acc = tau_acc_by_prg[p][pos][grp]
+            t_acc[0] += wm * tau_m
+            t_acc[1] += wm
             if pos == level.GOALKEEPER:
                 gp = m.get("goals_prevented")
                 gk_mins[p][0] += mins
@@ -787,7 +791,8 @@ def individual(cells, refs, people, award_matches=None, *, mode="stationary_v3")
             for pos, by_grp in by_pos.items():
                 total_v = 0.0
                 for grp, raw_sum in by_grp.items():
-                    tg = tau_by_group[grp]
+                    t_num, t_den = tau_acc_by_prg[p][pos][grp]
+                    tg = (t_num / t_den) if t_den > 0.0 else 1.0
                     total_v += tg * max(raw_sum, 0.0) + min(raw_sum, 0.0)
                 v_by_pr[p][pos] = total_v
         # Calibrate role denominators strictly on men's reference pool (falling back to all men,

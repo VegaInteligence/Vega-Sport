@@ -320,7 +320,7 @@ class ScoringMathematicalCoherenceTest(unittest.TestCase):
         }
         people = {
             p: {"position": level.WINGER, "universe": "men", "reference": True, "eligible": True, "linked": True, "top_division": True, "measured": True}
-            for p in (1, 2, 3, 4)
+            for p in (1, 2, 3, 4, 5)
         }
         matches = [
             {"player_id": 1, "team_id": 10, "position": level.WINGER, "minutes": 900.0, "scores": [5.0, 0.0, 0.0, 0.0, 0.0], "stakes": 1.0, "env_elo": 1780.0},
@@ -330,10 +330,13 @@ class ScoringMathematicalCoherenceTest(unittest.TestCase):
             {"player_id": 3, "team_id": 20, "position": level.WINGER, "minutes": 90.0, "scores": [-5.0, 0.0, 0.0, 0.0, 0.0], "stakes": 1.0, "env_elo": 1521.0},
             # Player 4 tiny 5-minute cameo with huge per-90 rate -> filtered out of s95 calibration
             {"player_id": 4, "team_id": 10, "position": level.WINGER, "minutes": 5.0, "scores": [10.0, 0.0, 0.0, 0.0, 0.0], "stakes": 1.0, "env_elo": 1780.0},
+            # Player 5 identical to Player 1 except in MLS (1521) -> exact tau(1521) = 0.55974 (NOT rounded bucket tau(1525))!
+            {"player_id": 5, "team_id": 20, "position": level.WINGER, "minutes": 900.0, "scores": [5.0, 0.0, 0.0, 0.0, 0.0], "stakes": 1.0, "env_elo": 1521.0},
         ]
         res = award.individual({}, refs, people, award_matches=matches, mode="stationary_v3")
         self.assertAlmostEqual(res[1]["individual"], res[2]["individual"], places=9)
         self.assertAlmostEqual(res[3]["individual"], 0.0, places=9)
+        self.assertAlmostEqual(res[5]["individual"] / res[1]["individual"], ue.league_translation(1521.0), places=6)
         self.assertIn("partial_block_imputation", award._INDIVIDUAL_SETTINGS_KEYS)
         self.assertIn("stationary_group_tau", award._INDIVIDUAL_SETTINGS_KEYS)
 
