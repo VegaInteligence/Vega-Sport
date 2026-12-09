@@ -473,8 +473,12 @@ class ScoringCoherencePgE2ETest(unittest.TestCase):
 
     def test_pg_2_award_refactored_queries_except_all_parity_and_explain_zero_temp_spill(self):
         # Seed minimal multi-season fixtures covering season 2024 and 2025, finished + awarded + international ET + SEEN.
+        from vega.store import Store
+
         self.x("INSERT INTO core.countries(code, name_fr) VALUES ('ENG', 'Angleterre') ON CONFLICT DO NOTHING")
-        self.x("INSERT INTO core.seasons(id, label) VALUES (2024, '2024/2025'), (2025, '2025/2026') ON CONFLICT DO NOTHING")
+        with self.db.transaction():
+            Store(self.db).season("2024/2025")
+            Store(self.db).season("2025/2026")
         c_lg = self.x("INSERT INTO core.competitions(name, country_code, kind) VALUES ('Parity League', 'ENG', 'league') RETURNING id").fetchone()[0]
         c_in = self.x("INSERT INTO core.competitions(name, kind) VALUES ('Parity UCL', 'international') RETURNING id").fetchone()[0]
         cs_lg = self.x("INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2024) RETURNING id", (c_lg,)).fetchone()[0]

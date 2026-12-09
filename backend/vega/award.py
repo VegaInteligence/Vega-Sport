@@ -829,16 +829,17 @@ def individual(cells, refs, people, award_matches=None, *, mode="stationary_v3")
                 lams = [float(refs["lam"].get((pos, b), level.DEFAULT_LAMBDA)) for b in range(level.NB)] if isinstance(refs.get("lam"), dict) else []
                 lam_r = (sum(lams) / len(lams)) if lams else float(level.DEFAULT_LAMBDA)
             lambda_by_role[pos] = lam_r
-            # Filter out tiny cameos (< max(1.0, 0.5 * median)) before estimating upper-tail P95 rate
-            # (02-ballon-dor.md §2.F); use positive tail Q_0.95 / 1.644854, falling back to |v|/vol only
-            # when no positive player exists in a tiny synthetic fixture.
+            # Filter out tiny cameos (< max(1.0, 0.5 * median)) before estimating the cohort's P95 rate
+            # over ALL eligible signed rates (02-ballon-dor.md §2.F: Q_0.95(R_r) / 1.644854; never filter
+            # out negative rates before taking the 95th percentile, which would estimate Q_0.975 instead).
             min_vol = max(1.0, 0.5 * med_vol)
             eligible_pairs = [(p, vol) for p, vol in pool_pairs if vol >= min_vol] or pool_pairs
-            pos_rates = sorted(v_by_pr[p][pos] / vol for p, vol in eligible_pairs if v_by_pr[p][pos] > 0.0)
-            if pos_rates:
-                s95_emp = pos_rates[int(0.95 * (len(pos_rates) - 1))] / 1.644854
+            signed_rates = sorted(v_by_pr[p][pos] / vol for p, vol in eligible_pairs)
+            q95 = signed_rates[int(0.95 * (len(signed_rates) - 1))] if signed_rates else 0.0
+            if q95 > 0.0:
+                s95_emp = q95 / 1.644854
             else:
-                abs_rates = sorted(abs(v_by_pr[p][pos]) / vol for p, vol in eligible_pairs if abs(v_by_pr[p][pos]) > 0.0)
+                abs_rates = sorted(abs(r) for r in signed_rates if r != 0.0)
                 s95_emp = (abs_rates[int(0.95 * (len(abs_rates) - 1))] / 1.644854) if abs_rates else 1.0
             # Current-season empirical s95_emp already includes the season-stage noise factor
             # sqrt((1 + lam/(90*bar_neff)) / (1 + lam/(90*D0))); convert to D0-equivalent so
