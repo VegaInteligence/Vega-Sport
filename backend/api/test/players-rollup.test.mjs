@@ -355,23 +355,87 @@ test("single-pass main_role + lazy identity fallback: bidirectional EXCEPT ALL p
   const benchIds = benchBody.data.players.map((p) => p.id);
   assert.ok(benchIds.includes("p_v0000106") && benchIds.includes("p_aaaab7"), `bench-only players must match group=M via lazy fallback, got ${benchIds}`);
 
-  // 3. EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on cohort & ranking queries: 0 Temp Written Blocks, single-pass WindowAgg (loops <= 1).
-  for (const qs of [
-    "season=2025/2026&leagues=all&detail=profile&whole=1&minutes=0&minTotalMinutes=60&teams=t_aaaaa1,t_aaaaa2&group=O&basis=total&sort=name&direction=asc",
-    "season=2025/2026&leagues=all&minutes=30&minTotalMinutes=60&group=O&ranking=grade&limit=20",
-  ]) {
-    const params = new URLSearchParams(qs);
-    const filters = parsePlayerRead(params);
-    const { sql, values } = playerRollupQuery(filters, params, editions, { includePower: false });
-    const [row] = await context.reader.read(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sql}`, values);
-    const plan = row["QUERY PLAN"][0].Plan;
-    assert.equal(plan["Temp Written Blocks"] || 0, 0, `${qs}: expected 0 Temp Written Blocks`);
-    let maxWinLoops = 0;
-    const walk = (node) => {
-      if (node["Node Type"] === "WindowAgg") maxWinLoops = Math.max(maxWinLoops, node["Actual Loops"] || 0);
-      for (const child of node.Plans || []) walk(child);
-    };
-    walk(plan);
-    assert.ok(maxWinLoops <= 1, `${qs}: main_role WindowAgg must execute at most once (got loops=${maxWinLoops})`);
+  // 3. EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on cohort & ranking queries with unrelated-season noise:
+  //    assert 0 Temp Written Blocks, single-pass WindowAgg (loops <= 1), and bounded indexed scans
+  //    that prune unrelated-season rows on agg.player_list_editions / agg.player_list_positions.
+  const NOISE_SEASON = 2024,
+    NOISE_EDITION = 9901,
+    NOISE_ROWS = 400;
+  await owner.query("INSERT INTO core.seasons(id,label) VALUES ($1,'2024/2025') ON CONFLICT DO NOTHING", [NOISE_SEASON]);
+  await owner.query(
+    `INSERT INTO core.competition_seasons(id,competition_id,season_id,native_label,is_current)
+     VALUES ($1,9001,$2,'2024/2025',false) ON CONFLICT DO NOTHING`,
+    [NOISE_EDITION, NOISE_SEASON],
+  );
+  await owner.query(
+    `INSERT INTO core.players(id,name)
+     SELECT 90000 + g, 'Noise Player ' || g FROM generate_series(1, $1) g ON CONFLICT DO NOTHING`,
+    [NOISE_ROWS],
+  );
+  await owner.query(
+    `INSERT INTO agg.player_list_editions (
+       competition_season_id,player_id,season_id,matches,total_minutes,unknown_matches,starts,known_starts,identity_match_id,
+       goals_count,assists_count,xg_count,npxg_count,xgot_count,xa_count,shots_count,shots_on_target_count,
+       touches_box_count,chances_created_count,big_chances_created_count,passes_final_third_count,dribbles_count,
+       touches_count,passes_accurate_count,passes_attempted_count,duels_won_count,duels_lost_count,tackles_count,
+       interceptions_count,recoveries_count,clearances_count,defensive_actions_count,blocks_count,saves_count,
+       goals_prevented_count,pass_accuracy_count,duel_rate_count)
+     SELECT $1, 90000 + g, $2, 10, 900, 0, 10, 10, 9011,
+       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+     FROM generate_series(1, $3) g`,
+    [NOISE_EDITION, NOISE_SEASON, NOISE_ROWS],
+  );
+  await owner.query(
+    `INSERT INTO agg.player_list_positions(competition_season_id,player_id,position_number,season_id,minutes,first_order)
+     SELECT $1, 90000 + g, 91, $2, 900, g FROM generate_series(1, $3) g`,
+    [NOISE_EDITION, NOISE_SEASON, NOISE_ROWS],
+  );
+  await owner.query(
+    `INSERT INTO agg.player_list_teams(competition_season_id,player_id,team_id,season_id,first_order)
+     SELECT $1, 90000 + g, 1, $2, g FROM generate_series(1, $3) g`,
+    [NOISE_EDITION, NOISE_SEASON, NOISE_ROWS],
+  );
+  await owner.query("ANALYZE agg.player_list_editions, agg.player_list_positions, agg.player_list_teams");
+  try {
+    for (const qs of [
+      "season=2025/2026&leagues=all&detail=profile&whole=1&minutes=0&minTotalMinutes=60&teams=t_aaaaa1,t_aaaaa2&group=O&basis=total&sort=name&direction=asc",
+      "season=2025/2026&leagues=all&minutes=30&minTotalMinutes=60&group=O&ranking=grade&limit=20",
+    ]) {
+      const params = new URLSearchParams(qs);
+      const filters = parsePlayerRead(params);
+      const { sql, values } = playerRollupQuery(filters, params, editions, { includePower: false });
+      const [row] = await context.reader.read(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sql}`, values);
+      const plan = row["QUERY PLAN"][0].Plan;
+      assert.equal(plan["Temp Written Blocks"] || 0, 0, `${qs}: expected 0 Temp Written Blocks`);
+      let maxWinLoops = 0,
+        posRowsScanned = 0,
+        edRowsScanned = 0;
+      const seqScans = [];
+      const walk = (node) => {
+        if (node["Node Type"] === "WindowAgg") maxWinLoops = Math.max(maxWinLoops, node["Actual Loops"] || 0);
+        const rel = node["Relation Name"];
+        const scanned = ((node["Actual Rows"] || 0) + (node["Rows Removed by Filter"] || 0)) * (node["Actual Loops"] || 0);
+        if (rel === "player_list_positions") {
+          posRowsScanned += scanned;
+          if (node["Node Type"] === "Seq Scan") seqScans.push(rel);
+        }
+        if (rel === "player_list_editions") {
+          edRowsScanned += scanned;
+          if (node["Node Type"] === "Seq Scan") seqScans.push(rel);
+        }
+        for (const child of node.Plans || []) walk(child);
+      };
+      walk(plan);
+      assert.ok(maxWinLoops <= 1, `${qs}: main_role WindowAgg must execute at most once (got loops=${maxWinLoops})`);
+      assert.deepEqual(seqScans, [], `${qs}: rollup tables must use indexed season_id scans, not Seq Scan`);
+      assert.ok(posRowsScanned < 100, `${qs}: player_list_positions scanned ${posRowsScanned} rows (must prune ${NOISE_ROWS} noise-season rows)`);
+      assert.ok(edRowsScanned < 100, `${qs}: player_list_editions scanned ${edRowsScanned} rows (must prune ${NOISE_ROWS} noise-season rows and skip eager identities)`);
+    }
+  } finally {
+    await owner.query("DELETE FROM agg.player_list_positions WHERE competition_season_id=$1", [NOISE_EDITION]);
+    await owner.query("DELETE FROM agg.player_list_teams WHERE competition_season_id=$1", [NOISE_EDITION]);
+    await owner.query("DELETE FROM agg.player_list_editions WHERE competition_season_id=$1", [NOISE_EDITION]);
+    await owner.query("DELETE FROM core.competition_seasons WHERE id=$1", [NOISE_EDITION]);
+    await owner.query("DELETE FROM core.players WHERE id BETWEEN 90001 AND $1", [90000 + NOISE_ROWS]);
   }
 });
