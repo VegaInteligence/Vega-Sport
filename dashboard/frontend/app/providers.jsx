@@ -3,6 +3,7 @@ import React, { useLayoutEffect, useMemo, useRef } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import { FootballProvider, useFootball } from "../src/hooks/FootballContext.jsx";
 import { StaticRenderContext, useStaticQuery } from "../src/hooks/useStaticRender.js";
+import { EntityRouteContext } from "../src/hooks/useEntityRoute.js";
 import { ResearchProvider } from "../src/hooks/ResearchContext.jsx";
 import { publicPathname, routeEntitySegment, routeExists, routeNeedsSeason } from "../src/services/route-data.js";
 import ResourceBootstrap from "../src/components/ResourceBootstrap.jsx";
@@ -52,7 +53,7 @@ function routeHasServerBootstrap(rawPathname, params) {
  *   the shared cache and (only on cold SSR hydration before the persistent provider has `manifest`)
  *   provides the initial request-scoped SSR context for zero-skeleton byte-0 paint.
  */
-export default function Providers({ children, bootstrap, home = false, scoped = false, renderedAt = null }) {
+export default function Providers({ children, bootstrap, home = false, scoped = false, entity = false, renderedAt = null }) {
   const rawPathname = usePathname();
   const pathname = publicPathname(rawPathname);
   // A static page (renderedAt given by its route): hydrate as its HTML was made, without the query (GH #439).
@@ -63,7 +64,10 @@ export default function Providers({ children, bootstrap, home = false, scoped = 
         {children}
       </BootstrapSeed>
     );
-    return staticRender ? <StaticRenderContext.Provider value={staticRender}>{seed}</StaticRenderContext.Provider> : seed;
+    // A player's, a club's or a match's own page (`entity`) tells its bars so: the path cannot, it differs
+    // between Vercel's render and the browser's (src/hooks/useEntityRoute.js).
+    const page = entity ? <EntityRouteContext.Provider value={true}>{seed}</EntityRouteContext.Provider> : seed;
+    return staticRender ? <StaticRenderContext.Provider value={staticRender}>{page}</StaticRenderContext.Provider> : page;
   }
   useBackMemory();
   if (!routeExists(pathname)) return children;

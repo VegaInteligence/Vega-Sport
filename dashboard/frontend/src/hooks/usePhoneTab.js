@@ -6,6 +6,7 @@ import { pageIdentity } from "../services/back-navigation.js";
 import { isRootPage, subscribeTab, visit } from "../services/tab-memory.js";
 import { currentSection } from "../components/navigation.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useEntityRoute } from "./useEntityRoute.js";
 
 /* Set by the browser's back and forward buttons, read by the next page's visit. */
 let traversed = false;
@@ -93,9 +94,12 @@ export function usePhoneTab() {
   const { lang } = useI18n();
   const internal = usePathname();
   const path = publicPathname(internal);
-  // A player's, a club's or a match's own page (its id in the path the router serves).
-  const entity = Boolean(routeEntitySegment(internal));
+  const entityRoute = useEntityRoute();
   const [search, setSearch] = useState(null);
+  // A player's, a club's or a match's own page: its id in the path the router serves (Vercel's render only) or,
+  // until the address's query is read, the page's own word (the server and the browser's first render alike).
+  const entity =
+    Boolean(routeEntitySegment(internal)) || (entityRoute && search === null);
   const section = toPhoneSection(currentSection(path));
   const root = !entity && isRootPage(path, search || "");
   const [active, setActive] = useState(section || "overview");

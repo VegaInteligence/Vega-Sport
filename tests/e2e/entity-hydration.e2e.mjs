@@ -26,11 +26,15 @@
 //  V5  A player's page on a phone (390 × 844), Vercel's document: no page error; the back link is visible.
 //  V6  The players' directory, Vercel's document: no page error; served bars « tab root » without a back link, drawn
 //      « tab root ».
-//  S1  A player's, a club's and a match's page from `next start` itself: no page error; the served bar is the drawn
-//      one (« detail », back link in the HTML). Before the fix: served « tab root », drawn « detail ».
+//  S1  A player's, a club's and a match's page from `next start` itself: no page error; the page's served bar is
+//      the drawn one (« detail », back link in the HTML). Before the fix: served « tab root », drawn « detail ».
+//      The page's bar is the last one served; those before it belong to the loading shells, which React replaces
+//      without hydrating them and which `next start` still serves « tab root » (it has no internal path).
 //  S2  The players' directory from `next start`: no page error; served and drawn « tab root ».
-//  S3  Nothing else breaks: from a player's page, the brand's link and then the browser's back button: the bar is
-//      « tab root » on the home, « detail » again on the player's page; no page error.
+//  S3  Nothing else breaks, on a phone (390 × 844): from a player's page the bar's back link opens the players'
+//      directory, bar « tab root »; the browser's back button returns to the player, bar « detail »; no page error.
+//      (Not through the home: with `next start` the home breaks after a link from a player's page, before this
+//      change as after it — « Cannot read properties of null (reading 'competitions') », 11 loads of 12.)
 //  X1  No page error anywhere in the run (#418 included). Console errors are kept in the evidence, not judged: the
 //      public API's own 404 and 5xx answers show there.
 //
@@ -180,6 +184,11 @@ async function visit(name, route, { asVercel = false, viewport, shot = false } =
   return run;
 }
 
+/** The page's own bar: the last one served (the loading shells come first). */
+const pageBarIs = (run, state, back) => {
+  const bar = run.served.at(-1);
+  return run.errors.length === 0 && bar?.state === state && bar.back === back && run.drawn?.state === state && run.drawn.back === back;
+};
 const isState = (run, state, back) =>
   run.errors.length === 0 &&
   run.served.length > 0 &&
@@ -208,32 +217,35 @@ try {
   {
     const runs = [];
     for (const kind of ["player", "club", "match"]) runs.push(await visit(`S1-${kind}`, routes[kind]));
-    check("S1", "A player's, a club's and a match's page from next start: no page error; served bar = drawn bar (« detail », back link)", runs, runs.every((run) => isState(run, "detail", true)));
+    check("S1", "A player's, a club's and a match's page from next start: no page error; the page's served bar = drawn bar (« detail », back link)", runs, runs.every((run) => pageBarIs(run, "detail", true)));
   }
   {
     const run = await visit("S2", routes.directory);
     check("S2", "The players' directory from next start: no page error; served and drawn « tab root »", run, isState(run, "tab root", false));
   }
   {
-    const page = await newPage("S3");
+    const page = await newPage("S3", { width: 390, height: 844 });
     await load(page, routes.player, { asVercel: true });
-    const steps = [{ at: "player", bar: await drawnBar(page) }];
-    await page.locator("header.topbar a.brand").first().click();
-    await page.waitForURL((url) => url.pathname === "/", { timeout: 30000 }).catch(() => {});
+    const place = () => new URL(page.url()).pathname + (new URL(page.url()).searchParams.get("id") ? "?id" : "");
+    const steps = [{ at: place(), bar: await drawnBar(page) }];
+    await page.locator("header.topbar .topbar-back").first().click();
+    await page.waitForURL((url) => url.pathname === "/joueurs" && !url.searchParams.get("id"), { timeout: 30000 }).catch(() => {});
     await page.waitForTimeout(2500);
-    steps.push({ at: new URL(page.url()).pathname, bar: await drawnBar(page) });
+    steps.push({ at: place(), bar: await drawnBar(page) });
     await page.goBack({ waitUntil: "load" }).catch(() => {});
     await page.waitForTimeout(2500);
-    steps.push({ at: new URL(page.url()).pathname + new URL(page.url()).search, bar: await drawnBar(page) });
+    steps.push({ at: place(), bar: await drawnBar(page) });
+    await page.screenshot({ path: path.join(out, "S3.png") });
     check(
       "S3",
-      "From a player's page, the brand's link then the browser's back button: « detail », « tab root » on the home, « detail » again; no page error",
+      "On a phone, a player's page: « detail »; its back link: the directory, « tab root »; the browser's back button: the player, « detail »; no page error",
       { steps, errors: page.__errors },
       page.__errors.length === 0 &&
+        steps[0].at === "/joueurs?id" &&
         steps[0].bar?.state === "detail" &&
-        steps[1].at === "/" &&
+        steps[1].at === "/joueurs" &&
         steps[1].bar?.state === "tab root" &&
-        steps[2].at.startsWith("/joueurs") &&
+        steps[2].at === "/joueurs?id" &&
         steps[2].bar?.state === "detail",
     );
     await page.context().close();

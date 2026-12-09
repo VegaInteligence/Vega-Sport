@@ -57,7 +57,7 @@ export async function renderEntityRoute(kind, Page, { lang, id, season = "", v =
   ]);
   const ld = entityJsonLd(kind, safeId, bootstrap?.entityReady || null);
   const content = (
-    <Providers scoped bootstrap={bootstrap}>
+    <Providers scoped entity={Boolean(parsed.rawId)} bootstrap={bootstrap}>
       <Page />
     </Providers>
   );
