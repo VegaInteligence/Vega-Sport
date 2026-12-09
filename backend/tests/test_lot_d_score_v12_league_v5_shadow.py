@@ -85,10 +85,10 @@ class ScoreV12AndLeagueV5UnitTest(unittest.TestCase):
         self.assertEqual(score_v12_shadow._spearman_corr([1.0, 2.0, 2.0, 4.0], [1.0, 2.0, 2.0, 4.0]), 1.0)
 
 
-DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
 
-@unittest.skipUnless(DSN, "Set VEGA_V2_TEST_DSN to run Lot D PG 18 E2E tests")
+@unittest.skipUnless(DSN, "Set VEGA_V2_AGG_TEST_DSN or VEGA_V2_TEST_DSN to run Lot D PG 18 E2E tests")
 class ScoreV12LeagueV5PgE2ETest(unittest.TestCase):
     def setUp(self):
         from template_base import fresh
@@ -97,7 +97,10 @@ class ScoreV12LeagueV5PgE2ETest(unittest.TestCase):
         self.x = self.db.execute
 
     def tearDown(self):
-        self.db.close()
+        try:
+            self.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+        finally:
+            self.db.close()
 
     def test_migration_230_shadow_v12_and_league_v5_idempotence(self):
         from psycopg.types.json import Jsonb
@@ -192,10 +195,10 @@ class ScoreV12LeagueV5PgE2ETest(unittest.TestCase):
         rep_lv = league_v5_shadow.compare_league_v5_vs_v41(self.db)
         self.assertEqual(len(rep_lv["leagues"]), 2)
 
-        # Changing a value with identical player/league counts must mint a new run via content_fingerprint
-        # and update changed rows while preserving xmin on untouched rows.
+        # Changing a value that alters z-scores with identical player/league counts must mint a new run via
+        # content_fingerprint and update changed rows while preserving xmin on untouched rows.
         xmin_p3_before = self.x("SELECT xmin::text FROM agg.player_level_v12_shadow WHERE season_id = 2024 AND player_id = %s", (p3,)).fetchone()[0]
-        self.x("UPDATE agg.player_lem_season SET epv_def_eb_per_100 = 0.25 WHERE season_id = 2024 AND player_id = %s", (p1,))
+        self.x("UPDATE agg.player_lem_season SET epv_def_eb_per_100 = -0.10 WHERE season_id = 2024 AND player_id = %s", (p1,))
         sv3 = score_v12_shadow.refresh_shadow(self.db, 2024, now=now_t)
         self.assertFalse(sv3["reused_run"])
         self.assertNotEqual(sv3["run_id"], sv1["run_id"])
