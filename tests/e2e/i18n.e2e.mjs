@@ -1,9 +1,15 @@
 // E2E — 8-language i18n, IP/cookie priority, footer LanguagePicker, Cyrillic font, desktop & mobile (#111 / VI-62).
 //
 // Checks:
-//  E1 First visit with x-vercel-ip-country: AR (no cookie) -> <html lang="es">, Spanish nav & footer, vega.lang=es cookie.
+//  E1 First visit with x-vercel-ip-country: AR (no cookie), browser in a language outside the 8 (ja-JP) -> <html lang="es">, Spanish nav & footer, vega.lang=es cookie.
+//  L1-L5 The browser's language before the country (10 December 2026; failure modes B1-B7 in tests/i18n-core.test.mjs):
+//     L1 browser fr-FR at a Dutch address -> French, vega.lang=fr. L2 browser en-US at a French address -> English.
+//     L3 browser ja-JP at a Dutch address -> Dutch (the country still answers a browser outside the 8).
+//     L4 a cookie the old rule wrote (vega.lang=nl, nothing stored) with a browser fr-FR -> the page turns French once,
+//        cookie and storage say fr, and the next load is served French. L5 a choice made (cookie nl + stored nl) with
+//        a browser fr-FR -> stays Dutch.
 //  E2 Visit with cookie vega.lang=fr + x-vercel-ip-country: RU -> stays <html lang="fr">, French nav & footer, cookie stays fr.
-//  E3 First visit with x-vercel-ip-country: JP (no cookie) -> <html lang="en">, English nav & footer, vega.lang=en cookie.
+//  E3 First visit with x-vercel-ip-country: JP (no cookie), browser ja-JP -> <html lang="en">, English nav & footer, vega.lang=en cookie.
 //  E4 Footer LanguagePicker cycles through all 8 languages (fr, en, es, de, it, nl, pt, ru): immediate UI switch,
 //     <html lang> updated, vega.lang cookie persisted across reload, Russian Cyrillic rendered with self-hosted font,
 //     zero horizontal overflow at desktop 1365x900.
@@ -102,6 +108,7 @@ try {
   {
     const context = await browser.newContext({
       viewport: desktop,
+      locale: "ja-JP",
       extraHTTPHeaders: { "x-vercel-ip-country": "AR" },
     });
     const page = await context.newPage();
@@ -181,10 +188,99 @@ try {
     await context.close();
   }
 
+  // L1-L5: the browser's language before the address's country.
+  {
+    const baseUrl = new URL(base);
+    const visit = async (id, { locale, country, cookie = null, stored = null, expected }) => {
+      const context = await browser.newContext({
+        viewport: desktop,
+        locale,
+        extraHTTPHeaders: { "x-vercel-ip-country": country },
+      });
+      if (cookie) await context.addCookies([{ name: "vega.lang", value: cookie, domain: baseUrl.hostname, path: "/" }]);
+      if (stored) {
+        await context.addInitScript((value) => {
+          try {
+            window.localStorage.setItem("statarena.language", value);
+          } catch {}
+        }, stored);
+      }
+      const page = await context.newPage();
+      await attachErrorTracking(page, id);
+      const response = await page.goto(`${base}/`, { waitUntil: "load" });
+      const served = ((await response.text()).match(/<html[^>]*\blang="([a-z]{2})"/) || [])[1] || null;
+      await waitForShellReady(page);
+      await page
+        .waitForFunction((lang) => document.documentElement.lang === lang, expected.lang, { timeout: 10000 })
+        .catch(() => {});
+      await page
+        .waitForFunction(
+          (home) => document.querySelector(".main-nav")?.innerText.includes(home),
+          EXPECT[expected.lang].home,
+          { timeout: 10000 },
+        )
+        .catch(() => {});
+      await dismissConsentIfShown(page);
+      const state = await readShellState(page);
+      const ck = await cookieValue(context);
+      const kept = await page.evaluate(() => {
+        try {
+          return window.localStorage.getItem("statarena.language");
+        } catch {
+          return "unreadable";
+        }
+      });
+      const actual = { served, lang: state.lang, cookie: ck, stored: kept, hasHome: state.nav.includes(EXPECT[expected.lang].home) };
+      let ok =
+        served === expected.served &&
+        state.lang === expected.lang &&
+        ck === expected.cookie &&
+        kept === expected.stored &&
+        actual.hasHome;
+      if (expected.reloadServed) {
+        const again = await page.reload({ waitUntil: "load" });
+        actual.reloadServed = ((await again.text()).match(/<html[^>]*\blang="([a-z]{2})"/) || [])[1] || null;
+        ok = ok && actual.reloadServed === expected.reloadServed;
+      }
+      check(id, expected, actual, ok);
+      await page.screenshot({ path: path.join(out, `${id.toLowerCase()}.png`) });
+      await context.close();
+    };
+    await visit("L1-browser-fr-at-NL-address", {
+      locale: "fr-FR",
+      country: "NL",
+      expected: { served: "fr", lang: "fr", cookie: "fr", stored: null },
+    });
+    await visit("L2-browser-en-at-FR-address", {
+      locale: "en-US",
+      country: "FR",
+      expected: { served: "en", lang: "en", cookie: "en", stored: null },
+    });
+    await visit("L3-browser-ja-at-NL-address", {
+      locale: "ja-JP",
+      country: "NL",
+      expected: { served: "nl", lang: "nl", cookie: "nl", stored: null },
+    });
+    await visit("L4-old-cookie-nl-browser-fr", {
+      locale: "fr-FR",
+      country: "NL",
+      cookie: "nl",
+      expected: { served: "nl", lang: "fr", cookie: "fr", stored: "fr", reloadServed: "fr" },
+    });
+    await visit("L5-chosen-nl-browser-fr", {
+      locale: "fr-FR",
+      country: "NL",
+      cookie: "nl",
+      stored: "nl",
+      expected: { served: "nl", lang: "nl", cookie: "nl", stored: "nl", reloadServed: "nl" },
+    });
+  }
+
   // E3: First visit from unmapped country JP (no cookie) -> English fallback + vega.lang=en cookie
   {
     const context = await browser.newContext({
       viewport: desktop,
+      locale: "ja-JP",
       extraHTTPHeaders: { "x-vercel-ip-country": "JP" },
     });
     const page = await context.newPage();

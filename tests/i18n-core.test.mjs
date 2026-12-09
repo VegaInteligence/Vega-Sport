@@ -10,6 +10,7 @@ import {
   LANG_COOKIE,
   LANG_STORAGE_KEY,
   normalizeLanguage,
+  browserLanguage,
   countryToLanguage,
   resolveLanguage,
 } from "../dashboard/frontend/src/i18n/config.js";
@@ -105,6 +106,51 @@ test("I18N-1b: priority order Account -> Cookie -> IP country -> EN fallback (FR
   assert.equal(resolveLanguage({ ipCountry: "SE" }), "en");
   // Absent IP header (local dev / automated tests) keeps French default
   assert.equal(resolveLanguage({}), "fr");
+});
+
+// Failure modes of the first visit (no account, no cookie), written before the code (10 December 2026):
+//  B1 A French speaker abroad (browser fr, address in the Netherlands) is served Dutch: the country decided alone.
+//  B2 A browser in English at a French address is served French: same cause, the other way round.
+//  B3 A browser that names none of the 8 languages (ja, zh) must still get the country's language, not a default.
+//  B4 The browser's list is ordered by q, not by position; a language refused with q=0 is not a preference.
+//  B5 A choice already made (account, cookie) must keep beating the browser.
+//  B6 Without any country header (local runs, the whole E2E suite) the answer stays French whatever the browser,
+//     so the suite's pages do not change language with the machine that runs them.
+//  B7 A country header the hosting could not fill (XX, T1) still lets the browser decide.
+test("I18N-1c: on a first visit the browser's language comes before the address's country", () => {
+  // B1, B2
+  assert.equal(resolveLanguage({ ipCountry: "NL", acceptLanguage: "fr-FR,fr;q=0.9,en;q=0.8" }), "fr");
+  assert.equal(resolveLanguage({ ipCountry: "FR", acceptLanguage: "en-US,en;q=0.9" }), "en");
+  assert.equal(resolveLanguage({ ipCountry: "US", acceptLanguage: "pt-BR,pt;q=0.9,en;q=0.8" }), "pt");
+  // B3
+  assert.equal(resolveLanguage({ ipCountry: "NL", acceptLanguage: "ja,zh-CN;q=0.9" }), "nl");
+  assert.equal(resolveLanguage({ ipCountry: "JP", acceptLanguage: "ja" }), "en");
+  assert.equal(resolveLanguage({ ipCountry: "JP", acceptLanguage: "ja,fr;q=0.5" }), "fr");
+  assert.equal(resolveLanguage({ ipCountry: "DE", acceptLanguage: "*" }), "de");
+  assert.equal(resolveLanguage({ ipCountry: "DE", acceptLanguage: "" }), "de");
+  // B4
+  assert.equal(resolveLanguage({ ipCountry: "FR", acceptLanguage: "en;q=0.5,es;q=0.9" }), "es");
+  assert.equal(resolveLanguage({ ipCountry: "US", acceptLanguage: "fr;q=0,nl" }), "nl");
+  assert.equal(resolveLanguage({ ipCountry: "IT", acceptLanguage: "fr;q=0" }), "it");
+  // B5
+  assert.equal(resolveLanguage({ cookieLanguage: "fr", ipCountry: "NL", acceptLanguage: "ru-RU,ru;q=0.9" }), "fr");
+  assert.equal(
+    resolveLanguage({ accountLanguage: "de", cookieLanguage: "fr", ipCountry: "NL", acceptLanguage: "ru-RU" }),
+    "de",
+  );
+  // B6
+  assert.equal(resolveLanguage({ acceptLanguage: "en-US,en;q=0.9" }), "fr");
+  assert.equal(resolveLanguage({ ipCountry: "", acceptLanguage: "de-DE" }), "fr");
+  assert.equal(resolveLanguage({ ipCountry: null, acceptLanguage: "de-DE" }), "fr");
+  // B7
+  assert.equal(resolveLanguage({ ipCountry: "XX", acceptLanguage: "de-DE,de;q=0.9" }), "de");
+  assert.equal(resolveLanguage({ ipCountry: "XX", acceptLanguage: "" }), "fr");
+  // The same reading of a browser's own list (navigator.languages), for the page once loaded
+  assert.equal(browserLanguage(["ja-JP", "fr-CA", "en"]), "fr");
+  assert.equal(browserLanguage(["ja-JP", "zh"]), null);
+  assert.equal(browserLanguage([]), null);
+  assert.equal(browserLanguage("nl-BE,nl;q=0.9,fr;q=0.8"), "nl");
+  assert.equal(browserLanguage(undefined), null);
 });
 
 test("I18N-2: all 8 locale message catalogs have 100% key and placeholder parity", async () => {
