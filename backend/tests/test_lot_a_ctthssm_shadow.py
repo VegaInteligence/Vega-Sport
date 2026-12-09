@@ -267,10 +267,10 @@ class CTTHSSMUnitMathTest(unittest.TestCase):
         self.assertAlmostEqual(p_neut["home_win"], p_neut["away_win"], places=6)
 
 
-DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
 
-@unittest.skipUnless(DSN, "Set VEGA_V2_TEST_DSN to run Lot A PG 18 E2E tests")
+@unittest.skipUnless(DSN, "Set VEGA_V2_AGG_TEST_DSN or VEGA_V2_TEST_DSN to run Lot A PG 18 E2E tests")
 class CTTHSSMPgE2ETest(unittest.TestCase):
     def setUp(self):
         from template_base import fresh
@@ -279,7 +279,10 @@ class CTTHSSMPgE2ETest(unittest.TestCase):
         self.x = self.db.execute
 
     def tearDown(self):
-        self.db.close()
+        try:
+            self.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+        finally:
+            self.db.close()
 
     def test_migration_227_refresh_shadow_explain_xmin_and_compare(self):
         from vega.store import Store
