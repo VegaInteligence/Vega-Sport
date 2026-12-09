@@ -87,6 +87,19 @@ function parseAcceptLanguages(header) {
     .map((entry) => entry.lang);
 }
 
+/** The first of the 8 languages a browser asks for: its Accept-Language header (ordered by q) or its own list
+ *  (navigator.languages, already in order). Null when it names none of them. */
+export function browserLanguage(preferences) {
+  if (Array.isArray(preferences)) {
+    for (const tag of preferences) {
+      const lang = normalizeLanguage(tag);
+      if (lang) return lang;
+    }
+    return null;
+  }
+  return parseAcceptLanguages(preferences)[0] || null;
+}
+
 /** Resolves an ISO-3166-1 alpha-2 IP country to one of the 8 languages (fallback EN for unmapped countries). */
 export function countryToLanguage(ipCountry, acceptLanguage = "") {
   if (typeof ipCountry !== "string") return null;
@@ -101,11 +114,14 @@ export function countryToLanguage(ipCountry, acceptLanguage = "") {
 }
 
 /**
- * Strict priority order (#111):
+ * Strict priority order (#111; the browser before the country since 10 December 2026):
  *   1. Signed-in account preference (accountLanguage)
  *   2. Persisted visitor cookie / local choice (cookieLanguage) — preserved across IP/country changes
- *   3. First-visit IP country mapping (ipCountry, tie-broken by acceptLanguage; unmapped countries -> EN)
- *   4. Default FR when no IP country header is present (local dev / automated test runs)
+ *   3. First visit: the browser's own language (acceptLanguage), when it names one of the 8. A French speaker
+ *      at a Dutch address reads French. Only where the hosting gives a country header (ipCountry, even one it
+ *      could not fill): without any, see 5.
+ *   4. First visit, browser silent or in another language: IP country mapping (unmapped countries -> EN)
+ *   5. Default FR when no IP country header is present (local dev / automated test runs, whatever their browser)
  */
 export function resolveLanguage({
   accountLanguage = null,
@@ -117,6 +133,9 @@ export function resolveLanguage({
   if (fromAccount) return fromAccount;
   const fromCookie = normalizeLanguage(cookieLanguage);
   if (fromCookie) return fromCookie;
+  const hosted = typeof ipCountry === "string" && ipCountry.trim() !== "";
+  const fromBrowser = hosted ? browserLanguage(acceptLanguage) : null;
+  if (fromBrowser) return fromBrowser;
   const fromIp = countryToLanguage(ipCountry, acceptLanguage);
   if (fromIp) return fromIp;
   return DEFAULT_LANGUAGE;

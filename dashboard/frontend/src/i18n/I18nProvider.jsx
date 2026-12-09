@@ -5,6 +5,7 @@ import {
   LANG_COOKIE,
   LANG_EVENT,
   LANGUAGE_META,
+  browserLanguage,
   localeOf,
   normalizeLanguage,
 } from "./config.js";
@@ -62,6 +63,19 @@ function hasValidLanguageCookie() {
     return Boolean(normalizeLanguage(decodeURIComponent(match[1])));
   } catch {
     return Boolean(normalizeLanguage(match[1]));
+  }
+}
+
+// Whether a choice of language can be kept here: where it cannot (storage refused), a cookie says nothing about
+// who wrote it, and it is left alone.
+function storageKeepsLanguage() {
+  try {
+    const probe = "statarena.language.probe";
+    window.localStorage.setItem(probe, "1");
+    window.localStorage.removeItem(probe);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -159,9 +173,14 @@ export function I18nProvider({
 
   // Reconcile stored visitor choice from localStorage when no vega.lang cookie accompanied the request
   // (e.g. cookie expired or cleared), deferred past SSR streaming & Suspense hydration to avoid mismatch.
+  // Same path for a cookie the proxy wrote for a browser that asks for another language (tests/e2e/i18n.e2e.mjs, L4).
   useEffect(() => {
-    if (initialSource === "cookie" || hasValidLanguageCookie()) return undefined;
-    const stored = readStoredLanguage();
+    const kept = readStoredLanguage();
+    // A cookie without the stored copy was written by the proxy, never by a choice (applyLanguage writes both):
+    // until 10 December 2026 from the address's country alone. The browser's own language corrects it, once.
+    const stored =
+      kept || (hasValidLanguageCookie() && storageKeepsLanguage() ? browserLanguage(navigator.languages) : null);
+    if (kept && (initialSource === "cookie" || hasValidLanguageCookie())) return undefined;
     if (!stored || stored === safeInitial) return undefined;
     let cancelled = false;
     let raf1 = 0;

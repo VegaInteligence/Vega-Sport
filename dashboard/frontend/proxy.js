@@ -3,6 +3,7 @@ import {
   LANG_COOKIE,
   LANG_HEADER,
   LANG_SOURCE_HEADER,
+  browserLanguage,
   normalizeLanguage,
   resolveLanguage,
 } from "./src/i18n/config.js";
@@ -109,7 +110,7 @@ function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCoo
 
 /**
  * Next.js 16 Proxy (#111 / VI-62, edge caching #340 / VI-187):
- *   1. Resolves visitor language (Cookie > IP country + BE/CH/CA Accept-Language tie-break > EN; FR if no IP).
+ *   1. Resolves visitor language (Cookie > browser's Accept-Language > IP country > EN; FR if no IP).
  *   2. Internally rewrites public routes to static/ISR per-locale segments (`/loc/[lang]/...`) so RootLayout
  *      and public pages never call `cookies()`/`headers()`, restoring Vercel Edge Caching (`s-maxage`) while
  *      keeping public URLs, canonical tags, SSR `<html lang>`, and 8-language switching 100% intact.
@@ -164,7 +165,9 @@ export function proxy(request) {
     ipCountry: rawIpCountry,
     acceptLanguage,
   });
-  const langSource = existingCookie ? "cookie" : validIpCountry ? "ip" : "default";
+  // The browser's language decides before the country, wherever the hosting names one (src/i18n/config.js).
+  const fromBrowser = !existingCookie && rawIpCountry.trim() !== "" && browserLanguage(acceptLanguage) === lang;
+  const langSource = existingCookie ? "cookie" : fromBrowser ? "browser" : validIpCountry ? "ip" : "default";
 
   const isRsc = Boolean(request.headers.get("rsc"));
   const targetPath = resolveInternalTarget(cleanPath, request.nextUrl.searchParams, {
@@ -188,8 +191,8 @@ export function proxy(request) {
     request: { headers: requestHeaders },
   });
 
-  // Persist the resolved language on first IP-detected HTML visit so later visits keep it.
-  if (!existingCookie && validIpCountry && !request.headers.get("rsc")) {
+  // Persist the resolved language on the first HTML visit that detected it (browser or IP) so later visits keep it.
+  if (!existingCookie && (fromBrowser || validIpCountry) && !request.headers.get("rsc")) {
     response.cookies.set(LANG_COOKIE, lang, {
       path: "/",
       maxAge: 31536000,
