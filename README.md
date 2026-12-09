@@ -97,7 +97,7 @@ Les formules sont documentées telles que le code les applique dans [docs/calcul
 | Élément | Où | Détail |
 | --- | --- | --- |
 | Site | Vercel | déployé à chaque poussée sur `main` |
-| Base | AWS RDS, `us-east-2` | PostgreSQL 18, `db.t4g.medium`, privée, sauvegardes 7 jours |
+| Base | AWS RDS, `us-east-2` | PostgreSQL 18, `db.t4g.medium`, privée, sauvegardes 2 jours |
 | Worker | AWS ECS Fargate | un service toujours actif (collecte, calculs, modèles), un service de rattrapage de l'historique, une tâche de migration à la demande |
 | API de lecture | AWS Lambda (Node 24) + CloudFront | lit le schéma `api` avec un rôle en lecture seule ; sert aussi les copies d'images |
 | Direct | AWS AppSync Events + ingestion planifiée | scores et événements des matchs en cours |
