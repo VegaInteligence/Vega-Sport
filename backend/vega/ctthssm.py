@@ -703,14 +703,24 @@ def sample_valid_xis(
 # ---------------------------------------------------------------------------
 
 
-def _event_clock(minute: int | None, minute_added: int | None, period: str | None) -> float:
-    m = float(minute or 0)
-    a = float(minute_added or 0)
+def _event_clock(
+    minute: int | None,
+    minute_added: int | None,
+    period: str | None,
+    *,
+    h1_end: float = 45.0,
+) -> float:
+    """Period-aware strictly monotonic match clock placing all 1st-half events before 2nd-half events."""
+    m = max(0.0, float(minute or 0))
+    a = max(0.0, float(minute_added or 0))
     if period == "first_half":
-        return min(45.0, m) + a * 0.5
+        return min(45.0, m) + a
     if period == "second_half":
-        return max(45.0, m) + a * 0.5
-    return m + a * 0.5
+        return h1_end + max(0.0, m - 45.0) + a
+    # Fallback when period is missing: treat minute <= 45 as first half, > 45 as second half
+    if m <= 45.0:
+        return m + a
+    return h1_end + (m - 45.0) + a
 
 
 def build_match_stints(
@@ -722,17 +732,34 @@ def build_match_stints(
     shots: list[dict[str, Any]],
     *,
     default_duration: float = 95.0,
+    has_xg_coverage: bool = True,
+    fallback_home_goals: float | None = None,
+    fallback_away_goals: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Reconstruct exact on-pitch stints (subs + red cards + stint xG) for a completed match."""
+    """Reconstruct exact on-pitch stints (subs + red cards + stint xG) for a completed match.
+
+    Uses a period-aware monotonic clock so first-half stoppage time (e.g. 45+6) always precedes
+    second-half kick-off (minute 46). When `has_xg_coverage` is False, distributes regulation
+    goals proportionally across stints rather than feeding fabricated zero xG.
+    """
     h_on = list(dict.fromkeys(home_starters[:11]))
     a_on = list(dict.fromkeys(away_starters[:11]))
 
-    changes: list[tuple[float, str, int | None, str | None, str | None]] = []
-    max_t = 90.0
-    for ev in events:
+    # Pass 1: determine exact first-half end including stoppage time
+    h1_end = 45.0
+    for rec in (*events, *shots):
+        if rec.get("period") == "first_half":
+            t1 = min(45.0, max(0.0, float(rec.get("minute") or 0))) + max(0.0, float(rec.get("minute_added") or 0))
+            if t1 > h1_end:
+                h1_end = t1
+    h1_end = min(60.0, h1_end)
+
+    changes: list[tuple[float, int, str, int | None, str | None, str | None]] = []
+    max_t = h1_end + 45.0
+    for idx, ev in enumerate(events):
         if ev.get("period") in ("extra_time", "penalties"):
             continue
-        t = _event_clock(ev.get("minute"), ev.get("minute_added"), ev.get("period"))
+        t = _event_clock(ev.get("minute"), ev.get("minute_added"), ev.get("period"), h1_end=h1_end)
         if t > max_t:
             max_t = t
         etype = ev.get("event_type")
@@ -740,25 +767,27 @@ def build_match_stints(
             tid = ev.get("team_id")
             p1 = str(ev["player_id"]) if ev.get("player_id") is not None else None
             p2 = str(ev["related_player_id"]) if ev.get("related_player_id") is not None else None
-            changes.append((max(0.0, t), str(etype), tid, p1, p2))
+            changes.append((max(0.0, t), idx, str(etype), tid, p1, p2))
 
     shot_pts: list[tuple[float, int | None, float]] = []
     for sh in shots:
         if sh.get("period") in ("extra_time", "penalties") or sh.get("is_own_goal"):
             continue
-        t = _event_clock(sh.get("minute"), sh.get("minute_added"), sh.get("period"))
+        t = _event_clock(sh.get("minute"), sh.get("minute_added"), sh.get("period"), h1_end=h1_end)
         if t > max_t:
             max_t = t
-        xg_val = float(sh.get("xg") or 0.0)
-        if xg_val > 0.0:
-            shot_pts.append((max(0.0, t), sh.get("team_id"), xg_val))
+        if has_xg_coverage and sh.get("xg") is not None:
+            xg_val = float(sh["xg"])
+            if xg_val > 0.0:
+                shot_pts.append((max(0.0, t), sh.get("team_id"), xg_val))
 
-    total_dur = max(90.0, min(115.0, max(max_t, default_duration if max_t <= 90.0 else max_t + 1.0)))
-    changes.sort(key=lambda x: x[0])
+    base_reg = h1_end + 45.0
+    total_dur = max(base_reg, min(120.0, max(max_t, max(base_reg, default_duration) if max_t <= base_reg else max_t + 1.0)))
+    changes.sort(key=lambda x: (x[0], x[1]))
 
     # Group simultaneous minute changes so zero-length stints are collapsed cleanly
     grouped: list[tuple[float, list[tuple[str, int | None, str | None, str | None]]]] = []
-    for t, etype, tid, p1, p2 in changes:
+    for t, _idx, etype, tid, p1, p2 in changes:
         t_clamped = min(total_dur, max(0.0, t))
         if grouped and abs(grouped[-1][0] - t_clamped) < 1e-6:
             grouped[-1][1].append((etype, tid, p1, p2))
@@ -774,12 +803,13 @@ def build_match_stints(
             return
         yh = 0.0
         ya = 0.0
-        for st_t, st_tid, st_xg in shot_pts:
-            if (t0 <= st_t < t1) or (abs(t1 - total_dur) < 1e-6 and abs(st_t - t1) < 1e-6):
-                if st_tid == home_team_id:
-                    yh += st_xg
-                elif st_tid == away_team_id:
-                    ya += st_xg
+        if has_xg_coverage:
+            for st_t, st_tid, st_xg in shot_pts:
+                if (t0 <= st_t < t1) or (abs(t1 - total_dur) < 1e-6 and abs(st_t - t1) < 1e-6):
+                    if st_tid == home_team_id:
+                        yh += st_xg
+                    elif st_tid == away_team_id:
+                        ya += st_xg
         stints.append({
             "dur": dur,
             "h_players": list(h_on),
@@ -808,8 +838,8 @@ def build_match_stints(
 
     _emit(cur_t, total_dur)
     if not stints:
-        yh = sum(xg for _, tid, xg in shot_pts if tid == home_team_id)
-        ya = sum(xg for _, tid, xg in shot_pts if tid == away_team_id)
+        yh = sum(xg for _, tid, xg in shot_pts if tid == home_team_id) if has_xg_coverage else 0.0
+        ya = sum(xg for _, tid, xg in shot_pts if tid == away_team_id) if has_xg_coverage else 0.0
         stints.append({
             "dur": total_dur,
             "h_players": list(h_on),
@@ -819,6 +849,15 @@ def build_match_stints(
             "yh_xg": yh,
             "ya_xg": ya,
         })
+    if not has_xg_coverage:
+        tot_s = sum(st["dur"] for st in stints)
+        fhg = float(fallback_home_goals or 0.0)
+        fag = float(fallback_away_goals or 0.0)
+        if tot_s > 0.0:
+            for st in stints:
+                share = st["dur"] / tot_s
+                st["yh_xg"] = fhg * share
+                st["ya_xg"] = fag * share
     return stints
 
 
@@ -1226,7 +1265,7 @@ class CTTHSSMEngine:
                             cur_d, self._kappa_cr, self._qinf_cr,
                         )
 
-                if self.st_cv is not None:
+                if self.st_cv is not None and m.get("has_xg_coverage", True):
                     hg_m = float(m.get("home_goals", 0))
                     ag_m = float(m.get("away_goals", 0))
                     for x_obs, g_obs, att_t, def_t, att_ps, def_ps in (
@@ -1251,21 +1290,27 @@ class CTTHSSMEngine:
 
                 h_subs = [str(p) for p in m.get("h_subs", [])]
                 a_subs = [str(p) for p in m.get("a_subs", [])]
-                for p_raw, c_id in [(p, ht) for p in h_st] + [(p, at) for p in a_st]:
+                played_home = set(h_st)
+                played_away = set(a_st)
+                for st_obj in iter_stints:
+                    played_home.update(str(p) for p in st_obj.get("h_players", []))
+                    played_away.update(str(p) for p in st_obj.get("a_players", []))
+                for p_raw, c_id in [(p, ht) for p in sorted(played_home)] + [(p, at) for p in sorted(played_away)]:
                     self.p_appearances[p_raw] += 1
                     self.p_last_club[p_raw] = c_id
                     self.p_last_squad_day[p_raw] = cur_d
-                    irec = self._tm_idx.get(p_raw)
-                    if irec is not None:
-                        lmv = _fast_mv_log1p(irec, cur_d, lag_days=self.tm_cfg.mv_lag_days)
-                        if lmv is not None:
-                            self.comp_logmv_sum[comp] += lmv
-                            self.comp_logmv_cnt[comp] += 1
-                            if c_id not in self.club_logmv_ema:
-                                self.club_logmv_ema[c_id] = lmv
-                            else:
-                                self.club_logmv_ema[c_id] = 0.96 * self.club_logmv_ema[c_id] + 0.04 * lmv
-                            self.club_logmv_cnt[c_id] += 1
+                    if p_raw in h_st or p_raw in a_st:
+                        irec = self._tm_idx.get(p_raw)
+                        if irec is not None:
+                            lmv = _fast_mv_log1p(irec, cur_d, lag_days=self.tm_cfg.mv_lag_days)
+                            if lmv is not None:
+                                self.comp_logmv_sum[comp] += lmv
+                                self.comp_logmv_cnt[comp] += 1
+                                if c_id not in self.club_logmv_ema:
+                                    self.club_logmv_ema[c_id] = lmv
+                                else:
+                                    self.club_logmv_ema[c_id] = 0.96 * self.club_logmv_ema[c_id] + 0.04 * lmv
+                                self.club_logmv_cnt[c_id] += 1
                 for p_raw, c_id in [(p, ht) for p in h_subs] + [(p, at) for p in a_subs]:
                     self.p_last_squad_day[p_raw] = cur_d
                     self.p_last_club.setdefault(p_raw, c_id)
@@ -1334,11 +1379,19 @@ class CTTHSSMEngine:
         ma_b, Pa_b = self.st_cr.peek_decayed(ka, cur_d, kappa_fn=self._kappa_cr, q_inf_fn=self._qinf_cr, init_mean_fn=self._init_cr)
 
         tm_h_off = tm_a_off = 0.0
-        if self.tm_cfg.any_active and not team_prior:
-            h_offs = [self._player_offsets(p, cur_d, ht, comp, mutate=False) for p in h_list]
-            a_offs = [self._player_offsets(p, cur_d, at, comp, mutate=False) for p in a_list]
-            tm_h_off = pw_h * sum(x[0] for x in h_offs) - pw_a * sum(x[1] for x in a_offs)
-            tm_a_off = pw_a * sum(x[0] for x in a_offs) - pw_h * sum(x[1] for x in h_offs)
+        if self.tm_cfg.any_active:
+            if not team_prior:
+                h_offs = [self._player_offsets(p, cur_d, ht, comp, mutate=False) for p in h_list]
+                a_offs = [self._player_offsets(p, cur_d, at, comp, mutate=False) for p in a_list]
+                tm_h_off = pw_h * sum(x[0] for x in h_offs) - pw_a * sum(x[1] for x in a_offs)
+                tm_a_off = pw_a * sum(x[0] for x in a_offs) - pw_h * sum(x[1] for x in h_offs)
+            in_hc = (self._high_cov_comps is None) or (comp in self._high_cov_comps)
+            if self.tm_cfg.use_squad_mv_offset and in_hc:
+                c_ref = self.comp_logmv_sum[comp] / self.comp_logmv_cnt[comp] if self.comp_logmv_cnt[comp] >= 30 else 1.1
+                h_smv = (self.club_logmv_ema[ht] - c_ref) if self.club_logmv_cnt[ht] >= 10 else 0.0
+                a_smv = (self.club_logmv_ema[at] - c_ref) if self.club_logmv_cnt[at] >= 10 else 0.0
+                tm_h_off += self.tm_cfg.beta_squad_mv_att * h_smv - self.tm_cfg.beta_squad_mv_def * a_smv
+                tm_a_off += self.tm_cfg.beta_squad_mv_att * a_smv - self.tm_cfg.beta_squad_mv_def * h_smv
 
         eh_tot = float(np.clip(float(vh @ mh_b) + tm_h_off, -3.5, 2.8))
         ea_tot = float(np.clip(float(va @ ma_b) + tm_a_off, -3.5, 2.8))
@@ -1524,13 +1577,16 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
         """SELECT m.id, m.season_id, cs.competition_id, m.match_date,
                   coalesce(th.merged_into, m.home_team_id) AS home_team_id,
                   coalesce(ta.merged_into, m.away_team_id) AS away_team_id,
-                  coalesce(m.home_score, 0) AS home_goals,
-                  coalesce(m.away_score, 0) AS away_goals
+                  coalesce(m.home_score_90, m.home_score, 0) AS home_goals,
+                  coalesce(m.away_score_90, m.away_score, 0) AS away_goals,
+                  coalesce(m.is_neutral, false) AS is_neutral,
+                  coalesce(mc.shots = 'ok', false) AS shots_ok
            FROM core.matches m
            JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
              AND cs.archive_key IS NULL
            JOIN core.teams th ON th.id = m.home_team_id
            JOIN core.teams ta ON ta.id = m.away_team_id
+           LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
            WHERE m.season_id = ANY(%s::smallint[])
              AND m.status = 'finished'
              AND m.match_date IS NOT NULL
@@ -1544,7 +1600,7 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
 
     by_mid: dict[int, dict[str, Any]] = {}
     match_ids: list[int] = []
-    for mid, sid, cid, mdate, ht, at, hg, ag in match_rows:
+    for mid, sid, cid, mdate, ht, at, hg, ag, is_neut, shots_ok in match_rows:
         match_ids.append(mid)
         by_mid[mid] = {
             "match_id": mid,
@@ -1555,6 +1611,8 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
             "away_team_id": int(at),
             "home_goals": int(hg),
             "away_goals": int(ag),
+            "is_neutral": bool(is_neut),
+            "_shots_ok": bool(shots_ok),
             "h_starters": [],
             "a_starters": [],
             "h_subs": [],
@@ -1615,12 +1673,12 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
                 "related_player_id": rel_pid,
             })
 
-    # Partition-pruned core.shots scan (coalesce Vega xg-v3 fallback when provider xg is absent)
+    # Partition-pruned core.shots scan (preserve NULL xG so missing coverage is never fabricated as 0.0)
     for mid, tid, minute, m_add, period, xg_val, is_og in conn.execute(
         """SELECT s.match_id,
                   coalesce(t.merged_into, s.team_id) AS team_id,
                   s.minute, s.minute_added, s.period::text,
-                  coalesce(s.xg, v.xg, 0.0)::float8 AS xg_val,
+                  coalesce(s.xg, v.xg)::float8 AS xg_val,
                   coalesce(s.is_own_goal, false)
            FROM core.shots s
            LEFT JOIN core.teams t ON t.id = s.team_id
@@ -1644,10 +1702,18 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for mid in match_ids:
         rec = by_mid[mid]
+        shots_ok = rec.pop("_shots_ok")
+        shots_raw = rec.pop("_shots")
+        non_og_shots = [sh for sh in shots_raw if not sh["is_own_goal"] and sh["period"] not in ("extra_time", "penalties")]
+        has_xg = any(sh["xg"] is not None for sh in non_og_shots) or (shots_ok and not non_og_shots)
+        rec["has_xg_coverage"] = bool(has_xg)
         rec["stints"] = build_match_stints(
             rec["home_team_id"], rec["away_team_id"],
             rec["h_starters"], rec["a_starters"],
-            rec.pop("_events"), rec.pop("_shots"),
+            rec.pop("_events"), shots_raw,
+            has_xg_coverage=bool(has_xg),
+            fallback_home_goals=rec["home_goals"],
+            fallback_away_goals=rec["away_goals"],
         )
         out.append(rec)
     return out
@@ -1740,7 +1806,8 @@ def refresh_shadow(
                   coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS kickoff_at,
                   coalesce(m.match_date, (m.kickoff_at AT TIME ZONE 'UTC')::date) AS match_date,
                   coalesce(th.merged_into, m.home_team_id) AS home_team_id,
-                  coalesce(ta.merged_into, m.away_team_id) AS away_team_id
+                  coalesce(ta.merged_into, m.away_team_id) AS away_team_id,
+                  coalesce(m.is_neutral, false) AS is_neutral
            FROM core.matches m
            JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
              AND cs.archive_key IS NULL
@@ -1757,6 +1824,7 @@ def refresh_shadow(
     up_mids = [r[0] for r in upcoming]
     confirmed_xis: dict[tuple[int, int], list[str]] = defaultdict(list)
     probable_cands: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    probable_absent: dict[tuple[int, int], set[str]] = defaultdict(set)
     if up_mids:
         for mid, tid, pid in conn.execute(
             """SELECT lp.match_id,
@@ -1773,29 +1841,67 @@ def refresh_shadow(
         ).fetchall():
             confirmed_xis[(mid, tid)].append(str(pid))
 
-        for mid, tid, pid, pos_id, share in conn.execute(
+        for mid, tid, pid, role_kind, pos_id, share in conn.execute(
             """SELECT mp.match_id,
                       coalesce(t.merged_into, mp.team_id) AS team_id,
                       coalesce(p.merged_into, mp.player_id) AS player_id,
-                      mp.position_id,
+                      mp.role,
+                      coalesce(mp.position_id, p.position_id) AS pos_id,
                       coalesce(mp.share, 0.5)::float8
                FROM agg.match_probable_lineup_players mp
                JOIN core.players p ON p.id = mp.player_id
                LEFT JOIN core.teams t ON t.id = mp.team_id
                WHERE mp.match_id = ANY(%s::integer[])
-                 AND mp.role = 'starter'
+                 AND mp.role IN ('starter', 'absent')
                ORDER BY mp.match_id, mp.team_id, mp.ord""",
             (up_mids,),
         ).fetchall():
-            probable_cands[(mid, tid)].append({
-                "player_id": str(pid),
-                "is_gk": pos_id == 1,
-                "start_prob": max(0.05, min(0.98, float(share))),
-            })
+            if role_kind == "absent":
+                probable_absent[(mid, tid)].add(str(pid))
+            else:
+                probable_cands[(mid, tid)].append({
+                    "player_id": str(pid),
+                    "is_gk": pos_id == 1,
+                    "start_prob": max(0.05, min(0.95, float(share))),
+                })
+
+        # Enrich probable-XI candidate pool with active non-absent squad alternatives so K=16 Gumbel-top-k
+        # samples genuine lineup uncertainty rather than repeating the exact same 11 players.
+        if probable_cands:
+            now_day = (now_utc.date() - engine.epoch).days
+            squad_by_team: dict[str, list[str]] = defaultdict(list)
+            alt_int_ids: set[int] = set()
+            for p_str, club_str in engine.p_last_club.items():
+                last_d = engine.p_last_squad_day.get(p_str)
+                if last_d is not None and (now_day - last_d) <= 90:
+                    squad_by_team[club_str].append(p_str)
+                    if p_str.isdigit():
+                        alt_int_ids.add(int(p_str))
+            gk_ids: set[str] = set()
+            if alt_int_ids:
+                for (gpid,) in conn.execute(
+                    "SELECT id FROM core.players WHERE id = ANY(%s::integer[]) AND position_id = 1",
+                    (sorted(alt_int_ids),),
+                ).fetchall():
+                    gk_ids.add(str(gpid))
+            for (mid, tid), cands in probable_cands.items():
+                existing_p = {c["player_id"] for c in cands}
+                absent_p = probable_absent.get((mid, tid), set())
+                for alt_p in sorted(squad_by_team.get(str(tid), ())):
+                    if alt_p in existing_p or alt_p in absent_p:
+                        continue
+                    cands.append({
+                        "player_id": alt_p,
+                        "is_gk": alt_p in gk_ids,
+                        "start_prob": 0.15,
+                    })
 
     config_payload = {"core": asdict(cfg), "tm_offsets": asdict(tm_cfg)}
     team_ids_seen = sorted({int(t) for t in engine.team_matches_seen if t.isdigit()})
-    player_ids_seen = sorted({int(p) for p in engine.p_appearances if p.isdigit()})
+    player_ids_seen = sorted(
+        {int(p) for p in engine.p_appearances if p.isdigit()}
+        | {int(k[3:]) for k in engine.st_cr.m if k.startswith("pa:") and k[3:].isdigit()}
+    )
 
     with conn.transaction():
         # Reuse existing published run if state_hash & config are identical (zero MVCC churn on repeat!)
@@ -1923,20 +2029,24 @@ def refresh_shadow(
         # Predict & persist upcoming shadow forecasts (confirmed XI > probable mixture > team prior)
         forecast_rows = []
         log_rows = []
-        for mid, sid, cid, kickoff_at, mdate, ht, at in upcoming:
+        for mid, sid, cid, kickoff_at, mdate, ht, at, is_neut in upcoming:
             h_conf = confirmed_xis.get((mid, ht), [])
             a_conf = confirmed_xis.get((mid, at), [])
             if len(h_conf) >= 7 and len(a_conf) >= 7:
-                pred = engine.predict_match(ht, at, cid, mdate, home_xi=h_conf, away_xi=a_conf, xi_source="confirmed")
+                pred = engine.predict_match(
+                    ht, at, cid, mdate,
+                    home_xi=h_conf, away_xi=a_conf, is_neutral=bool(is_neut), xi_source="confirmed",
+                )
             elif probable_cands.get((mid, ht)) and probable_cands.get((mid, at)):
                 pred = engine.predict_j2_probable_mixture(
                     ht, at, cid, mdate,
                     probable_cands[(mid, ht)], probable_cands[(mid, at)],
                     match_seed_key=f"ctthssm:{mid}:{mdate}",
                     k_samples=k_probable_samples,
+                    is_neutral=bool(is_neut),
                 )
             else:
-                pred = engine.predict_match(ht, at, cid, mdate, xi_source="team_prior")
+                pred = engine.predict_match(ht, at, cid, mdate, is_neutral=bool(is_neut), xi_source="team_prior")
 
             forecast_rows.append((
                 int(sid),
@@ -1981,16 +2091,13 @@ def refresh_shadow(
                          likely_home = EXCLUDED.likely_home, likely_away = EXCLUDED.likely_away,
                          model_version = EXCLUDED.model_version, arm_name = EXCLUDED.arm_name,
                          run_id = EXCLUDED.run_id, computed_at = EXCLUDED.computed_at
-                       WHERE f.home_win IS DISTINCT FROM EXCLUDED.home_win
-                          OR f.draw IS DISTINCT FROM EXCLUDED.draw
-                          OR f.away_win IS DISTINCT FROM EXCLUDED.away_win
-                          OR f.home_goals IS DISTINCT FROM EXCLUDED.home_goals
-                          OR f.away_goals IS DISTINCT FROM EXCLUDED.away_goals
-                          OR f.home_xg IS DISTINCT FROM EXCLUDED.home_xg
-                          OR f.away_xg IS DISTINCT FROM EXCLUDED.away_xg
-                          OR f.epistemic_sd_home IS DISTINCT FROM EXCLUDED.epistemic_sd_home
-                          OR f.epistemic_sd_away IS DISTINCT FROM EXCLUDED.epistemic_sd_away
-                          OR f.run_id IS DISTINCT FROM EXCLUDED.run_id""",
+                       WHERE (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals,
+                              f.home_xg, f.away_xg, f.epistemic_sd_home, f.epistemic_sd_away,
+                              f.rho_dc, f.likely_home, f.likely_away, f.model_version, f.arm_name, f.run_id)
+                          IS DISTINCT FROM
+                             (EXCLUDED.home_win, EXCLUDED.draw, EXCLUDED.away_win, EXCLUDED.home_goals, EXCLUDED.away_goals,
+                              EXCLUDED.home_xg, EXCLUDED.away_xg, EXCLUDED.epistemic_sd_home, EXCLUDED.epistemic_sd_away,
+                              EXCLUDED.rho_dc, EXCLUDED.likely_home, EXCLUDED.likely_away, EXCLUDED.model_version, EXCLUDED.arm_name, EXCLUDED.run_id)""",
                     forecast_rows,
                 )
 
@@ -2015,12 +2122,13 @@ def refresh_shadow(
                          model_version = EXCLUDED.model_version, arm_name = EXCLUDED.arm_name,
                          run_id = EXCLUDED.run_id, kickoff_at = EXCLUDED.kickoff_at,
                          computed_at = EXCLUDED.computed_at
-                       WHERE l.home_win IS DISTINCT FROM EXCLUDED.home_win
-                          OR l.draw IS DISTINCT FROM EXCLUDED.draw
-                          OR l.away_win IS DISTINCT FROM EXCLUDED.away_win
-                          OR l.home_goals IS DISTINCT FROM EXCLUDED.home_goals
-                          OR l.away_goals IS DISTINCT FROM EXCLUDED.away_goals
-                          OR l.run_id IS DISTINCT FROM EXCLUDED.run_id""",
+                       WHERE (l.home_win, l.draw, l.away_win, l.home_goals, l.away_goals,
+                              l.home_xg, l.away_xg, l.epistemic_sd_home, l.epistemic_sd_away,
+                              l.rho_dc, l.likely_home, l.likely_away, l.model_version, l.arm_name, l.run_id, l.kickoff_at)
+                          IS DISTINCT FROM
+                             (EXCLUDED.home_win, EXCLUDED.draw, EXCLUDED.away_win, EXCLUDED.home_goals, EXCLUDED.away_goals,
+                              EXCLUDED.home_xg, EXCLUDED.away_xg, EXCLUDED.epistemic_sd_home, EXCLUDED.epistemic_sd_away,
+                              EXCLUDED.rho_dc, EXCLUDED.likely_home, EXCLUDED.likely_away, EXCLUDED.model_version, EXCLUDED.arm_name, EXCLUDED.run_id, EXCLUDED.kickoff_at)""",
                     log_rows,
                 )
 
@@ -2066,14 +2174,17 @@ def compare_shadow_vs_v4(conn, *, xi_source: str | None = None, top_n: int = 20)
         f"""SELECT v5.match_id, v5.season_id, v5.xi_source,
                    v5.home_win, v5.draw, v5.away_win, v5.home_goals, v5.away_goals,
                    v4.home_win, v4.draw, v4.away_win, v4.home_goals, v4.away_goals,
-                   m.home_score, m.away_score, ht.name, at.name
+                   coalesce(m.home_score_90, m.home_score) AS home_score_reg,
+                   coalesce(m.away_score_90, m.away_score) AS away_score_reg,
+                   ht.name, at.name
             FROM agg.match_forecast_v5_log v5
             JOIN agg.match_forecast_log v4 ON v4.match_id = v5.match_id AND v4.season_id = v5.season_id
             JOIN core.matches m ON m.id = v5.match_id AND m.season_id = v5.season_id
             JOIN core.teams ht ON ht.id = m.home_team_id
             JOIN core.teams at ON at.id = m.away_team_id
             WHERE m.status = 'finished'
-              AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+              AND coalesce(m.home_score_90, m.home_score) IS NOT NULL
+              AND coalesce(m.away_score_90, m.away_score) IS NOT NULL
               {xi_clause}
             ORDER BY v5.kickoff_at DESC, v5.match_id DESC""",
         params,

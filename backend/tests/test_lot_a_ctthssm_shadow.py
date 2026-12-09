@@ -204,6 +204,68 @@ class CTTHSSMUnitMathTest(unittest.TestCase):
             self.assertTrue(tm_cfg.use_frozen_mv_offset)
             self.assertAlmostEqual(tm_cfg.beta_mv_att, 0.045)
 
+    def test_codex_regressions_half_clock_missing_xg_squad_mv_neutral_and_sub_tracking(self):
+        # 1. First-half stoppage sub (45+6) must strictly precede second-half shot (46)
+        h_st = [str(10 + i) for i in range(11)]
+        a_st = [str(30 + i) for i in range(11)]
+        stints = ctthssm.build_match_stints(
+            1, 2, h_st, a_st,
+            events=[{"event_type": "substitution", "team_id": 1, "minute": 45, "minute_added": 6, "period": "first_half", "player_id": 10, "related_player_id": 99}],
+            shots=[{"team_id": 1, "minute": 46, "minute_added": 0, "period": "second_half", "xg": 0.75, "is_own_goal": False}],
+        )
+        self.assertEqual(len(stints), 2)
+        self.assertIn("10", stints[0]["h_players"])
+        self.assertAlmostEqual(stints[0]["yh_xg"], 0.0, places=6)
+        self.assertIn("99", stints[1]["h_players"])
+        self.assertAlmostEqual(stints[1]["yh_xg"], 0.75, places=6)
+
+        # 2. Missing shot coverage falls back to regulation goals (not fabricated 0.0) and skips conversion update
+        stints_no_xg = ctthssm.build_match_stints(
+            1, 2, h_st, a_st,
+            events=[], shots=[], has_xg_coverage=False, fallback_home_goals=2, fallback_away_goals=1,
+        )
+        self.assertAlmostEqual(sum(s["yh_xg"] for s in stints_no_xg), 2.0, places=6)
+        self.assertAlmostEqual(sum(s["ya_xg"] for s in stints_no_xg), 1.0, places=6)
+
+        tm_cfg = ctthssm.TMOffsetConfig(
+            arm_name="A_SquadMV", use_squad_mv_offset=True, beta_squad_mv_att=0.25, beta_squad_mv_def=0.15,
+        )
+        eng = ctthssm.CTTHSSMEngine(tm_config=tm_cfg)
+        # Seed squad MV EMA counts for clubs 1 (rich) and 2 (poor)
+        eng.comp_logmv_sum["1"] = 60.0
+        eng.comp_logmv_cnt["1"] = 40
+        eng.club_logmv_ema["1"] = 3.0
+        eng.club_logmv_cnt["1"] = 20
+        eng.club_logmv_ema["2"] = 0.5
+        eng.club_logmv_cnt["2"] = 20
+
+        # Fit 1 match without xG coverage (st_cv must stay untouched!) + 1 match with sub "99"
+        eng.fit_chronological([
+            {"match_id": 1, "competition": "1", "match_date": "2025-09-01", "home_team_id": 1, "away_team_id": 2,
+             "home_goals": 2, "away_goals": 1, "is_neutral": True, "has_xg_coverage": False,
+             "h_starters": h_st, "a_starters": a_st, "h_subs": ["99"], "a_subs": [], "stints": stints_no_xg},
+            {"match_id": 2, "competition": "1", "match_date": "2025-09-08", "home_team_id": 1, "away_team_id": 2,
+             "home_goals": 1, "away_goals": 0, "is_neutral": True, "has_xg_coverage": True,
+             "h_starters": h_st, "a_starters": a_st, "h_subs": ["99"], "a_subs": [], "stints": stints},
+        ])
+        # Sub-only player "99" entered pitch in stint 2 -> must have p_appearances >= 1
+        self.assertGreaterEqual(eng.p_appearances["99"], 1)
+
+        # 3. Squad-MV offset must be applied during predict_match (even on team_prior!)
+        pred_squad = eng.predict_match(1, 2, "1", "2025-09-15", is_neutral=True, xi_source="team_prior")
+        eng_no_sq = ctthssm.CTTHSSMEngine()
+        eng_no_sq.st_cr = eng.st_cr
+        eng_no_sq.st_cv = eng.st_cv
+        pred_plain = eng_no_sq.predict_match(1, 2, "1", "2025-09-15", is_neutral=True, xi_source="team_prior")
+        self.assertGreater(pred_squad["home_xg"], pred_plain["home_xg"])
+        self.assertLess(pred_squad["away_xg"], pred_plain["away_xg"])
+
+        # 4. Neutral venue removes home advantage symmetrically
+        p_home = eng_no_sq.predict_match(1, 1, "1", "2025-09-15", is_neutral=False, xi_source="team_prior")
+        p_neut = eng_no_sq.predict_match(1, 1, "1", "2025-09-15", is_neutral=True, xi_source="team_prior")
+        self.assertGreater(p_home["home_win"], p_home["away_win"])
+        self.assertAlmostEqual(p_neut["home_win"], p_neut["away_win"], places=6)
+
 
 DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
 

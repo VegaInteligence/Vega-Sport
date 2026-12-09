@@ -97,6 +97,8 @@ CREATE TABLE agg.match_forecast_v5_log (
   epistemic_sd_home real NOT NULL CHECK (epistemic_sd_home >= 0),
   epistemic_sd_away real NOT NULL CHECK (epistemic_sd_away >= 0),
   rho_dc real NOT NULL,
+  likely_home smallint NOT NULL CHECK (likely_home >= 0),
+  likely_away smallint NOT NULL CHECK (likely_away >= 0),
   model_version text NOT NULL,
   arm_name text NOT NULL,
   run_id integer NOT NULL REFERENCES agg.ctthssm_runs(id) ON DELETE CASCADE,
@@ -108,6 +110,19 @@ CREATE TABLE agg.match_forecast_v5_log (
 );
 CREATE INDEX match_forecast_v5_log_match
   ON agg.match_forecast_v5_log(match_id, xi_source);
+
+-- Guard match_id references against tombstoned archive matches (141_archive_removal_guards.sql, §24).
+CREATE TRIGGER archive_removed_match_id
+  BEFORE INSERT OR UPDATE OF match_id ON agg.match_forecast_v5
+  FOR EACH ROW
+  WHEN (NEW.match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'match_id');
+
+CREATE TRIGGER archive_removed_match_id
+  BEFORE INSERT OR UPDATE OF match_id ON agg.match_forecast_v5_log
+  FOR EACH ROW
+  WHEN (NEW.match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'match_id');
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   agg.ctthssm_runs,
