@@ -128,10 +128,10 @@ class LemSyncMathAndParquetTest(unittest.TestCase):
             lem_sync.ingest_lem_bundle(_FakeConn(), bundle, split="prod")
 
 
-DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
 
-@unittest.skipUnless(DSN, "Set VEGA_V2_TEST_DSN to run Lot B PG 18 E2E tests")
+@unittest.skipUnless(DSN, "Set VEGA_V2_AGG_TEST_DSN or VEGA_V2_TEST_DSN to run Lot B PG 18 E2E tests")
 class LemSyncPgE2ETest(unittest.TestCase):
     def setUp(self):
         from template_base import fresh
@@ -140,7 +140,10 @@ class LemSyncPgE2ETest(unittest.TestCase):
         self.x = self.db.execute
 
     def tearDown(self):
-        self.db.close()
+        try:
+            self.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+        finally:
+            self.db.close()
 
     def test_migration_228_ingest_redirect_xmin_idempotence_and_compare(self):
         from vega.store import Store
@@ -168,9 +171,9 @@ class LemSyncPgE2ETest(unittest.TestCase):
         )
         # Seed live xg-v3 so compare_lem_shadow() can join without mutating agg.shot_xg
         xm_id = self.x(
-            "INSERT INTO agg.xg_models(version, shots, penalty_xg, intercept, angle, distance, distance_sq, angle_distance, "
+            "INSERT INTO agg.xg_models(version, shots, goals, penalty, intercept, angle, distance, distance_sq, angle_distance, "
             "header, other_body, from_corner, set_piece, fast_break, free_kick, throw_in, individual_play, header_distance, log_distance) "
-            "VALUES ('xg-v3', 20000, 0.78, 0, 1, -0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id"
+            "VALUES ('xg-v3', 20000, 2200, 0.78, 0, 1, -0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) RETURNING id"
         ).fetchone()[0]
         self.x("INSERT INTO agg.shot_xg(season_id, match_id, shot_no, xg, model_id) VALUES (2024, %s, 1, 0.28, %s)", (m1, xm_id))
 
