@@ -245,6 +245,7 @@
 "test_lot5_quant_v12_and_live_wiring": 0.3,
 "test_lot6_immediate_model_gains": 0.2,
 "test_lot7_elo_v2_and_forecast_v4": 0.4,
+"test_lot_a_ctthssm_shadow": 0.5,
 "test_market_value_snapshot": 0.0,
 "test_media": 0.4,
 "test_migration_manifest": 0.0,
