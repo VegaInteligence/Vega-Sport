@@ -58,6 +58,8 @@ class PannaFargateInfraTest(unittest.TestCase):
         self.assertIn("ScheduleExpression: cron(0 22 * * ? *)", rule)
         self.assertIn("State: !Ref PannaScheduleState", rule)
         self.assertIn("TaskDefinitionArn: !Ref PannaSyncTask", rule)
+        self.assertIn("LaunchType: FARGATE", rule)
+        self.assertNotIn("FARGATE_SPOT", rule)
         role = _block(text, "PannaScheduleRole")
         self.assertIn("ecs:RunTask", role)
         self.assertIn("iam:PassRole", role)

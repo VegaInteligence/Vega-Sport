@@ -571,9 +571,7 @@ Resources:
           EcsParameters:
             TaskDefinitionArn: !Ref PannaSyncTask
             TaskCount: 1
-            CapacityProviderStrategy:
-              - {CapacityProvider: FARGATE_SPOT, Weight: 4}
-              - {CapacityProvider: FARGATE, Weight: 1}
+            LaunchType: FARGATE
             NetworkConfiguration:
               AwsVpcConfiguration:
                 AssignPublicIp: ENABLED
