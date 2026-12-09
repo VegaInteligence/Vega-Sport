@@ -325,8 +325,14 @@ test("match-record.mjs, clubs.mjs, and players.mjs use 217 lean views & HAVING p
   const cohortParams = new URLSearchParams("season=2026/2027&leagues=all&detail=profile&group=O&whole=1&minutes=0&minTotalMinutes=450");
   const { sql: cohortSql } = playerRollupQuery(parsePlayerRead(cohortParams), cohortParams, { seasonId: 2026, ids: [1] });
   assert.match(cohortSql, /aggregates AS MATERIALIZED[\s\S]*HAVING/, "minTotalMinutes>0 must push HAVING into materialized aggregates");
-  assert.match(cohortSql, /identities AS[\s\S]*r\.player_id IN\(SELECT player_id FROM aggregates\)/, "early identities must restrict to aggregates survivors");
-  assert.match(cohortSql, /position_totals AS[\s\S]*r\.player_id IN\(SELECT player_id FROM aggregates\)/, "early position_totals must restrict to aggregates survivors");
+  assert.doesNotMatch(cohortSql, /identities AS \(/, "group-only indexed rollup must not scan early identities for all players before LIMIT");
+  assert.match(cohortSql, /LEFT JOIN LATERAL[\s\S]*mr\.role_code IS NULL[\s\S]*\) ir ON mr\.role_code IS NULL/, "group-only indexed rollup must lazily fall back to identity_position only when main_role is NULL");
+  assert.match(cohortSql, /main_role AS \([\s\S]*r\.player_id IN\(SELECT player_id FROM aggregates\)/, "early main_role must restrict to aggregates survivors");
+  assert.doesNotMatch(cohortSql, /group_totals AS \(|main_group AS \(/, "main_role must use single-pass WINDOW instead of self-joining position_totals x main_group");
+
+  const textParams = new URLSearchParams("season=2026/2027&leagues=all&q=mbappe&minTotalMinutes=450");
+  const { sql: textSql } = playerRollupQuery(parsePlayerRead(textParams), textParams, { seasonId: 2026, ids: [1] });
+  assert.match(textSql, /identities AS[\s\S]*r\.player_id IN\(SELECT player_id FROM aggregates\)/, "early identities on text search must restrict to aggregates survivors");
 
   const minAvgParams = new URLSearchParams("season=2026/2027&leagues=all&minutes=60");
   const { sql: minAvgSql } = playerRollupQuery(parsePlayerRead(minAvgParams), minAvgParams, { seasonId: 2026, ids: [1] });

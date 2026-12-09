@@ -786,31 +786,54 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
    WHERE r.league<>'' GROUP BY r.player_id,r.league
  ) l GROUP BY player_id
 )`;
-  const roles = (early) => `position_totals AS (
- SELECT r.player_id,r.role_code,CASE WHEN r.role_code IN('AM','A') THEN 'O' ELSE r.role_code END role_group,
- sum(r.minutes) minutes,
- (array_agg(e.league_id ORDER BY e.league_id,r.first_order))[1] first_league,
- (jsonb_agg(r.first_order ORDER BY e.league_id,r.first_order)->0) first_ord
- FROM (
-   SELECT r.player_id,r.competition_season_id,${positionLineSql("r.position_number")} role_code,r.minutes,r.first_order
-   FROM ${rows.positions} r WHERE ${scope("r")}${paged("r", early)}
- ) r ${edition("r")}
- WHERE r.role_code IS NOT NULL GROUP BY r.player_id,r.role_code
-), group_totals AS (
- SELECT player_id,role_group,sum(minutes) minutes,
- (array_agg(first_league ORDER BY first_league,first_ord))[1] first_league,
- (jsonb_agg(first_ord ORDER BY first_league,first_ord)->0) first_ord
- FROM position_totals GROUP BY player_id,role_group
-), main_group AS (
- SELECT DISTINCT ON(player_id) * FROM group_totals ORDER BY player_id,minutes DESC,first_league,first_ord
-), main_role AS (
- SELECT DISTINCT ON(p.player_id) p.player_id,p.role_code FROM position_totals p JOIN main_group g USING(player_id,role_group)
- ORDER BY p.player_id,p.minutes DESC,p.first_league,p.first_ord
+  const roles = (early) =>
+    fromAppearances
+      ? `main_role AS (
+ SELECT DISTINCT ON(player_id) player_id,role_code FROM (
+   SELECT player_id,role_code,minutes,first_league,first_ord,
+     sum(minutes) OVER g group_minutes,
+     first_value(first_league) OVER g group_first_league,
+     first_value(first_ord) OVER g group_first_ord
+   FROM (
+     SELECT r.player_id,r.role_code,CASE WHEN r.role_code IN('AM','A') THEN 'O' ELSE r.role_code END role_group,
+       sum(r.minutes) minutes,
+       (array_agg(e.league_id ORDER BY e.league_id,r.first_order))[1] first_league,
+       (jsonb_agg(r.first_order ORDER BY e.league_id,r.first_order)->0) first_ord
+     FROM (
+       SELECT r.player_id,r.competition_season_id,${positionLineSql("r.position_number")} role_code,r.minutes,r.first_order
+       FROM ${rows.positions} r WHERE ${scope("r")}${paged("r", early)}
+     ) r ${edition("r")}
+     WHERE r.role_code IS NOT NULL GROUP BY r.player_id,r.role_code
+   ) p
+   WINDOW g AS (PARTITION BY player_id,role_group ORDER BY first_league,first_ord ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ ) r
+ ORDER BY player_id,group_minutes DESC,group_first_league,group_first_ord,minutes DESC,first_league,first_ord
+)`
+      : `main_role AS (
+ SELECT DISTINCT ON(player_id) player_id,role_code FROM (
+   SELECT player_id,role_code,minutes,first_key,
+     sum(minutes) OVER g group_minutes,
+     min(first_key) OVER g group_first_key
+   FROM (
+     SELECT r.player_id,r.role_code,CASE WHEN r.role_code IN('AM','A') THEN 'O' ELSE r.role_code END role_group,
+       sum(r.minutes) minutes,
+       min(ARRAY[e.league_id,lpad(r.first_order::text,10,'0')]) first_key
+     FROM (
+       SELECT r.player_id,r.competition_season_id,${positionLineSql("r.position_number")} role_code,r.minutes,r.first_order
+       FROM ${rows.positions} r WHERE ${scope("r")}${paged("r", early)}
+     ) r ${edition("r")}
+     WHERE r.role_code IS NOT NULL GROUP BY r.player_id,r.role_code
+   ) p
+   WINDOW g AS (PARTITION BY player_id,role_group)
+ ) r
+ ORDER BY player_id,group_minutes DESC,group_first_key,minutes DESC,first_key
 )`;
   // Each detail is read once: before the thresholds for every player when they need
-  // it, after LIMIT for the page's players otherwise.
+  // it, after LIMIT for the page's players otherwise. On indexed rollups without a
+  // text query, identities stay after LIMIT and only the rare NULL main_role falls back.
+  const earlyIdentity = needsText || (needsRole && fromAppearances);
   const details = [
-    [needsRole || needsText, (early) => recent("identities", "identity", early)],
+    [earlyIdentity, (early) => recent("identities", "identity", early)],
     [needsRole, roles],
     [needsText, teamNames],
     [needsText, leagueNames],
@@ -821,6 +844,16 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
       .map(([, build]) => `${build(early)},\n`)
       .join("");
   const roleSql = `coalesce(mr.role_code,${positionLineSql("i.position_number")})`;
+  const earlyRoleSql = earlyIdentity ? roleSql : "coalesce(mr.role_code,ir.role_code)";
+  const lazyRoleFallbackJoin = () =>
+    needsRole && !earlyIdentity
+      ? `\n LEFT JOIN LATERAL (
+   SELECT ${positionLineSql("r.identity_position")} role_code
+   FROM ${rows.editions} r ${edition("r")}
+   WHERE mr.role_code IS NULL AND ${scope("r")} AND r.player_id=a.player_id
+   ORDER BY r.identity_date DESC NULLS LAST,e.league_id,r.identity_kickoff NULLS LAST,r.identity_match_id LIMIT 1
+ ) ir ON mr.role_code IS NULL`
+      : "";
   const teamsSql = `coalesce(t.names,CASE WHEN it.name IS NOT NULL AND it.name<>'' THEN ARRAY[it.name] ELSE '{}'::text[] END)`;
   const leaguesSql = `coalesce(le.names,'{}'::text[])`;
   // Set-based join on api.match_keys (PERF-API-2): replaces 6,000 correlated subqueries on 3,000-profile reads.
@@ -833,7 +866,6 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
      'name',p.raw_name,'image_url',p.image_url,'date',${prefix}_date,'team',${team}.name,'team_id',${team}.public_id,
      'league_id',${prefix}_league_id,'league',${prefix}_league,'position_number',${prefix}_position_number) END`;
   const worked = fromAppearances ? appearanceRows(filters, params, values, editions, earlyCounts, earlyRatios, finishingRequired) : null;
-  const earlyIdentity = needsRole || needsText;
   // For indexed rollup tables (!fromAppearances), probe player_list_{editions,teams,positions} per page player
   // via index-backed LEFT JOIN LATERAL (PERF-API-2): guarantees O(N log N) even when complex filters like
   // group=O cause the planner to underestimate `page` on whole=1 (3,000-36,000 rows), avoiding O(N^2) Nested Loops.
@@ -848,25 +880,22 @@ export function playerRollupQuery(filters, params, editions, { fromAppearances =
       ? ""
       : `
  LEFT JOIN LATERAL (
-   WITH pt AS (
-     SELECT r.role_code,CASE WHEN r.role_code IN('AM','A') THEN 'O' ELSE r.role_code END role_group,
-       sum(r.minutes) minutes,
-       (array_agg(e.league_id ORDER BY e.league_id,r.first_order))[1] first_league,
-       (jsonb_agg(r.first_order ORDER BY e.league_id,r.first_order)->0) first_ord
+   SELECT role_code FROM (
+     SELECT role_code,minutes,first_key,
+       sum(minutes) OVER g group_minutes,
+       min(first_key) OVER g group_first_key
      FROM (
-       SELECT r.competition_season_id,${positionLineSql("r.position_number")} role_code,r.minutes,r.first_order
-       FROM api.player_list_positions r WHERE ${scope("r")} AND r.player_id=p.internal_id
-     ) r ${edition("r")}
-     WHERE r.role_code IS NOT NULL GROUP BY r.role_code
-   ), mg AS (
-     SELECT role_group FROM (
-       SELECT role_group,sum(minutes) minutes,
-         (array_agg(first_league ORDER BY first_league,first_ord))[1] first_league,
-         (jsonb_agg(first_ord ORDER BY first_league,first_ord)->0) first_ord
-       FROM pt GROUP BY role_group
-     ) g ORDER BY minutes DESC,first_league,first_ord LIMIT 1
-   )
-   SELECT pt.role_code FROM pt JOIN mg USING(role_group) ORDER BY pt.minutes DESC,pt.first_league,pt.first_ord LIMIT 1
+       SELECT r.role_code,CASE WHEN r.role_code IN('AM','A') THEN 'O' ELSE r.role_code END role_group,
+         sum(r.minutes) minutes,
+         min(ARRAY[e.league_id,lpad(r.first_order::text,10,'0')]) first_key
+       FROM (
+         SELECT r.competition_season_id,${positionLineSql("r.position_number")} role_code,r.minutes,r.first_order
+         FROM api.player_list_positions r WHERE ${scope("r")} AND r.player_id=p.internal_id
+       ) r ${edition("r")}
+       WHERE r.role_code IS NOT NULL GROUP BY r.role_code
+     ) pt
+     WINDOW g AS (PARTITION BY role_group)
+   ) r ORDER BY group_minutes DESC,group_first_key,minutes DESC,first_key LIMIT 1
  ) mr ON true`;
     return `page_records AS (
  SELECT p.result_order,
@@ -997,14 +1026,17 @@ ${detailSql(true)}averages AS (
    earlyIdentity && !fromAppearances
      ? ",\n i.player_id i_player_id,i.match_id i_match_id,i.date i_date,i.team_id i_team_id,i.league_id i_league_id,i.league i_league,i.position_number i_position_number"
      : ""
- }${needsRole ? `,\n ${roleSql} role_code` : ""}${
+ }${needsRole ? `,\n ${earlyRoleSql} role_code` : ""}${
    needsText ? `,\n ${teamsSql} teams,${leaguesSql} leagues,al.search_aliases` : ""
  }${earlyProfile ? `,\n${earlyProfile}` : ""}
- FROM aggregates a JOIN api.player_keys k ON k.player_id=a.player_id${
+ FROM aggregates a${
+   needsRole ? "\n LEFT JOIN main_role mr ON mr.player_id=a.player_id" : ""
+ }${lazyRoleFallbackJoin()}
+ JOIN api.player_keys k ON k.player_id=a.player_id${
    scored ? vegaScoreJoinSql(bindValue(values, editions.seasonId), "a.player_id") : ""
  }${
    earlyIdentity ? "\n LEFT JOIN identities i ON i.player_id=a.player_id" : ""
- }${needsRole ? "\n LEFT JOIN main_role mr ON mr.player_id=a.player_id" : ""}${
+ }${
    needsText
      ? `\n LEFT JOIN api.team_keys it ON it.team_id=i.team_id LEFT JOIN team_names t ON t.player_id=a.player_id
  LEFT JOIN league_names le ON le.player_id=a.player_id LEFT JOIN api.player_search_aliases al ON al.player_id=a.player_id`
