@@ -143,6 +143,31 @@ CREATE TABLE agg.player_lem_season (
 );
 CREATE INDEX player_lem_season_arrival ON agg.player_lem_season(season_id, arrival_eb_per_100 DESC);
 
+-- Guard match_id references against tombstoned archive matches (141_archive_removal_guards.sql, §24).
+CREATE TRIGGER archive_removed_match_id
+  BEFORE INSERT OR UPDATE OF match_id ON agg.shot_lem_scores
+  FOR EACH ROW
+  WHEN (NEW.match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'match_id');
+
+CREATE TRIGGER archive_removed_match_id
+  BEFORE INSERT OR UPDATE OF match_id ON agg.player_match_lem
+  FOR EACH ROW
+  WHEN (NEW.match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'match_id');
+
+CREATE TRIGGER archive_removed_match_id
+  BEFORE INSERT OR UPDATE OF match_id ON agg.gk_match_lem
+  FOR EACH ROW
+  WHEN (NEW.match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'match_id');
+
+CREATE TRIGGER archive_removed_match_id
+  BEFORE INSERT OR UPDATE OF match_id ON agg.team_match_lem
+  FOR EACH ROW
+  WHEN (NEW.match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'match_id');
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   agg.lem_runs,
   agg.shot_lem_scores,

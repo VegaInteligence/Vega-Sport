@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -394,9 +395,13 @@ def ingest_lem_bundle(
             _fval(r.get("psxg_conceded")),
         ))
 
-    default_sid = season_override
-    if default_sid is None and match_map:
-        default_sid = max(sid for _, sid in match_map.values())
+    all_bundle_seasons = sorted({sid for _, sid in match_map.values()})
+    if season_override is not None:
+        default_sid: int | None = int(season_override)
+    elif len(all_bundle_seasons) == 1:
+        default_sid = all_bundle_seasons[0]
+    else:
+        default_sid = None
 
     resolved_peb: list[tuple[Any, ...]] = []
     seen_season_keys: set[tuple[int, int]] = set()
@@ -404,11 +409,26 @@ def ingest_lem_bundle(
         pid = player_map.get(str(r.get("player_id", "")))
         if pid is None:
             continue
-        sid = int(r["season_id"]) if r.get("season_id") is not None else (
-            max(player_seasons_seen[pid]) if player_seasons_seen.get(pid) else default_sid
-        )
-        if sid is None:
-            continue
+        if r.get("season_id") is not None:
+            sid = int(r["season_id"])
+        elif season_override is not None:
+            sid = int(season_override)
+        else:
+            seen_sids = player_seasons_seen.get(pid) or set()
+            if len(seen_sids) == 1:
+                sid = next(iter(seen_sids))
+            elif len(seen_sids) > 1:
+                raise ValueError(
+                    f"Ambiguous multi-season player_eb row for player_id={pid} spanning seasons {sorted(seen_sids)}; "
+                    "supply explicit season_id on each player_eb row or pass season_override."
+                )
+            elif default_sid is not None:
+                sid = default_sid
+            else:
+                raise ValueError(
+                    f"Cannot infer season_id for player_eb row player_id={pid} in multi-season bundle {all_bundle_seasons}; "
+                    "supply explicit season_id or season_override."
+                )
         seen_season_keys.add((sid, pid))
         arr_raw = _fval(r.get("arrival_raw_per_100", r.get("epv_raw_per_100")))
         arr_eb = _fval(r.get("arrival_eb_per_100", r.get("epv_eb_per_100")))
@@ -454,11 +474,24 @@ def ingest_lem_bundle(
             _opt_float(grec["gsax_eb"]),
         ))
 
-    meta_cfg = {"source_label": SOURCE_LABEL, "gk_prior": gk_prior}
+    fp_hasher = hashlib.sha256()
+    fp_hasher.update(json.dumps(gk_prior, sort_keys=True).encode("utf-8"))
+    for tag, rows_seq in (
+        ("shots", sorted(resolved_shots, key=lambda x: (x[0], x[1], x[2]))),
+        ("pm", sorted(resolved_pm, key=lambda x: (x[0], x[1], x[2]))),
+        ("gm", sorted(resolved_gm, key=lambda x: (x[0], x[1], x[2]))),
+        ("tm", sorted(resolved_tm, key=lambda x: (x[0], x[1], x[2]))),
+        ("peb", sorted(resolved_peb, key=lambda x: (x[0], x[1], x[2]))),
+    ):
+        fp_hasher.update(f"\n[{tag}:{len(rows_seq)}]\n".encode("utf-8"))
+        for row in rows_seq:
+            fp_hasher.update((repr(row) + "\n").encode("utf-8"))
+    bundle_fingerprint = fp_hasher.hexdigest()
+
+    meta_cfg = {"source_label": SOURCE_LABEL, "gk_prior": gk_prior, "bundle_fingerprint": bundle_fingerprint}
     with conn.transaction():
         existing = conn.execute(
-            """SELECT id, source_uri, shots_loaded, player_matches_loaded, gk_matches_loaded,
-                      team_matches_loaded, players_season_loaded
+            """SELECT id, source_uri, config_json ->> 'bundle_fingerprint'
                FROM agg.lem_runs
                WHERE version = %s AND split = %s AND status = 'published'
                ORDER BY id DESC LIMIT 1""",
@@ -467,11 +500,7 @@ def ingest_lem_bundle(
         same_run = (
             existing is not None
             and existing[1] == source_uri
-            and existing[2] == len(resolved_shots)
-            and existing[3] == len(resolved_pm)
-            and existing[4] == len(resolved_gm)
-            and existing[5] == len(resolved_tm)
-            and existing[6] == len(resolved_peb)
+            and existing[2] == bundle_fingerprint
         )
         if same_run:
             run_id = int(existing[0])
@@ -508,16 +537,23 @@ def ingest_lem_bundle(
                        ON CONFLICT (season_id, match_id, provider_event_key) DO UPDATE SET
                          shot_no = EXCLUDED.shot_no, player_id = EXCLUDED.player_id,
                          team_id = EXCLUDED.team_id, gk_player_id = EXCLUDED.gk_player_id,
+                         is_goal = EXCLUDED.is_goal, is_on_target = EXCLUDED.is_on_target,
+                         is_blocked = EXCLUDED.is_blocked, is_penalty = EXCLUDED.is_penalty,
+                         has_valid_xy = EXCLUDED.has_valid_xy, has_gm_yz = EXCLUDED.has_gm_yz,
+                         gk_ambiguous = EXCLUDED.gk_ambiguous,
                          xg_lem = EXCLUDED.xg_lem, xg_lgbm = EXCLUDED.xg_lgbm, xg_stack = EXCLUDED.xg_stack,
                          psxg_lem = EXCLUDED.psxg_lem, psxg_place = EXCLUDED.psxg_place,
                          psxg_lgbm = EXCLUDED.psxg_lgbm, psxg_stack = EXCLUDED.psxg_stack,
                          run_id = EXCLUDED.run_id, updated_at = now()
-                       WHERE s.xg_lem IS DISTINCT FROM EXCLUDED.xg_lem
-                          OR s.xg_stack IS DISTINCT FROM EXCLUDED.xg_stack
-                          OR s.psxg_lem IS DISTINCT FROM EXCLUDED.psxg_lem
-                          OR s.psxg_stack IS DISTINCT FROM EXCLUDED.psxg_stack
-                          OR s.shot_no IS DISTINCT FROM EXCLUDED.shot_no
-                          OR s.gk_player_id IS DISTINCT FROM EXCLUDED.gk_player_id""",
+                       WHERE (s.shot_no, s.player_id, s.team_id, s.gk_player_id,
+                              s.is_goal, s.is_on_target, s.is_blocked, s.is_penalty,
+                              s.has_valid_xy, s.has_gm_yz, s.gk_ambiguous,
+                              s.xg_lem, s.xg_lgbm, s.xg_stack, s.psxg_lem, s.psxg_place, s.psxg_lgbm, s.psxg_stack)
+                          IS DISTINCT FROM
+                             (EXCLUDED.shot_no, EXCLUDED.player_id, EXCLUDED.team_id, EXCLUDED.gk_player_id,
+                              EXCLUDED.is_goal, EXCLUDED.is_on_target, EXCLUDED.is_blocked, EXCLUDED.is_penalty,
+                              EXCLUDED.has_valid_xy, EXCLUDED.has_gm_yz, EXCLUDED.gk_ambiguous,
+                              EXCLUDED.xg_lem, EXCLUDED.xg_lgbm, EXCLUDED.xg_stack, EXCLUDED.psxg_lem, EXCLUDED.psxg_place, EXCLUDED.psxg_lgbm, EXCLUDED.psxg_stack)""",
                     [(*row, run_id) for row in resolved_shots],
                 )
             if resolved_pm:
@@ -532,12 +568,11 @@ def ingest_lem_bundle(
                          epv_residual = EXCLUDED.epv_residual,
                          epv_non_shot_arrival = EXCLUDED.epv_non_shot_arrival,
                          epv_def = EXCLUDED.epv_def, run_id = EXCLUDED.run_id, updated_at = now()
-                       WHERE p.n_actions IS DISTINCT FROM EXCLUDED.n_actions
-                          OR p.epv_total IS DISTINCT FROM EXCLUDED.epv_total
-                          OR p.epv_arrival IS DISTINCT FROM EXCLUDED.epv_arrival
-                          OR p.epv_choice IS DISTINCT FROM EXCLUDED.epv_choice
-                          OR p.epv_non_shot_arrival IS DISTINCT FROM EXCLUDED.epv_non_shot_arrival
-                          OR p.epv_def IS DISTINCT FROM EXCLUDED.epv_def""",
+                       WHERE (p.n_actions, p.epv_total, p.epv_arrival, p.epv_choice, p.epv_residual,
+                              p.epv_non_shot_arrival, p.epv_def)
+                          IS DISTINCT FROM
+                             (EXCLUDED.n_actions, EXCLUDED.epv_total, EXCLUDED.epv_arrival, EXCLUDED.epv_choice, EXCLUDED.epv_residual,
+                              EXCLUDED.epv_non_shot_arrival, EXCLUDED.epv_def)""",
                     [(*row, run_id) for row in resolved_pm],
                 )
             if resolved_gm:
@@ -552,10 +587,11 @@ def ingest_lem_bundle(
                          gk_fisher_info_linear = EXCLUDED.gk_fisher_info_linear,
                          gk_score_var_quad = EXCLUDED.gk_score_var_quad,
                          run_id = EXCLUDED.run_id, updated_at = now()
-                       WHERE g.n_shots_faced IS DISTINCT FROM EXCLUDED.n_shots_faced
-                          OR g.gk_psxg_net IS DISTINCT FROM EXCLUDED.gk_psxg_net
-                          OR g.gk_fisher_info_linear IS DISTINCT FROM EXCLUDED.gk_fisher_info_linear
-                          OR g.gk_score_var_quad IS DISTINCT FROM EXCLUDED.gk_score_var_quad""",
+                       WHERE (g.n_shots_faced, g.n_goals_conceded, g.psxg_sum, g.gk_psxg_net,
+                              g.gk_fisher_info_linear, g.gk_score_var_quad)
+                          IS DISTINCT FROM
+                             (EXCLUDED.n_shots_faced, EXCLUDED.n_goals_conceded, EXCLUDED.psxg_sum, EXCLUDED.gk_psxg_net,
+                              EXCLUDED.gk_fisher_info_linear, EXCLUDED.gk_score_var_quad)""",
                     [(*row, run_id) for row in resolved_gm],
                 )
             if resolved_tm:
@@ -565,15 +601,18 @@ def ingest_lem_bundle(
                           epv_sum, epv_diff, goals_for, goals_against, xg_for, xg_against, psxg_conceded, run_id)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT (season_id, match_id, team_id) DO UPDATE SET
+                         opponent_team_id = EXCLUDED.opponent_team_id, is_home = EXCLUDED.is_home,
                          v10_mean = EXCLUDED.v10_mean, delta_k = EXCLUDED.delta_k,
                          epv_sum = EXCLUDED.epv_sum, epv_diff = EXCLUDED.epv_diff,
+                         goals_for = EXCLUDED.goals_for, goals_against = EXCLUDED.goals_against,
                          xg_for = EXCLUDED.xg_for, xg_against = EXCLUDED.xg_against,
                          psxg_conceded = EXCLUDED.psxg_conceded,
                          run_id = EXCLUDED.run_id, updated_at = now()
-                       WHERE t.v10_mean IS DISTINCT FROM EXCLUDED.v10_mean
-                          OR t.delta_k IS DISTINCT FROM EXCLUDED.delta_k
-                          OR t.xg_for IS DISTINCT FROM EXCLUDED.xg_for
-                          OR t.xg_against IS DISTINCT FROM EXCLUDED.xg_against""",
+                       WHERE (t.opponent_team_id, t.is_home, t.v10_mean, t.delta_k, t.epv_sum, t.epv_diff,
+                              t.goals_for, t.goals_against, t.xg_for, t.xg_against, t.psxg_conceded)
+                          IS DISTINCT FROM
+                             (EXCLUDED.opponent_team_id, EXCLUDED.is_home, EXCLUDED.v10_mean, EXCLUDED.delta_k, EXCLUDED.epv_sum, EXCLUDED.epv_diff,
+                              EXCLUDED.goals_for, EXCLUDED.goals_against, EXCLUDED.xg_for, EXCLUDED.xg_against, EXCLUDED.psxg_conceded)""",
                     [(*row, run_id) for row in resolved_tm],
                 )
             if resolved_peb:
@@ -608,17 +647,26 @@ def ingest_lem_bundle(
                          gk_theta_eb = EXCLUDED.gk_theta_eb,
                          gk_gsax_eb = EXCLUDED.gk_gsax_eb,
                          run_id = EXCLUDED.run_id, updated_at = now()
-                       WHERE ps.arrival_eb_per_100 IS DISTINCT FROM EXCLUDED.arrival_eb_per_100
-                          OR ps.epv_non_shot_arrival_eb_per_100 IS DISTINCT FROM EXCLUDED.epv_non_shot_arrival_eb_per_100
-                          OR ps.epv_def_eb_per_100 IS DISTINCT FROM EXCLUDED.epv_def_eb_per_100
-                          OR ps.gk_theta_eb IS DISTINCT FROM EXCLUDED.gk_theta_eb
-                          OR ps.n_actions IS DISTINCT FROM EXCLUDED.n_actions""",
+                       WHERE (ps.n_matches, ps.n_actions, ps.arrival_raw_per_100, ps.arrival_eb_per_100,
+                              ps.choice_raw_per_100, ps.choice_eb_per_100, ps.residual_raw_per_100, ps.residual_eb_per_100,
+                              ps.total_epv_eb_per_100, ps.epv_non_shot_arrival_raw_per_100, ps.epv_non_shot_arrival_eb_per_100,
+                              ps.epv_def_raw_per_100, ps.epv_def_eb_per_100, ps.se_arrival,
+                              ps.gk_shots_faced, ps.gk_psxg_net, ps.gk_fisher_info_linear, ps.gk_score_var_quad,
+                              ps.gk_theta_eb, ps.gk_gsax_eb)
+                          IS DISTINCT FROM
+                             (EXCLUDED.n_matches, EXCLUDED.n_actions, EXCLUDED.arrival_raw_per_100, EXCLUDED.arrival_eb_per_100,
+                              EXCLUDED.choice_raw_per_100, EXCLUDED.choice_eb_per_100, EXCLUDED.residual_raw_per_100, EXCLUDED.residual_eb_per_100,
+                              EXCLUDED.total_epv_eb_per_100, EXCLUDED.epv_non_shot_arrival_raw_per_100, EXCLUDED.epv_non_shot_arrival_eb_per_100,
+                              EXCLUDED.epv_def_raw_per_100, EXCLUDED.epv_def_eb_per_100, EXCLUDED.se_arrival,
+                              EXCLUDED.gk_shots_faced, EXCLUDED.gk_psxg_net, EXCLUDED.gk_fisher_info_linear, EXCLUDED.gk_score_var_quad,
+                              EXCLUDED.gk_theta_eb, EXCLUDED.gk_gsax_eb)""",
                     [(*row, run_id) for row in resolved_peb],
                 )
 
     return {
         "run_id": run_id,
         "reused_run": same_run,
+        "bundle_fingerprint": bundle_fingerprint,
         "shots_loaded": len(resolved_shots),
         "player_matches_loaded": len(resolved_pm),
         "gk_matches_loaded": len(resolved_gm),

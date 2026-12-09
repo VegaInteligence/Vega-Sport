@@ -90,6 +90,43 @@ class LemSyncMathAndParquetTest(unittest.TestCase):
             self.assertEqual(len(bundle["player_match"]), 1)
             self.assertEqual(bundle["gk_match"], [])
 
+    def test_ambiguous_multiseason_player_eb_rejected_without_explicit_season(self):
+        """Codex #4858087718: reject multi-season player_eb lacking season_id unless season_override is passed."""
+
+        class _FakeResult:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchall(self):
+                return self._rows
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        class _FakeConn:
+            def execute(self, sql, params=None):
+                if "entity_type = 'match'" in sql:
+                    return _FakeResult([("om_23", 101, 2023), ("om_24", 102, 2024)])
+                if "entity_type = 'player'" in sql:
+                    return _FakeResult([("op_1", 7)])
+                if "entity_type = 'team'" in sql:
+                    return _FakeResult([])
+                return _FakeResult([])
+
+        bundle = {
+            "player_match": [
+                {"match_id": "om_23", "player_id": "op_1", "n_actions": 30, "epv_total": 0.2, "epv_arrival": 0.1,
+                 "epv_choice": 0.05, "epv_residual": 0.05, "epv_non_shot_arrival": 0.05, "epv_def": 0.02},
+                {"match_id": "om_24", "player_id": "op_1", "n_actions": 35, "epv_total": 0.3, "epv_arrival": 0.2,
+                 "epv_choice": 0.05, "epv_residual": 0.05, "epv_non_shot_arrival": 0.08, "epv_def": 0.03},
+            ],
+            "player_eb": [
+                {"player_id": "op_1", "n_matches": 2, "n_actions": 65, "arrival_eb_per_100": 0.4},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "Ambiguous multi-season"):
+            lem_sync.ingest_lem_bundle(_FakeConn(), bundle, split="prod")
+
 
 DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
 
@@ -228,6 +265,70 @@ class LemSyncPgE2ETest(unittest.TestCase):
         self.assertLess(rep["shot_xg_comparison"]["delta_ll"], 0.0)  # 0.43 beats 0.28 on a goal
         self.assertEqual(len(rep["top_gks_psxg_fisher"]), 1)
         self.assertEqual(rep["top_gks_psxg_fisher"][0]["player_id"], gk1)
+
+        # Codex #4858087707 + #4858087679: replacement bundle with SAME row counts & source_uri
+        # changing only is_goal, xg_lgbm, psxg_place, and choice_eb_per_100 must mint a new run
+        # (different bundle_fingerprint), update those exact columns, and preserve xmin on untouched tables.
+        bundle_v2 = {
+            "shots": [{**bundle["shots"][0], "is_goal": False, "xg_lgbm_v31": 0.37, "psxg_place_v31": 0.61}],
+            "player_match": list(bundle["player_match"]),
+            "gk_match": list(bundle["gk_match"]),
+            "team_match": list(bundle["team_match"]),
+            "player_eb": [{**bundle["player_eb"][0], "choice_eb_per_100": 0.09}],
+        }
+        res3 = lem_sync.ingest_lem_bundle(self.db, bundle_v2, split="prod", source_uri="s3://lem/v3.1", now=now_t)
+        self.assertFalse(res3["reused_run"])
+        self.assertNotEqual(res3["run_id"], res1["run_id"])
+        self.assertNotEqual(res3["bundle_fingerprint"], res1["bundle_fingerprint"])
+        old_status = self.x("SELECT status FROM agg.lem_runs WHERE id = %s", (res1["run_id"],)).fetchone()[0]
+        self.assertEqual(old_status, "superseded")
+
+        is_goal_v2, xg_lgbm_v2, psxg_place_v2 = self.x(
+            "SELECT is_goal, xg_lgbm::float8, psxg_place::float8 FROM agg.shot_lem_scores WHERE season_id = 2024 AND match_id = %s",
+            (m1,),
+        ).fetchone()
+        self.assertFalse(is_goal_v2)
+        self.assertAlmostEqual(xg_lgbm_v2, 0.37, places=5)
+        self.assertAlmostEqual(psxg_place_v2, 0.61, places=5)
+
+        choice_eb_v2 = float(self.x(
+            "SELECT choice_eb_per_100::float8 FROM agg.player_lem_season WHERE season_id = 2024 AND player_id = %s",
+            (p_canon,),
+        ).fetchone()[0])
+        self.assertAlmostEqual(choice_eb_v2, 0.09, places=5)
+
+        # Unchanged tables keep exact xmin even under the new run_id (W2 zero MVCC bloat)
+        self.assertEqual(xmin_pm1, self.x("SELECT xmin::text FROM agg.player_match_lem WHERE season_id = 2024 AND match_id = %s", (m1,)).fetchone()[0])
+        self.assertEqual(xmin_gm1, self.x("SELECT xmin::text FROM agg.gk_match_lem WHERE season_id = 2024 AND match_id = %s", (m1,)).fetchone()[0])
+        self.assertEqual(xmin_tm1, self.x("SELECT xmin::text FROM agg.team_match_lem WHERE season_id = 2024 AND match_id = %s", (m1,)).fetchone()[0])
+
+        # Codex #4858087718: multi-season player_eb without season_id rejected unless season_override is passed
+        Store(self.db).season("2023/2024")
+        cs23 = self.x("INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2023) RETURNING id", (comp,)).fetchone()[0]
+        m23 = self.x(
+            "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source) "
+            "VALUES (%s, 2023, '2023-10-05', 'finished', %s, %s, 1, 0, 'opta') RETURNING id",
+            (cs23, t1, t2),
+        ).fetchone()[0]
+        self.x("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match', 'opta', 'om_23', %s, true)", (m23,))
+        multi_bundle = {
+            "player_match": [
+                {**bundle["player_match"][0], "match_id": "om_23"},
+                dict(bundle["player_match"][0]),
+            ],
+            "player_eb": [{**bundle["player_eb"][0], "arrival_eb_per_100": 0.61}],
+        }
+        with self.assertRaisesRegex(ValueError, "Ambiguous multi-season"):
+            lem_sync.ingest_lem_bundle(self.db, multi_bundle, split="multi", now=now_t)
+
+        # With explicit season_override=2023, season_override takes precedence cleanly
+        res_ov = lem_sync.ingest_lem_bundle(self.db, multi_bundle, split="multi", season_override=2023, now=now_t)
+        self.assertEqual(res_ov["players_season_loaded"], 1)
+        arr_23 = float(self.x(
+            "SELECT arrival_eb_per_100::float8 FROM agg.player_lem_season WHERE season_id = 2023 AND player_id = %s",
+            (p_canon,),
+        ).fetchone()[0])
+        self.assertAlmostEqual(arr_23, 0.61, places=5)
 
 
 if __name__ == "__main__":
