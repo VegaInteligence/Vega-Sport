@@ -2361,6 +2361,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     level_rows, level_refs = ({}, None) if partial else levels.season(
         reading, level_inputs["before"], level_inputs["kept"], scored,
         before_components=level_inputs.get("before_components"),
+        before_league_elo=level_inputs.get("before_league_elo"),
     )
     level_reference = reference_season if not partial and (finished or level_inputs["kept"] is not None) else None
     level_cells = reading["cells"] if reading else {}
@@ -2581,7 +2582,8 @@ GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET awa
              changed_at = now()
            WHERE abs(g.z - EXCLUDED.z) > 1e-4 OR g.minutes <> EXCLUDED.minutes OR g.role <> EXCLUDED.role
              OR g.team_id IS DISTINCT FROM EXCLUDED.team_id OR g.ref_season IS DISTINCT FROM EXCLUDED.ref_season
-             OR g.award_season <> EXCLUDED.award_season"""
+             OR g.award_season <> EXCLUDED.award_season
+             OR g.engine_version IS DISTINCT FROM EXCLUDED.engine_version"""
 
 
 def write_match_grades(conn, season, grades, ref_season, run):
@@ -2717,7 +2719,9 @@ def write_award(conn, season, scored):
 # national teams it read. No row, or no national set, is a value of its own (a run from before 168, from before 170).
 # Without a published Elo run there is nothing to compare.
 NATION_STALE = """
-WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5, c.version AS club_version
+WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5,
+                       c.version AS club_version, c.margin_lam AS club_lam, c.margin_a AS club_a,
+                       c.margin_b AS club_b, c.pooled_home_prior AS club_home_prior
                 FROM agg.power_runs e
                 LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
                 LEFT JOIN agg.club_elo_runs c ON c.run_id = e.id
@@ -2725,7 +2729,9 @@ WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5, c.vers
 SELECT p.season_id
 FROM agg.power_runs p
 CROSS JOIN served s
-LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5, c.version AS club_version
+LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5,
+                          c.version AS club_version, c.margin_lam AS club_lam, c.margin_a AS club_a,
+                          c.margin_b AS club_b, c.pooled_home_prior AS club_home_prior
                    FROM agg.power_runs e
                    LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
                    LEFT JOIN agg.club_elo_runs c ON c.run_id = e.id
@@ -2734,7 +2740,8 @@ LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5, c.v
 WHERE p.kind = 'players' AND p.status = 'published' AND p.players > 0
   AND (r.version IS DISTINCT FROM s.version OR r.national_teams IS DISTINCT FROM s.national_teams
        OR r.national_teams_md5 IS DISTINCT FROM s.national_teams_md5
-       OR r.club_version IS DISTINCT FROM s.club_version)
+       OR ROW(r.club_version, r.club_lam, r.club_a, r.club_b, r.club_home_prior)
+          IS DISTINCT FROM ROW(s.club_version, s.club_lam, s.club_a, s.club_b, s.club_home_prior))
 ORDER BY 1"""
 
 

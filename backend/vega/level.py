@@ -533,10 +533,25 @@ def _mixed_components(now_components, before_components, players=None, active_pl
             continue
         by_pos = out.setdefault(player, {}).setdefault(position, {})
         for name, vals in comp_map.items():
+            if isinstance(vals, dict):
+                dslot = by_pos.setdefault(name, {})
+                for dk, dv in vals.items():
+                    if isinstance(dv, (list, tuple)):
+                        arr = dslot.setdefault(dk, [0.0] * len(dv))
+                        if len(arr) < len(dv):
+                            arr.extend([0.0] * (len(dv) - len(arr)))
+                        for i, v in enumerate(dv):
+                            arr[i] += float(v)
+                    elif dv is not None:
+                        dslot[dk] = float(dslot.get(dk, 0.0)) + float(dv)
+                continue
             if not vals or len(vals) < 4:
                 continue
-            slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-            for i in range(4):
+            n_len = len(vals)
+            slot = by_pos.setdefault(name, [0.0] * n_len)
+            if len(slot) < n_len:
+                slot.extend([0.0] * (n_len - len(slot)))
+            for i in range(n_len):
                 slot[i] += float(vals[i])
     allowed = active_players if active_players is not None else out
     for (player, position, _), comp_map in (before_components or {}).items():
@@ -546,10 +561,25 @@ def _mixed_components(now_components, before_components, players=None, active_pl
             continue
         by_pos = out.setdefault(player, {}).setdefault(position, {})
         for name, vals in comp_map.items():
+            if isinstance(vals, dict):
+                dslot = by_pos.setdefault(name, {})
+                for dk, dv in vals.items():
+                    if isinstance(dv, (list, tuple)):
+                        arr = dslot.setdefault(dk, [0.0] * len(dv))
+                        if len(arr) < len(dv):
+                            arr.extend([0.0] * (len(dv) - len(arr)))
+                        for i, v in enumerate(dv):
+                            arr[i] += PREVIOUS_WEIGHT * float(v)
+                    elif dv is not None:
+                        dslot[dk] = float(dslot.get(dk, 0.0)) + PREVIOUS_WEIGHT * float(dv)
+                continue
             if not vals or len(vals) < 4:
                 continue
-            slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
-            for i in range(4):
+            n_len = len(vals)
+            slot = by_pos.setdefault(name, [0.0] * n_len)
+            if len(slot) < n_len:
+                slot.extend([0.0] * (n_len - len(slot)))
+            for i in range(n_len):
                 slot[i] += PREVIOUS_WEIGHT * float(vals[i])
     return out
 
@@ -947,7 +977,6 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
         if frozen:
             mean = {**mean, **{r: float(v) for r, v in frozen.items()}}
         offsets = POSITION_OFFSETS.get(universe, {})
-        mean = {r: m - offsets.get(r, 0.0) for r, m in mean.items()}
 
         # Explicit per-universe spread matching: align measured reference goalkeeper blocks SD to the
         # median reference outfield position blocks SD within this universe.
@@ -962,7 +991,7 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
             gk_vals = []
             for p in reference:
                 base, positions, _ = valued[p]
-                blk = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
+                blk = sum(x[1] * (x[0] - mean[r] + offsets.get(r, 0.0)) for r, x in positions.items())
                 if base == GOALKEEPER:
                     if keeper_measured(*in_goal[p]):
                         gk_vals.append(blk)
@@ -993,46 +1022,95 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
 
         women_ref_elo = None
         if universe == "women":
-            women_ref_elo = max(
-                (float(people[p]["league_elo"]) for p in reference if people[p].get("league_elo") is not None),
-                default=None,
-            )
-            if women_ref_elo is None:
+            stored_wre = refs.get("women_ref_elo") if isinstance(refs, dict) else None
+            if isinstance(stored_wre, (int, float)):
+                women_ref_elo = float(stored_wre)
+            else:
                 women_ref_elo = max(
-                    (float(people[p]["league_elo"]) for p in members if people[p].get("league_elo") is not None),
+                    (
+                        float(e)
+                        for p in reference
+                        for e in (
+                            people[p].get("league_elo_buckets", {}).keys()
+                            if people[p].get("league_elo_buckets")
+                            else ([people[p]["league_elo"]] if people[p].get("league_elo") is not None else [])
+                        )
+                    ),
                     default=None,
                 )
+                if women_ref_elo is None:
+                    women_ref_elo = max(
+                        (
+                            float(e)
+                            for p in members
+                            for e in (
+                                people[p].get("league_elo_buckets", {}).keys()
+                                if people[p].get("league_elo_buckets")
+                                else ([people[p]["league_elo"]] if people[p].get("league_elo") is not None else [])
+                            )
+                        ),
+                        default=None,
+                    )
+                if women_ref_elo is not None and isinstance(refs, dict):
+                    refs.setdefault("women_ref_elo", women_ref_elo)
+
+        def _curve_elo(raw_e):
+            if women_ref_elo is not None:
+                # 06-elo-championnats.md §4.A: anchor women's translation curve at 1780.
+                return 1780.0 + (float(raw_e) - women_ref_elo)
+            return float(raw_e)
 
         for p in members:
             base, positions, left = valued[p]
             person = people[p]
             is_measured = base != GOALKEEPER or keeper_measured(*in_goal[p])
             raw_league_elo = person.get("league_elo")
-            if raw_league_elo is not None and women_ref_elo is not None:
-                # 06-elo-championnats.md §4.A: anchor women's gauge at 1780 so top women's leagues
-                # are never penalized by men's 1780 translation anchor.
-                league_elo = 1780.0 + (float(raw_league_elo) - women_ref_elo)
-            else:
-                league_elo = float(raw_league_elo) if raw_league_elo is not None else None
-            tau = unified_engine.league_translation(league_elo) if league_elo is not None else 1.0
-            raw_blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
-            if base == GOALKEEPER and not is_measured:
-                blocks = 0.0
-            else:
-                scaled_blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
-                # Score Vega v11 asymmetric competition translation (01 §2.D): scales positive excess only, never forgives negative.
-                blocks = tau * max(scaled_blocks, 0.0) + min(scaled_blocks, 0.0)
-            league_c = float(person.get("league_level", person.get("club", 0.0)))
-            dom_c = float(person.get("dominance", 0.0))
-            share_val = person.get("share") if person.get("share_known", True) else None
-            starts = start_share_prior(share_val, league_c, pos_mean_z=start_z.get(base))
-            club = club_prior(base, league_c, dom_c, league_elo=league_elo)
-            by_team = teams[p]
+            buckets = person.get("league_elo_buckets")
+            prev_le = person.get("before_league_elo")
+            # Exact minute-weighted tau across current-season leagues (avoids Jensen bias on mid-season
+            # transfers) AND prior-season league context weighted at PREVIOUS_WEIGHT (avoids retroactive
+            # repricing of last season's production when moving between leagues).
+            tau_num = 0.0
+            tau_den = 0.0
+            if buckets:
+                for b_elo, b_mins in buckets.items():
+                    bm = float(b_mins)
+                    if bm > 0.0:
+                        tau_num += bm * unified_engine.league_translation(_curve_elo(b_elo))
+                        tau_den += bm
+            elif raw_league_elo is not None:
+                now_mins = sum(x[2] for x in positions.values()) or 1.0
+                tau_num += now_mins * unified_engine.league_translation(_curve_elo(raw_league_elo))
+                tau_den += now_mins
+            if prev_le is not None:
+                p_elo, _ = prev_le
+                prev_mins = sum(max(0.0, x[3] - x[2]) for x in positions.values())
+                if prev_mins > 0.0 and p_elo is not None:
+                    tau_num += PREVIOUS_WEIGHT * prev_mins * unified_engine.league_translation(_curve_elo(p_elo))
+                    tau_den += PREVIOUS_WEIGHT * prev_mins
+            tau = (tau_num / tau_den) if tau_den > 0.0 else 1.0
+
             def _pos_blk(r, val):
                 if r == GOALKEEPER and not is_measured:
                     return 0.0
                 v = (val - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)
-                return tau * max(v, 0.0) + min(v, 0.0)
+                # Score Vega v11 asymmetric translation (01 §2.D) on centered excess, followed by the
+                # fixed positional offset so men's full-back offset (-1.05) is never shrunk at low tau.
+                return tau * max(v, 0.0) + min(v, 0.0) + offsets.get(r, 0.0)
+
+            # Headline blocks equals the exact share-weighted average of displayed position blocks,
+            # guaranteeing headline level === sum(share_r * position_level_r) identically.
+            if base == GOALKEEPER and not is_measured:
+                blocks = 0.0
+            else:
+                blocks = sum(x[1] * _pos_blk(r, x[0]) for r, x in positions.items())
+            league_c = float(person.get("league_level", person.get("club", 0.0)))
+            dom_c = float(person.get("dominance", 0.0))
+            share_val = person.get("share") if person.get("share_known", True) else None
+            starts = start_share_prior(share_val, league_c, pos_mean_z=start_z.get(base))
+            # Pass native (unshifted) league_elo to club_prior so women's curve shift never alters dom gating.
+            club = club_prior(base, league_c, dom_c, league_elo=float(raw_league_elo) if raw_league_elo is not None else None)
+            by_team = teams[p]
             out[p] = {"position": base, "universe": universe, "team": max(sorted(by_team, key=str), key=lambda t: by_team[t]) if by_team else None,
                       "minutes": sum(x[2] for x in positions.values()) + sum(mixed[p][r][0] for r in left),
                       "positions": {r: {"value": x[0], "share": x[1], "minutes": x[2], "minutes_two_seasons": x[3], "talents": x[4],
@@ -1457,15 +1535,28 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
     club = defaultdict(lambda: [0.0, 0.0])
     league_acc = defaultdict(lambda: [0.0, 0.0])
     league_elo_acc = defaultdict(lambda: [0.0, 0.0])
+    league_elo_buckets = defaultdict(lambda: defaultdict(float))
     dom_acc = defaultdict(lambda: [0.0, 0.0])
     values = defaultdict(lambda: defaultdict(list))
     for r in rows:
-        if not r.get("national") and r["own_elo"] is not None:
-            m = r["minutes_played"]
+        if r.get("national"):
+            continue
+        m = float(r["minutes_played"] or 0.0)
+        if m <= 0.0:
+            continue
+        comp_elo = league_elos.get(r.get("competition_id"))
+        if comp_elo is None:
+            comp_elo = team_dom_league.get(r.get("team_id"))
+        # Record genuine measured league Elo strictly when comp_elo is known (never inject club own_elo
+        # fallback into league_elo_acc / women_ref_elo, and never drop known comp_elo when own_elo is None).
+        if comp_elo is not None:
+            ce_f = float(comp_elo)
+            lea = league_elo_acc[r["player_id"]]
+            lea[0] += m * ce_f
+            lea[1] += m
+            league_elo_buckets[r["player_id"]][round(ce_f, 2)] += m
+        if r["own_elo"] is not None:
             own = float(r["own_elo"])
-            comp_elo = league_elos.get(r.get("competition_id"))
-            if comp_elo is None:
-                comp_elo = team_dom_league.get(r.get("team_id"))
             lg_val = float(comp_elo) if comp_elo is not None else own
             entry = club[r["player_id"]]
             entry[0] += m * (own - R_REF) / 400.0
@@ -1473,10 +1564,6 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
             le = league_acc[r["player_id"]]
             le[0] += m * (lg_val - R_REF) / 400.0
             le[1] += m
-            if league_elos:
-                lea = league_elo_acc[r["player_id"]]
-                lea[0] += m * lg_val
-                lea[1] += m
             de = dom_acc[r["player_id"]]
             de[0] += m * (own - lg_val) / 400.0
             de[1] += m
@@ -1567,6 +1654,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
         "club": {p: total / mins for p, (total, mins) in club.items() if mins > 0},
         "league_level": {p: total / mins for p, (total, mins) in league_acc.items() if mins > 0},
         "league_elo": {p: total / mins for p, (total, mins) in league_elo_acc.items() if mins > 0},
+        "league_elo_buckets": {p: dict(b) for p, b in league_elo_buckets.items() if b},
         "dominance": {p: total / mins for p, (total, mins) in dom_acc.items() if mins > 0},
         "shares": start_shares(rows),
         "samples": values,
@@ -1686,6 +1774,8 @@ def pack(refs):
             if isinstance(ks, dict)
             else {"men": float(ks)}
         )
+    if refs.get("women_ref_elo") is not None:
+        out["women_ref_elo"] = float(refs["women_ref_elo"])
     if refs.get("block_corr"):
         out["block_corr"] = {
             str(u): {
@@ -1715,6 +1805,8 @@ def unpack(kept):
             if isinstance(ks, dict)
             else {"men": float(ks)}
         )
+    if isinstance(kept.get("women_ref_elo"), (int, float)):
+        out["women_ref_elo"] = float(kept["women_ref_elo"])
     if isinstance(kept.get("block_corr"), dict) and kept["block_corr"]:
         out["block_corr"] = {
             str(u): {
@@ -1727,13 +1819,16 @@ def unpack(kept):
     return out
 
 
-def people_of(reading, scored):
+def people_of(reading, scored, *, before_league_elo=None):
     """levels()'s players of a reading: those with a club cell, each with his start share,
-    his 2-index club context (league_level + dominance), effective league_elo for asymmetric
-    competition translation tau(league_elo), universe and v8 eligibility flags."""
+    his 2-index club context (league_level + dominance), effective league_elo & per-league minute
+    buckets (plus prior-season league_elo when available) for asymmetric competition translation
+    tau(league_elo), universe and v8 eligibility flags."""
     players = {p for p, _, _ in reading["cells"]}
     league_levels = reading.get("league_level") or {}
     league_elos = reading.get("league_elo") or {}
+    league_elo_buckets = reading.get("league_elo_buckets") or {}
+    before_le = before_league_elo or {}
     dominances = reading.get("dominance") or {}
     shares = reading["shares"]
     out = {}
@@ -1753,15 +1848,19 @@ def people_of(reading, scored):
         }
         if p in league_elos:
             entry["league_elo"] = league_elos[p]
+        if p in league_elo_buckets:
+            entry["league_elo_buckets"] = league_elo_buckets[p]
+        if p in before_le:
+            entry["before_league_elo"] = before_le[p]
         out[p] = entry
     return out
 
 
-def season(reading, before, kept, scored, *, before_components=None):
+def season(reading, before, kept, scored, *, before_components=None, before_league_elo=None):
     """A season's levels from its reading, the season before's cells (and per-component
-    sufficient statistics when available), the references kept by a finished year (None:
-    measure them on this one) and the v8 ranking's rows. -> ({player: level}, references)."""
-    people = people_of(reading, scored)
+    sufficient statistics / prior league context when available), the references kept by a
+    finished year (None: measure them on this one) and the v8 ranking's rows. -> ({player: level}, references)."""
+    people = people_of(reading, scored, before_league_elo=before_league_elo)
     before = {key: c for key, c in before.items() if key[0] in people}
     before_comp = {key: c for key, c in (before_components or {}).items() if key[0] in people}
     refs = kept or measure(reading, before, people, before_components=before_comp or None)
@@ -1830,7 +1929,23 @@ def read_inputs(conn, season_id, reference_season):
     team_passes = {(match, team): float(passes) for match, team, passes in conn.execute(
         "SELECT match_id, team_id, passes FROM core.team_match_stats WHERE season_id = ANY(%s) AND period = 'all' AND passes IS NOT NULL", (seasons,)).fetchall()}
     league_elos = {comp: float(elo) for comp, elo in conn.execute(
-        "SELECT competition_id, level FROM agg.league_levels WHERE level IS NOT NULL").fetchall()}
+        """SELECT l.competition_id, coalesce(ls.level, l.level)
+           FROM agg.league_levels l
+           LEFT JOIN agg.league_level_seasons ls
+             ON ls.competition_id = l.competition_id AND ls.season_id = %s
+           WHERE coalesce(ls.level, l.level) IS NOT NULL""",
+        (season_id,),
+    ).fetchall()}
+    before_league_elo = {
+        player: (R_REF + 400.0 * float(lg_lvl), float(mins))
+        for player, lg_lvl, mins in conn.execute(
+            """SELECT p.player_id, p.league_level, p.minutes
+               FROM agg.player_level p
+               JOIN agg.level_runs r ON r.id = p.run_id AND r.status = 'published' AND r.version = %s
+               WHERE p.season_id = %s AND (p.linked OR p.universe = 'women') AND p.league_level IS NOT NULL AND p.minutes > 0""",
+            (LEVEL_VERSION, season_id - 1),
+        ).fetchall()
+    }
     before, before_components = {}, {}
     for player, position, team, *rest in conn.execute(
             f"""SELECT c.player_id, c.position, c.team_id, {', '.join('c.' + name for name in _CELL_COLUMNS)}, c.components FROM agg.player_level_cells c
@@ -1846,7 +1961,15 @@ def read_inputs(conn, season_id, reference_season):
             """SELECT measured FROM agg.level_runs WHERE season_id = %s AND status = 'published' AND version = %s
                  AND reference_season = season_id AND players > 0""", (reference_season, LEVEL_VERSION)).fetchone()
         kept = unpack(row[0]) if row else None
-    return {"faced": faced, "team_passes": team_passes, "league_elos": league_elos, "before": before, "before_components": before_components, "kept": kept}
+    return {
+        "faced": faced,
+        "team_passes": team_passes,
+        "league_elos": league_elos,
+        "before_league_elo": before_league_elo,
+        "before": before,
+        "before_components": before_components,
+        "kept": kept,
+    }
 
 
 def write(conn, season_id, started, out, cells, refs, reference_season, components=None):

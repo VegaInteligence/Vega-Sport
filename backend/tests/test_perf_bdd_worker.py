@@ -328,7 +328,7 @@ class PerfBddWorkerDbTests(unittest.TestCase):
 
         self.assertIsNotNone(self.x("SELECT to_regprocedure('ops.elo_input_watermark()')").fetchone()[0])
         # Seed a clean published Elo run with matching nation_elo_runs
-        from vega import power
+        from vega import elo_v2, power
 
         run_id = self.x(
             "INSERT INTO agg.power_runs(kind, method_version, status, started_at, finished_at) VALUES ('elo', %s, 'published', now(), now()) RETURNING id",
@@ -340,8 +340,8 @@ class PerfBddWorkerDbTests(unittest.TestCase):
             (run_id, power.NATION_ELO_VERSION, cnt, digest),
         )
         self.x(
-            "INSERT INTO agg.club_elo_runs(run_id, version, margin_lam, margin_a, margin_b, pooled_home_prior) VALUES (%s, %s, 0.5, -1.7686, 0.6031, 250.0)",
-            (run_id, power.CLUB_ELO_VERSION),
+            "INSERT INTO agg.club_elo_runs(run_id, version, margin_lam, margin_a, margin_b, pooled_home_prior) VALUES (%s, %s, %s, %s, %s, %s)",
+            (run_id, power.CLUB_ELO_VERSION, elo_v2.CLUB_MARGIN_LAM, elo_v2.CLUB_MARGIN_A, elo_v2.CLUB_MARGIN_B, elo_v2.POOLED_HOME_PRIOR),
         )
         try:
             self.assertFalse(elo_due(self.db))

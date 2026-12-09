@@ -15,4 +15,3 @@ CREATE TABLE IF NOT EXISTS agg.club_elo_runs (
 );
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON agg.club_elo_runs TO vega_calc;
-GRANT SELECT ON agg.club_elo_runs TO vega_read;

@@ -63,7 +63,7 @@ Pour préserver **exactement** le ratio `6 : 35` de Score Vega v11 et la parité
    où $M_{\text{plan},E}$ est le nombre nominal de matchs du parcours complet fixé avant l'édition (`34–38` en ligue $\Rightarrow c_E = 1,00$, verbatim Score Vega v11 ; `15` en LDC $\Rightarrow c_E = 0,441$ ; `8` en CdM 2026 $\Rightarrow c_E = 0,235$).
    - **Tous les priors sont mis à l'échelle par $c_E$** :
      $$N_X^{(E)} = 6\,c_E, \quad N_Y^{(E)} = 35\,c_E, \quad v_0^{(E)} = v_0\,c_E, \quad \alpha_c^{(E)} = c_E\,\alpha_c, \quad \alpha_{\text{cond}}^{(E)} = c_E\,\alpha_{\text{cond}}$$
-     avec $v_0$ = prior gardien en unités de variance de Bernoulli pondérée $\sum (c_s^{\text{SV}})^2 p_s(1 - p_s)$ gelé de `v11` (`~45–65` unités de variance, voir [Score Vega v11 §3.A](01-score-vega.md#3-moteur-football-unifié-bloc-1-ledger-en-deux-vitesses--bloc-2-jeu) — remplace l'ancien comptage brut `SoT` biaisé contre les gardiens de grands clubs).
+     avec $v_0$ = prior gardien en unités d'information de Fisher pondérée $\sum c_s^{\text{SV}} p_s(1 - p_s)$ gelé de `v11` (`~45–65` unités, voir [Score Vega v11 §3.A](01-score-vega.md#3-moteur-football-unifié-bloc-1-ledger-en-deux-vitesses--bloc-2-jeu) — remplace l'ancien comptage brut `SoT` biaisé contre les gardiens de grands clubs).
 2. **Padding continu des tours KO manqués ($\text{pad}_T(t)$)** *(0 en ligues, y compris ligues à play-offs)* :
    $$\text{pad}_T(t) = \sum_{\substack{\text{tours KO } R \text{ clos à } t \\ T \text{ déjà éliminé avant } R}} \text{legs}_R \cdot a_R^{\text{SV}}$$
    *(Défini par tours KO manqués et non par écart brut de matchs joués : un top-8 de LDC exempté de barrages n'est jamais pénalisé face à un barragiste !)*

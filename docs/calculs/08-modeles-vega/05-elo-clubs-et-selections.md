@@ -18,9 +18,9 @@
 
 ---
 
-## 2. Elo des clubs (`club-elo-v1` → protocole candidat `v2`)
+## 2. Elo des clubs (`club-elo-v1` → `club-elo-v2` actif en production)
 
-### A. Base actuelle en production (`v1`)
+### A. Socle `v1` et activation `club-elo-v2`
 Avant le match entre domicile $A$ et extérieur $B$ ($c = \ln(10)/400$) :
 $$E_A = \frac{1}{1 + 10^{(R_B - R_A - h_m)/400}}, \qquad E_A = P(V_A) + \tfrac{1}{2}P(N), \qquad h_m = \begin{cases} 0 & \text{terrain neutre} \\ 60 & \text{sinon} \end{cases}$$
 Après le match, avec $r_A \in \{1,\; 0.5,\; 0\}$ et $K = 20$ :
@@ -30,7 +30,7 @@ $$R_A \leftarrow R_A + K\,I_m\,(r_A - E_A), \qquad R_B \leftarrow R_B - K\,I_m\,
 
 ### B. Cinq évolutions candidates `club-elo-v2` *(strictement soumises à validation out-of-sample rolling-origin)*
 
-> **Garde-fou d'audit (P0)** : tout changement de `club-elo-v2` décale l'ensemble des $\Delta_{\text{Elo}}$ historiques ; il impose donc un **bump atomique** `(elo_version, α/β, grade_refs)` — assuré en base par la table dédiée `agg.club_elo_runs` (migration `-- vega:online` `226_club_elo_runs.sql`, lue par `worker.elo_due()` et `power.stale_rankings()` dès que `CLUB_ELO_VERSION` évolue) — et une vérification que la moyenne PL / Top 5 reste à `±5` Elo (ou ré-ancrage de `1780`). Tant que la validation out-of-sample n'établit pas un gain statistiquement significatif (bootstrap par blocs temporels sur log-loss binaire fractionnaire, Brier et pente de calibration `1,00 ± 0,03` sur $E \ge 0.75$), les paramètres `v1` restent actifs. *(À plus long terme, le successeur recherche identifié pour remplacer Elo clubs + pronostics de match est le modèle d'état continu `Vega-MatchNet v2 / CT-THSSM` validé sur `Vega-Prediction`.)*
+> **Garde-fou d'audit (P0)** : tout changement de `club-elo-v2` ou de ses constantes calibrées (`CLUB_MARGIN_LAM = 0.5`, `CLUB_MARGIN_A = -1.7686`, `CLUB_MARGIN_B = 0.6031` ajustés par moindres carrés non linéaires, `POOLED_HOME_PRIOR = 250`) décale l'ensemble des $\Delta_{\text{Elo}}$ historiques ; il impose donc un **bump atomique** `(elo_version, params, α/β, grade_refs)` — assuré en base par la table dédiée `agg.club_elo_runs` (migration `-- vega:online` `226_club_elo_runs.sql`, dont le tuple complet `(version, margin_lam, margin_a, margin_b, pooled_home_prior)` est comparé par `worker.elo_due()` et `power.stale_rankings()`) — et une vérification que la moyenne PL / Top 5 reste à `±5` Elo (ou ré-ancrage de `1780`). *(À plus long terme, le successeur recherche identifié pour remplacer Elo clubs + pronostics de match est le modèle d'état continu `Vega-MatchNet v2 / CT-THSSM` validé sur `Vega-Prediction`.)*
 
 1. **Multiplicateur de marge de buts borné ET normalisé à espérance nulle *(P0)*** :
    - **Pourquoi le `G(Δg)` brut est biaisé** : un multiplicateur brut $G \ge 1$ sans normalisation (a) gonfle silencieusement $K_{\text{eff}}$ (`20 → ~22,8`), et (b) introduit un **biais systématique de sur-notation des favoris** ($\mathbb{E}[G(r - E) \mid x] = \mathrm{Cov}(G, r \mid x) > 0$, environ `+25` Elo à l'équilibre pour les favoris en club et `+80` Elo pour les favoris de sélections face aux petites nations !).

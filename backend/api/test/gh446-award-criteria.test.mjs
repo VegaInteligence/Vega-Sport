@@ -196,6 +196,18 @@ test("L3-6: awardCriteriaScores reads calibrated (c_I, s_I, c_C, s_F) from run_s
   assert.equal(override.collectiveScore, 69.9); // v3 default c=1.0 -> 1 - exp(-1.2) = 69.9%
   assert.equal(override.fairPlayScore, 63.5); // default fp scale 1.8 -> sigmoid(1/1.8) = 63.5%
 
+  // Historical asymmetric_v3 fallback respects fair_play_mode when fair_play_score is missing
+  const asymRow = {
+    z_individual: 2.0,
+    collective: 0.0,
+    z_collective: 0.0,
+    z_fair_play: 2.0,
+    fair_play_minutes: 1800,
+    run_settings: { fair_play_mode: "asymmetric_v3", fair_play_scale_z: 1.8 },
+  };
+  assert.equal(awardCriteriaScores(asymRow).fairPlayScore, 54);
+  assert.equal(awardCriteriaScores({ ...asymRow, run_settings: { fair_play_mode: "symmetric_v3", fair_play_scale_z: 1.8 } }).fairPlayScore, 75.2);
+
   // Route response uses run_settings without leaking run_settings to client JSON
   const sampleRow = {
     rank: 1, player_id: "p_1xKTvn", name: "Star Test", image_url: null, team_id: "t_41iFW3", team: "Paris", team_image_url: null,

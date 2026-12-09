@@ -178,13 +178,13 @@ $$C_p^* = 1 - \exp(-H_p), \qquad H_p = \sum_e \text{share}_{p,e} \cdot \text{val
   - **Contrat d'invalidation multi-années (`prev_won_digest` / `prev_won_run_ids`)** : chaque run publié stocke la carte `(famille → (season_id, run_id, winners_digest))` de la **dernière édition antérieure publiée pour chaque famille canonique** (pas uniquement la saison `N−1` !) ; `due()`, `stale()` et `upgradeable()` comparent chaque entrée de cette carte au dernier run publié correspondant afin que toute correction tardive du palmarès de `N−1`, `N−2` ou `N−4` déclenche automatiquement le recalcul de la saison $N$.
 - **Part du joueur (`share`) pondérée par les enjeux $a_m$** :
   $$\text{share}_{p,e} = \min\!\left(1.0,\; \frac{\sum_{m \in e} a_m\,\ell_{pm}}{\sum_{m \in e} a_m\,d_m}\right) \qquad (\text{NATIONAL\_PROXY\_SHARE} = 0.0)$$
-  *(Strictement identique à $\sum \ell_{pm}/\sum d_m$ en championnat où $a_m \equiv 1,0$, avec $d_m = 120$ min en cas de prolongations `home_score_et IS NOT NULL` ou minutes joueur `> 95`, et `90` min sinon ; en LDC ou Coupe du Monde, un titulaire disputant tous les quarts/demies/finale reçoit `~80 %` même s'il a manqué 4 matchs de poules, tandis qu'un remplaçant de poules absent des tours KO retombe de `60 %` à `~47 %`.)*
+  *(Strictement identique à $\sum \ell_{pm}/\sum d_m$ en championnat où $a_m \equiv 1,0$, avec $d_m = 120$ min en cas de prolongations `home_score_et IS NOT NULL` **et** minutes joueur enregistrées `> 95` sur la rencontre — les fournisseurs plafonnant les minutes à 90 conservent $d_m = 90$ — et `90` min sinon ; en LDC ou Coupe du Monde, un titulaire disputant tous les quarts/demies/finale reçoit `~80 %` même s'il a manqué 4 matchs de poules, tandis qu'un remplaçant de poules absent des tours KO retombe de `60 %` à `~47 %`.)*
 
 ### B. Règle sur les saisons en cours (`finished = False`) — Acquis uniquement
 
-- **Formule pire-cas exacte (championnats classiques à 3 pts)** :
+- **Borne conservative pire-cas (championnats classiques à 3 pts)** :
   $$\text{rank\_secured}(i) = 1 + \#\big\{j \ne i : P_j + 3\,g_j \ge P_i\big\}$$
-  où $g_j$ est le nombre réel de matchs restants de l'équipe $j$ (matchs reportés inclus). L'inégalité large `≥` rend le calcul indépendant des critères de départage (différence de buts vs confrontations directes) : il ne peut **jamais** créditer un rang qui pourrait encore être perdu. Si $\text{rank\_secured}(i) \le 4$, le joueur reçoit la valeur de ce rang garanti ; sinon **`0`**.
+  où $g_j$ est le nombre réel de matchs restants de l'équipe $j$ (matchs reportés inclus). L'inégalité large `≥` (sans modéliser les confrontations directes restantes entre poursuivants) fournit une borne conservative indépendante des critères de départage (différence de buts vs confrontations directes) : elle ne peut **jamais** créditer un rang qui pourrait encore être perdu. Si $\text{rank\_secured}(i) \le 4$, le joueur reçoit la valeur de ce rang garanti ; sinon **`0`**.
 - **Championnats à split ou play-offs** (Belgique, Écosse, MLS, Liga MX) : non crédités tant que la phase finale n'est pas disputée / validée officiellement (la saison régulière MLS et la MLS Cup portent des identifiants distincts).
 - **Coupes / tournois** : les tours (8e, quart, demie, finale, titre) sont crédités dès qu'ils sont effectivement atteints.
 

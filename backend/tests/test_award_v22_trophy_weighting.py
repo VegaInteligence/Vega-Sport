@@ -525,7 +525,7 @@ class AwardV22PostgresTest(unittest.TestCase):
             "fair_play": {"winger": [0.0, 1.0, 0.0]},
             "collective_scale": {"mode": "concave_bounded", "c": 0.85, "source": "fixed"},
         }
-        lr = x("INSERT INTO agg.level_runs(season_id, version, status, players, settings) VALUES (2024, %s, 'published', 1, '{}'::jsonb) RETURNING id", (level.LEVEL_VERSION,)).fetchone()[0]
+        lr = x("INSERT INTO agg.level_runs(season_id, version, status, players, settings) VALUES (2024, %s, 'published', 1, %s) RETURNING id", (level.LEVEL_VERSION, Jsonb(level.SETTINGS))).fetchone()[0]
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2024, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
@@ -538,7 +538,7 @@ class AwardV22PostgresTest(unittest.TestCase):
           (p1, t_fr1, ar))
 
         # 3a. Dependent season 2025 (referencing 2024 while 2024 has old trophy settings)
-        lr25 = x("INSERT INTO agg.level_runs(season_id, version, status, players, settings) VALUES (2025, %s, 'published', 1, '{}'::jsonb) RETURNING id", (level.LEVEL_VERSION,)).fetchone()[0]
+        lr25 = x("INSERT INTO agg.level_runs(season_id, version, status, players, settings) VALUES (2025, %s, 'published', 1, %s) RETURNING id", (level.LEVEL_VERSION, Jsonb(level.SETTINGS))).fetchone()[0]
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2025, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar25 = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "

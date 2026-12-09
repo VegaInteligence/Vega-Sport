@@ -317,7 +317,16 @@ def fit_club_nation_bridge(
     a = my - b * mx
     lo_b, hi_b = BRIDGE_SLOPE_BOUNDS
     lo_a, hi_a = BRIDGE_INTERCEPT_BOUNDS
-    if not (lo_b <= b <= hi_b) or not (lo_a <= a <= hi_a):
+    # Endpoint guardrails (05-elo-clubs-et-selections.md §4.1): reject unphysical extrapolations
+    # such as top-5 world nations projected > 2050 club Elo or FIFA>=150 nations > 1432.
+    top5_proj = a + b * (2120.0 - 1500.0)
+    weak_proj = a + b * (900.0 - 1500.0)
+    if (
+        not (lo_b <= b <= hi_b)
+        or not (lo_a <= a <= hi_a)
+        or not (1800.0 <= top5_proj <= 2050.0)
+        or weak_proj > 1432.0
+    ):
         return {"a": BRIDGE_DEFAULT_A, "b": BRIDGE_DEFAULT_B, "fallback": True, "n": len(keys)}
     return {"a": float(a), "b": float(b), "fallback": False, "n": len(keys)}
 
