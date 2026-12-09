@@ -2241,6 +2241,9 @@ def refresh(conn, season):
     run, people, cards = _stored(conn, season)
     if run is None or run[4] != AWARD_VERSION or not _compatible_individual_settings(run[5]):
         return 0
+    old_settings = run[5] if isinstance(run[5], dict) else {}
+    old_comp_vals = old_settings.get("competition_value") if isinstance(old_settings.get("competition_value"), dict) else COMPETITION_VALUE
+    old_round_vals = old_settings.get("round_value") if isinstance(old_settings.get("round_value"), dict) else ROUND_VALUE
     names = ("player", "team", "edition", "kind", "reached", "league_rank", "progress", "factor", "prestige", "share", "reason", "family", "stored_value")
     honours = []
     for r in conn.execute(
@@ -2250,10 +2253,15 @@ def refresh(conn, season):
         stored_val = h.pop("stored_value")
         b2b = 0.0
         if h["kind"] == INTERNATIONAL and h["reached"] == "winner" and stored_val is not None and h["share"]:
-            base_val = honour_value(
-                h["kind"], reached=h["reached"], league_rank=h["league_rank"], progress=h["progress"],
-                factor=h["factor"], prestige=h["prestige"], family=h["family"],
-            ) * float(h["share"])
+            fam = h["family"]
+            if fam in EXCLUDED_FAMILIES:
+                old_comp = 0.0
+            elif fam is not None:
+                old_comp = float(old_comp_vals.get(fam, COMPETITION_VALUE.get(fam, 0.0)))
+            else:
+                old_comp = competition_value(1.0 if h["prestige"] is None else h["prestige"])
+            old_round = float(old_round_vals.get(h["reached"], ROUND_VALUE.get(h["reached"], 0.0)))
+            base_val = old_comp * old_round * float(h["share"])
             if base_val > 1e-9:
                 b2b = max(0.0, min(B2B_MAX_BONUS, float(stored_val) / base_val - 1.0))
         h["b2b_bonus"] = b2b
