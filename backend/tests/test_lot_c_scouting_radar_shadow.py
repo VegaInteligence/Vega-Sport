@@ -90,10 +90,10 @@ class ScoutingRadarUnitTest(unittest.TestCase):
         self.assertLess(ranked[1]["delta_xpts"], 0.0)
 
 
-DSN = os.environ.get("VEGA_V2_TEST_DSN") or os.environ.get("VEGA_V2_AGG_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
 
-@unittest.skipUnless(DSN, "Set VEGA_V2_TEST_DSN to run Lot C PG 18 E2E tests")
+@unittest.skipUnless(DSN, "Set VEGA_V2_AGG_TEST_DSN or VEGA_V2_TEST_DSN to run Lot C PG 18 E2E tests")
 class ScoutingRadarPgE2ETest(unittest.TestCase):
     def setUp(self):
         from template_base import fresh
@@ -102,7 +102,10 @@ class ScoutingRadarPgE2ETest(unittest.TestCase):
         self.x = self.db.execute
 
     def tearDown(self):
-        self.db.close()
+        try:
+            self.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+        finally:
+            self.db.close()
 
     def test_migration_229_refresh_shadow_xmin_and_reports(self):
         from vega.store import Store
