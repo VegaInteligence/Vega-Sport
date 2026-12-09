@@ -173,6 +173,8 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "226_club_elo_runs.sql",
          # Lot A (Model 2): CT-THSSM v3.1 + NeighborProp shadow tables (-- vega:online).
          "227_ctthssm_shadow.sql",
+         # Lot B (Model 1): Vega-LEM v3.1 sidecar RDS tables (-- vega:online).
+         "228_vega_lem_v31_sidecar.sql",
          # §92: what a match's forecast was published with (agg.match_forecast_terms, its archive guard and its read;
          # no other table changes; -- vega:online).
          "231_match_forecast_terms.sql"]
