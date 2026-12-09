@@ -1757,11 +1757,13 @@ def read_inputs(conn, season):
         progress[edition] = [finished, total]
     ranks = {(e, t): pos for e, t, pos in conn.execute(STANDINGS, {"editions": leagues}).fetchall()} if leagues else {}
     # Unfinished single-table league editions: read points and remaining games for worst-case rank_secured (02 §3.B).
-    # Exclude split / playoff / multi-group leagues (MLS, Belgium, Scotland, Liga MX) until officially finished.
+    # Exclude split / playoff / multi-group leagues (MLS, Belgium, Scotland, Liga MX) until officially finished
+    # (and propagate the exclusion to honours_of so they receive strictly 0 credit rather than falling back to ranks).
     unfinished_leagues = [e for e in leagues if progress.get(e, [0, 0])[0] < progress.get(e, [0, 0])[1]]
+    excluded_unfinished_leagues = set()
     league_tables = {}
     if unfinished_leagues:
-        non_flat = {
+        excluded_unfinished_leagues = {
             ed for (ed,) in conn.execute(
                 """SELECT DISTINCT competition_season_id FROM core.rounds
                    WHERE competition_season_id = ANY(%s) AND stage IN ('playoff', 'knockout')
@@ -1771,7 +1773,7 @@ def read_inputs(conn, season):
                 (unfinished_leagues, unfinished_leagues),
             ).fetchall()
         }
-        flat_unfinished = [e for e in unfinished_leagues if e not in non_flat]
+        flat_unfinished = [e for e in unfinished_leagues if e not in excluded_unfinished_leagues]
         if flat_unfinished:
             pts_by_ed = defaultdict(dict)
             rem_by_ed = defaultdict(dict)
@@ -1830,11 +1832,17 @@ def read_inputs(conn, season):
                     by_p[pid] = sh_val
             if by_p:
                 staked_shares[key] = by_p
-        # Carry over stakes-weighted shares from dedup donor copy when a completed copy won without its own stats.
+        # Carry over stakes-weighted shares from a dedup donor ONLY when the donor covers at least as many
+        # matches as the winning copy (otherwise keep minutes / winning_played so an incomplete 6-game donor
+        # never inflates a player to share=1.0 on a 13-game tournament winner).
         for e_win, t in teams:
             if (e_win, t) not in staked_shares:
+                win_played = int(all_teams[(e_win, t)].get("played") or 0)
                 donor = min(
-                    (e for e in by_key_team[(dedup_competitions[e_win][0], t)] if (e, t) in staked_shares),
+                    (
+                        e for e in by_key_team[(dedup_competitions[e_win][0], t)]
+                        if (e, t) in staked_shares and len(team_match_info.get((e, t), {})) >= win_played
+                    ),
                     key=lambda e: (dedup_competitions[e][1], -int(all_teams[(e, t)].get("played") or 0), e),
                     default=None,
                 )
@@ -1874,6 +1882,7 @@ def read_inputs(conn, season):
             "country_leagues": country_leagues, "club_leagues": club_leagues,
             "league_club_elos": dict(league_club_elos), "country_club_elos": country_club_elos,
             "max_rivals_elo": max_rivals_elo, "league_tables": league_tables,
+            "excluded_unfinished_leagues": excluded_unfinished_leagues,
             "staked_shares": staked_shares, "prev_won_shares": prev_won_shares, "prev_won_digest": prev_won_digest,
             "minutes": dict(minutes), "honoured": honoured, "windows": windows, "seen": seen, "national_cups": cups,
             "cards": {p: (cards.get(p, 0), covered.get(p, 0.0)) for p in set(cards) | set(covered)}}
@@ -2012,6 +2021,7 @@ def honours_of(inputs, players):
     if max_rivals_elo is None and league_club_elos:
         max_rivals_elo = max_rivals_reference(league_club_elos)
     league_tables = inputs.get("league_tables") or {}
+    excluded_unfinished = inputs.get("excluded_unfinished_leagues") or set()
     staked_shares = inputs.get("staked_shares") or {}
     prev_won_shares = inputs.get("prev_won_shares") or {}
     for (edition, team), facts in sorted(teams.items()):
@@ -2023,7 +2033,10 @@ def honours_of(inputs, players):
         if kind == LEAGUE:
             finished, total = inputs["progress"].get(edition, (0, 0))
             raw_progress = finished / total if total else 0.0
-            if finished < total and edition in league_tables:
+            if finished < total and edition in excluded_unfinished:
+                # Split / playoff / multi-group league still in progress: strictly 0 credit until finished (02 §3.B).
+                rank, progress = None, 0.0
+            elif finished < total and edition in league_tables:
                 pts_map, rem_map = league_tables[edition]
                 if team in pts_map:
                     secured = rank_secured(pts_map, rem_map, team)

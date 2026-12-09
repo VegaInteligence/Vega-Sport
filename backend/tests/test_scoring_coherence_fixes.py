@@ -99,6 +99,16 @@ class ScoringMathematicalCoherenceTest(unittest.TestCase):
         self.assertAlmostEqual(d2_cup_factor, award.facteur_rivaux(None, l1_elos, max_rivals_elo=max_riv), places=6)
         self.assertGreater(d2_cup_factor, hs[3]["factor"])
         self.assertEqual(award.settings()["league_factor_mode"], "top3_rivals_gaussian")
+        # Unfinished split/playoff league must receive strictly 0 credit (never fall back to ranks + finished/total)
+        inputs_split = {
+            **inputs,
+            "progress": {**inputs["progress"], 100: (200, 380)},
+            "excluded_unfinished_leagues": {100},
+        }
+        hs_split = {h["player"]: h for h in award.honours_of(inputs_split, {1})}
+        self.assertEqual(hs_split[1]["progress"], 0.0)
+        self.assertIsNone(hs_split[1]["league_rank"])
+        self.assertEqual(award.honour_value(award.LEAGUE, league_rank=hs_split[1]["league_rank"], progress=hs_split[1]["progress"], factor=hs_split[1]["factor"]), 0.0)
         # Tuple and dict appearances treat explicit 0.0 stake identically
         self.assertEqual(award.stakes_weighted_share([(90.0, 90.0, 0.0)]), 0.0)
         self.assertEqual(award.stakes_weighted_share([{"minutes": 90.0, "duration": 90.0, "stake": 0.0}]), 0.0)
@@ -463,6 +473,7 @@ class ScoringCoherencePgE2ETest(unittest.TestCase):
 
     def test_pg_2_award_refactored_queries_except_all_parity_and_explain_zero_temp_spill(self):
         # Seed minimal multi-season fixtures covering season 2024 and 2025, finished + awarded + international ET + SEEN.
+        self.x("INSERT INTO core.countries(code, name_fr) VALUES ('ENG', 'Angleterre') ON CONFLICT DO NOTHING")
         self.x("INSERT INTO core.seasons(id, label) VALUES (2024, '2024/2025'), (2025, '2025/2026') ON CONFLICT DO NOTHING")
         c_lg = self.x("INSERT INTO core.competitions(name, country_code, kind) VALUES ('Parity League', 'ENG', 'league') RETURNING id").fetchone()[0]
         c_in = self.x("INSERT INTO core.competitions(name, kind) VALUES ('Parity UCL', 'international') RETURNING id").fetchone()[0]
@@ -475,7 +486,8 @@ class ScoringCoherencePgE2ETest(unittest.TestCase):
         p1 = self.x("INSERT INTO core.players(name) VALUES ('Player One') RETURNING id").fetchone()[0]
         pr = self.x("INSERT INTO agg.power_runs(kind, method_version, status) VALUES ('elo', %s, 'published') RETURNING id", (power.METHOD_VERSION,)).fetchone()[0]
         self.x(
-            "INSERT INTO agg.team_power(season_id, team_id, scope, elo, run_id) VALUES (2024, %s, 'clubs', 1900.0, %s), (2024, %s, 'clubs', 1820.0, %s)",
+            "INSERT INTO agg.team_power(season_id, team_id, scope, elo, elo_change, matches, rank, run_id) "
+            "VALUES (2024, %s, 'clubs', 1900.0, 0.0, 10, 1, %s), (2024, %s, 'clubs', 1820.0, 0.0, 10, 2, %s)",
             (t1, pr, t2, pr),
         )
         m1 = self.x(
@@ -616,6 +628,24 @@ class ScoringCoherencePgE2ETest(unittest.TestCase):
         self.assertAlmostEqual(val_after, 0.897, places=6, msg="award.refresh must preserve b2b_bonus (0.897, not 0.780)")
         digest_after = self.x("SELECT spreads -> 'prev_won_digest' FROM agg.award_runs WHERE season_id = 2024 AND status = 'published'").fetchone()[0]
         self.assertEqual(digest_after, spreads_init["prev_won_digest"])
+
+        # Verify agg.level_cells_digest() changes when prior-season agg.player_level.league_level changes!
+        self.x(
+            "INSERT INTO agg.player_level_cells(season_id, player_id, position, team_id, minutes, finishing_minutes, creation_minutes, "
+            "progression_minutes, defence_minutes, retention_minutes, finishing_sum, creation_sum, progression_sum, defence_sum, retention_sum, "
+            "keeper_minutes, goals_prevented, run_id) VALUES (2024, %s, 'centre_forward', %s, 90, 90, 90, 90, 90, 90, 1, 0, 0, 0, 0, 0, 0, %s)",
+            (p1, t1, lr),
+        )
+        self.x(
+            "INSERT INTO agg.player_level(season_id, player_id, position, team_id, universe, eligible, linked, minutes, level, own, blocks, starts, "
+            "club, start_share, club_level, score, rank, position_rank, run_id, measured, league_level, dominance) "
+            "VALUES (2024, %s, 'centre_forward', %s, 'men', true, true, 90, 5.0, 4.0, 4.0, 0.0, 1.0, 1.0, 0.5, 60.0, 1, 1, %s, true, 0.5, 0.0)",
+            (p1, t1, lr),
+        )
+        d1 = self.x("SELECT agg.level_cells_digest(2024::smallint, %s)", (level.LEVEL_VERSION,)).fetchone()[0]
+        self.x("UPDATE agg.player_level SET league_level = 0.25 WHERE season_id = 2024 AND player_id = %s", (p1,))
+        d2 = self.x("SELECT agg.level_cells_digest(2024::smallint, %s)", (level.LEVEL_VERSION,)).fetchone()[0]
+        self.assertNotEqual(d1, d2, "agg.level_cells_digest must invalidate when prior-season league_level changes")
 
 
 if __name__ == "__main__":

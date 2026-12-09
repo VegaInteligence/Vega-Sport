@@ -335,9 +335,15 @@ def elo_due(conn):
                    CASE WHEN NOT EXISTS (SELECT 1 FROM run) THEN EXISTS (SELECT 1 {_COMPLEMENTARY})
                      ELSE EXISTS (SELECT 1 {_COMPLEMENTARY} AND m.updated_at > (SELECT started_at FROM run))
                        OR (SELECT n.version FROM agg.nation_elo_runs n WHERE n.run_id = (SELECT id FROM run)) IS DISTINCT FROM %s
-                       OR (SELECT ROW(c.version, c.margin_lam, c.margin_a, c.margin_b, c.pooled_home_prior)
-                           FROM agg.club_elo_runs c WHERE c.run_id = (SELECT id FROM run))
-                          IS DISTINCT FROM ROW(%s, %s::real, %s::real, %s::real, %s::real)
+                       OR NOT EXISTS (
+                           SELECT 1 FROM agg.club_elo_runs c
+                           WHERE c.run_id = (SELECT id FROM run)
+                             AND c.version = %s
+                             AND c.margin_lam = %s::real
+                             AND c.margin_a = %s::real
+                             AND c.margin_b = %s::real
+                             AND c.pooled_home_prior = %s::real
+                       )
                        OR (SELECT ROW(n.national_teams, n.national_teams_md5) FROM agg.nation_elo_runs n WHERE n.run_id = (SELECT id FROM run))
                           IS DISTINCT FROM (SELECT ROW(p.count, p.md5) FROM ({power.NATION_SET}) p(count, md5))
                        OR EXISTS (SELECT 1 FROM agg.team_elo e WHERE e.run_id <> (SELECT id FROM run) OR e.run_id IS NULL)
