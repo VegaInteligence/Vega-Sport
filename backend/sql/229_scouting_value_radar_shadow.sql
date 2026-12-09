@@ -14,6 +14,7 @@ CREATE TABLE agg.scouting_radar_runs (
   as_of_date date NOT NULL,
   ctthssm_run_id integer,
   lem_run_id integer,
+  config_json jsonb NOT NULL DEFAULT '{}'::jsonb,
   players_scored integer NOT NULL DEFAULT 0,
   valuation_r2 real,
   started_at timestamptz NOT NULL DEFAULT now(),

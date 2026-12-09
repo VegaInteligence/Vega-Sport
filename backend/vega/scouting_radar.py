@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from typing import Any
@@ -286,6 +287,8 @@ def refresh_shadow(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute and persist `agg.scouting_value_radar` strictly in shadow mode."""
+    from psycopg.types.json import Jsonb
+
     sid = int(season_id)
     now_utc = now or datetime.now(timezone.utc)
     as_of = as_of_date or now_utc.date()
@@ -352,31 +355,41 @@ def refresh_shadow(
         rec["gk_theta_eb"] = gk_th
 
     if ct_run_id is not None:
-        for pid, ltid, mu_o, mu_d, sd_o, sd_d in conn.execute(
-            """SELECT cs.player_id, cs.last_team_id, cs.mu_off::float8, cs.mu_def::float8,
-                      cs.sd_off::float8, cs.sd_def::float8
+        season_floor = date(sid, 7, 1)
+        seen_ct_canon: set[int] = set()
+        for pid, ltid, mu_o, mu_d, sd_o, sd_d, last_sq_d in conn.execute(
+            """SELECT coalesce(p.merged_into, cs.player_id) AS canon_pid,
+                      cs.last_team_id, cs.mu_off::float8, cs.mu_def::float8,
+                      cs.sd_off::float8, cs.sd_def::float8, cs.last_squad_date
                FROM agg.ctthssm_player_states cs
-               WHERE cs.run_id = %s""",
+               LEFT JOIN core.players p ON p.id = cs.player_id
+               WHERE cs.run_id = %s
+               ORDER BY cs.last_squad_date DESC NULLS LAST, cs.appearances DESC""",
             (ct_run_id,),
         ).fetchall():
-            rec = records_by_pid.setdefault(
-                int(pid),
-                {
-                    "player_id": int(pid),
+            cpid = int(pid)
+            if cpid in seen_ct_canon:
+                continue
+            seen_ct_canon.add(cpid)
+            if cpid not in records_by_pid:
+                if last_sq_d is None or last_sq_d < season_floor or last_sq_d > as_of:
+                    continue
+                records_by_pid[cpid] = {
+                    "player_id": cpid,
                     "team_id": int(ltid) if ltid is not None else None,
                     "role": "central_midfielder",
                     "universe": "men",
                     "minutes": 0.0,
                     "live_own_v11": None,
                     "league_level_z": 0.0,
-                },
-            )
+                }
+            rec = records_by_pid[cpid]
             if rec.get("team_id") is None and ltid is not None:
                 rec["team_id"] = int(ltid)
             rec["ctthssm_mu_off"] = mu_o
             rec["ctthssm_mu_def"] = mu_d
             rec["ctthssm_impact"] = float(mu_o + mu_d)
-            rec["ctthssm_sd"] = math.sqrt(max(1e-10, mu_o * 0.0 + sd_o * sd_o + sd_d * sd_d))
+            rec["ctthssm_sd"] = math.sqrt(max(1e-10, sd_o * sd_o + sd_d * sd_d))
 
     pids = sorted(records_by_pid.keys())
     if not pids:
@@ -391,57 +404,84 @@ def refresh_shadow(
         if 14.0 <= age_y <= 48.0:
             records_by_pid[int(pid)]["age_years"] = round(age_y, 2)
 
-    # Latest strictly as-of market valuation (`valued_at <= as_of`)
+    # Latest strictly as-of market valuation (`valued_at <= as_of`), index-friendly via target_players
     for pid, val_eur in conn.execute(
-        """SELECT DISTINCT ON (coalesce(p.merged_into, v.player_id))
-                  coalesce(p.merged_into, v.player_id) AS pid,
+        """WITH target_players AS (
+             SELECT id, coalesce(merged_into, id) AS canon_id
+             FROM core.players
+             WHERE id = ANY(%s::integer[]) OR merged_into = ANY(%s::integer[])
+           )
+           SELECT DISTINCT ON (tp.canon_id)
+                  tp.canon_id AS pid,
                   v.value_eur
-           FROM core.player_market_values v
-           JOIN core.players p ON p.id = v.player_id
-           WHERE coalesce(p.merged_into, v.player_id) = ANY(%s::integer[])
-             AND v.valued_at <= %s
+           FROM target_players tp
+           JOIN core.player_market_values v ON v.player_id = tp.id
+           WHERE v.valued_at <= %s
              AND v.value_eur > 0
-           ORDER BY 1, v.valued_at DESC, v.as_of DESC""",
-        (pids, as_of),
+           ORDER BY tp.canon_id, v.valued_at DESC, v.as_of DESC""",
+        (pids, pids, as_of),
     ).fetchall():
         records_by_pid[int(pid)]["market_value_eur"] = int(val_eur)
 
-    # Latest contract end_date (`as_of <= as_of_date`)
+    # Latest contract end_date (`as_of <= as_of_date`), index-friendly via target_players
     for pid, end_d in conn.execute(
-        """SELECT DISTINCT ON (coalesce(p.merged_into, c.player_id))
-                  coalesce(p.merged_into, c.player_id) AS pid,
+        """WITH target_players AS (
+             SELECT id, coalesce(merged_into, id) AS canon_id
+             FROM core.players
+             WHERE id = ANY(%s::integer[]) OR merged_into = ANY(%s::integer[])
+           )
+           SELECT DISTINCT ON (tp.canon_id)
+                  tp.canon_id AS pid,
                   c.end_date
-           FROM core.player_contracts c
-           JOIN core.players p ON p.id = c.player_id
-           WHERE coalesce(p.merged_into, c.player_id) = ANY(%s::integer[])
-             AND c.end_date IS NOT NULL
+           FROM target_players tp
+           JOIN core.player_contracts c ON c.player_id = tp.id
+           WHERE c.end_date IS NOT NULL
              AND c.as_of <= %s
-           ORDER BY 1, c.as_of DESC, c.start_date DESC NULLS LAST""",
-        (pids, as_of),
+           ORDER BY tp.canon_id, c.as_of DESC, c.start_date DESC NULLS LAST""",
+        (pids, pids, as_of),
     ).fetchall():
         months_left = (end_d - as_of).days / 30.4375
         records_by_pid[int(pid)]["contract_expires_on"] = end_d
         records_by_pid[int(pid)]["contract_months_left"] = round(months_left, 2)
         records_by_pid[int(pid)]["is_expiring_bosman"] = bool(0.0 <= months_left <= BOSMAN_MONTHS_THRESHOLD)
 
-    # Trailing 24-month union-merged injury days
+    # Trailing 24-month union-merged injury/illness days (strictly excluding suspensions)
     inj_by_pid: dict[int, list[tuple[date, date | None]]] = defaultdict(list)
     for pid, sd, ed in conn.execute(
-        """SELECT coalesce(p.merged_into, i.player_id) AS pid, i.start_date, i.end_date
-           FROM core.player_injuries i
-           JOIN core.players p ON p.id = i.player_id
-           WHERE coalesce(p.merged_into, i.player_id) = ANY(%s::integer[])
-             AND i.start_date IS NOT NULL
-             AND i.start_date < %s""",
-        (pids, as_of),
+        """WITH target_players AS (
+             SELECT id, coalesce(merged_into, id) AS canon_id
+             FROM core.players
+             WHERE id = ANY(%s::integer[]) OR merged_into = ANY(%s::integer[])
+           )
+           SELECT tp.canon_id AS pid, i.start_date, i.end_date
+           FROM target_players tp
+           JOIN core.player_injuries i ON i.player_id = tp.id
+           WHERE i.start_date IS NOT NULL
+             AND i.start_date < %s
+             AND (i.kind IS NULL OR i.kind <> 'suspension')""",
+        (pids, pids, as_of),
     ).fetchall():
         inj_by_pid[int(pid)].append((sd, ed))
     for pid, rec in records_by_pid.items():
         rec["injury_days_24m"] = union_injury_days_24m(inj_by_pid.get(pid, []), as_of)
 
     records = [records_by_pid[p] for p in pids]
-    skill_map = compute_composite_scouting_skill(records)
-    pred_mv_map, val_r2 = fit_fair_value_model(records, skill_map)
+    # Fit skill z-scores and log-MV fair-value models strictly within each universe (men vs women)
+    by_universe: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_universe[str(rec.get("universe") or "men")].append(rec)
+    skill_map: dict[int, float] = {}
+    pred_mv_map: dict[int, int] = {}
+    r2_by_universe: dict[str, float | None] = {}
+    for univ, u_recs in sorted(by_universe.items()):
+        u_skill = compute_composite_scouting_skill(u_recs)
+        u_pred, u_r2 = fit_fair_value_model(u_recs, u_skill)
+        skill_map.update(u_skill)
+        pred_mv_map.update(u_pred)
+        r2_by_universe[univ] = u_r2
+    val_r2 = r2_by_universe.get("men")
+    if val_r2 is None:
+        val_r2 = next((v for v in r2_by_universe.values() if v is not None), None)
 
     # Compute per-(universe, role) 80th percentile thresholds for breakout-v4
     own_by_grp: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -489,9 +529,22 @@ def refresh_shadow(
             b_prob, sc_score,
         ))
 
+    fp_hasher = hashlib.sha256()
+    fp_hasher.update(
+        json.dumps(
+            {"as_of": str(as_of), "ct_run_id": ct_run_id, "lem_run_id": lem_run_id, "r2_by_universe": r2_by_universe},
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    for row in sorted(rows_to_write, key=lambda r: (r[0], r[1])):
+        fp_hasher.update((repr(row) + "\n").encode("utf-8"))
+    content_fingerprint = fp_hasher.hexdigest()
+    meta_cfg = {"content_fingerprint": content_fingerprint, "r2_by_universe": r2_by_universe}
+
     with conn.transaction():
         existing = conn.execute(
-            """SELECT id, as_of_date, ctthssm_run_id, lem_run_id, players_scored
+            """SELECT id, as_of_date, ctthssm_run_id, lem_run_id, players_scored,
+                      config_json ->> 'content_fingerprint'
                FROM agg.scouting_radar_runs
                WHERE season_id = %s::smallint AND version = %s AND status = 'published'
                ORDER BY id DESC LIMIT 1""",
@@ -503,6 +556,7 @@ def refresh_shadow(
             and existing[2] == ct_run_id
             and existing[3] == lem_run_id
             and existing[4] == len(rows_to_write)
+            and existing[5] == content_fingerprint
         )
         if same_run:
             run_id = int(existing[0])
@@ -515,10 +569,10 @@ def refresh_shadow(
                 conn.execute(
                     """INSERT INTO agg.scouting_radar_runs
                          (season_id, version, status, as_of_date, ctthssm_run_id, lem_run_id,
-                          players_scored, valuation_r2, started_at, finished_at)
-                       VALUES (%s, %s, 'published', %s, %s, %s, %s, %s, %s, clock_timestamp())
+                          config_json, players_scored, valuation_r2, started_at, finished_at)
+                       VALUES (%s, %s, 'published', %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
                        RETURNING id""",
-                    (sid, MODEL_VERSION, as_of, ct_run_id, lem_run_id, len(rows_to_write), val_r2, now_utc),
+                    (sid, MODEL_VERSION, as_of, ct_run_id, lem_run_id, Jsonb(meta_cfg), len(rows_to_write), val_r2, now_utc),
                 ).fetchone()[0]
             )
 
@@ -551,18 +605,26 @@ def refresh_shadow(
                      breakout_v4_prob = EXCLUDED.breakout_v4_prob,
                      scouting_score = EXCLUDED.scouting_score,
                      run_id = EXCLUDED.run_id, updated_at = now()
-                   WHERE s.scouting_score IS DISTINCT FROM EXCLUDED.scouting_score
-                      OR s.value_gap_pct IS DISTINCT FROM EXCLUDED.value_gap_pct
-                      OR s.breakout_v4_prob IS DISTINCT FROM EXCLUDED.breakout_v4_prob
-                      OR s.is_expiring_bosman IS DISTINCT FROM EXCLUDED.is_expiring_bosman
-                      OR s.market_value_eur IS DISTINCT FROM EXCLUDED.market_value_eur
-                      OR s.injury_days_24m IS DISTINCT FROM EXCLUDED.injury_days_24m""",
+                   WHERE (s.team_id, s.role, s.universe, s.age_years, s.minutes,
+                          s.arrival_eb, s.non_shot_arrival_eb, s.def_epv_eb, s.total_epv_eb, s.gk_theta_eb,
+                          s.ctthssm_mu_off, s.ctthssm_mu_def, s.ctthssm_impact, s.ctthssm_sd, s.live_own_v11,
+                          s.market_value_eur, s.predicted_value_eur, s.value_gap_pct,
+                          s.contract_expires_on, s.contract_months_left, s.is_expiring_bosman,
+                          s.injury_days_24m, s.breakout_v4_prob, s.scouting_score)
+                      IS DISTINCT FROM
+                         (EXCLUDED.team_id, EXCLUDED.role, EXCLUDED.universe, EXCLUDED.age_years, EXCLUDED.minutes,
+                          EXCLUDED.arrival_eb, EXCLUDED.non_shot_arrival_eb, EXCLUDED.def_epv_eb, EXCLUDED.total_epv_eb, EXCLUDED.gk_theta_eb,
+                          EXCLUDED.ctthssm_mu_off, EXCLUDED.ctthssm_mu_def, EXCLUDED.ctthssm_impact, EXCLUDED.ctthssm_sd, EXCLUDED.live_own_v11,
+                          EXCLUDED.market_value_eur, EXCLUDED.predicted_value_eur, EXCLUDED.value_gap_pct,
+                          EXCLUDED.contract_expires_on, EXCLUDED.contract_months_left, EXCLUDED.is_expiring_bosman,
+                          EXCLUDED.injury_days_24m, EXCLUDED.breakout_v4_prob, EXCLUDED.scouting_score)""",
                 [(*row, run_id) for row in rows_to_write],
             )
 
     return {
         "run_id": run_id,
         "reused_run": same_run,
+        "content_fingerprint": content_fingerprint,
         "players_scored": len(rows_to_write),
         "valuation_r2": val_r2,
         "ctthssm_run_id": ct_run_id,
@@ -572,6 +634,8 @@ def refresh_shadow(
 
 def top_scouting_targets(conn, season_id: int, *, universe: str = "men", limit: int = 25) -> dict[str, Any]:
     """Produce Hugo's B2B scouting inspection report (undervalued, Bosman/expiring, U23 breakouts)."""
+    from psycopg.types.json import Jsonb
+
     sid = int(season_id)
     undervalued = [
         {

@@ -172,6 +172,38 @@ class ScoutingRadarPgE2ETest(unittest.TestCase):
         self.assertEqual(rep["u23_breakout_v4_targets"][0]["player_id"], pids[0])
         self.assertGreater(rep["undervalued_targets"][0]["value_gap_pct"], 0.0)
 
+        # Suspensions must NOT count toward injury_days_24m, whereas genuine injuries do
+        self.x(
+            "INSERT INTO core.player_injuries(player_id, kind, start_date, end_date, source, as_of) "
+            "VALUES (%s, 'suspension', '2024-09-01', '2024-09-20', 'transfermarkt', '2024-10-01')",
+            (pids[1],),
+        )
+        res3 = scouting_radar.refresh_shadow(self.db, 2024, as_of_date=as_of, now=now_t)
+        self.assertTrue(res3["reused_run"])
+        self.assertEqual(
+            self.x("SELECT injury_days_24m FROM agg.scouting_value_radar WHERE season_id = 2024 AND player_id = %s", (pids[1],)).fetchone()[0],
+            0,
+        )
+
+        # Updating only contract_expires_on (same player count & as_of_date) must mint a new run via content_fingerprint
+        # and update pids[1] while leaving untouched players' xmin unchanged.
+        xmin_p2_before = self.x("SELECT xmin::text FROM agg.scouting_value_radar WHERE season_id = 2024 AND player_id = %s", (pids[2],)).fetchone()[0]
+        self.x(
+            "UPDATE core.player_contracts SET end_date = '2027-06-30' WHERE player_id = %s",
+            (pids[1],),
+        )
+        res4 = scouting_radar.refresh_shadow(self.db, 2024, as_of_date=as_of, now=now_t)
+        self.assertFalse(res4["reused_run"])
+        self.assertNotEqual(res4["run_id"], res1["run_id"])
+        self.assertEqual(
+            self.x("SELECT contract_expires_on FROM agg.scouting_value_radar WHERE season_id = 2024 AND player_id = %s", (pids[1],)).fetchone()[0],
+            date(2027, 6, 30),
+        )
+        self.assertEqual(
+            xmin_p2_before,
+            self.x("SELECT xmin::text FROM agg.scouting_value_radar WHERE season_id = 2024 AND player_id = %s", (pids[2],)).fetchone()[0],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
