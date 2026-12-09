@@ -439,6 +439,11 @@ def ledger_gk_match(
             p_s = max(0.02, min(0.98, xgot_f))
             is_goal = 1.0 if s.get("is_goal") else 0.0
             raw_sum += w * (xgot_f - is_goal - float(beta_cs))
+            # Weighted Fisher information / score sensitivity sum(w_s * p_s * (1 - p_s)):
+            # under E[xGOT_s - 1_goal | theta] = theta * p_s * (1 - p_s), keeping the denominator
+            # linear in w_s keeps gk_fisher_rate_by_group() asymptotically unbiased across garbage-time
+            # (w=0.60), normal (w=1.00), and clutch (w=1.40) weights. (Using w_s^2 in the denominator
+            # conflates score variance Var(sum w_s Y_s) with sensitivity and inflates garbage time by 1/w.)
             var_sum += w * p_s * (1.0 - p_s)
         clipped = max(-bound, min(bound, raw_sum))
         return 0.75 * clipped, var_sum

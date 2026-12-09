@@ -1375,13 +1375,20 @@ export function awardCriteriaScores(r = {}, settings = null) {
     hasPersisted && typeof r.fair_play_covered === "boolean"
       ? r.fair_play_covered
       : r.fair_play_covered === true || (fpMin != null && Number.isFinite(fpMin) && fpMin > 0);
+  const fpMode = meta?.fair_play_mode === "asymmetric_v3" ? "asymmetric_v3" : "symmetric_v3";
   let fairPlayScore = persistedFairPlay;
   if (fairPlayScore === null) {
     const zF = r.z_fair_play == null ? null : Number(r.z_fair_play);
     if ((hasPersisted && r.fair_play_covered === false) || (fpMin != null && Number.isFinite(fpMin) && !fairPlayCovered)) {
       fairPlayScore = 50;
     } else if (zF != null && Number.isFinite(zF)) {
-      fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / fpScaleZ, -30, 30))), 1);
+      if (fpMode === "asymmetric_v3") {
+        fairPlayScore = zF >= 0
+          ? round(100 * (0.5 + 0.08 * Math.tanh(zF / 3.6)), 1)
+          : round(100 / (1 + Math.exp(-clamp(zF / fpScaleZ, -30, 30))), 1);
+      } else {
+        fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / fpScaleZ, -30, 30))), 1);
+      }
     }
   }
 

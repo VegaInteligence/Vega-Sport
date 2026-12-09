@@ -348,13 +348,24 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(sum(position == "full_back" for _, position, *_ in positions), 8)  # one per club (slot 32)
         ks = measured.get("keeper_scale")
         k_scale = float(ks.get("men", 1.0)) if isinstance(ks, dict) else float(ks if ks is not None else 1.0)
+        from vega import unified_engine as ue
+
+        lg_levels = dict(x("SELECT competition_id, level FROM agg.league_levels WHERE level IS NOT NULL").fetchall())
+        # Synthetic base holds one domestic league at ~1500 Elo -> asymmetric tau(league_elo) discounts positive excess only.
+        synth_tau = ue.league_translation(float(next(iter(lg_levels.values())))) if lg_levels else 1.0
         for player, position, _, _, _, _, value, own_level, *_ in positions:
             scale = k_scale if position == "goalkeeper" else 1.0
-            self.assertAlmostEqual(of[player][9], (value - mean[position] + offset.get(position, 0.0)) * scale, places=3)
+            raw = (value - mean[position]) * scale
+            expected_blk = synth_tau * max(raw, 0.0) + min(raw, 0.0) + offset.get(position, 0.0)
+            self.assertAlmostEqual(of[player][9], expected_blk, places=3)
             self.assertAlmostEqual(own_level, of[player][7], places=3)  # one position: its level is the player's
         for position in by_position:
             held = [of[player][9] for player, at, *_ in positions if at == position]
-            self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0), places=3)
+            # Asymmetric tau <= 1 discounts positive excess while keeping negative excess at 1.0 -> mean <= positional offset.
+            if synth_tau >= 0.9999:
+                self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0), places=3)
+            else:
+                self.assertLessEqual(sum(held) / len(held), offset.get(position, 0.0) + 1e-3)
         # An attacking position's blocks are centred on the year: their sums over its players are nil.
         for position in set(level.ATTACK) & set(by_position):
             for b in range(5):

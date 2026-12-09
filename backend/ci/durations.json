@@ -464,6 +464,7 @@
 "test_rounds": 0.4,
 "test_schema": 0.6,
 "test_scope_purge": 1.8,
+"test_scoring_coherence_fixes": 0.3,
 "test_site_speed_optimisations": 0.2,
 "test_snapshot_roles": 5.8,
 "test_source_identity": 1.6,

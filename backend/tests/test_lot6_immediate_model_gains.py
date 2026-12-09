@@ -125,9 +125,8 @@ class Lot6ImmediateModelGainsTest(unittest.TestCase):
     def test_L6_3_award_v3_defaults_stationary_asymmetric_fp_and_probabilistic_title(self):
         cur_settings = award.settings()
         self.assertEqual(cur_settings["individual_mode"], "stationary_v3")
-        self.assertEqual(cur_settings["fair_play_mode"], "asymmetric_v3")
-        self.assertEqual(cur_settings["league_factor_mode"], "probabilistic_davidson_v3")
-        self.assertAlmostEqual(cur_settings["davidson_nu"], elo_v2.DAVIDSON_DEFAULT_NU, places=4)
+        self.assertEqual(cur_settings["fair_play_mode"], "symmetric_v3")
+        self.assertEqual(cur_settings["league_factor_mode"], "top3_rivals_gaussian")
 
         # 1) award.individual defaults to stationary_v3 when award_matches is provided,
         # returns BOTH "level" and "individual", enforces 0-minutes-subsidy, and isolates men from women!
@@ -164,7 +163,8 @@ class Lot6ImmediateModelGainsTest(unittest.TestCase):
         res_both = award.individual({}, refs, people_both, award_matches=matches_both)
         self.assertAlmostEqual(res_men[3]["level"], res_both[3]["level"], places=9)
 
-        # 2) award.combine() uses asymmetric_fair_play_score: clean upside capped <= 0.58, red cards penalized < 0.25
+        # 2) award.combine() defaults to symmetric fair_play_score (aligned with 02-ballon-dor.md & rankings.mjs)
+        # while supporting opt-in fair_play_mode="asymmetric_v3" (clean upside capped <= 0.58, red cards < 0.25)
         fp_people = {
             p: {
                 "individual": 10.0, "collective": 0.0,
@@ -175,12 +175,17 @@ class Lot6ImmediateModelGainsTest(unittest.TestCase):
             }
             for p in range(1, 25)
         }
-        fp_rows, _ = award.combine(fp_people, spreads={"individual": [10.0, 2.0], "collective": [0.0, 1.0], "fair_play": {level.CENTRE_FORWARD: [-0.3, 0.12]}})
-        self.assertTrue(0.50 < fp_rows[1]["fair_play_score"] <= 0.58, f"clean upside must be capped <= 0.58, got {fp_rows[1]['fair_play_score']}")
-        self.assertLess(fp_rows[2]["fair_play_score"], 0.25, f"heavy cards must keep full penalty, got {fp_rows[2]['fair_play_score']}")
-        self.assertAlmostEqual(fp_rows[3]["fair_play_score"], 0.50, places=6)
+        fp_spreads = {"individual": [10.0, 2.0], "collective": [0.0, 1.0], "fair_play": {level.CENTRE_FORWARD: [-0.3, 0.12]}}
+        fp_sym, _ = award.combine(fp_people, spreads=fp_spreads)
+        self.assertGreater(fp_sym[1]["fair_play_score"], 0.58)
+        self.assertLess(fp_sym[2]["fair_play_score"], 0.25)
+        self.assertAlmostEqual(fp_sym[3]["fair_play_score"], 0.50, places=6)
+        fp_asym, _ = award.combine(fp_people, spreads=fp_spreads, fair_play_mode="asymmetric_v3")
+        self.assertTrue(0.50 < fp_asym[1]["fair_play_score"] <= 0.58, f"opt-in asymmetric clean upside must be <= 0.58, got {fp_asym[1]['fair_play_score']}")
+        self.assertLess(fp_asym[2]["fair_play_score"], 0.25)
+        self.assertAlmostEqual(fp_asym[3]["fair_play_score"], 0.50, places=6)
 
-        # 3) award.honours_of() wires probabilistic_title_factor (zero Top-3 heuristic cutoff)
+        # 3) award.honours_of() wires deterministic zero-look-ahead facteur_rivaux (02 §3.A)
         l1_elos = {1: 1950.0, 2: 1760.0, 3: 1740.0, 4: 1730.0, 5: 1700.0, 6: 1680.0}
         inputs = {
             "editions": {200: (award.LEAGUE, 1682.0, None, None, None, "FRA")},
@@ -201,8 +206,8 @@ class Lot6ImmediateModelGainsTest(unittest.TestCase):
             "seen": set(),
         }
         hs = {h["player"]: h for h in award.honours_of(inputs, {101, 301})}
-        expected_psg = award.probabilistic_title_factor(1, l1_elos, max_league_elo=1826.0, league_elo=1682.0, n_sims=2000, seed=42)
-        expected_mon = award.probabilistic_title_factor(3, l1_elos, max_league_elo=1826.0, league_elo=1682.0, n_sims=2000, seed=42)
+        expected_psg = award.facteur_rivaux(1, l1_elos, max_rivals_elo=1920.0)
+        expected_mon = award.facteur_rivaux(3, l1_elos, max_rivals_elo=1920.0)
         self.assertAlmostEqual(hs[101]["factor"], expected_psg, places=6)
         self.assertAlmostEqual(hs[301]["factor"], expected_mon, places=6)
         self.assertGreater(hs[301]["factor"], hs[101]["factor"])

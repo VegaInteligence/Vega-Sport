@@ -244,6 +244,7 @@ def season_race(rows, club_matches):
 # Player of the Season v11 (isolated competition engine, 03-joueur-de-la-saison.md) --------
 
 EDITION_PRIOR_ANCHOR = 34.0
+SEASON_RACE_LEGACY_ENGINE_VERSION = "season-race-v8"
 SEASON_RACE_ENGINE_VERSION = "season-race-v11"
 DEFAULT_RACE_SCALE = 36.0
 EARLY_RAMP_K = 4.0
@@ -359,13 +360,15 @@ def z_compat_from_level(level_val, scale=DEFAULT_RACE_SCALE):
 
 
 def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE, edition_meta=None):
-    """Player of the Season race with v11 scale-compatible metadata (level, score, role, engine_version).
+    """Player of the Season race from match-grade weighted averages with scale-compatible metadata
+    (level, score, role, engine_version='season-race-v8').
 
     Accepts 4-tuples (player, team, minutes, z) or 5-tuples (player, team, minutes, z, role).
     When `edition_meta` is supplied (`planned_matches`, `closed_ko_rounds`, `eliminated_before`),
     scales the prior continuously by `c_E = edition_prior_scale(planned_matches)` and adds
     knockout missed-round padding `ko_missed_padding(...) * 90` for eliminated clubs (03 §2.B).
     Preserves exact ranking order and scale compatibility: grade(z) == score(level).
+    Reserves `season-race-v11` strictly for the isolated v11 engine (`season_race_v11`).
     """
     acc = defaultdict(lambda: [0.0, 0, 0, defaultdict(int), defaultdict(int)])
     for row in rows:
@@ -409,7 +412,7 @@ def season_race_enriched(rows, club_matches, *, scale=DEFAULT_RACE_SCALE, editio
             "role": main_role,
             "matches": matches,
             "minutes": minutes,
-            "engine_version": SEASON_RACE_ENGINE_VERSION,
+            "engine_version": SEASON_RACE_LEGACY_ENGINE_VERSION,
         })
     out.sort(key=lambda r: (-r["z"], -r["minutes"], r["player_id"]))
     return out

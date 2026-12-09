@@ -18,9 +18,9 @@
 
 ---
 
-## 2. Elo des clubs (`club-elo-v1` → protocole candidat `v2`)
+## 2. Elo des clubs (`club-elo-v1` → `club-elo-v2` actif en production)
 
-### A. Base actuelle en production (`v1`)
+### A. Socle `v1` et activation `club-elo-v2`
 Avant le match entre domicile $A$ et extérieur $B$ ($c = \ln(10)/400$) :
 $$E_A = \frac{1}{1 + 10^{(R_B - R_A - h_m)/400}}, \qquad E_A = P(V_A) + \tfrac{1}{2}P(N), \qquad h_m = \begin{cases} 0 & \text{terrain neutre} \\ 60 & \text{sinon} \end{cases}$$
 Après le match, avec $r_A \in \{1,\; 0.5,\; 0\}$ et $K = 20$ :
@@ -30,7 +30,7 @@ $$R_A \leftarrow R_A + K\,I_m\,(r_A - E_A), \qquad R_B \leftarrow R_B - K\,I_m\,
 
 ### B. Cinq évolutions candidates `club-elo-v2` *(strictement soumises à validation out-of-sample rolling-origin)*
 
-> **Garde-fou d'audit (P0)** : tout changement de `club-elo-v2` décale l'ensemble des $\Delta_{\text{Elo}}$ historiques ; il impose donc un **bump atomique** `(elo_version, α/β, grade_refs)` et une vérification que la moyenne PL / Top 5 reste à `±5` Elo (ou ré-ancrage de `1780`). Tant que la validation out-of-sample n'établit pas un gain statistiquement significatif (bootstrap par blocs temporels sur log-loss binaire fractionnaire, Brier et pente de calibration `1,00 ± 0,03` sur $E \ge 0.75$), les paramètres `v1` restent actifs.
+> **Garde-fou d'audit (P0)** : tout changement de `club-elo-v2` ou de ses constantes calibrées (`CLUB_MARGIN_LAM = 0.5`, `CLUB_MARGIN_A = -1.7686`, `CLUB_MARGIN_B = 0.6031` ajustés par moindres carrés non linéaires, `POOLED_HOME_PRIOR = 250`) décale l'ensemble des $\Delta_{\text{Elo}}$ historiques ; il impose donc un **bump atomique** `(elo_version, params, α/β, grade_refs)` — assuré en base par la table dédiée `agg.club_elo_runs` (migration `-- vega:online` `226_club_elo_runs.sql`, dont le tuple complet `(version, margin_lam, margin_a, margin_b, pooled_home_prior)` est comparé par `worker.elo_due()` et `power.stale_rankings()`) — et une vérification que la moyenne PL / Top 5 reste à `±5` Elo (ou ré-ancrage de `1780`). *(À plus long terme, le successeur recherche identifié pour remplacer Elo clubs + pronostics de match est le modèle d'état continu `Vega-MatchNet v2 / CT-THSSM` validé sur `Vega-Prediction`.)*
 
 1. **Multiplicateur de marge de buts borné ET normalisé à espérance nulle *(P0)*** :
    - **Pourquoi le `G(Δg)` brut est biaisé** : un multiplicateur brut $G \ge 1$ sans normalisation (a) gonfle silencieusement $K_{\text{eff}}$ (`20 → ~22,8`), et (b) introduit un **biais systématique de sur-notation des favoris** ($\mathbb{E}[G(r - E) \mid x] = \mathrm{Cov}(G, r \mid x) > 0$, environ `+25` Elo à l'équilibre pour les favoris en club et `+80` Elo pour les favoris de sélections face aux petites nations !).
@@ -83,7 +83,7 @@ Les clubs et sélections n'ayant aucun match commun, **les joueurs sont l'unique
      $$Q_n = \frac{\sum_p m_{p,n}\,R_{\text{club}}(p)}{\sum_p m_{p,n}}$$
    - Régression linéaire pondérée (WLS, refittée une fois par an et **gelée pour toute l'année sportive**) :
      $$\tilde R(R_{\text{nat}}) = a_{\text{nat}} + b_{\text{nat}} \cdot (R_{\text{nat}} - 1500)$$
-     *(Garde-fous de cohérence vérifiés au fit : Top 5 mondial ponté entre `1 900` et `2 000` ; moyenne du plateau Coupe du Monde entre `1 700` et `1 780` ; rang FIFA $\ge 150$ sous `1 432`. Repli déterministe si couverture insuffisante : $1500 + 0.90(R_{\text{nat}} - 1500)$.)*
+     *(Garde-fous de cohérence vérifiés au fit WLS : $b_{\text{nat}} \in [0.35,\; 0.95]$, $a_{\text{nat}} \in [1350,\; 1700]$, Top 5 mondial ponté entre `1 800` et `2 000`, moyenne du plateau Coupe du Monde entre `1 680` et `1 780`, rang FIFA $\ge 150$ sous `1 432`. **Repli déterministe si couverture insuffisante** : $1750 + 0.50(R_{\text{nat}} - 1900) \equiv 1550 + 0.50(R_{\text{nat}} - 1500)$, soit Espagne `2 120 → 1 860`, France `2 050 → 1 825`, Maroc `1 850 → 1 725`, Saint-Marin `900 → 1 250` — ne jamais utiliser une pente `0,90` qui projetterait une sélection au-dessus des meilleurs clubs mondiaux à `2 058` Elo !)*
 2. **Traduction de match $\tau_m$ et multiplicateur adversaire $\text{opp}_m$** :
    - Pour tout **tournoi final ou division homogène** (Coupe du Monde, Euro, Copa América, CAN, Coupe d'Asie, Gold Cup, et **chaque ligue A/B/C/D séparée** de la Nations League — ainsi que les coupes continentales clubs / CdM des Clubs 32 éq. sur leur Elo club natif), on gèle avant le coup d'envoi du tournoi le plateau $P_E$ = **moyenne $\tilde R$ non pondérée des participants déclarés** *(le nombre de matchs par équipe n'est pas connu avant le coup d'envoi d'un tournoi KO)*.
    - Pour les **qualifications** et tournois mineurs hétérogènes (où la France `1 960` croise Saint-Marin `1 150`), aucun plateau n'existe : **$P_E = -\infty$**.

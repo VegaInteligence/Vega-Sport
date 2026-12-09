@@ -92,9 +92,11 @@ class Lot1EloV2Test(unittest.TestCase):
         bridge = elo_v2.fit_club_nation_bridge(squad_q, nat_elo, minutes)
         self.assertGreater(bridge["b"], 0.7)
         self.assertLess(bridge["b"], 1.1)
-        # Fallback when insufficient coverage
+        # Fallback when insufficient coverage: exact 05 §4.1 curve 1750 + 0.50 * (R_nat - 1900)
         fb = elo_v2.fit_club_nation_bridge({"A": 1700.0}, {"A": 1700.0}, {"A": 1000.0})
-        self.assertAlmostEqual(elo_v2.bridge_elo(1900.0, fb), 1860.0, places=6)
+        self.assertAlmostEqual(elo_v2.bridge_elo(1900.0, fb), 1750.0, places=6)
+        self.assertAlmostEqual(elo_v2.bridge_elo(2120.0, fb), 1860.0, places=6)
+        self.assertAlmostEqual(elo_v2.bridge_elo(900.0, fb), 1250.0, places=6)
 
         # Case 1: Euro SF Spain-France (opp=1960, plateau=1790) -> rho=1780, tau=1.000, opp_sv=1.09
         rho_sf = elo_v2.match_translation_rho(1960.0, plateau_elo=1790.0)

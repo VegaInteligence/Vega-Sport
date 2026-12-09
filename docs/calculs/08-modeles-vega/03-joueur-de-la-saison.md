@@ -7,7 +7,7 @@
 > 2. **[Ballon d'Or v3](02-ballon-dor.md)** : course mondiale rétrospective sur **une saison** (clubs + sélections, volume cumulé, pleins enjeux + momentum, `60 %` Individuel + `30 %` Trophées acquis + `10 %` Fair-play).
 > 3. **Joueur de la saison d'une compétition** *(ce document — audité à 3 voix Astra 6.2 + Fable 5.2 + Antigravity)* : **moteur Score Vega v11 isolé sur une seule édition** $E$ (zéro autre compétition, zéro saison passée $N-1$, zéro a priori club ni titularisation).
 >
-> **Code cible** : `backend/vega/rounds.py` (`agg.round_season_race`, servi par les pages Compétition / Journées) — remplace l'ancienne formule `v8` basée sur `agg.player_match_grades.z`. *(L'Équipe de la journée `agg.round_teams` reste sur la performance ponctuelle de la journée via [Note du match v2](04-note-du-match.md).)*
+> **Code cible** : `backend/vega/rounds.py` (`agg.round_season_race`, servi par les pages Compétition / Journées) — `season_race_enriched()` publie honnêtement `engine_version = "season-race-v8"` tant que le chemin live s'appuie sur `agg.player_match_grades.z`, tandis que `engine_version = "season-race-v11"` est strictement réservé au moteur isolé `season_race_v11()`. *(L'Équipe de la journée `agg.round_teams` reste sur la performance ponctuelle de la journée via [Note du match v2](04-note-du-match.md).)*
 
 ---
 
@@ -63,7 +63,7 @@ Pour préserver **exactement** le ratio `6 : 35` de Score Vega v11 et la parité
    où $M_{\text{plan},E}$ est le nombre nominal de matchs du parcours complet fixé avant l'édition (`34–38` en ligue $\Rightarrow c_E = 1,00$, verbatim Score Vega v11 ; `15` en LDC $\Rightarrow c_E = 0,441$ ; `8` en CdM 2026 $\Rightarrow c_E = 0,235$).
    - **Tous les priors sont mis à l'échelle par $c_E$** :
      $$N_X^{(E)} = 6\,c_E, \quad N_Y^{(E)} = 35\,c_E, \quad v_0^{(E)} = v_0\,c_E, \quad \alpha_c^{(E)} = c_E\,\alpha_c, \quad \alpha_{\text{cond}}^{(E)} = c_E\,\alpha_{\text{cond}}$$
-     avec $v_0$ = prior gardien en unités de variance de Bernoulli $\sum c_s^{\text{SV}} p_s(1 - p_s)$ gelé de `v11` (`~45–65` unités de variance, voir [Score Vega v11 §3.A](01-score-vega.md#3-moteur-football-unifié-bloc-1-ledger-en-deux-vitesses--bloc-2-jeu) — remplace l'ancien comptage brut `SoT` biaisé contre les gardiens de grands clubs).
+     avec $v_0$ = prior gardien en unités d'information de Fisher pondérée $\sum c_s^{\text{SV}} p_s(1 - p_s)$ gelé de `v11` (`~45–65` unités, voir [Score Vega v11 §3.A](01-score-vega.md#3-moteur-football-unifié-bloc-1-ledger-en-deux-vitesses--bloc-2-jeu) — remplace l'ancien comptage brut `SoT` biaisé contre les gardiens de grands clubs).
 2. **Padding continu des tours KO manqués ($\text{pad}_T(t)$)** *(0 en ligues, y compris ligues à play-offs)* :
    $$\text{pad}_T(t) = \sum_{\substack{\text{tours KO } R \text{ clos à } t \\ T \text{ déjà éliminé avant } R}} \text{legs}_R \cdot a_R^{\text{SV}}$$
    *(Défini par tours KO manqués et non par écart brut de matchs joués : un top-8 de LDC exempté de barrages n'est jamais pénalisé face à un barragiste !)*
