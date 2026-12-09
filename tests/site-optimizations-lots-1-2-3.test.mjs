@@ -392,7 +392,7 @@ test("OPT-3B: buildSitemapEntries and app/sitemap.js include competitions, natio
     matches: [{ id: "m_8kQ2pL" }, { id: "invalid" }],
   });
   const urls = entries.map((e) => e.url);
-  assert.ok(urls.includes("https://site.test/competitions?league=l_3FJFUl"), "sitemap must include competitions");
+  assert.ok(urls.includes("https://site.test/competitions?id=l_3FJFUl"), "sitemap must include competitions");
   assert.ok(urls.includes("https://site.test/nations?id=t_v0000012"), "sitemap must include nations");
   assert.ok(urls.includes("https://site.test/matchs?id=m_8kQ2pL"), "sitemap must include matches");
   assert.ok(!urls.some((u) => u.includes("bad_id") || u.includes("invalid")), "sitemap must filter invalid IDs");
