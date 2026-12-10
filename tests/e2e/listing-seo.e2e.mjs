@@ -43,6 +43,11 @@
 //  P14 A team of the past (West Germany): titled by its own name in French and in English (L12), and its drawn
 //     page holds no « NaN » (its header read the Elo history where a figure was expected: « Vega Elo NaN »,
 //     seen on 10 December 2026 for every nation the season does not rank).
+//  P15 After another competition was reached in the page (as P12), a link of the header to another section (a soft
+//     navigation, the link hovered first as a visitor does) and Back, Back, Forward, Forward: the section's tab
+//     title is its own, never the competition's, and <head> holds exactly one <title>. Found on 10 December 2026:
+//     the page's head restored its served title after Next had put the next page's in place, so /matchs read
+//     « Ligue 1 — … », or a second <title> stayed for the rest of the visit.
 //  X1 No page error in the whole run. Console errors are kept in the evidence, not judged.
 //
 // Run (NEXT_PUBLIC_API_ORIGIN = the public API at build time):
@@ -365,6 +370,53 @@ try {
         back.h1[0] === competition.name &&
         back.title === before.title &&
         back.canonical === before.canonical,
+    );
+    await page.context().close();
+  }
+  {
+    const other = { id: SAMPLES.league, name: sampleName(SAMPLES.league) };
+    const section = await served("/matchs");
+    const page = await newPage("P15");
+    const headNow = () =>
+      page.evaluate(() => ({ title: document.title, titles: document.querySelectorAll("title").length, address: location.pathname + location.search }));
+    const shows = (name) => page.waitForFunction((text) => document.querySelector("main h1")?.textContent?.trim() === text, name, { timeout: 30000 }).catch(() => {});
+    const settle = () => page.waitForTimeout(1500);
+    await page.goto(base + competitionRoute, { waitUntil: "load" });
+    await shows(competition.name);
+    await page.waitForTimeout(2000);
+    await page.evaluate((next) => window.history.pushState(null, "", `/competitions/?id=${next}`), other.id);
+    await shows(other.name);
+    await settle();
+    const link = page.locator("header.topbar a.nav-button[href^='/matchs']").first();
+    await link.hover().catch(() => {});
+    await page.waitForTimeout(1000);
+    await link.click();
+    await page.waitForURL((url) => url.pathname.replace(/\/$/, "") === "/matchs", { timeout: 30000 }).catch(() => {});
+    await settle();
+    const away = await headNow();
+    await page.goBack();
+    await settle();
+    await page.goBack();
+    await settle();
+    await page.goForward();
+    await settle();
+    await page.goForward();
+    await page.waitForURL((url) => url.pathname.replace(/\/$/, "") === "/matchs", { timeout: 30000 }).catch(() => {});
+    await settle();
+    const again = await headNow();
+    await page.screenshot({ path: path.join(out, "P15.png") });
+    check(
+      "P15",
+      "Leaving a competition's page for another section after another competition was shown: the section's own tab title, one <title>, also after Back, Back, Forward, Forward",
+      { sectionTitle: section.title, away, again, errors: page.__errors },
+      Boolean(section.title) &&
+        page.__errors.length === 0 &&
+        away.address.startsWith("/matchs") &&
+        away.title === section.title &&
+        away.titles === 1 &&
+        again.address.startsWith("/matchs") &&
+        again.title === section.title &&
+        again.titles === 1,
     );
     await page.context().close();
   }
