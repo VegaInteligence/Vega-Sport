@@ -114,12 +114,12 @@ const READS = {
   "/api/rankings/rounds": ["api.edition_keys", "api.league_rounds"],
   "/api/rankings/round": ["api.edition_keys", "api.league_rounds", "api.round_teams", "api.round_season_race"],
   "/api/rankings/fates": ["api.edition_keys", "api.league_team_fates"],
-  "/api/forecasts/match": ["api.match_forecasts", "api.match_lineup_forecasts", "api.forecast_models", ID],
+  "/api/forecasts/match": ["api.match_forecasts", "api.match_lineup_forecasts", "api.forecast_models", "api.match_forecast_terms", ID],
   "/api/forecasts/odds": ["api.match_odds", "api.match_forecasts", ID],
   "/api/forecasts/season": ["api.edition_keys", "api.season_projections", "api.season_projection_places", "api.schedule_forecasts",
     "api.cup_stage_odds", "api.cup_round_opponents", "api.power_clubs", "api.cup_team_groups"],
   "/api/forecasts/live": ["api.match_strengths", "api.forecast_models", "api.inplay_models", "api.match_inplay_events", "api.match_clocks",
-    "api.match_lineup_forecasts", "api.match_forecasts", ID],
+    "api.match_lineup_forecasts", "api.match_forecasts", "api.match_forecast_terms", "api.match_forecast_log", ID],
   "/api/forecasts/swap": ["api.forecast_models", "api.lineup_models", "api.player_own_totals", "api.power_clubs", "api.team_league_matches",
     "api.league_level_seasons", "api.league_levels", SEASON, ID],
   "/api/rankings/index": ["api.ranking_editions", "api.club_links"],
@@ -397,18 +397,20 @@ async function matchForecast(read, params) {
   validateParams(params, ["match"]);
   const id = params.get("match");
   if (!MATCH.test(id || "")) reject(400, "Paramètre invalide.");
-  // The model the forecast names, for its rho: the grid of scores (FAILURE_MODES § 81.1); none without it. Found in SQL:
-  // a fit's time has microseconds, which a JavaScript Date sent back would lose (81b).
+  // The rho the forecast's grid of scores was drawn with (FAILURE_MODES § 81.1): the forecast's own terms (231, § 92.3:
+  // a hybrid forecast's is the Attack/Defense fit's, not the model's), else the model the forecast names; no grid
+  // without one. The model found in SQL: a fit's time has microseconds, which a JavaScript Date sent back would lose (81b).
   const [r] = await read(
     `SELECT f.*,
        (SELECT row_to_json(l) FROM api.match_lineup_forecasts l WHERE l.match_key=f.match_key LIMIT 1) AS lineup_row,
-       (SELECT m.rho FROM api.forecast_models m WHERE m.version=f.model_version AND m.fitted_at=f.fitted_at ORDER BY m.id DESC LIMIT 1) AS model_rho
+       (SELECT m.rho FROM api.forecast_models m WHERE m.version=f.model_version AND m.fitted_at=f.fitted_at ORDER BY m.id DESC LIMIT 1) AS model_rho,
+       (SELECT t.rho FROM api.match_forecast_terms t WHERE t.match_key=f.match_key LIMIT 1) AS terms_rho
      FROM api.match_forecasts f WHERE f.match_key=api.internal_id('match',$1)`,
     [id],
   );
   if (!r) reject(404, "Donnée indisponible.");
   const l = r.lineup_row;
-  const rho = r.model_rho;
+  const rho = Number.isFinite(r.terms_rho) ? r.terms_rho : r.model_rho;
   const grid = (f) => Number.isFinite(rho) && f.home_goals > 0 && f.away_goals > 0
     ? { grid: scoreGrid(f.home_goals, f.away_goals, rho).map((row) => row.map((v) => round(v, 4))) } : {};
   const shares = (f) => ({ home: round(f.home_win, 4), draw: round(f.draw, 4), away: round(f.away_win, 4),
@@ -519,9 +521,11 @@ async function matchOdds(read, params) {
  * line-up forecast, the clock and the goals and dismissals with a side in order. No row: nothing else is read
  * (each join runs for the row only). The models and the line-up forecast are typed columns, under names none of
  * them shares with the strengths (`has_…` says one was found); the events, integers and text, in JSON; the events
- * and the clock bound to the row's season.
+ * and the clock bound to the row's season. With them what the match's forecast was published with (FAILURE_MODES
+ * § 92.3): the expected goals of the line-up forecast, of the forecast and of the forecast kept once played, and the
+ * rho of their grid (the forecast's terms, the kept forecast's), each under its own name.
  */
-export const LIVE_SQL = `SELECT s.*, f.*, m.*, l.*, mf.*,
+export const LIVE_SQL = `SELECT s.*, f.*, m.*, l.*, mf.*, t.*, k.*,
     (SELECT c.minute FROM api.match_clocks c WHERE c.season_id=s.season_id AND c.match_key=s.match_key LIMIT 1) AS clock_minute,
     (SELECT coalesce(json_agg(json_build_object('kind',e.kind,'minute',e.minute,'added',e.minute_added,'side',e.side,'period',e.period) ORDER BY e.seq),'[]'::json)
        FROM api.match_inplay_events e WHERE e.season_id=s.season_id AND e.match_key=s.match_key AND e.side IS NOT NULL) AS events
@@ -531,12 +535,38 @@ export const LIVE_SQL = `SELECT s.*, f.*, m.*, l.*, mf.*,
   LEFT JOIN LATERAL (SELECT true AS has_model, x.version, x.fitted_at, x.matches, x.q1, x.q2, x.q3, x.q4, x.q5, x.q6, x.after_90,
       x.down, x.up, x.ahead, x.behind
     FROM api.inplay_models x ORDER BY x.fitted_at DESC, x.id DESC LIMIT 1) m ON true
-  LEFT JOIN LATERAL (SELECT true AS has_lineups, x.home_shift, x.away_shift, x.home_strength, x.away_strength
+  LEFT JOIN LATERAL (SELECT true AS has_lineups, x.home_shift, x.away_shift, x.home_strength, x.away_strength,
+      x.home_goals AS lineup_home_goals, x.away_goals AS lineup_away_goals
     FROM api.match_lineup_forecasts x WHERE x.match_key=s.match_key LIMIT 1) l ON true
-  LEFT JOIN LATERAL (SELECT x.home_form, x.away_form
+  LEFT JOIN LATERAL (SELECT x.home_form, x.away_form, x.home_goals AS forecast_home_goals, x.away_goals AS forecast_away_goals
     FROM api.match_forecasts x WHERE x.match_key=s.match_key LIMIT 1) mf ON true
+  LEFT JOIN LATERAL (SELECT x.rho AS terms_rho
+    FROM api.match_forecast_terms x WHERE x.match_key=s.match_key LIMIT 1) t ON true
+  LEFT JOIN LATERAL (SELECT x.home_goals AS kept_home_goals, x.away_goals AS kept_away_goals, x.rho AS kept_rho
+    FROM api.match_forecast_log x WHERE x.match_key=s.match_key LIMIT 1) k ON true
   WHERE s.match_key=api.internal_id('match',$1) AND s.home_elo IS NOT NULL AND s.away_elo IS NOT NULL
     AND s.status IN ('finished','in_play','not_started')`;
+
+/**
+ * Where a match's minute-by-minute read starts (FAILURE_MODES § 92.3): the expected goals and the rho its forecast
+ * was published with. A match whose two confirmed line-ups were read before it (091) starts from the forecast that
+ * read them; otherwise from its forecast, and once that is emptied (a match played) from the forecast kept (194).
+ * Since forecast-v3 these are not the Elo's from the model's coefficients (the Attack/Defense fit moves them and
+ * gives the grid its rho): rebuilding them here drew a kick-off point that was not the published forecast.
+ * A match with none of them (played before the forecasts were kept, or never forecast within the horizon), or whose
+ * stored expected goals are no rates, is read as before: the coefficients at each side's strength and form.
+ */
+export function publishedStart(s, forecast, lineups) {
+  const usable = (home, away) => (Number.isFinite(home) && Number.isFinite(away) && home > 0 && away > 0 ? [home, away] : null);
+  const rates = (lineups ? usable(s.lineup_home_goals, s.lineup_away_goals) : null)
+    ?? usable(s.forecast_home_goals, s.forecast_away_goals)
+    ?? usable(s.kept_home_goals, s.kept_away_goals)
+    ?? (lineups
+      ? inplayRates(forecast, lineups.home_strength + lineups.home_shift, lineups.away_strength + lineups.away_shift, s.neutral)
+      : inplayRates(forecast, s.home_elo + (s.home_form ?? 0), s.away_elo + (s.away_form ?? 0), s.neutral));
+  const rho = [s.terms_rho, s.kept_rho].find((value) => Number.isFinite(value)) ?? forecast.rho;
+  return { rates, rho };
+}
 
 function normalizeEventClock(e) {
   const m = e.minute, a = e.added || 0, p = e.period ?? null;
@@ -556,7 +586,8 @@ function normalizeEventClock(e) {
  * 90th being added time as well): it stops at the 90th, the live feed's period carrying it on. A match
  * the base has not read yet (still "not_started" there, though it may be under way) gets
  * its kick-off point only; `inplay` and `rho` are the model the points were drawn with,
- * which the site carries on with the live feed's goals and red cards.
+ * which the site carries on with the live feed's goals and red cards. The expected goals and `rho` are the
+ * published forecast's (publishedStart): the kick-off point is the forecast the match's page showed before it.
  */
 async function liveProbability(read, params) {
   validateParams(params, ["match"]);
@@ -582,13 +613,9 @@ async function liveProbability(read, params) {
     || rawEvents.some((e) => e.period === "extra_time" || (e.period == null && e.minute > 90))
   );
   const last = extra ? 120 : finished ? 90 : s.status === "not_started" ? 0 : Math.max(0, Math.min(90, Math.floor(seen)));
-  // A match whose two confirmed line-ups were read before it (091) starts from the forecast that read them;
-  // otherwise apply the pre-match forecast's form adjustment so minute 0 matches /api/forecasts/match.
-  const [rateHome, rateAway] = lineups
-    ? inplayRates(forecast, lineups.home_strength + lineups.home_shift, lineups.away_strength + lineups.away_shift, s.neutral)
-    : inplayRates(forecast, s.home_elo + (s.home_form ?? 0), s.away_elo + (s.away_form ?? 0), s.neutral);
+  const { rates: [rateHome, rateAway], rho } = publishedStart(s, forecast, lineups);
   const inplay = { profile: [model.q1, model.q2, model.q3, model.q4, model.q5, model.q6, model.after_90], down: model.down, up: model.up, ahead: model.ahead ?? 1, behind: model.behind ?? 1 };
-  const points = inplayTimeline(rateHome, rateAway, events, { ...inplay, version: model.version }, forecast.rho, last, extra);
+  const points = inplayTimeline(rateHome, rateAway, events, { ...inplay, version: model.version }, rho, last, extra);
   if (finished) {
     const end = points.at(-1), [h, a] = end.score;
     Object.assign(end, { home: h > a ? 1 : 0, draw: h === a ? 1 : 0, away: h < a ? 1 : 0 });
@@ -600,7 +627,7 @@ async function liveProbability(read, params) {
     ...(lineups ? { lineups: true } : {}),
     ...(extra ? { extraTime: true, penalties: (s.home_penalty_score ?? null) !== null && (s.away_penalty_score ?? null) !== null ? [s.home_penalty_score, s.away_penalty_score] : null } : {}),
     model: { version: model.version, fittedAt: iso(model.fitted_at), matches: model.matches },
-    inplay, rho: forecast.rho,
+    inplay, rho,
     points: points.map((p) => ({ minute: p.minute, home: round(p.home, 4), draw: round(p.draw, 4), away: round(p.away, 4), score: p.score })),
     events: events.map((e) => ({ minute: e.minute, added: e.added, kind: e.kind, side: e.side })),
   };

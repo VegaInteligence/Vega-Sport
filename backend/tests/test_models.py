@@ -866,6 +866,8 @@ class ModelsTest(unittest.TestCase):
 
     def test_zzzz_the_forecasts_published_are_kept(self):
         # 194 (FAILURE_MODES.md §89.1): the last forecast written before a match's kick-off stays once it is played.
+        from datetime import datetime, timezone
+
         from vega import forecast
 
         sys.path.insert(0, str(ROOT / "tools"))
@@ -892,13 +894,49 @@ class ModelsTest(unittest.TestCase):
             self.assertEqual(log(), [(9110,), (9113,)])
             self.assertEqual(self.one("""SELECT l.kickoff_at = m.match_date::timestamp AT TIME ZONE 'UTC'
                                          FROM agg.match_forecast_log l JOIN core.matches m ON m.id = l.match_id WHERE l.match_id = 9113""")[0], True)
+            # 92d (231, §92.1): each forecast written has its terms beside it, and no terms stand without a forecast.
+            terms = lambda: {m for (m,) in x("SELECT match_id FROM agg.match_forecast_terms").fetchall()}  # noqa: E731
+            self.assertEqual(terms(), {m for (m,) in x("SELECT match_id FROM agg.match_forecasts").fetchall()})
+            self.assertTrue({9110, 9111, 9112, 9113, 9114} <= terms())
+            self.assertEqual(self.one("""SELECT bool_and(t.season_id = f.season_id AND t.model_id = f.model_id AND t.home_scale > 0 AND t.away_scale > 0
+                                                        AND t.rho BETWEEN -0.3 AND 0.3)
+                                         FROM agg.match_forecast_terms t JOIN agg.match_forecasts f USING (match_id)""")[0], True)
+            # 92g: it names a match without a foreign key, so it carries the archive removals' guard (141).
+            self.assertEqual(self.one("""SELECT count(*) FROM pg_trigger WHERE tgrelid = 'agg.match_forecast_terms'::regclass
+                                         AND tgname = 'archive_removed_match_id' AND NOT tgisinternal""")[0], 1)
+            self.assertEqual(self.one("""SELECT t.rho::numeric::float8 = v.rho FROM agg.match_forecast_terms t
+                                         JOIN api.match_forecast_terms v ON v.match_key = t.match_id WHERE t.match_id = 9110""")[0], True)
+            # The forecast is the one its terms give: the Elo's at each strength and form, times the scales, its grid
+            # drawn with the terms' rho (forecast.forecast_with).
+            f, home, away = self.one("""SELECT (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals), (o.home_base, o.home_slope), (o.away_base, o.away_slope)
+                                        FROM agg.match_forecasts f JOIN agg.forecast_models o ON o.id = f.model_id WHERE f.match_id = 9110""")
+            start = self.one("""SELECT t.rho, t.home_scale, t.away_scale, f.home_elo + f.home_form, f.away_elo + f.away_form
+                                FROM agg.match_forecast_terms t JOIN agg.match_forecasts f USING (match_id) WHERE t.match_id = 9110""")
+            again_ = forecast.forecast_with({"home": tuple(map(float, home)), "away": tuple(map(float, away))}, start[:3], start[3], start[4])
+            for got, key in zip(map(float, f), ("home", "draw", "away", "home_goals", "away_goals")):
+                self.assertAlmostEqual(got, again_[key], places=4)
+            # 92e: the kept forecast's rho is its terms'.
             kept = self.one("""SELECT (l.home_win, l.draw, l.away_win, l.home_goals, l.away_goals, l.home_elo, l.away_elo, l.home_form, l.away_form)
                                     = (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals, f.home_elo, f.away_elo, f.home_form, f.away_form),
-                                 l.model_version, l.rho = o.rho, l.kickoff_at = m.kickoff_at, l.first_computed_at = l.computed_at
+                                 l.model_version, l.rho = t.rho, l.kickoff_at = m.kickoff_at, l.first_computed_at = l.computed_at
                                FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                               JOIN agg.match_forecast_terms t USING (match_id)
                                JOIN agg.forecast_models o ON o.id = f.model_id JOIN core.matches m ON m.id = l.match_id
                                WHERE l.match_id = 9110""")
             self.assertEqual(kept, (True, forecast.MODEL_VERSION, True, True, True))
+            # 92e: a forecast written without terms (by the code before 231, while it applies) is kept with its model's rho.
+            x("UPDATE agg.match_forecast_terms SET rho = 0.25 WHERE match_id = 9110")
+            x("DELETE FROM agg.match_forecast_terms WHERE match_id = 9113")
+            x(forecast.LOG, (2025, datetime.now(timezone.utc) + forecast.FORM_HORIZON))
+            self.assertEqual(x("""SELECT l.match_id, l.rho = 0.25, l.rho = o.rho FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                                  JOIN agg.forecast_models o ON o.id = f.model_id WHERE l.match_id IN (9110, 9113) ORDER BY 1""").fetchall(),
+                             [(9110, True, False), (9113, False, True)])
+            # 92e′: terms of another model than the forecast's are read by nobody (the read, the kept forecast).
+            x("UPDATE agg.match_forecast_terms SET model_id = model_id + 1000000 WHERE match_id = 9110")
+            self.assertEqual(self.one("SELECT count(*) FROM api.match_forecast_terms WHERE match_key = 9110")[0], 0)
+            x(forecast.LOG, (2025, datetime.now(timezone.utc) + forecast.FORM_HORIZON))
+            self.assertEqual(self.one("""SELECT l.rho = o.rho FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                                         JOIN agg.forecast_models o ON o.id = f.model_id WHERE l.match_id = 9110""")[0], True)
             # 89.1-c: a second pass keeps one row and its first writing's time, and replaces the rest.
             first = row()
             x("UPDATE agg.match_forecast_log SET home_win = 0.123 WHERE match_id = 9110")  # what the next pass must replace
@@ -919,6 +957,10 @@ class ModelsTest(unittest.TestCase):
             forecast.refresh(self.db, 2025)
             self.assertEqual(row(), again)
             self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecasts WHERE match_id = 9110")[0], 0)
+            # 92d: its terms went with its forecast; those of the matches still to play are written again.
+            self.assertNotIn(9110, terms())
+            self.assertTrue({9111, 9112, 9113, 9114} <= terms())
+            self.assertEqual(terms(), {m for (m,) in x("SELECT match_id FROM agg.match_forecasts").fetchall()})
             exported = evaluate_forecast.log_rows(self.db)
             self.assertEqual([(r["home_goals"], r["away_goals"]) for r in exported], [(2, 1)])
             self.assertAlmostEqual(exported[0]["home_win"], again[2], places=6)
@@ -933,6 +975,9 @@ class ModelsTest(unittest.TestCase):
         # 89.1-d: a pass without a model empties the forecasts as before and leaves the log as it is.
         self.assertEqual(forecast.refresh(self.db, 2025), (0, 0))
         self.assertEqual(log(), [(9110,), (9113,)])
+        # 92d: and their terms with them.
+        self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecast_terms t WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts f WHERE f.match_id = t.match_id)")[0], 0)
+        self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecast_terms WHERE match_id BETWEEN 9110 AND 9114")[0], 0)
         # 89.1-g: a match deleted takes its row with it.
         x("DELETE FROM core.matches WHERE id BETWEEN 9110 AND 9114")
         self.assertEqual(log(), [])
@@ -3171,6 +3216,27 @@ class ModelsTest(unittest.TestCase):
             self.assertEqual(lineup.forecast_matches(self.db, now), 1)
             again = self.one("SELECT first_computed_at, computed_at FROM agg.match_lineup_forecasts WHERE match_id = 9641")
             self.assertEqual(again[0], row[8])
+            # 92h–92j (231, FAILURE_MODES §92.2): the forecast had no terms, the line-up forecast is the Elo's (above). With
+            # the terms it was published with, the line-up forecast keeps them: the Elo's expected goals at the strengths
+            # the elevens give, times the scales, and the grid drawn with the terms' rho.
+            # 92e′: terms of another model than the forecast's are not read; the forecast's own are.
+            x("INSERT INTO agg.match_forecast_terms(match_id, season_id, model_id, rho, home_scale, away_scale) VALUES (9641, %s, %s, -0.08, 1.2, 0.9)",
+              (year, forecast_model + 1000000))
+            x("UPDATE core.lineups SET updated_at = clock_timestamp() + interval '2 minutes' WHERE match_id = 9641 AND team_id = 9602")
+            self.assertEqual(lineup.forecast_matches(self.db, now), 1)
+            self.assertAlmostEqual(self.one("SELECT home_win FROM agg.match_lineup_forecasts WHERE match_id = 9641")[0], expected["home"], places=5)
+            x("UPDATE agg.match_forecast_terms SET model_id = %s WHERE match_id = 9641", (forecast_model,))
+            x("UPDATE core.lineups SET updated_at = clock_timestamp() + interval '3 minutes' WHERE match_id = 9641 AND team_id = 9602")
+            self.assertEqual(lineup.forecast_matches(self.db, now), 1)
+            terms = tuple(self.one("SELECT rho, home_scale, away_scale FROM agg.match_forecast_terms WHERE match_id = 9641"))
+            read = self.one("SELECT home_win, draw, away_win, home_goals, away_goals FROM agg.match_lineup_forecasts WHERE match_id = 9641")
+            with_terms = forecast.forecast_with(model, terms, 1500 + worth * row[0], 1500 + worth * row[1])
+            for got, key in zip(read, ("home", "draw", "away", "home_goals", "away_goals")):
+                self.assertAlmostEqual(got, with_terms[key], places=5)
+            self.assertAlmostEqual(read[3], expected["home_goals"] * terms[1], places=5)
+            self.assertAlmostEqual(read[4], expected["away_goals"] * terms[2], places=5)
+            self.assertGreater(abs(read[0] - expected["home"]), 0.01)  # not the Elo's alone
+            x("DELETE FROM agg.match_forecast_terms WHERE match_id = 9641")
             # A club without enough earlier line-ups: nothing is written, and the match is not looked at
             # again as long as its line-ups stay as they are.
             x("DELETE FROM agg.match_lineup_forecasts WHERE match_id = 9641")
@@ -3187,6 +3253,7 @@ class ModelsTest(unittest.TestCase):
         finally:
             lineup.MIN_FIT, lineup.fit = minimum, original
             x("DELETE FROM agg.match_lineup_forecasts WHERE match_id = 9641")
+            x("DELETE FROM agg.match_forecast_terms WHERE match_id = 9641")
             x("DELETE FROM agg.match_forecasts WHERE match_id = 9641")
             x("DELETE FROM agg.lineup_usuals WHERE season_id=%s", (year,))
             x("DELETE FROM agg.lineup_usual_runs WHERE season_id=%s", (year,))

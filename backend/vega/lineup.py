@@ -294,9 +294,10 @@ WHERE r.kind = 'players' AND r.status = 'published' AND r.season_id = %(year)s A
 # written).
 MATCHES_DUE = """
 SELECT m.id, m.season_id, m.match_date, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false),
-  f.home_elo + f.home_form, f.away_elo + f.away_form, f.model_id, l.written
+  f.home_elo + f.home_form, f.away_elo + f.away_form, f.model_id, l.written, t.rho, t.home_scale, t.away_scale
 FROM core.matches m
 JOIN agg.match_forecasts f ON f.match_id = m.id
+LEFT JOIN agg.match_forecast_terms t ON t.match_id = f.match_id AND t.model_id = f.model_id
 JOIN LATERAL (SELECT count(*) FILTER (WHERE s.confirmed) AS confirmed, max(s.updated_at) AS written
               FROM core.lineups s WHERE s.season_id = m.season_id AND s.match_id = m.id) l ON l.confirmed = 2
 WHERE m.status IN ('not_started', 'in_play') AND m.kickoff_at > %(now)s - %(after)s AND m.kickoff_at < %(now)s + %(before)s
@@ -369,7 +370,7 @@ def side_sums(starters):
 def forecast_matches(conn, now, seen=None):
     """Forecast again the matches about to start whose two confirmed line-ups the forecast
     has not read: each side's strength moved by what its eleven is worth against its usual
-    one. Returns the matches written. `seen`: {match: when its line-ups were written}, the
+    one, the forecast's own terms kept (forecast.forecast_with). Returns the matches written. `seen`: {match: when its line-ups were written}, the
     matches already looked at for which nothing can be said (a club without enough
     earlier line-ups); they are not looked at again until their line-ups change."""
     seen = {} if seen is None else seen
@@ -381,7 +382,7 @@ def forecast_matches(conn, now, seen=None):
         return 0
     worth = conn.execute("SELECT elo_per_unit FROM agg.lineup_models WHERE version = %s ORDER BY fitted_at DESC, id DESC LIMIT 1", (MODEL_VERSION,)).fetchone()
     written = 0
-    for match, season, day, home, away, neutral, home_elo, away_elo, model_id, lineups_written in due:
+    for match, season, day, home, away, neutral, home_elo, away_elo, model_id, lineups_written, *terms in due:
         seen[match] = lineups_written
         coefficients = conn.execute("SELECT home_base, home_slope, away_base, away_slope, rho FROM agg.forecast_models WHERE id = %s", (model_id,)).fetchone()
         if worth is None or coefficients is None:
@@ -395,7 +396,10 @@ def forecast_matches(conn, now, seen=None):
             continue
         deviation_home, deviation_away = sums[home] - usual[home], sums[away] - usual[away]
         model = {"home": (coefficients[0], coefficients[1]), "away": (coefficients[2], coefficients[3]), "rho": coefficients[4]}
-        f = forecast.forecast(model, home_elo + worth[0] * deviation_home, away_elo + worth[0] * deviation_away, neutral)
+        # From what the forecast was published with (231, FAILURE_MODES §92.2): the hybrid's scales and its rho, so two
+        # usual elevens give the published forecast back; the Elo's alone for a forecast written without terms.
+        f = forecast.forecast_with(model, tuple(terms) if terms and terms[0] is not None else None,
+                                   home_elo + worth[0] * deviation_home, away_elo + worth[0] * deviation_away, neutral)
         with conn.transaction():
             conn.execute(
                 """INSERT INTO agg.match_lineup_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,

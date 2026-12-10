@@ -1,6 +1,6 @@
 # Pronostics de match et projections de fin de saison
 
-Code : [forecast.py](../../../backend/vega/forecast.py) ; lectures `/api/forecasts/match` et `/api/forecasts/season` ; sur le site, la carte « Probabilités » de l'avant-match et la vue « Projection » d'un championnat ou d'une coupe européenne. Version du modèle : `forecast-v3` (25 novembre 2026). La version 1, du 12 novembre, ne lisait que l'Elo ; la version 2, du 14 novembre, y ajoute la forme récente ; la version 3 ne change pas le pronostic d'un match mais la façon de rejouer une saison (plus bas, « Ce que la version 3 change »).
+Code : [forecast.py](../../../backend/vega/forecast.py) ; lectures `/api/forecasts/match` et `/api/forecasts/season` ; sur le site, la carte « Probabilités » de l'avant-match et la vue « Projection » d'un championnat ou d'une coupe européenne. Version du modèle en service : `forecast-v4` (8 décembre 2026, voir « L'Elo et le modèle attaque/défense »). Les versions décrites ici d'abord sont celles de ce document, numérotées avant ce changement : la troisième est du 25 novembre 2026. La version 1, du 12 novembre, ne lisait que l'Elo ; la version 2, du 14 novembre, y ajoute la forme récente ; la version 3 ne change pas le pronostic d'un match mais la façon de rejouer une saison (plus bas, « Ce que la version 3 change »).
 
 ## Le pronostic d'un match
 
@@ -43,6 +43,31 @@ Mesuré en lecture seule avec [evaluate_forecast.py](../../../backend/tools/eval
 
 Limites : sept premières divisions seulement ; les cinq coefficients sont ceux d'aujourd'hui, ajustés sur une base qui contient ces matchs, et les niveaux de départ de l'Elo sont ceux de tout l'historique (les deux favorisent Vega) ; la cote de clôture est la référence la plus dure ; les 38 matchs sans point ne sont pas tirés au hasard. Les fichiers de football-data.co.uk des saisons en cours ne sont pas dans la base : l'outil les lit, donnés à la main. Un premier relevé, le 27 novembre, mêlait les 61 matchs partis des compositions : 0,9801 contre 0,9631 sur 3 081 matchs, le même écart.
 
+## L'Elo et le modèle attaque/défense (`forecast-v4`, 8 décembre 2026)
+
+Depuis le 5 décembre 2026 (PR #415) puis le 8 décembre (PR #485), les buts attendus d'un match ne viennent plus de l'Elo seul. La passe ajuste un second modèle sur les mêmes matchs de clubs (`fit_attack_defense`) :
+
+- chaque club a une force d'attaque et une force de défense, chaque championnat sa moyenne de buts, et le terrain un avantage commun ; buts à domicile ~ exp(moyenne du championnat + attaque du club + défense de l'adversaire + avantage du terrain), sans avantage en terrain neutre ;
+- les matchs récents pèsent plus (demi-vie d'un an) et les forces sont ramenées vers zéro (pénalité `AD_CLUB_RIDGE` = 1,50) ;
+- la cible d'un match est 0,45 × ses buts + 0,55 × ses xG quand la base a ses xG, ses buts sinon ;
+- ce modèle a son propre ρ pour les petits scores, ajusté sur les buts réels.
+
+Le pronostic publié est le **mélange géométrique à parts égales** des deux : buts attendus = (ceux de l'Elo)^0,5 × (ceux du modèle attaque/défense)^0,5, bornés entre 0,05 et 6, et la grille des scores est tracée avec le ρ du modèle attaque/défense. Un club qui a moins de cinq matchs dans l'ajustement garde le pronostic de l'Elo seul, avec le ρ de l'Elo. Les sélections passent par le même mélange, avec un modèle attaque/défense ajusté sur les matchs de sélections, sans xG. La forme (plus bas) et la composition probable déplacent ensuite ces buts attendus comme elles déplaçaient ceux de l'Elo : × exp(pente × écart).
+
+Mesures de la PR #485, non refaites ici : sur 5 519 matchs de clubs non vus (trois fenêtres de trente jours, octobre 2025, janvier et mars 2026), la perte logarithmique du résultat passe de 1,0108 à 1,0062 et le RPS de 0,20826 à 0,20750 face à la version du 5 décembre.
+
+### Ce avec quoi un pronostic est publié (migration 231, 10 décembre 2026)
+
+`agg.forecast_models` ne garde que les quatre coefficients de l'Elo et le ρ de l'Elo. Tout ce qui relisait un pronostic après la passe le refaisait avec eux, donc sans le modèle attaque/défense. Mesuré en production le 10 décembre 2026 sur 39 matchs à venir : le point du coup d'envoi de la courbe « Probabilité de victoire » s'écartait du pronostic publié de 3,4 points en moyenne sur la victoire à domicile, de plus de 5 points sur 10 matchs, de 15,3 points au plus (52,0 % publiés, 67,3 % sur la courbe).
+
+La passe écrit maintenant, pour chaque pronostic, ce avec quoi il est publié (`agg.match_forecast_terms`) : le ρ de sa grille, ce que ses buts attendus valent de ceux de l'Elo aux deux forces seules (1 et 1 pour un pronostic de l'Elo seul), et le modèle du pronostic : des termes ne sont lus qu'à côté du pronostic de leur modèle. Le pronostic est : buts attendus de l'Elo aux forces du moment (forme et composition comprises) × ces deux rapports, grille tracée avec ce ρ (`forecast.forecast_with`). Hors terrain neutre, les nombres publiés ne changent pas ; en terrain neutre, l'ordre des deux équipes ne change plus rien (un écart de 0,2 % sur les buts attendus pour 40 points de forme, avant). Tous les lecteurs partent de là :
+
+- le pronostic relu avec les compositions confirmées (plus bas) : deux onze habituels redonnent le pronostic publié, au lieu de celui de l'Elo seul (3,4 points d'écart sur la victoire à domicile dans l'exemple de la vérification) ;
+- la courbe minute par minute : buts attendus et ρ du pronostic publié — celui des compositions confirmées, sinon le pronostic, sinon le pronostic gardé une fois le match joué ; un match qui n'a aucun des trois (joué avant que les pronostics soient gardés, fin novembre 2026) est lu comme avant, avec les coefficients de l'Elo. Calculé avec le modèle minute par minute en service sur les mêmes 39 matchs : le point du coup d'envoi est alors à 0,37 point du pronostic publié en moyenne, 0,43 au plus (ce modèle trace ses points sans la correction des petits scores) ;
+- la grille des scores de `/api/forecasts/match` et le pronostic gardé (`agg.match_forecast_log.rho`) : le ρ du pronostic. Le 10 décembre les deux ρ valaient −0,03 : les grilles servies étaient justes, par coïncidence des deux ajustements.
+
+Ce qui lit encore l'Elo seul, connu et laissé tel quel : l'ajustement du modèle minute par minute (ses buts attendus d'apprentissage), l'estimation « Et si un joueur en remplaçait un autre ? », le tableau d'une coupe européenne, les coupes nationales et la Ligue des nations (une saison de championnat et une phase de ligue utilisent le mélange), et le rejeu `backtest` de `evaluate_forecast.py`.
+
 ## La forme récente (version 2)
 
 L'Elo suit les buts. Un club dont les occasions valent mieux que les résultats est plus fort que son Elo ne le dit, et l'inverse. Pour chaque club, sur ses **dix derniers matchs** qui ont un xG des deux côtés (au moins cinq, toutes compétitions) :
@@ -78,7 +103,7 @@ Quand la base détient le onze **confirmé** des deux clubs, le pronostic du mat
 
 - composition d'un côté : la somme des rendements propres de ses titulaires de champ, tels que le classement les connaît avant le match (l'année du trophée en cours et la précédente) ;
 - écart : cette somme moins la moyenne des compositions précédentes du club dans l'année (`agg.lineup_usuals`, réécrite après chaque classement de l'année ; au moins cinq compositions) ;
-- la force de chaque équipe (son Elo et sa forme) est déplacée de E × son écart, E étant les points Elo que vaut une unité de rendement (environ 45), puis le pronostic est recalculé comme plus haut.
+- la force de chaque équipe (son Elo et sa forme) est déplacée de E × son écart, E étant les points Elo que vaut une unité de rendement (environ 45), puis le pronostic est recalculé comme plus haut, avec ce avec quoi le pronostic du match a été publié (ses deux rapports et son ρ, migration 231) : deux onze habituels redonnent le pronostic publié.
 
 La carte « Probabilités » affiche alors ce pronostic, dit ce que vaut chaque onze face à l'habituel de son club (proche en dessous de 0,15 d'écart, « nettement » à partir de 0,6) et rappelle les probabilités sans les compositions. La courbe du match part elle aussi de ce pronostic.
 
@@ -409,13 +434,13 @@ La fiche d'un match joué trace « Probabilité de victoire » : les chances de 
 
 À une minute donnée, avec le score et les expulsions du moment :
 
-- les buts encore à venir de chaque équipe suivent une loi de Poisson de moyenne `λ × R(minute) × facteur d'expulsion`, où `λ` est le nombre de buts attendus du pronostic d'avant-match (les deux Elo d'avant le match) ;
+- les buts encore à venir de chaque équipe suivent une loi de Poisson de moyenne `λ × R(minute) × facteur d'expulsion`, où `λ` est le nombre de buts attendus du pronostic d'avant-match (le pronostic publié, voir la fin de cette liste) ;
 - `R(minute)` est la part des buts d'un match marqués après cette minute, lue sur les buts de la base par quart d'heure, les buts d'après la 90e minute comptés à part et étalés sur 8 minutes de temps additionnel ;
 - une équipe réduite à dix marque `down` fois son rythme et son adversaire `up` fois, les deux mesurés sur ce que les équipes marquent après un carton rouge, rapportés à ce qu'elles marquent à onze contre onze ;
 - **à partir de la 60ᵉ minute** (version 2, 14 novembre 2026), une équipe qui mène marque `ahead` = 1 − t fois son rythme et une équipe menée `behind` = 1 + t fois ; t est le nombre, de 0 à 0,4 par pas de 0,025, qui rend les résultats des matchs de la base les plus probables, lus aux 60ᵉ, 75ᵉ et 85ᵉ minutes sur 5 000 matchs. Un score à égalité ne change aucun rythme ;
 - le score final est le score du moment plus ces buts ; les petits scores finaux gardent la correction du pronostic, si bien qu'au coup d'envoi les trois probabilités sont celles du pronostic.
 
-Les forces de départ sont les deux Elo d'avant le match ; quand le match a un pronostic relu avec ses compositions confirmées, ce sont celles de ce pronostic (Elo, forme et écart du onze).
+Les buts attendus de départ et le ρ sont ceux du pronostic publié (depuis le 10 décembre 2026) : celui relu avec les compositions confirmées quand il existe, sinon le pronostic du match, sinon le pronostic gardé une fois le match joué. Un match qui n'a aucun des trois part comme avant des deux Elo d'avant le match et des coefficients de l'Elo.
 
 Les buts sont comptés pour l'équipe à qui la source les attribue. Le score que la source écrit sur un événement de but n'est pas lu : c'est celui d'avant le but dans certains matchs, d'après dans d'autres. Un match n'entre dans l'ajustement, et n'a de courbe, que si ses événements de but donnent son score final. Le dernier point d'un match terminé est son résultat. À côté du graphique, chaque but est suivi de ce qu'il a changé : les chances de victoire de l'équipe qui marque, la minute d'avant et à la minute du but. Pour un match lu avant sa fin (une lecture à la 105ᵉ minute d'un match qui joue encore), l'heure est la dernière minute que la source a mesurée (momentum ou événement).
 

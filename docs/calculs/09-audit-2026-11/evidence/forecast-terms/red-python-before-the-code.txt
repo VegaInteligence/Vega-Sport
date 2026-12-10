@@ -1,0 +1,44 @@
+test_92a_terms_of_the_elo_alone_change_nothing (test_forecast_terms.PublishedTermsTest.test_92a_terms_of_the_elo_alone_change_nothing) ... ERROR
+test_92b_hybrid_terms_give_what_refresh_published (test_forecast_terms.PublishedTermsTest.test_92b_hybrid_terms_give_what_refresh_published) ... ERROR
+test_92c_on_neutral_ground_the_order_of_the_sides_changes_nothing (test_forecast_terms.PublishedTermsTest.test_92c_on_neutral_ground_the_order_of_the_sides_changes_nothing) ... ERROR
+test_92d_refresh_writes_each_forecast_s_terms (test_forecast_terms.PublishedTermsTest.test_92d_refresh_writes_each_forecast_s_terms) ... FAIL
+
+======================================================================
+ERROR: test_92a_terms_of_the_elo_alone_change_nothing (test_forecast_terms.PublishedTermsTest.test_92a_terms_of_the_elo_alone_change_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_forecast_terms.py", line 22, in test_92a_terms_of_the_elo_alone_change_nothing
+    terms = forecast.match_terms(MODEL, None, 7, 1, 2, 1700, 1600)
+            ^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'vega.forecast' has no attribute 'match_terms'
+
+======================================================================
+ERROR: test_92b_hybrid_terms_give_what_refresh_published (test_forecast_terms.PublishedTermsTest.test_92b_hybrid_terms_give_what_refresh_published)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_forecast_terms.py", line 31, in test_92b_hybrid_terms_give_what_refresh_published
+    rho, home, away = forecast.match_terms(MODEL, AD, 7, 1, 2, 1700, 1600)
+                      ^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'vega.forecast' has no attribute 'match_terms'
+
+======================================================================
+ERROR: test_92c_on_neutral_ground_the_order_of_the_sides_changes_nothing (test_forecast_terms.PublishedTermsTest.test_92c_on_neutral_ground_the_order_of_the_sides_changes_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_forecast_terms.py", line 52, in test_92c_on_neutral_ground_the_order_of_the_sides_changes_nothing
+    one = forecast.match_terms(MODEL, AD, 7, 1, 2, 1700, 1600, True)
+          ^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'vega.forecast' has no attribute 'match_terms'
+
+======================================================================
+FAIL: test_92d_refresh_writes_each_forecast_s_terms (test_forecast_terms.PublishedTermsTest.test_92d_refresh_writes_each_forecast_s_terms)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_forecast_terms.py", line 116, in test_92d_refresh_writes_each_forecast_s_terms
+    self.assertIn("rho, home_scale, away_scale", " ".join(sql.split()))
+AssertionError: 'rho, home_scale, away_scale' not found in 'COPY pg_temp._mf_stage(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away, home_elo, away_elo, home_form, away_form, model_id) FROM STDIN'
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.065s
+
+FAILED (failures=1, errors=3)

@@ -1,0 +1,12 @@
+1. Neutral ground, same two clubs, sides swapped, each with a form/line-up shift (+40 for club 1, 0 for club 2):
+   club 1 listed first : club1 1.8941  club2 0.8297
+   club 1 listed second: club1 1.8903  club2 0.8280   -> swap changes club 1's rate by +0.20 %
+   Elo-only path (forecast()): club1 1.6266 vs 1.6266 -> symmetric
+
+2. Confirmed line-ups, both elevens exactly the usual ones (deviation 0): lineup.forecast_matches calls forecast.forecast(model, elo+form, ...)
+   published before line-ups (hybrid, AD rho): rates 2.203-0.798  1X2 0.687 0.198 0.115
+   after two usual line-ups (Elo only, Elo rho): rates 1.935-0.739  1X2 0.653 0.215 0.132
+   -> home win moves by -3.4 pt with no information in the line-ups
+
+3. The rho stored in agg.forecast_models is the Elo fit's; the published 1X2 uses the A/D fit's:
+   grid rebuilt by a consumer with the stored rho -0.03: 1X2 0.692 0.189 0.119; published with -0.08: 0.687 0.198 0.115 -> draw differs by -0.87 pt per 0.05 of rho gap
