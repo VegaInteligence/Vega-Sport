@@ -146,7 +146,8 @@ export function listingName(kind, id, bootstrap) {
   if (kind === "competitions") {
     const catalogue = bootstrapCatalogue(bootstrap);
     const found = catalogue && findCompetition(catalogue.list, id);
-    return found ? namedCompetition(catalogue, found).name || found.name || null : null;
+    // The name the page draws (its catalogue's entry: « Coupe du monde », a cup's own label), not the manifest's.
+    return found ? found.name || namedCompetition(catalogue, found).name || null : null;
   }
   if (kind === "nations") return bootstrapNations(bootstrap)?.find((item) => item?.id === id)?.name || null;
   return null;
