@@ -114,6 +114,9 @@ const PAST_TEAMS = Object.fromEntries(
   }).map(([name, label]) => [key(name), label]),
 );
 
+/** A team of the past (West Germany, the Soviet Union…): it has a name of its own, and its successor's flag. */
+export const isPastTeam = (name) => Boolean(PAST_TEAMS[key(name)]);
+
 /**
  * A national team's name in French whatever the edition's year, including the
  * home nations and the teams of the past included. A name no country answers to (a fixture's « Winner Match 45 ») is

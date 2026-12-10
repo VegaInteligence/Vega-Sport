@@ -1,7 +1,7 @@
 import { cache } from "react";
 import Providers from "../../app/providers.jsx";
 import { prepareDirectoryBootstrap } from "./directory-bootstrap.js";
-import { listingCanonical, listingMetadata, listingName } from "./seo.js";
+import { listingCanonical, listingDetails, listingMetadata, listingName } from "./seo-listing.js";
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "../i18n/config.js";
 
 /* A competition's and a nation's own static page (/competitions?id=, /nations?id=; proxy.js sends their documents
@@ -31,7 +31,9 @@ export async function buildListingMetadata(kind, params) {
   const lang = normalizeLanguage(resolved?.lang) || DEFAULT_LANGUAGE;
   const bootstrap = id ? await loadBootstrap(kind) : null;
   return {
-    metadata: id ? listingMetadata(kind, id, listingName(kind, id, bootstrap), lang) : null,
+    metadata: id
+      ? listingMetadata(kind, id, listingName(kind, id, bootstrap), lang, listingDetails(kind, id, bootstrap, lang))
+      : null,
     canonical: listingCanonical(kind, id, bootstrap),
     lang,
   };
