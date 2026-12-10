@@ -336,6 +336,33 @@ def hybrid_rates(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo
     return max(0.05, min(6.0, lh)), max(0.05, min(6.0, la))
 
 
+def match_terms(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo_away, neutral=False):
+    """What a match's forecast is published with (FAILURE_MODES §92.1): (the rho of its grid, home scale, away
+    scale). The scales are what the hybrid's expected goals (hybrid_rates) are of the Elo's at the two strengths
+    alone: 1 and 1, with the Elo fit's rho, without an Attack/Defense model."""
+    if ad_model is None:
+        return elo_model["rho"], 1.0, 1.0
+    lh_e, la_e = rates(elo_model, elo_home, elo_away, neutral)
+    lh, la = hybrid_rates(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo_away, neutral=neutral)
+    return ad_model["rho"], lh / lh_e, la / la_e
+
+
+def forecast_with(model, terms, elo_home, elo_away, neutral=False):
+    """forecast() with a match's terms (match_terms, or None for the Elo alone): the Elo's expected goals at the
+    strengths given, a form's or a line-up's shift in them, times the scales, and the grid drawn with the terms' rho.
+    Scales that are not 1 keep the hybrid's bounds on the expected goals; the Elo alone has none, as forecast().
+    On neutral ground the two sides share one slope, so listing them the other way round changes nothing."""
+    if terms is None:
+        return forecast(model, elo_home, elo_away, neutral)
+    rho, home, away = terms
+    lh, la = rates(model, elo_home, elo_away, neutral)
+    if home != 1.0 or away != 1.0:
+        lh, la = max(0.05, min(6.0, lh * home)), max(0.05, min(6.0, la * away))
+    grid = score_grid(lh, la, rho)
+    win, draw, loss = outcome(grid)
+    return {"home": win, "draw": draw, "away": loss, "home_goals": lh, "away_goals": la, "score": likely_score(grid)}
+
+
 def fit_national_model(matches, *, as_of=None, half_life_days=730.0, ridge=0.08):
     """Dedicated Attack/Defense model for national-team matches (longer half-life, higher shrinkage)."""
     return fit_attack_defense(matches, as_of=as_of, half_life_days=half_life_days, ridge=ridge, scope="nations", xg_weight=0.0)
@@ -1656,15 +1683,17 @@ def with_merges(strengths, merge):
 # The forecasts kept (194; FAILURE_MODES.md §89.1): of the season's forecasts just written, those whose match kicks off
 # after this writing and within the form's horizon (the pass's own: the matches whose forecast read the form), one row
 # per match. A match under way that the base still calls « to play » is forecast again but its row does not move; a
-# first writing keeps its time.
+# first writing keeps its time. Its rho is the one its grid was drawn with (the terms written with the forecast, 231;
+# §92.1-e), the model's for a forecast written without terms.
 LOG = """
 WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS at)
 INSERT INTO agg.match_forecast_log AS l (match_id, season_id, home_win, draw, away_win, home_goals, away_goals, rho, home_elo, away_elo,
   home_form, away_form, model_version, kickoff_at, first_computed_at, computed_at)
-SELECT f.match_id, f.season_id, f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals, o.rho, f.home_elo, f.away_elo,
+SELECT f.match_id, f.season_id, f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals, coalesce(t.rho, o.rho), f.home_elo, f.away_elo,
   f.home_form, f.away_form, o.version, k.at, clock.at, clock.at
 FROM agg.match_forecasts f
 JOIN agg.forecast_models o ON o.id = f.model_id
+LEFT JOIN agg.match_forecast_terms t ON t.match_id = f.match_id AND t.model_id = f.model_id
 JOIN core.matches m ON m.id = f.match_id AND m.season_id = f.season_id
 CROSS JOIN LATERAL (SELECT coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS at) k
 CROSS JOIN clock
@@ -1673,6 +1702,11 @@ ON CONFLICT (match_id) DO UPDATE SET season_id = EXCLUDED.season_id, home_win = 
   away_win = EXCLUDED.away_win, home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals, rho = EXCLUDED.rho,
   home_elo = EXCLUDED.home_elo, away_elo = EXCLUDED.away_elo, home_form = EXCLUDED.home_form, away_form = EXCLUDED.away_form,
   model_version = EXCLUDED.model_version, kickoff_at = EXCLUDED.kickoff_at, computed_at = EXCLUDED.computed_at"""
+
+# The terms no forecast stands beside (231, §92.1-d): those of a forecast gone (a match played, merged, withdrawn) or
+# written again with another model.
+TERMS_GONE = """DELETE FROM agg.match_forecast_terms t
+WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts f WHERE f.match_id = t.match_id AND f.model_id = t.model_id)"""
 
 LOG_EDITIONS = LOG.replace(
     "WHERE f.season_id = %s AND k.at > clock.at AND k.at <= %s",
@@ -1800,19 +1834,15 @@ def refresh(conn, season, *, editions=None):
         comp_id, is_nat = r[12], bool(r[13])
         ad_src = ad_nations if is_nat else ad_club
         ad_cnt = ad_nation_counts if is_nat else ad_club_counts
-        if ad_src is not None and ad_cnt[r[2]] >= AD_MIN_MATCHES and ad_cnt[r[3]] >= AD_MIN_MATCHES:
-            lh, la = hybrid_rates(model, ad_src, comp_id, r[2], r[3], strengths[r[2]], strengths[r[3]], neutral=bool(r[4]))
-            shift_delta = (shifts[0] - shifts[1]) / 400.0
-            lh = max(0.05, min(6.0, lh * exp(max(-5.0, min(5.0, model["home"][1] * shift_delta)))))
-            la = max(0.05, min(6.0, la * exp(max(-5.0, min(5.0, -model["away"][1] * shift_delta)))))
-            grid = score_grid(lh, la, ad_src["rho"])
-            h_p, d_p, a_p = outcome(grid)
-            pred = {"home": h_p, "draw": d_p, "away": a_p, "home_goals": lh, "away_goals": la, "score": likely_score(grid)}
-        else:
-            pred = forecast(model, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], r[4])
+        hybrid = ad_src is not None and ad_cnt[r[2]] >= AD_MIN_MATCHES and ad_cnt[r[3]] >= AD_MIN_MATCHES
+        # What the forecast is published with (§92.1): the Elo's expected goals at the two strengths alone times the
+        # hybrid's scales, and the rho of its grid. Every reader after this pass starts from them (the confirmed
+        # line-ups, the kept forecast, the reads), so none rebuilds the Elo's forecast in the hybrid's place.
+        terms = match_terms(model, ad_src if hybrid else None, comp_id, r[2], r[3], strengths[r[2]], strengths[r[3]], bool(r[4]))
+        pred = forecast_with(model, terms, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], bool(r[4]))
         # Keep pure form shifts in agg.match_forecasts.(home_form, away_form) so confirmed lineups
         # (lineup.forecast_matches) never double-count the pre-kickoff probable-lineup shift.
-        forecasts.append((r[0], pred, strengths[r[2]], strengths[r[3]], form_shifts))
+        forecasts.append((r[0], pred, strengths[r[2]], strengths[r[3]], form_shifts, terms))
     # A league's matches of a round still open wait for the round's close (rounds.py).
     from .rounds import open_league_matches
 
@@ -1895,6 +1925,7 @@ def refresh(conn, season, *, editions=None):
                 (season, edition_list),
             )
         if not model:
+            conn.execute(TERMS_GONE)
             conn.execute(
                 """DELETE FROM agg.forecast_models f
                    WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts m WHERE m.model_id = f.id)
@@ -1925,15 +1956,19 @@ def refresh(conn, season, *, editions=None):
                  away_elo real NOT NULL,
                  home_form real NOT NULL,
                  away_form real NOT NULL,
-                 model_id integer NOT NULL
+                 model_id integer NOT NULL,
+                 rho real NOT NULL,
+                 home_scale real NOT NULL,
+                 away_scale real NOT NULL
                ) ON COMMIT DROP"""
         )
         with conn.cursor().copy(
             """COPY pg_temp._mf_stage(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
-                 home_elo, away_elo, home_form, away_form, model_id) FROM STDIN"""
+                 home_elo, away_elo, home_form, away_form, model_id, rho, home_scale, away_scale) FROM STDIN"""
         ) as copy:
-            for match, f, eh, ea, shifts in forecasts:
-                copy.write_row((match, season, f["home"], f["draw"], f["away"], f["home_goals"], f["away_goals"], *f["score"], eh, ea, shifts[0], shifts[1], run))
+            for match, f, eh, ea, shifts, terms in forecasts:
+                copy.write_row((match, season, f["home"], f["draw"], f["away"], f["home_goals"], f["away_goals"], *f["score"], eh, ea, shifts[0], shifts[1], run,
+                                *terms))
         conn.execute(
             """INSERT INTO agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
                  home_elo, away_elo, home_form, away_form, model_id)
@@ -1946,6 +1981,18 @@ def refresh(conn, season, *, editions=None):
                  home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals, likely_home = EXCLUDED.likely_home,
                  likely_away = EXCLUDED.likely_away, home_elo = EXCLUDED.home_elo, away_elo = EXCLUDED.away_elo,
                  home_form = EXCLUDED.home_form, away_form = EXCLUDED.away_form, model_id = EXCLUDED.model_id"""
+        )
+        # Each forecast's terms beside it (231, §92.1-d): those no forecast stands beside removed, then one row per
+        # forecast just written, with its model.
+        conn.execute(TERMS_GONE)
+        conn.execute(
+            """INSERT INTO agg.match_forecast_terms(match_id, season_id, model_id, rho, home_scale, away_scale)
+               SELECT s.match_id, s.season_id, s.model_id, s.rho, s.home_scale, s.away_scale
+               FROM pg_temp._mf_stage s
+               JOIN agg.match_forecasts f ON f.match_id = s.match_id AND f.model_id = s.model_id
+               ON CONFLICT (match_id) DO UPDATE SET
+                 season_id = EXCLUDED.season_id, model_id = EXCLUDED.model_id, rho = EXCLUDED.rho,
+                 home_scale = EXCLUDED.home_scale, away_scale = EXCLUDED.away_scale"""
         )
         if edition_list is None:
             conn.execute(LOG, (season, now + FORM_HORIZON))

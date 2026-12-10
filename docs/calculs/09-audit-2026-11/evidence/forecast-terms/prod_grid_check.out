@@ -1,0 +1,33 @@
+match      league             published 1X2          grid's 1X2             rho(pub) rho(grid) score pub/grid
+m_007YHc   Europa League      0.5404 0.2338 0.2259  0.5402 0.2338 0.2258  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_01vNC9   Conference League  0.3642 0.2700 0.3658  0.3645 0.2701 0.3658  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_05fkqQ   Europa League      0.2839 0.2632 0.4529  0.2840 0.2632 0.4527  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_06Ucoy   Saudi Pro League   0.1982 0.2328 0.5690  0.1983 0.2329 0.5690  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_06YKvN   Europa League      0.5575 0.2356 0.2068  0.5576 0.2356 0.2069  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_090OP5   Europa League      0.5192 0.2387 0.2421  0.5191 0.2387 0.2421  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_097ntz   Super Liga         0.2875 0.2493 0.4632  0.2874 0.2492 0.4632  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_09j803   Conference League  0.5401 0.2723 0.1875  0.5401 0.2724 0.1875  -0.03   -0.03   (1, 0) (1, 0)  forecast-v4
+m_0F9aM7   Conference League  0.4483 0.2838 0.2679  0.4485 0.2838 0.2681  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_0hcd9x   League One         0.6620 0.1958 0.1421  0.6621 0.1960 0.1420  -0.03   -0.03   (2, 0) (2, 0)  forecast-v4
+m_0jpLtD   Europa League      0.2274 0.2434 0.5292  0.2272 0.2435 0.5292  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_0k3fTw   Europa League      0.6343 0.2012 0.1645  0.6343 0.2013 0.1644  -0.03   -0.03   (2, 1) (2, 1)  forecast-v4
+m_0O8fqh   Conference League  0.3887 0.2761 0.3352  0.3888 0.2762 0.3352  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_0rmU60   Europa League      0.5298 0.2358 0.2344  0.5297 0.2358 0.2343  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_0VYGAe   Saudi Pro League   0.3150 0.2509 0.4341  0.3151 0.2511 0.4340  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_0xpfP6   Conference League  0.1513 0.2416 0.6071  0.1513 0.2416 0.6070  -0.03   -0.03   (0, 1) (0, 1)  forecast-v4
+m_1aMAzH   Europa League      0.3094 0.2557 0.4348  0.3094 0.2558 0.4345  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_1eQCIZ   Europa League      0.4452 0.2545 0.3002  0.4451 0.2547 0.3003  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_1g4cYi   Saudi Pro League   0.3018 0.2605 0.4377  0.3016 0.2606 0.4378  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_1JnZiH   Europa League      0.4786 0.2565 0.2649  0.4787 0.2565 0.2649  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_1qfnTG   Europa League      0.4820 0.2592 0.2588  0.4820 0.2593 0.2589  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_1r7fIV   Europa League      0.5927 0.2436 0.1637  0.5928 0.2435 0.1637  -0.03   -0.03   (1, 0) (1, 0)  forecast-v4
+m_1Txoyw   Saudi Pro League   0.4532 0.2543 0.2925  0.4530 0.2543 0.2926  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_1VBF8p   Europa League      0.2220 0.2536 0.5244  0.2222 0.2535 0.5245  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_20D4CF   Saudi Pro League   0.5276 0.2474 0.2251  0.5276 0.2473 0.2252  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_2611yn   Conference League  0.3259 0.2537 0.4204  0.3256 0.2538 0.4202  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_2CPCaL   Europa League      0.2202 0.2447 0.5351  0.2202 0.2447 0.5351  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_2ecwpa   Primera A          0.4984 0.2593 0.2423  0.4984 0.2593 0.2422  -0.07   -0.18   (1, 1) (1, 1)  forecast-v4
+m_2F3WYR   Conference League  0.5606 0.2292 0.2102  0.5605 0.2293 0.2103  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+m_2Iu7iy   Europa League      0.2541 0.2648 0.4812  0.2541 0.2649 0.4813  -0.03   -0.03   (1, 1) (1, 1)  forecast-v4
+
+30 matches; draw gap published vs grid: mean 0.01 pt, max 0.02 pt; rho(pub) != rho(grid) on 1; likely score differs on 0

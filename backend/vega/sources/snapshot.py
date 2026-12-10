@@ -124,7 +124,10 @@ def _claim(conn, provider, expected):
 # The forecast kept before a kick-off (194, §89.1-j) is that ordinary forecast, kept: it holds no withdrawal either and
 # goes with its match (ON DELETE CASCADE). Every competition is forecast, so without this every match once forecast
 # would be held.
-LAPSING = ("agg.match_forecasts.match_id", "core.international_goals.match_id", "agg.match_forecast_log.match_id")
+# What a forecast was published with (231, §92.1-g) stands beside that ordinary forecast and holds nothing either: it
+# has no foreign key, and the forecast pass removes the rows of the forecasts gone.
+LAPSING = ("agg.match_forecasts.match_id", "core.international_goals.match_id", "agg.match_forecast_log.match_id",
+           "agg.match_forecast_terms.match_id")
 # A match's own fields that no snapshot writes (COLUMNS): another authority's facts on the parent.
 PARENT_FIELDS = ("kickoff_at", "venue_id", "referee_id", "attendance")
 

@@ -170,7 +170,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Lot 0 additive schema prerequisites for the 6 unified Vega v11/v3/v2 models (offline ALTER TABLE).
          "225_vega_models_v11_schema.sql",
          # Track Club Elo version & parameters per Elo run for atomic worker invalidation (-- vega:online).
-         "226_club_elo_runs.sql"]
+         "226_club_elo_runs.sql",
+         # §92: what a match's forecast was published with (agg.match_forecast_terms, its archive guard and its read;
+         # no other table changes; -- vega:online).
+         "231_match_forecast_terms.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

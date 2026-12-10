@@ -6725,3 +6725,67 @@ Tests écrits avant le code (`backend/tests/test_forecast.py`, classe `Projectio
 | `tests/report-data.test.mjs` | `outlook.replays` | Lu dans `projection.model.replays` ; `null` sans lui | rouge : absent |
 | `tests/report-cards.test.mjs` | Sous-titre de la carte « La fin de saison » | Ce nombre au format de la langue du rapport (« 10 000 », « 10,000 », « 10.000 ») ; « — » quand il manque, jamais « 1 000 » | rouge : « 1 000 » écrit en dur |
 | `test_p248_probable_lineups_do_not_load_numpy` | Import de `vega.probable` dans un processus neuf | NumPy reste non chargé | rouge avant l’import dans les chemins vectorisés |
+
+## 92. A forecast read everywhere as it was published (the user, 10 Dec 2026, « tu peux continuer à travailler dessus si jamais tu vois des incohérences dans les nouveaux modèles »; written before the tests)
+
+- **What was there.** Since `forecast-v3` (5 Dec, #415) and `forecast-v4` (8 Dec, #485), a club match's forecast is no longer the Elo's alone: its expected goals are the Elo's times what the Attack/Defense fit adds (`hybrid_rates`), and its score grid is drawn with that fit's ρ. `agg.forecast_models` still stores the Elo's four coefficients and the Elo fit's ρ, and every reader after `forecast.refresh` rebuilds a forecast from them:
+  - the match minute by minute (`/api/forecasts/live`, `liveProbability`): expected goals from the coefficients, the two Elo and the forms;
+  - the forecast read again with the two confirmed line-ups (`lineup.forecast_matches`): `forecast.forecast(model, …)`, the Elo alone;
+  - the score grid of a match's page (`/api/forecasts/match`) and the kept forecast (`agg.match_forecast_log.rho`, §89): the stored ρ.
+- **Measured in production, read-only (10 Dec 2026, 00 h 23 UTC, 40 matches to come of `/api/fixtures`).** The kick-off point of `/api/forecasts/live` against the forecast published for the same match: the home win differs by 3.4 points on average, by more than 5 points on 10 matches of 39, by 15.3 points at most (52.0 % published, 67.3 % at the kick-off point; expected goals 1.52–0.87 published, 2.24–0.92 there). The ρ of the two fits are both −0.03 today: the grids agree, by coincidence of the two fits. Scripts and outputs: `evidence/forecast-terms/` (`prod_live_check.py`, `prod_grid_check.py`, `hybrid_checks.py`).
+- **Decision.** A forecast is written with what it was published with, and every reader starts from that. No model changes; on a ground that is not neutral the published numbers do not move.
+- **What is left after it, computed with production's in-play model (`inplay-v3`, read-only, 10 Dec 2026, the same 39 matches).** Started from the published expected goals, the kick-off point is 0.37 point from the published home win on average, 0.43 at most (3.42 and 15.30 before): `inplay-v3` draws its points without the low-score correction. `evidence/forecast-terms/after_fix_kickoff_point.mjs`.
+
+### 92.1 The terms (`agg.match_forecast_terms`, migration 231, `forecast.refresh`)
+
+One row per forecast written: `rho`, the ρ its grid was drawn with, `home_scale`, `away_scale`, what the published expected goals are of the Elo's at the two strengths alone (1 and 1 for a forecast from the Elo alone), and `model_id`, the model of the forecast they were written with. A new table, not columns of `agg.match_forecasts`: a column added to a table in service is no online migration (guard-rail M2). The read `api.match_forecast_terms` gives the ρ under the match's key.
+
+- **92a A forecast from the Elo alone** (no Attack/Defense fit, or a club under `AD_MIN_MATCHES`): terms (the Elo fit's ρ, 1, 1); `forecast.forecast_with(model, terms, …)` gives `forecast.forecast(model, …)` to the last digit, with no bound on the expected goals.
+- **92b A hybrid forecast**: terms (the Attack/Defense fit's ρ, hybrid ÷ Elo expected goals of each side at the two strengths alone). `forecast_with` at strengths moved by a form or a line-up gives, on a ground that is not neutral, what `refresh` published before (hybrid × exp(slope × Δ)), bounded to [0.05, 6] as before.
+- **92c Neutral ground**: the same two clubs listed the other way round, each with its shift, give the same expected goals for each club (the shift was applied with the home and the away slope: 0.2 % apart for 40 points). The hybrid without a shift does not move.
+- **92d `refresh` writes one terms row per forecast**, in the forecasts' transaction; a second pass replaces them; a forecast deleted (match played, merged, withdrawn) leaves no row after the next pass; a pass without a model empties them with the forecasts.
+- **92e The kept forecast** (`agg.match_forecast_log.rho`) takes the terms' ρ; a forecast without terms (written by the previous code while the migration applies) takes the model's as before.
+- **92e′ Terms of another model than their forecast's** (a pass of the previous code after one of this code — a worker rolled back, the migration kept — writes the forecast again with a new model and leaves the terms): read by nobody. Every reader takes the terms of the forecast's own model (`model_id`), so such a forecast is read as one without terms; the next pass of this code replaces them.
+- **92f Nothing here can stop the pass**: the table has no foreign key (a match deleted between the reading and the writing is already left out by the join on `core.matches`); `rho` and the scales are finite numbers by construction (the bounds of `hybrid_rates`, Elo expected goals above 0).
+- **92g A source's withdrawal of a match** is not held by its terms (`snapshot.LAPSING`, like the forecast itself); a restore of Open Matchday reads the schema as reviewed (`REVIEWED_SCHEMAS`, `ADDED_DEPENDENCIES`). The table names a match without a foreign key: it carries 141's guard (`archive_removed_match_id`), as `agg.player_grade_exclusions` does, and a reviewed archive removal locks it like the others.
+
+### 92.2 The confirmed line-ups (`lineup.forecast_matches`)
+
+- **92h Two usual elevens** (both deviations 0) on a hybrid forecast: the forecast written is the published one without its probable-line-up shift — same expected goals as `forecast_with(model, terms, Elo + form, …)`, same ρ. Before: the Elo's alone (3.4 points on the home win in `hybrid_checks.py`'s example).
+- **92i A stronger eleven** moves the expected goals by the Elo's slope, from the hybrid: `forecast_with(model, terms, Elo + form + worth × deviation, …)`.
+- **92j A forecast without terms**: as before (the Elo's, the model's ρ). `agg.match_lineup_forecasts` and its read keep their columns.
+
+### 92.3 The reads (`/api/forecasts/live`, `/api/forecasts/match`)
+
+- **92k A match to come or under way with its forecast**: `rates` are the published expected goals (`api.match_forecasts`), the kick-off point is drawn from them, `rho` is the terms'.
+- **92l A match whose two line-ups were read**: `rates` are the line-up forecast's own expected goals (not rebuilt from the latest model's coefficients); `rho` the terms', or the kept forecast's once the forecast is gone.
+- **92m A match played, its forecast emptied by the next pass**: `rates` and `rho` are the kept forecast's (`api.match_forecast_log`, §89).
+- **92n A match with none of them** (played before the forecasts were kept, end of November 2026, or never forecast within the horizon): as before, the Elo's from the coefficients and the forms, the model's ρ.
+- **92o Expected goals that are no rates** (null, 0, not finite) are not served: the next source, then the coefficients.
+- **92p `/api/forecasts/match`**: the grid is drawn with the terms' ρ, the model's without terms; its cells add up to the published win, draw and loss whatever the two fits' ρ.
+- **92q One statement still** for the live read (GH141), with the two reads added to its declared relations (`api.match_forecast_log`, `api.match_forecast_terms`).
+
+### 92.4 Not changed here, known
+
+- The in-play model is fitted on expected goals rebuilt from the Elo's coefficients (`inplay.py`), then served on the published ones.
+- `/api/forecasts/swap` and `lineup.mjs` price a player with the Elo's coefficients: a difference between two elevens, not a forecast.
+- A cup's bracket, the domestic cups and the Nations League are replayed with the Elo alone (`_knockout_play`, `knockout_projections`, `nations_projections`), while a league and a league phase use the hybrid.
+- `/api/fixtures` gives the published win, draw and loss beside the line-up forecast's expected goals once the line-ups are read (GH #399's contract).
+- The manifest's `inplay_model.rho` is the Elo fit's, one for every match: the site's live cards read it for an in-play model older than `inplay-v3` only (`services/forecasts.js`); `inplay-v3` draws them without a rho.
+- The leagues' levels are fitted with the Elo's former dynamics (`level_pass`: fixed home advantage, no margin) and used by `club-elo-v2`: at most 3.9 Elo points on a league's level over twelve made-up worlds (two settings of the home advantage, six draws each; six leagues of sixteen clubs, five seasons).
+- National matches use the hybrid at the weight measured on clubs (0.50); before #485 they used the Attack/Defense fit alone.
+- `evaluate_forecast.py backtest` replays the Elo-only model, not `forecast-v4`.
+
+### 92.5 Tests (written before the code)
+
+| Test | Case | Expected | Before the code |
+|---|---|---|---|
+| `test_forecast_terms.py` `PublishedTermsTest.test_92a…` | Terms (ρ, 1, 1) | `forecast_with` = `forecast` exactly; rates above 6 not bounded | red: no `forecast_with` |
+| `…test_92b…` | Hybrid terms, shifted strengths, home ground | = hybrid × exp(slope × Δ), bounded; grid with the terms' ρ | red |
+| `…test_92c…` | Neutral ground, sides swapped | each club's expected goals equal to 1e-12 | red |
+| `…test_92d_refresh…` (made-up connection) | One hybrid match, one Elo-only match | terms staged and written for both: (A/D ρ, scales ≠ 1) and (Elo ρ, 1, 1); the published numbers of the hybrid match unchanged | red: nothing staged |
+| `test_models.py` `test_zzzz_the_forecasts_published_are_kept` | A pass, then a second, then a match played | one terms row per forecast; the log's ρ = the terms'; none left for the match played | red: no table |
+| `test_models.py` line-up case (091) | Terms (−0.08, 1.2, 0.9) on match 9641 | the line-up forecast = `forecast_with` at the shifted strengths | red: the Elo's |
+| `backend/api/test/forecast-terms.test.mjs` | 92k–92p with a made-up read | `rates`, `rho`, the grid as above | red |
+| `forecast-terms.test.mjs` (seeded base) | The fixture, the live read and the grid of one match; terms of the forecast's model, then of another | the live read's expected goals are the fixture's; `rho` and the grid follow the terms, the model's without them or with another model's | red: the Elo's from the coefficients |
+| `rankings.test.mjs` (base) | The live read's statements | still one statement besides the version | — |

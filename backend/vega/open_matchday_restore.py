@@ -48,7 +48,8 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
                       "agg.match_forecast_log", "core.match_redirects", "ops.reep_links",
-                      "ops.position_repair_212", "core.match_highlights", "core.match_ties"}
+                      "ops.position_repair_212", "core.match_highlights", "core.match_ties",
+                      "agg.match_forecast_terms"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -143,6 +144,11 @@ REFS = {
 # forecast written before a match's kick-off, which names a match (ADDED_DEPENDENCIES, checked for occupancy like the
 # others; a row is written only for a match still to play within 14 days, from the day 194 is applied, so none of the
 # restored Open Matchday matches has one), and the view api.match_forecast_log; no column of core.matches or
+# agg.power_runs.
+# 231 (§92) adds agg.match_forecast_terms (match_id, integer, no foreign key: 141's archive_removed_match_id guard
+# on it), what a forecast of agg.match_forecasts was published with, which names a match (ADDED_DEPENDENCIES, checked
+# for occupancy like the others; a row exists only beside a forecast, of a match still to play, so none of the
+# restored Open Matchday matches has one), and the view api.match_forecast_terms; no column of core.matches or
 # agg.power_runs.
 # 195 (GH #330 / VI-185) adds core.match_redirects (old_match_id, match_id REFERENCES core.matches ON DELETE CASCADE,
 # both checked for occupancy in ADDED_DEPENDENCIES), updates api.internal_id('match', ...) for historical keys and
@@ -240,7 +246,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "223_match_preview_bundle_perf.sql",
                     "224_match_preview_league_detection.sql",
                     "225_vega_models_v11_schema.sql",
-                    "226_club_elo_runs.sql")
+                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql")
 
 
 class Refusal(RuntimeError):
