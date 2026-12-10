@@ -53,6 +53,81 @@ class Lot0LeagueLevelsV41Test(unittest.TestCase):
         self.assertEqual(cur[2][1], 2)
         self.assertAlmostEqual(cur[2][0], (1500.0 + 1600.0) / 2.0)  # 1550.0
 
+    def test_l0_8_a_new_season_s_first_matches_do_not_stand_for_the_league(self):
+        # L0-8: twenty clubs play 2025 (club c at 1700 + 10 c, promoted 21 and 22 lower); 2026 opens with club 20 v club 19.
+        m = lambda mid, season, home, away, comp=1: (mid, season, None, home, away, 1, 0, False, None, comp, False, False, None, False)
+        clubs = list(range(1, 21))
+        played_2025 = [m(k, 2025, a, b) for k, (a, b) in enumerate(zip(clubs[::2], clubs[1::2]), 1)]
+        strengths = {c: 1700.0 + 10.0 * c for c in range(1, 23)}
+        strengths[21], strengths[22] = 1500.0, 1510.0
+        whole = sum(strengths[c] for c in clubs) / 20
+        opening = played_2025 + [m(100, 2026, 20, 19)]
+        # a: one match of the new season, the league is still last season's twenty clubs (not the two that played).
+        self.assertEqual(power.current_league_means(strengths, opening)[1], (whole, 20))
+        # a: fourteen clubs of twenty seen (70 %): still last season's.
+        partly = opening + [m(101 + k, 2026, a, b) for k, (a, b) in enumerate(((18, 17), (16, 15), (14, 13), (12, 11), (10, 9), (8, 7)))]
+        self.assertEqual(power.current_league_means(strengths, partly)[1], (whole, 20))
+        # b: sixteen seen (80 %), two of them promoted: the new season's clubs, as v4.1 reads them.
+        wide = partly + [m(110, 2026, 21, 22)]
+        new = [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 21, 22]
+        mean, count = power.current_league_means(strengths, wide)[1]
+        self.assertEqual(count, 16)
+        self.assertAlmostEqual(mean, sum(strengths[c] for c in new) / 16)
+        # c: a league with one season in the base keeps its clubs seen so far.
+        self.assertEqual(power.current_league_means(strengths, [m(1, 2026, 1, 2)])[1], ((strengths[1] + strengths[2]) / 2, 2))
+        # e: the previous season is the latest earlier one in the base, not the year before.
+        skipped = [m(k, 2023, a, b) for k, (a, b) in enumerate(zip(clubs[::2], clubs[1::2]), 1)] + [m(100, 2026, 20, 19)]
+        self.assertEqual(power.current_league_means(strengths, skipped)[1], (whole, 20))
+        self.assertEqual(power.SEASON_OPEN_SHARE, 0.75)
+
+    def test_l0_8d_a_latest_season_barely_begun_is_written_at_the_league_s_standing_level(self):
+        m = lambda mid, season, home, away, comp=1: (mid, season, None, home, away, 1, 0, False, None, comp, False, False)
+        clubs = list(range(1, 21))
+        played = [m(k, 2024, a, b) for k, (a, b) in enumerate(zip(clubs[:10], clubs[10:]), 1)]            # 20 clubs
+        played += [m(20 + k, 2025, a, b) for k, (a, b) in enumerate(zip(clubs[::2], clubs[1::2]), 1)]     # 20 clubs
+        opening = played + [m(100, 2026, 20, 19)]
+        rows = list(power.elo_updates(opening))
+        seasons = power.league_seasons(rows, opening)
+        self.assertEqual(seasons[(1, 2025)][1], 20)
+        # d: 2026 is written at the league's level as it stands, last season's twenty clubs at their strengths now,
+        # the number agg.league_levels gets (not the mean of the two clubs that played).
+        strengths = {team: after for _, team, _, _, _, after, _, _ in rows}
+        standing = power.current_league_means(strengths, opening)[1]
+        self.assertEqual(standing[1], 20)
+        self.assertEqual(seasons[(1, 2026)][1], 20)
+        self.assertAlmostEqual(seasons[(1, 2026)][0], standing[0])
+        self.assertNotAlmostEqual(seasons[(1, 2026)][0], (strengths[20] + strengths[19]) / 2, places=3)
+        # g: no opening level for it yet; the seasons before keep theirs.
+        openings = power.league_seasons_opening(rows, opening)
+        self.assertNotIn((1, 2026), openings)
+        self.assertEqual(openings[(1, 2025)][1], 20)
+        # An earlier season is written whatever its size: 2024 cut down to two clubs stays.
+        thin = [m(1, 2024, 1, 2)] + played[10:]
+        self.assertEqual(power.league_seasons(list(power.elo_updates(thin)), thin)[(1, 2024)][1], 2)
+        # Wide enough (sixteen of twenty), the latest season has its row.
+        wide = opening + [m(101 + k, 2026, a, b) for k, (a, b) in enumerate(((18, 17), (16, 15), (14, 13), (12, 11), (10, 9), (8, 7), (6, 5)))]
+        wide_rows = list(power.elo_updates(wide))
+        self.assertEqual(power.league_seasons(wide_rows, wide)[(1, 2026)][1], 16)
+        self.assertEqual(power.league_seasons_opening(wide_rows, wide)[(1, 2026)][1], 16)
+
+    def test_l0_8f_a_league_cut_down_opens_on_its_matches_played(self):
+        m = lambda mid, season, home, away, comp=1: (mid, season, None, home, away, 1, 0, False, None, comp, False, False)
+        before = [m(k, 2025, a, b) for k, (a, b) in enumerate(zip(range(1, 19, 2), range(2, 19, 2)), 1)]  # 18 clubs
+        kept = list(range(1, 13))                                                                         # 12 stay (67 %)
+        rounds = lambda n: [m(100 + 10 * r + k, 2026, a, b)                                               # noqa: E731
+                            for r in range(n) for k, (a, b) in enumerate(zip(kept[:6], kept[6:][r % 6:] + kept[6:][:r % 6]))]
+        strengths = {c: 1500.0 + 10.0 * c for c in range(1, 19)}
+        whole = sum(strengths.values()) / 18
+        # Three rounds (12 clubs, 18 matches, three each): still last season's eighteen.
+        self.assertEqual(power.current_league_means(strengths, before + rounds(3))[1], (whole, 18))
+        # The fourth round (24 matches, four each): the twelve clubs the league now has.
+        mean, count = power.current_league_means(strengths, before + rounds(4))[1]
+        self.assertEqual(count, 12)
+        self.assertAlmostEqual(mean, sum(strengths[c] for c in kept) / 12)
+        played = before + rounds(4)
+        self.assertEqual(power.league_seasons(list(power.elo_updates(played)), played)[(1, 2026)][1], 12)
+        self.assertEqual(power.SEASON_OPEN_MATCHES, 4)
+
     def test_l0_2_is_non_league_competition_blocks_domestic_cups_when_kind_null_and_preserves_all_real_leagues(self):
         # Every known domestic cup, league cup, supercup, and international tournament MUST be excluded even with kind=None.
         must_exclude = [
@@ -319,6 +394,81 @@ class Lot0LivePgE2ETest(unittest.TestCase):
                     conn.execute("DELETE FROM core.competition_seasons WHERE id = ANY(%s)", ([cs_pl21, cs_ch21, cs_pl25, cs_ch25, cs_cup25, cs_w25],))
                     conn.execute("DELETE FROM core.teams WHERE id = ANY(%s)", ([t_a, t_b, t_c, t_d, t_w1, t_w2],))
                     conn.execute("DELETE FROM core.competitions WHERE id = ANY(%s)", ([c_pl, c_ch, c_cup, c_wom],))
+        finally:
+            if own_fresh:
+                conn.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+            conn.close()
+
+    def test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs(self):
+        """L0-8 through refresh_elo and the API views: four clubs play the league's 2021 season, two of them its only
+        2025 match so far. The league stays read on its four clubs; the 2025 row says the same and has no opening level."""
+        with psycopg.connect(DSN, autocommit=True) as probe:
+            has_schema = probe.execute("SELECT to_regclass('core.competitions') IS NOT NULL").fetchone()[0]
+        if not has_schema:
+            from template_base import fresh
+
+            conn = fresh(DSN)
+            own_fresh = True
+        else:
+            conn = psycopg.connect(DSN, autocommit=True)
+            own_fresh = False
+        league, clubs, editions, games = 98501, [98511, 98512, 98513, 98514], [98521, 98522], [98531, 98532, 98533]
+        try:
+            try:
+                with conn.transaction():
+                    conn.execute("INSERT INTO core.countries(code, name_fr) VALUES ('ENG', 'Angleterre') ON CONFLICT DO NOTHING")
+                    conn.execute("INSERT INTO core.seasons(id, label) VALUES (2021, '2021/2022'), (2025, '2025/2026') ON CONFLICT DO NOTHING")
+                    conn.execute(
+                        "INSERT INTO core.competitions(id, name, country_code, kind, is_international, is_women, gender) "
+                        "VALUES (%s, 'League Two', 'ENG', NULL, false, false, 'men')", (league,))
+                    for club in clubs:
+                        conn.execute(
+                            "INSERT INTO core.teams(id, name, country_code, is_national, is_women, gender) VALUES (%s, %s, 'ENG', false, false, 'men')",
+                            (club, f"Club {club}"))
+                    conn.execute("INSERT INTO core.competition_seasons(id, competition_id, season_id) VALUES (%s, %s, 2021), (%s, %s, 2025)",
+                                 (editions[0], league, editions[1], league))
+                    fixtures = [
+                        (games[0], editions[0], 2021, datetime(2021, 9, 10, 15, tzinfo=timezone.utc), clubs[0], clubs[2], 3, 0),
+                        (games[1], editions[0], 2021, datetime(2021, 9, 11, 15, tzinfo=timezone.utc), clubs[1], clubs[3], 2, 0),
+                        (games[2], editions[1], 2025, datetime(2025, 8, 8, 19, tzinfo=timezone.utc), clubs[0], clubs[1], 1, 0),
+                    ]
+                    for mid, edition, season, kickoff, home, away, hs, as_ in fixtures:
+                        conn.execute(
+                            """INSERT INTO core.matches(id, competition_season_id, season_id, match_date, kickoff_at, status,
+                                 home_team_id, away_team_id, home_score, away_score, source)
+                               VALUES (%s,%s,%s,%s,%s,'finished',%s,%s,%s,%s,'pitchapi')""",
+                            (mid, edition, season, kickoff.date(), kickoff, home, away, hs, as_))
+
+                power.refresh_elo(conn)
+
+                elo = dict(conn.execute(
+                    "SELECT DISTINCT ON (team_id) team_id, elo_after FROM agg.team_elo WHERE team_id = ANY(%s) ORDER BY team_id, kickoff_at DESC, match_id DESC",
+                    (clubs,)).fetchall())
+                self.assertEqual(set(elo), set(clubs))
+                four = sum(elo.values()) / 4
+                two = (elo[clubs[0]] + elo[clubs[1]]) / 2
+                self.assertGreater(two, four + 5.0)  # the two that played 2025 are the two that won in 2021 (+9.3 Elo here)
+                level, teams = conn.execute("SELECT level, teams FROM agg.league_levels WHERE competition_id = %s", (league,)).fetchone()
+                self.assertEqual(teams, 4)
+                self.assertAlmostEqual(level, four, places=3)
+                rows = {season: (lvl, opening) for season, lvl, opening in conn.execute(
+                    "SELECT season_id, level, opening_level FROM api.league_level_seasons WHERE competition_key = %s", (league,)).fetchall()}
+                self.assertEqual(set(rows), {2021, 2025})
+                self.assertAlmostEqual(rows[2025][0], level, places=3)   # the season's row and the league's level agree
+                self.assertIsNone(rows[2025][1])                         # no opening level of two clubs
+                self.assertIsNotNone(rows[2021][1])
+                self.assertEqual(conn.execute(
+                    "SELECT teams FROM agg.league_level_seasons WHERE competition_id = %s AND season_id = 2025", (league,)).fetchone()[0], 4)
+            finally:
+                with conn.transaction():
+                    conn.execute("DELETE FROM agg.league_level_seasons WHERE competition_id = %s", (league,))
+                    conn.execute("DELETE FROM agg.league_levels WHERE competition_id = %s", (league,))
+                    conn.execute("DELETE FROM agg.team_power WHERE team_id = ANY(%s)", (clubs,))
+                    conn.execute("DELETE FROM agg.team_elo WHERE match_id = ANY(%s)", (games,))
+                    conn.execute("DELETE FROM core.matches WHERE id = ANY(%s)", (games,))
+                    conn.execute("DELETE FROM core.competition_seasons WHERE id = ANY(%s)", (editions,))
+                    conn.execute("DELETE FROM core.teams WHERE id = ANY(%s)", (clubs,))
+                    conn.execute("DELETE FROM core.competitions WHERE id = %s", (league,))
         finally:
             if own_fresh:
                 conn.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
