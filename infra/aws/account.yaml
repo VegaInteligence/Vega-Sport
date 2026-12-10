@@ -51,6 +51,8 @@ Resources:
   StoreRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -101,6 +103,8 @@ Resources:
   FrontRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]

@@ -109,6 +109,8 @@ Resources:
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -165,6 +167,8 @@ Resources:
   DailyTaskRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -174,6 +178,8 @@ Resources:
   PannaTaskRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -183,6 +189,8 @@ Resources:
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -421,6 +429,8 @@ Resources:
     Type: AWS::IAM::Role
     Condition: HasArchiveSources
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -541,6 +551,8 @@ Resources:
   PannaScheduleRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: events.amazonaws.com}, Action: 'sts:AssumeRole'}]
