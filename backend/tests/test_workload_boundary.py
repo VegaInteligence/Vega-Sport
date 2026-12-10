@@ -18,7 +18,8 @@ vega-v2-workload-boundary (deploy-roles.yaml, WorkloadBoundary): a role's rights
   policy but AmazonECSTaskExecutionRolePolicy;
 - vega-v2-cloudformation may set the boundary on a role that lacks it (AWS::IAM::Role's update handler,
   fixtures/cfn-handlers.json), and the roles stack names it in its output WorkloadBoundary, which deploy.sh requires
-  before a run that deploys roles (test_account_deploy.py runs it).
+  before a run that deploys roles (test_account_deploy.py runs it). Phase 2, the lock: test_boundary_lock.py (which
+  also refuses the boundary's removal, which phase 1 allowed for the rollback of the update that set it).
 
 The templates are read by cfn_template.py (no YAML library in the suites); where PyYAML is installed, its reading of
 every template is compared with that one. Not verifiable here: AWS's own evaluation of these policies.
@@ -334,14 +335,6 @@ class CloudFormationRoleSetsTheBoundaryTest(unittest.TestCase):
         for name in FOREIGN_ROLES:
             self.assertNotEqual(decision(policy_, "iam:PutRolePermissionsBoundary", f"arn:aws:iam::{ACCOUNT}:role/{name}",
                                          {"iam:PermissionsBoundary": BOUNDARY_ARN}), "allow", name)
-
-    def test_the_rollback_of_the_update_that_sets_it_may_take_it_off(self):
-        """Phase 1: a stack update that sets the boundary and fails is rolled back by the same handler, which takes the
-        boundary off (iam:DeleteRolePermissionsBoundary): without it the stack is left UPDATE_ROLLBACK_FAILED."""
-        policy_ = self.role()
-        for prefix in PREFIXES:
-            role = f"arn:aws:iam::{ACCOUNT}:role/{prefix}Role-ABC"
-            self.assertEqual(decision(policy_, "iam:DeleteRolePermissionsBoundary", role, {"iam:PermissionsBoundary": BOUNDARY_ARN}), "allow", prefix)
 
     def test_the_roles_stack_names_the_boundary_and_deploy_sh_requires_it(self):
         """An output of its own, not a new DeployGrants version: the Deploy of the commit before this change accepts
