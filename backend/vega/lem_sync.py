@@ -1,17 +1,21 @@
-"""Lot B (Model 1): Vega-LEM v3.1 (Leak-#6-free + PLR xG + linear Fisher PSxG) RDS sidecar sync.
+"""Lot B (Model 1): Vega-LEM v3.1 (Leak-#6-free + PLR xG + linear Fisher PSxG + LEM-VAEP SPADL) RDS sidecar sync.
 
-Ingests zstd Parquet exports emitted by Vega-Prediction (`programs/p01_vega_lem/v3_1/critic_scouting_v31.py`):
-  - `phase2_shots_<split>.parquet`         -> `agg.shot_lem_scores`
-  - `player_match_v31_<split>.parquet`     -> `agg.player_match_lem`
-  - `gk_match_v31_<split>.parquet`         -> `agg.gk_match_lem`
-  - `team_match_momentum_v31_<split>.parquet` -> `agg.team_match_lem`
-  - `player_eb_v31_<split>.parquet` (+ GK EB) -> `agg.player_lem_season`
+Ingests zstd Parquet exports emitted by Vega-Prediction (`programs/p01_vega_lem/v3_1/`):
+  - `phase2_shots_<split>.parquet`               -> `agg.shot_lem_scores`
+  - `player_match_v31_<split>.parquet`           -> `agg.player_match_lem`
+  - `gk_match_v31_<split>.parquet`               -> `agg.gk_match_lem`
+  - `team_match_momentum_v31_<split>.parquet`    -> `agg.team_match_lem`
+  - `player_eb_v31_<split>.parquet`              -> `agg.player_lem_season` (3-comp EPV EB)
+  - `player_lem_vaep_eb_v31_<split>.parquet`     -> `agg.player_lem_season` (LEM-VAEP SPADL EB, #1 Study B)
+  - `gk_eb_v31_<split>.parquet` (+ `gk_match`)   -> `agg.player_lem_season` (PR #487 linear-Fisher GK EB)
 
 Strictly shadow mode:
   - Resolves Opta provider keys through `core.provider_ids (provider='opta')` following
     `core.players.merged_into` and `core.teams.merged_into`.
+  - Pre-aggregates canonical match PKs before upsert so merged Opta players never collide or drop stats.
   - Uses exact PR #487 linear Fisher sensitivity (`gk_fisher_info_linear` denominator,
-    `gk_score_var_quad / gk_fisher_info_linear^2` variance) for DerSimonian-Laird GK EB.
+    `gk_score_var_quad / gk_fisher_info_linear^2` variance) for DerSimonian-Laird GK EB over full-season
+    `agg.gk_match_lem` totals (preserving `SUM(gk_match_lem) == player_lem_season` across multi-split loads).
   - Guards every recurring upsert with `IS DISTINCT FROM` (`W2`) for zero MVCC bloat.
   - Never touches `core.match_actions`, `agg.shot_xg`, `agg.player_level`, or `api.*`.
 """
@@ -24,6 +28,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +70,7 @@ def fit_gk_psxg_eb_prior(
     gk_stats: dict[Any, dict[str, float]],
     *,
     min_fisher_info: float = 2.0,
+    min_gks: int = 10,
 ) -> dict[str, float]:
     """DerSimonian-Laird random-effects EB prior on GK rate `theta = gk_psxg_net / gk_fisher_info_linear`."""
     thetas: list[float] = []
@@ -76,7 +82,7 @@ def fit_gk_psxg_eb_prior(
             continue
         thetas.append(float(st["gk_psxg_net"]) / fi)
         vars_i.append(vq / (fi * fi))
-    if len(thetas) < 5:
+    if len(thetas) < int(min_gks):
         return {"mu": 0.0, "tau2": 0.01, "n_fit_gks": len(thetas)}
     th = np.asarray(thetas, dtype=np.float64)
     vi = np.asarray(vars_i, dtype=np.float64)
@@ -137,16 +143,52 @@ def _read_parquet_rows(path: Path) -> list[dict[str, Any]]:
     return pq.read_table(path).to_pylist()
 
 
-def load_parquet_bundle(directory: str | Path, split: str) -> dict[str, list[dict[str, Any]]]:
-    """Load the 5 locked Vega-LEM v3.1 zstd Parquet tables for `split` from `directory`."""
+def load_parquet_bundle(
+    directory: str | Path,
+    split: str,
+    *,
+    shots_dir: str | Path | None = None,
+    required_keys: tuple[str, ...] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Load the locked Vega-LEM v3.1 zstd Parquet tables for `split` from `directory`.
+
+    In the Modal layout `phase2_shots_<split>.parquet` resides in the parent run directory while
+    production exports live under `production_exports/`. When `shots_dir` is omitted, both `directory`
+    and `directory.parent` are checked automatically. Fails closed (`FileNotFoundError`) if zero bundle
+    files exist or any explicitly required key is missing.
+    """
     base = Path(directory)
-    return {
-        "shots": _read_parquet_rows(base / f"phase2_shots_{split}.parquet"),
-        "player_match": _read_parquet_rows(base / f"player_match_v31_{split}.parquet"),
-        "gk_match": _read_parquet_rows(base / f"gk_match_v31_{split}.parquet"),
-        "team_match": _read_parquet_rows(base / f"team_match_momentum_v31_{split}.parquet"),
-        "player_eb": _read_parquet_rows(base / f"player_eb_v31_{split}.parquet"),
+    shots_filename = f"phase2_shots_{split}.parquet"
+    if shots_dir is not None:
+        shots_path = Path(shots_dir) / shots_filename
+    elif (base / shots_filename).exists():
+        shots_path = base / shots_filename
+    elif (base.parent / shots_filename).exists():
+        shots_path = base.parent / shots_filename
+    else:
+        shots_path = base / shots_filename
+
+    paths = {
+        "shots": shots_path,
+        "player_match": base / f"player_match_v31_{split}.parquet",
+        "gk_match": base / f"gk_match_v31_{split}.parquet",
+        "team_match": base / f"team_match_momentum_v31_{split}.parquet",
+        "player_eb": base / f"player_eb_v31_{split}.parquet",
+        "lem_vaep_eb": base / f"player_lem_vaep_eb_v31_{split}.parquet",
+        "gk_eb": base / f"gk_eb_v31_{split}.parquet",
     }
+    present = [k for k, p in paths.items() if p.exists()]
+    if not present:
+        raise FileNotFoundError(
+            f"No Vega-LEM v3.1 Parquet files found for split='{split}' in '{base}'"
+        )
+    if required_keys:
+        missing = [k for k in required_keys if k not in paths or not paths[k].exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"Missing required Vega-LEM v3.1 Parquet exports for split='{split}' in '{base}': {missing}"
+            )
+    return {k: _read_parquet_rows(p) for k, p in paths.items()}
 
 
 def _resolve_opta_maps(
@@ -213,6 +255,66 @@ def _fval(val: Any, default: float = 0.0) -> float:
     return default if out is None else out
 
 
+def _first_present(row: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for k in keys:
+        if k in row and row[k] is not None:
+            return row[k]
+    return default
+
+
+def _parse_event_key(row: dict[str, Any]) -> str | None:
+    """Return a valid Opta shot event key, rejecting NULL/empty/negative sentinel IDs (e.g. -1)."""
+    raw = row["event_id"] if ("event_id" in row and row["event_id"] is not None) else row.get("provider_event_key")
+    if raw is None:
+        return None
+    if isinstance(raw, (bool,)):
+        return None
+    if isinstance(raw, (int, np.integer)):
+        if int(raw) <= 0:
+            return None
+        return str(int(raw))
+    if isinstance(raw, (float, np.floating)):
+        if not math.isfinite(float(raw)) or float(raw) <= 0:
+            return None
+        if float(raw).is_integer():
+            return str(int(raw))
+        return str(raw)
+    s = str(raw).strip()
+    if not s or s.lower() in ("none", "nan", "null") or s in ("-1", "0"):
+        return None
+    return s
+
+
+def _resolve_season_id(
+    row: dict[str, Any],
+    pid: int,
+    *,
+    season_override: int | None,
+    player_seasons_seen: dict[int, set[int]],
+    default_sid: int | None,
+    all_bundle_seasons: list[int],
+    label: str,
+) -> int:
+    if row.get("season_id") is not None:
+        return int(row["season_id"])
+    if season_override is not None:
+        return int(season_override)
+    seen_sids = player_seasons_seen.get(pid) or set()
+    if len(seen_sids) == 1:
+        return next(iter(seen_sids))
+    if len(seen_sids) > 1:
+        raise ValueError(
+            f"Ambiguous multi-season {label} row for player_id={pid} spanning seasons {sorted(seen_sids)}; "
+            f"supply explicit season_id on each {label} row or pass season_override."
+        )
+    if default_sid is not None:
+        return default_sid
+    raise ValueError(
+        f"Cannot infer season_id for {label} row player_id={pid} in multi-season bundle {all_bundle_seasons}; "
+        "supply explicit season_id or season_override."
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. Sidecar RDS Ingestion with IS DISTINCT FROM Upserts (W2 / W3 Compliant)
 # ---------------------------------------------------------------------------
@@ -226,6 +328,9 @@ def ingest_lem_bundle(
     version: str = MODEL_VERSION,
     source_uri: str | None = None,
     season_override: int | None = None,
+    gk_prior: dict[str, float] | None = None,
+    critic_g3_passed: bool | None = None,
+    allow_empty: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Ingest a Vega-LEM v3.1 bundle into `agg.lem_runs` and all 5 sidecar tables.
@@ -241,40 +346,51 @@ def ingest_lem_bundle(
     gm_in = bundle.get("gk_match") or []
     tm_in = bundle.get("team_match") or []
     peb_in = bundle.get("player_eb") or []
+    vaep_in = bundle.get("lem_vaep_eb") or []
+    gkeb_in = bundle.get("gk_eb") or []
+
+    if not allow_empty and not any((shots_in, pm_in, gm_in, tm_in, peb_in, vaep_in, gkeb_in)):
+        raise ValueError(f"Empty Vega-LEM bundle for split='{split}'; refusing to publish an empty run.")
 
     m_keys: set[str] = set()
     p_keys: set[str] = set()
     t_keys: set[str] = set()
     for r in shots_in:
-        if r.get("match_id"):
+        if r.get("match_id") is not None:
             m_keys.add(str(r["match_id"]))
-        if r.get("player_id"):
+        if r.get("player_id") is not None:
             p_keys.add(str(r["player_id"]))
-        if r.get("gk_player_id"):
+        if r.get("gk_player_id") is not None:
             p_keys.add(str(r["gk_player_id"]))
-        if r.get("team_id"):
+        if r.get("team_id") is not None:
             t_keys.add(str(r["team_id"]))
     for r in pm_in:
-        if r.get("match_id"):
+        if r.get("match_id") is not None:
             m_keys.add(str(r["match_id"]))
-        if r.get("player_id"):
+        if r.get("player_id") is not None:
             p_keys.add(str(r["player_id"]))
     for r in gm_in:
-        if r.get("match_id"):
+        if r.get("match_id") is not None:
             m_keys.add(str(r["match_id"]))
-        if r.get("gk_player_id"):
+        if r.get("gk_player_id") is not None:
             p_keys.add(str(r["gk_player_id"]))
     for r in tm_in:
-        if r.get("match_id"):
+        if r.get("match_id") is not None:
             m_keys.add(str(r["match_id"]))
-        if r.get("team_id"):
+        if r.get("team_id") is not None:
             t_keys.add(str(r["team_id"]))
-        if r.get("opponent_team_id"):
+        if r.get("opponent_team_id") is not None:
             t_keys.add(str(r["opponent_team_id"]))
     for r in peb_in:
-        pid = r.get("player_id")
-        if pid:
-            p_keys.add(str(pid))
+        if r.get("player_id") is not None:
+            p_keys.add(str(r["player_id"]))
+    for r in vaep_in:
+        if r.get("player_id") is not None:
+            p_keys.add(str(r["player_id"]))
+    for r in gkeb_in:
+        gpk = _first_present(r, "gk_player_id", "player_id")
+        if gpk is not None:
+            p_keys.add(str(gpk))
 
     match_map, player_map, team_map = _resolve_opta_maps(conn, m_keys, p_keys, t_keys)
 
@@ -293,50 +409,96 @@ def ingest_lem_bundle(
         ).fetchall():
             shot_no_map[(int(sid), int(mid), str(pkey))] = int(sno)
 
-    # Aggregate resolved GK match stats per (season_id, gk_player_id) for DerSimonian-Laird EB
-    gk_season_agg: dict[tuple[int, int], dict[str, float]] = {}
+    # Pre-aggregate GK match rows on canonical (season_id, match_id, gk_player_id) so merged Opta IDs combine cleanly
     player_seasons_seen: dict[int, set[int]] = defaultdict(set)
-    resolved_gm: list[tuple[Any, ...]] = []
+    gm_agg_by_pk: dict[tuple[int, int, int], list[Any]] = {}
     for r in gm_in:
         mm = match_map.get(str(r.get("match_id", "")))
         gpid = player_map.get(str(r.get("gk_player_id", "")))
         if mm is None or gpid is None:
             continue
         mid, sid = mm
-        n_sh = int(r.get("n_shots_faced", 0))
-        n_gc = int(r.get("n_goals_conceded", 0))
+        n_sh = max(0, int(r.get("n_shots_faced", 0)))
+        n_gc = max(0, int(r.get("n_goals_conceded", 0)))
         ps_sum = _fval(r.get("psxg_sum"))
         net = _fval(r.get("gk_psxg_net"))
         fi = max(0.0, _fval(r.get("gk_fisher_info_linear")))
         vq = max(0.0, _fval(r.get("gk_score_var_quad")))
-        resolved_gm.append((sid, mid, gpid, n_sh, n_gc, ps_sum, net, fi, vq))
         player_seasons_seen[gpid].add(sid)
-        slot = gk_season_agg.setdefault(
-            (sid, gpid),
-            {"n_shots_faced": 0, "gk_psxg_net": 0.0, "gk_fisher_info_linear": 0.0, "gk_score_var_quad": 0.0},
-        )
-        slot["n_shots_faced"] += n_sh
-        slot["gk_psxg_net"] += net
-        slot["gk_fisher_info_linear"] += fi
-        slot["gk_score_var_quad"] += vq
+        pk = (sid, mid, gpid)
+        acc = gm_agg_by_pk.get(pk)
+        if acc is None:
+            gm_agg_by_pk[pk] = [n_sh, n_gc, ps_sum, net, fi, vq]
+        else:
+            acc[0] += n_sh
+            acc[1] += n_gc
+            acc[2] += ps_sum
+            acc[3] += net
+            acc[4] += fi
+            acc[5] += vq
+    resolved_gm: list[tuple[Any, ...]] = [
+        (sid, mid, gpid, v[0], v[1], v[2], v[3], v[4], v[5])
+        for (sid, mid, gpid), v in sorted(gm_agg_by_pk.items())
+    ]
 
-    gk_prior = fit_gk_psxg_eb_prior(gk_season_agg)
-    gk_eb = apply_gk_psxg_eb(gk_season_agg, gk_prior)
+    # Recompute full-season GK sufficient stats from existing agg.gk_match_lem unioned with resolved_gm
+    # so multi-split loads (e.g. dev + dev2) always keep SUM(gk_match_lem) == player_lem_season.
+    gk_season_agg: dict[tuple[int, int], dict[str, float]] = {}
+    if gm_agg_by_pk:
+        touched_gk_seasons = sorted({sid for sid, _, _ in gm_agg_by_pk})
+        for sid_db, mid_db, gpid_db, n_sh_db, net_db, fi_db, vq_db in conn.execute(
+            """SELECT season_id, match_id, gk_player_id,
+                      n_shots_faced, gk_psxg_net::float8,
+                      gk_fisher_info_linear::float8, gk_score_var_quad::float8
+               FROM agg.gk_match_lem
+               WHERE season_id = ANY(%s::smallint[])""",
+            (touched_gk_seasons,),
+        ).fetchall():
+            if (int(sid_db), int(mid_db), int(gpid_db)) in gm_agg_by_pk:
+                continue
+            slot = gk_season_agg.setdefault(
+                (int(sid_db), int(gpid_db)),
+                {"n_shots_faced": 0, "gk_psxg_net": 0.0, "gk_fisher_info_linear": 0.0, "gk_score_var_quad": 0.0},
+            )
+            slot["n_shots_faced"] += int(n_sh_db)
+            slot["gk_psxg_net"] += float(net_db)
+            slot["gk_fisher_info_linear"] += float(fi_db)
+            slot["gk_score_var_quad"] += float(vq_db)
+        for sid, _, gpid, n_sh, _, _, net, fi, vq in resolved_gm:
+            slot = gk_season_agg.setdefault(
+                (sid, gpid),
+                {"n_shots_faced": 0, "gk_psxg_net": 0.0, "gk_fisher_info_linear": 0.0, "gk_score_var_quad": 0.0},
+            )
+            slot["n_shots_faced"] += n_sh
+            slot["gk_psxg_net"] += net
+            slot["gk_fisher_info_linear"] += fi
+            slot["gk_score_var_quad"] += vq
 
-    resolved_shots: list[tuple[Any, ...]] = []
+    if gk_prior is not None:
+        eff_gk_prior = {
+            "mu": round(float(gk_prior["mu"]), 6),
+            "tau2": round(max(1e-6, float(gk_prior["tau2"])), 6),
+            "n_fit_gks": int(gk_prior.get("n_fit_gks", 0)),
+        }
+    else:
+        eff_gk_prior = fit_gk_psxg_eb_prior(gk_season_agg)
+    gk_eb = apply_gk_psxg_eb(gk_season_agg, eff_gk_prior)
+
+    # Deduplicate shots by canonical PK (season_id, match_id, provider_event_key) & reject sentinel event_id <= 0
+    shots_by_pk: dict[tuple[int, int, str], tuple[Any, ...]] = {}
     for r in shots_in:
         mm = match_map.get(str(r.get("match_id", "")))
         if mm is None:
             continue
         mid, sid = mm
-        ev_key = str(r.get("event_id") or r.get("provider_event_key") or "")
-        if not ev_key:
+        ev_key = _parse_event_key(r)
+        if ev_key is None:
             continue
         pid = player_map.get(str(r.get("player_id", "")))
         tid = team_map.get(str(r.get("team_id", "")))
         gpid = player_map.get(str(r.get("gk_player_id", "")))
         sno = shot_no_map.get((sid, mid, ev_key))
-        resolved_shots.append((
+        shots_by_pk[(sid, mid, ev_key)] = (
             sid, mid, ev_key, sno, pid, tid, gpid,
             bool(r.get("is_goal", False)),
             bool(r.get("is_on_target", False)),
@@ -345,16 +507,18 @@ def ingest_lem_bundle(
             bool(r.get("has_valid_xy", True)),
             bool(r.get("has_gm_yz", False)),
             bool(r.get("gk_ambiguous", False)),
-            _opt_float(r.get("xg_lem_v31", r.get("xg_lem"))),
-            _opt_float(r.get("xg_lgbm_v31", r.get("xg_lgbm"))),
-            _opt_float(r.get("xg_stack_v31", r.get("xg_stack"))),
-            _opt_float(r.get("psxg_lem_v31", r.get("psxg_lem"))),
-            _opt_float(r.get("psxg_place_v31", r.get("psxg_place"))),
-            _opt_float(r.get("psxg_lgbm_v31", r.get("psxg_lgbm"))),
-            _opt_float(r.get("psxg_stack_v31", r.get("psxg_stack"))),
-        ))
+            _opt_float(_first_present(r, "xg_lem_v31", "xg_lem")),
+            _opt_float(_first_present(r, "xg_lgbm_v31", "xg_lgbm")),
+            _opt_float(_first_present(r, "xg_stack_v31", "xg_stack")),
+            _opt_float(_first_present(r, "psxg_lem_v31", "psxg_lem")),
+            _opt_float(_first_present(r, "psxg_place_v31", "psxg_place")),
+            _opt_float(_first_present(r, "psxg_lgbm_v31", "psxg_lgbm")),
+            _opt_float(_first_present(r, "psxg_stack_v31", "psxg_stack")),
+        )
+    resolved_shots = [shots_by_pk[k] for k in sorted(shots_by_pk)]
 
-    resolved_pm: list[tuple[Any, ...]] = []
+    # Pre-aggregate player_match on canonical (season_id, match_id, player_id)
+    pm_agg_by_pk: dict[tuple[int, int, int], list[Any]] = {}
     for r in pm_in:
         mm = match_map.get(str(r.get("match_id", "")))
         pid = player_map.get(str(r.get("player_id", "")))
@@ -362,18 +526,30 @@ def ingest_lem_bundle(
             continue
         mid, sid = mm
         player_seasons_seen[pid].add(sid)
-        resolved_pm.append((
-            sid, mid, pid,
-            int(r.get("n_actions", 0)),
+        pk = (sid, mid, pid)
+        n_act = max(0, int(r.get("n_actions", 0)))
+        vals = (
             _fval(r.get("epv_total")),
             _fval(r.get("epv_arrival")),
             _fval(r.get("epv_choice")),
             _fval(r.get("epv_residual")),
             _fval(r.get("epv_non_shot_arrival")),
             _fval(r.get("epv_def")),
-        ))
+        )
+        acc = pm_agg_by_pk.get(pk)
+        if acc is None:
+            pm_agg_by_pk[pk] = [n_act, *vals]
+        else:
+            acc[0] += n_act
+            for j in range(6):
+                acc[j + 1] += vals[j]
+    resolved_pm: list[tuple[Any, ...]] = [
+        (sid, mid, pid, v[0], v[1], v[2], v[3], v[4], v[5], v[6])
+        for (sid, mid, pid), v in sorted(pm_agg_by_pk.items())
+    ]
 
-    resolved_tm: list[tuple[Any, ...]] = []
+    # Deduplicate team_match on canonical (season_id, match_id, team_id)
+    tm_by_pk: dict[tuple[int, int, int], tuple[Any, ...]] = {}
     for r in tm_in:
         mm = match_map.get(str(r.get("match_id", "")))
         tid = team_map.get(str(r.get("team_id", "")))
@@ -381,7 +557,7 @@ def ingest_lem_bundle(
             continue
         mid, sid = mm
         opp_tid = team_map.get(str(r.get("opponent_team_id", "")))
-        resolved_tm.append((
+        tm_by_pk[(sid, mid, tid)] = (
             sid, mid, tid, opp_tid,
             bool(r.get("is_home", False)),
             _fval(r.get("v10_mean")),
@@ -393,7 +569,8 @@ def ingest_lem_bundle(
             _fval(r.get("xg_for")),
             _fval(r.get("xg_against")),
             _fval(r.get("psxg_conceded")),
-        ))
+        )
+    resolved_tm = [tm_by_pk[k] for k in sorted(tm_by_pk)]
 
     all_bundle_seasons = sorted({sid for _, sid in match_map.values()})
     if season_override is not None:
@@ -403,95 +580,207 @@ def ingest_lem_bundle(
     else:
         default_sid = None
 
-    resolved_peb: list[tuple[Any, ...]] = []
-    seen_season_keys: set[tuple[int, int]] = set()
+    # Parse player_eb (real Modal schema: matches, actions, arrival_eb_se_per_100, epv_eb_per_100)
+    peb_by_key: dict[tuple[int, int], dict[str, Any]] = {}
     for r in peb_in:
         pid = player_map.get(str(r.get("player_id", "")))
         if pid is None:
             continue
-        if r.get("season_id") is not None:
-            sid = int(r["season_id"])
-        elif season_override is not None:
-            sid = int(season_override)
-        else:
-            seen_sids = player_seasons_seen.get(pid) or set()
-            if len(seen_sids) == 1:
-                sid = next(iter(seen_sids))
-            elif len(seen_sids) > 1:
-                raise ValueError(
-                    f"Ambiguous multi-season player_eb row for player_id={pid} spanning seasons {sorted(seen_sids)}; "
-                    "supply explicit season_id on each player_eb row or pass season_override."
-                )
-            elif default_sid is not None:
-                sid = default_sid
-            else:
-                raise ValueError(
-                    f"Cannot infer season_id for player_eb row player_id={pid} in multi-season bundle {all_bundle_seasons}; "
-                    "supply explicit season_id or season_override."
-                )
-        seen_season_keys.add((sid, pid))
-        arr_raw = _fval(r.get("arrival_raw_per_100", r.get("epv_raw_per_100")))
-        arr_eb = _fval(r.get("arrival_eb_per_100", r.get("epv_eb_per_100")))
+        sid = _resolve_season_id(
+            r, pid,
+            season_override=season_override,
+            player_seasons_seen=player_seasons_seen,
+            default_sid=default_sid,
+            all_bundle_seasons=all_bundle_seasons,
+            label="player_eb",
+        )
+        key = (sid, pid)
+        if key in peb_by_key:
+            raise ValueError(
+                f"Duplicate canonical (season_id={sid}, player_id={pid}) in player_eb; "
+                "merge raw counts before fitting EB instead of overwriting."
+            )
+        arr_raw = _fval(r.get("arrival_raw_per_100"))
+        arr_eb = _fval(r.get("arrival_eb_per_100"))
         cho_raw = _fval(r.get("choice_raw_per_100"))
         cho_eb = _fval(r.get("choice_eb_per_100"))
         res_raw = _fval(r.get("residual_raw_per_100"))
         res_eb = _fval(r.get("residual_eb_per_100"))
-        tot_eb = _fval(r.get("total_eb_per_100", arr_eb + cho_eb + res_eb))
-        ns_raw = _fval(r.get("epv_non_shot_arrival_raw_per_100", r.get("ns_arrival_raw_per_100")))
-        ns_eb = _fval(r.get("epv_non_shot_arrival_eb_per_100", r.get("ns_arrival_eb_per_100")))
+        tot_raw_field = _first_present(r, "epv_eb_per_100", "total_eb_per_100")
+        tot_eb = _fval(tot_raw_field, default=(arr_eb + cho_eb + res_eb))
+        ns_raw = _fval(_first_present(r, "epv_non_shot_arrival_raw_per_100", "ns_arrival_raw_per_100"))
+        ns_eb = _fval(_first_present(r, "epv_non_shot_arrival_eb_per_100", "ns_arrival_eb_per_100"))
         def_raw = _fval(r.get("epv_def_raw_per_100"))
         def_eb = _fval(r.get("epv_def_eb_per_100"))
-        se_arr = _opt_float(r.get("arrival_se_per_100", r.get("se_arrival")))
-        grec = gk_eb.get((sid, pid))
-        resolved_peb.append((
+        se_arr = _opt_float(_first_present(r, "arrival_eb_se_per_100", "arrival_se_per_100", "se_arrival"))
+        peb_by_key[key] = {
+            "n_matches": max(0, int(_first_present(r, "matches", "n_matches", default=0))),
+            "n_actions": max(0, int(_first_present(r, "actions", "n_actions", default=0))),
+            "arr_raw": arr_raw, "arr_eb": arr_eb,
+            "cho_raw": cho_raw, "cho_eb": cho_eb,
+            "res_raw": res_raw, "res_eb": res_eb,
+            "tot_eb": tot_eb,
+            "ns_raw": ns_raw, "ns_eb": ns_eb,
+            "def_raw": def_raw, "def_eb": def_eb,
+            "se_arr": se_arr,
+        }
+
+    # Parse LEM-VAEP (SPADL) EB export (`player_lem_vaep_eb_v31_<split>.parquet`)
+    vaep_by_key: dict[tuple[int, int], tuple[int, float | None, float | None]] = {}
+    for r in vaep_in:
+        pid = player_map.get(str(r.get("player_id", "")))
+        if pid is None:
+            continue
+        sid = _resolve_season_id(
+            r, pid,
+            season_override=season_override,
+            player_seasons_seen=player_seasons_seen,
+            default_sid=default_sid,
+            all_bundle_seasons=all_bundle_seasons,
+            label="lem_vaep_eb",
+        )
+        key = (sid, pid)
+        if key in vaep_by_key:
+            raise ValueError(
+                f"Duplicate canonical (season_id={sid}, player_id={pid}) in lem_vaep_eb; "
+                "merge raw SPADL actions before fitting EB instead of overwriting."
+            )
+        vaep_by_key[key] = (
+            max(0, int(r.get("n_spadl_actions", 0))),
+            _opt_float(r.get("lem_vaep_raw_per_100")),
+            _opt_float(r.get("lem_vaep_eb_per_100")),
+        )
+
+    # Parse optional pre-computed `gk_eb_v31_<split>.parquet` (`gk_player_id` key!) as fallback
+    # when gk_match rows are absent for a GK.
+    gk_eb_fallback: dict[tuple[int, int], dict[str, Any]] = {}
+    for r in gkeb_in:
+        gpk = _first_present(r, "gk_player_id", "player_id")
+        gpid = player_map.get(str(gpk)) if gpk is not None else None
+        if gpid is None:
+            continue
+        sid = _resolve_season_id(
+            r, gpid,
+            season_override=season_override,
+            player_seasons_seen=player_seasons_seen,
+            default_sid=default_sid,
+            all_bundle_seasons=all_bundle_seasons,
+            label="gk_eb",
+        )
+        key = (sid, gpid)
+        if key in gk_eb_fallback:
+            raise ValueError(
+                f"Duplicate canonical (season_id={sid}, gk_player_id={gpid}) in gk_eb."
+            )
+        gk_eb_fallback[key] = {
+            "n_shots_faced": max(0, int(r.get("n_shots_faced", 0))),
+            "gk_psxg_net": _opt_float(r.get("gk_psxg_net")),
+            "gk_fisher_info_linear": _opt_float(r.get("gk_fisher_info_linear")),
+            "gk_score_var_quad": _opt_float(r.get("gk_score_var_quad")),
+            "theta_eb": _opt_float(r.get("theta_eb")),
+            "gsax_eb": _opt_float(r.get("gsax_eb")),
+        }
+
+    # Combine all season-level player profiles cleanly without clobbering across partial exports:
+    # - resolved_peb_full: players in player_eb (with optional lem_vaep_eb + gk_eb merged)
+    # - resolved_peb_vaep_only: players only in lem_vaep_eb (preserves existing EPV cols on conflict)
+    # - resolved_peb_gk_only: players only in gk_eb / gk_match (preserves existing EPV + VAEP cols)
+    gk_all: dict[tuple[int, int], dict[str, Any]] = dict(gk_eb_fallback)
+    gk_all.update(gk_eb)  # Authoritative full-season agg.gk_match_lem totals win over static split export
+
+    resolved_peb_full: list[tuple[Any, ...]] = []
+    for key in sorted(peb_by_key):
+        sid, pid = key
+        p_rec = peb_by_key[key]
+        v_rec = vaep_by_key.get(key)
+        g_rec = gk_all.get(key)
+        resolved_peb_full.append((
             sid, pid, SOURCE_LABEL,
-            int(r.get("n_matches", 0)),
-            int(r.get("n_actions", 0)),
-            arr_raw, arr_eb, cho_raw, cho_eb, res_raw, res_eb, tot_eb,
-            ns_raw, ns_eb, def_raw, def_eb, se_arr,
-            int(grec["n_shots_faced"]) if grec else 0,
-            _opt_float(grec["gk_psxg_net"]) if grec else None,
-            _opt_float(grec["gk_fisher_info_linear"]) if grec else None,
-            _opt_float(grec["gk_score_var_quad"]) if grec else None,
-            _opt_float(grec["theta_eb"]) if grec else None,
-            _opt_float(grec["gsax_eb"]) if grec else None,
+            p_rec["n_matches"], p_rec["n_actions"],
+            p_rec["arr_raw"], p_rec["arr_eb"],
+            p_rec["cho_raw"], p_rec["cho_eb"],
+            p_rec["res_raw"], p_rec["res_eb"],
+            p_rec["tot_eb"],
+            p_rec["ns_raw"], p_rec["ns_eb"],
+            p_rec["def_raw"], p_rec["def_eb"],
+            p_rec["se_arr"],
+            v_rec[0] if v_rec else 0,
+            v_rec[1] if v_rec else None,
+            v_rec[2] if v_rec else None,
+            int(g_rec["n_shots_faced"]) if g_rec else 0,
+            _opt_float(g_rec["gk_psxg_net"]) if g_rec else None,
+            _opt_float(g_rec["gk_fisher_info_linear"]) if g_rec else None,
+            _opt_float(g_rec["gk_score_var_quad"]) if g_rec else None,
+            _opt_float(g_rec["theta_eb"]) if g_rec else None,
+            _opt_float(g_rec["gsax_eb"]) if g_rec else None,
         ))
 
-    # Also ensure GKs who only appeared in `gk_match` still get their linear-Fisher season row
-    for (sid, gpid), grec in gk_eb.items():
-        if (sid, gpid) in seen_season_keys:
+    resolved_peb_vaep_only: list[tuple[Any, ...]] = []
+    for key in sorted(vaep_by_key):
+        if key in peb_by_key:
             continue
-        resolved_peb.append((
-            sid, gpid, SOURCE_LABEL,
-            0, 0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, None,
-            int(grec["n_shots_faced"]),
-            _opt_float(grec["gk_psxg_net"]),
-            _opt_float(grec["gk_fisher_info_linear"]),
-            _opt_float(grec["gk_score_var_quad"]),
-            _opt_float(grec["theta_eb"]),
-            _opt_float(grec["gsax_eb"]),
+        sid, pid = key
+        v_rec = vaep_by_key[key]
+        g_rec = gk_all.get(key)
+        resolved_peb_vaep_only.append((
+            sid, pid, SOURCE_LABEL,
+            v_rec[0], v_rec[1], v_rec[2],
+            int(g_rec["n_shots_faced"]) if g_rec else 0,
+            _opt_float(g_rec["gk_psxg_net"]) if g_rec else None,
+            _opt_float(g_rec["gk_fisher_info_linear"]) if g_rec else None,
+            _opt_float(g_rec["gk_score_var_quad"]) if g_rec else None,
+            _opt_float(g_rec["theta_eb"]) if g_rec else None,
+            _opt_float(g_rec["gsax_eb"]) if g_rec else None,
         ))
+
+    seen_non_gk = set(peb_by_key) | set(vaep_by_key)
+    resolved_peb_gk_only: list[tuple[Any, ...]] = []
+    for (sid, gpid), g_rec in sorted(gk_all.items()):
+        if (sid, gpid) in seen_non_gk:
+            continue
+        resolved_peb_gk_only.append((
+            sid, gpid, SOURCE_LABEL,
+            int(g_rec["n_shots_faced"]),
+            _opt_float(g_rec["gk_psxg_net"]),
+            _opt_float(g_rec["gk_fisher_info_linear"]),
+            _opt_float(g_rec["gk_score_var_quad"]),
+            _opt_float(g_rec["theta_eb"]),
+            _opt_float(g_rec["gsax_eb"]),
+        ))
+
+    total_season_loaded = len(resolved_peb_full) + len(resolved_peb_vaep_only) + len(resolved_peb_gk_only)
+    if not allow_empty and not any((resolved_shots, resolved_pm, resolved_gm, resolved_tm, total_season_loaded)):
+        raise ValueError(
+            f"Vega-LEM bundle for split='{split}' resolved 0 rows across all tables "
+            "(check core.provider_ids opta mappings)."
+        )
 
     fp_hasher = hashlib.sha256()
-    fp_hasher.update(json.dumps(gk_prior, sort_keys=True).encode("utf-8"))
+    fp_hasher.update(json.dumps(eff_gk_prior, sort_keys=True).encode("utf-8"))
     for tag, rows_seq in (
-        ("shots", sorted(resolved_shots, key=lambda x: (x[0], x[1], x[2]))),
-        ("pm", sorted(resolved_pm, key=lambda x: (x[0], x[1], x[2]))),
-        ("gm", sorted(resolved_gm, key=lambda x: (x[0], x[1], x[2]))),
-        ("tm", sorted(resolved_tm, key=lambda x: (x[0], x[1], x[2]))),
-        ("peb", sorted(resolved_peb, key=lambda x: (x[0], x[1], x[2]))),
+        ("shots", resolved_shots),
+        ("pm", resolved_pm),
+        ("gm", resolved_gm),
+        ("tm", resolved_tm),
+        ("peb_full", resolved_peb_full),
+        ("peb_vaep", resolved_peb_vaep_only),
+        ("peb_gk", resolved_peb_gk_only),
     ):
         fp_hasher.update(f"\n[{tag}:{len(rows_seq)}]\n".encode("utf-8"))
         for row in rows_seq:
             fp_hasher.update((repr(row) + "\n").encode("utf-8"))
     bundle_fingerprint = fp_hasher.hexdigest()
 
-    meta_cfg = {"source_label": SOURCE_LABEL, "gk_prior": gk_prior, "bundle_fingerprint": bundle_fingerprint}
+    meta_cfg = {
+        "source_label": SOURCE_LABEL,
+        "gk_prior": eff_gk_prior,
+        "bundle_fingerprint": bundle_fingerprint,
+        "has_lem_vaep_eb": bool(vaep_by_key),
+        "critic_g3_passed": critic_g3_passed,
+    }
     with conn.transaction():
         existing = conn.execute(
-            """SELECT id, source_uri, config_json ->> 'bundle_fingerprint'
+            """SELECT id, source_uri, config_json ->> 'bundle_fingerprint', critic_g3_passed
                FROM agg.lem_runs
                WHERE version = %s AND split = %s AND status = 'published'
                ORDER BY id DESC LIMIT 1""",
@@ -501,6 +790,7 @@ def ingest_lem_bundle(
             existing is not None
             and existing[1] == source_uri
             and existing[2] == bundle_fingerprint
+            and existing[3] == critic_g3_passed
         )
         if same_run:
             run_id = int(existing[0])
@@ -512,15 +802,16 @@ def ingest_lem_bundle(
             run_id = int(
                 conn.execute(
                     """INSERT INTO agg.lem_runs
-                         (version, split, status, source_uri, config_json, gk_prior_mu, gk_prior_tau2,
+                         (version, split, status, source_uri, config_json, critic_g3_passed,
+                          gk_prior_mu, gk_prior_tau2,
                           shots_loaded, player_matches_loaded, gk_matches_loaded, team_matches_loaded,
                           players_season_loaded, started_at, finished_at)
-                       VALUES (%s, %s, 'published', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+                       VALUES (%s, %s, 'published', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
                        RETURNING id""",
                     (
-                        version, split, source_uri, Jsonb(meta_cfg),
-                        gk_prior["mu"], gk_prior["tau2"],
-                        len(resolved_shots), len(resolved_pm), len(resolved_gm), len(resolved_tm), len(resolved_peb),
+                        version, split, source_uri, Jsonb(meta_cfg), critic_g3_passed,
+                        eff_gk_prior["mu"], eff_gk_prior["tau2"],
+                        len(resolved_shots), len(resolved_pm), len(resolved_gm), len(resolved_tm), total_season_loaded,
                         now_utc,
                     ),
                 ).fetchone()[0]
@@ -615,17 +906,28 @@ def ingest_lem_bundle(
                               EXCLUDED.goals_for, EXCLUDED.goals_against, EXCLUDED.xg_for, EXCLUDED.xg_against, EXCLUDED.psxg_conceded)""",
                     [(*row, run_id) for row in resolved_tm],
                 )
-            if resolved_peb:
+            if resolved_peb_full:
+                if vaep_in:
+                    vaep_set = (
+                        "n_spadl_actions = EXCLUDED.n_spadl_actions, "
+                        "lem_vaep_raw_per_100 = EXCLUDED.lem_vaep_raw_per_100, "
+                        "lem_vaep_eb_per_100 = EXCLUDED.lem_vaep_eb_per_100, "
+                    )
+                    vaep_lhs = "ps.n_spadl_actions, ps.lem_vaep_raw_per_100, ps.lem_vaep_eb_per_100, "
+                    vaep_rhs = "EXCLUDED.n_spadl_actions, EXCLUDED.lem_vaep_raw_per_100, EXCLUDED.lem_vaep_eb_per_100, "
+                else:
+                    vaep_set = vaep_lhs = vaep_rhs = ""
                 cur.executemany(
-                    """INSERT INTO agg.player_lem_season AS ps
+                    f"""INSERT INTO agg.player_lem_season AS ps
                          (season_id, player_id, source, n_matches, n_actions,
                           arrival_raw_per_100, arrival_eb_per_100, choice_raw_per_100, choice_eb_per_100,
                           residual_raw_per_100, residual_eb_per_100, total_epv_eb_per_100,
                           epv_non_shot_arrival_raw_per_100, epv_non_shot_arrival_eb_per_100,
                           epv_def_raw_per_100, epv_def_eb_per_100, se_arrival,
+                          n_spadl_actions, lem_vaep_raw_per_100, lem_vaep_eb_per_100,
                           gk_shots_faced, gk_psxg_net, gk_fisher_info_linear, gk_score_var_quad,
                           gk_theta_eb, gk_gsax_eb, run_id)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT (season_id, player_id, source) DO UPDATE SET
                          n_matches = EXCLUDED.n_matches, n_actions = EXCLUDED.n_actions,
                          arrival_raw_per_100 = EXCLUDED.arrival_raw_per_100,
@@ -640,6 +942,7 @@ def ingest_lem_bundle(
                          epv_def_raw_per_100 = EXCLUDED.epv_def_raw_per_100,
                          epv_def_eb_per_100 = EXCLUDED.epv_def_eb_per_100,
                          se_arrival = EXCLUDED.se_arrival,
+                         {vaep_set}
                          gk_shots_faced = EXCLUDED.gk_shots_faced,
                          gk_psxg_net = EXCLUDED.gk_psxg_net,
                          gk_fisher_info_linear = EXCLUDED.gk_fisher_info_linear,
@@ -651,6 +954,7 @@ def ingest_lem_bundle(
                               ps.choice_raw_per_100, ps.choice_eb_per_100, ps.residual_raw_per_100, ps.residual_eb_per_100,
                               ps.total_epv_eb_per_100, ps.epv_non_shot_arrival_raw_per_100, ps.epv_non_shot_arrival_eb_per_100,
                               ps.epv_def_raw_per_100, ps.epv_def_eb_per_100, ps.se_arrival,
+                              {vaep_lhs}
                               ps.gk_shots_faced, ps.gk_psxg_net, ps.gk_fisher_info_linear, ps.gk_score_var_quad,
                               ps.gk_theta_eb, ps.gk_gsax_eb)
                           IS DISTINCT FROM
@@ -658,9 +962,77 @@ def ingest_lem_bundle(
                               EXCLUDED.choice_raw_per_100, EXCLUDED.choice_eb_per_100, EXCLUDED.residual_raw_per_100, EXCLUDED.residual_eb_per_100,
                               EXCLUDED.total_epv_eb_per_100, EXCLUDED.epv_non_shot_arrival_raw_per_100, EXCLUDED.epv_non_shot_arrival_eb_per_100,
                               EXCLUDED.epv_def_raw_per_100, EXCLUDED.epv_def_eb_per_100, EXCLUDED.se_arrival,
+                              {vaep_rhs}
                               EXCLUDED.gk_shots_faced, EXCLUDED.gk_psxg_net, EXCLUDED.gk_fisher_info_linear, EXCLUDED.gk_score_var_quad,
                               EXCLUDED.gk_theta_eb, EXCLUDED.gk_gsax_eb)""",
-                    [(*row, run_id) for row in resolved_peb],
+                    [(*row, run_id) for row in resolved_peb_full],
+                )
+            if resolved_peb_vaep_only:
+                # VAEP-only rows preserve existing EPV columns when updating an already-loaded player.
+                cur.executemany(
+                    """INSERT INTO agg.player_lem_season AS ps
+                         (season_id, player_id, source, n_matches, n_actions,
+                          arrival_raw_per_100, arrival_eb_per_100, choice_raw_per_100, choice_eb_per_100,
+                          residual_raw_per_100, residual_eb_per_100, total_epv_eb_per_100,
+                          epv_non_shot_arrival_raw_per_100, epv_non_shot_arrival_eb_per_100,
+                          epv_def_raw_per_100, epv_def_eb_per_100, se_arrival,
+                          n_spadl_actions, lem_vaep_raw_per_100, lem_vaep_eb_per_100,
+                          gk_shots_faced, gk_psxg_net, gk_fisher_info_linear, gk_score_var_quad,
+                          gk_theta_eb, gk_gsax_eb, run_id)
+                       VALUES (%s,%s,%s, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL,
+                               %s,%s,%s, %s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (season_id, player_id, source) DO UPDATE SET
+                         n_spadl_actions = EXCLUDED.n_spadl_actions,
+                         lem_vaep_raw_per_100 = EXCLUDED.lem_vaep_raw_per_100,
+                         lem_vaep_eb_per_100 = EXCLUDED.lem_vaep_eb_per_100,
+                         gk_shots_faced = CASE WHEN EXCLUDED.gk_shots_faced > 0 THEN EXCLUDED.gk_shots_faced ELSE ps.gk_shots_faced END,
+                         gk_psxg_net = COALESCE(EXCLUDED.gk_psxg_net, ps.gk_psxg_net),
+                         gk_fisher_info_linear = COALESCE(EXCLUDED.gk_fisher_info_linear, ps.gk_fisher_info_linear),
+                         gk_score_var_quad = COALESCE(EXCLUDED.gk_score_var_quad, ps.gk_score_var_quad),
+                         gk_theta_eb = COALESCE(EXCLUDED.gk_theta_eb, ps.gk_theta_eb),
+                         gk_gsax_eb = COALESCE(EXCLUDED.gk_gsax_eb, ps.gk_gsax_eb),
+                         run_id = EXCLUDED.run_id, updated_at = now()
+                       WHERE (ps.n_spadl_actions, ps.lem_vaep_raw_per_100, ps.lem_vaep_eb_per_100,
+                              ps.gk_shots_faced, ps.gk_psxg_net, ps.gk_fisher_info_linear,
+                              ps.gk_score_var_quad, ps.gk_theta_eb, ps.gk_gsax_eb)
+                          IS DISTINCT FROM
+                             (EXCLUDED.n_spadl_actions, EXCLUDED.lem_vaep_raw_per_100, EXCLUDED.lem_vaep_eb_per_100,
+                              CASE WHEN EXCLUDED.gk_shots_faced > 0 THEN EXCLUDED.gk_shots_faced ELSE ps.gk_shots_faced END,
+                              COALESCE(EXCLUDED.gk_psxg_net, ps.gk_psxg_net),
+                              COALESCE(EXCLUDED.gk_fisher_info_linear, ps.gk_fisher_info_linear),
+                              COALESCE(EXCLUDED.gk_score_var_quad, ps.gk_score_var_quad),
+                              COALESCE(EXCLUDED.gk_theta_eb, ps.gk_theta_eb),
+                              COALESCE(EXCLUDED.gk_gsax_eb, ps.gk_gsax_eb))""",
+                    [(*row, run_id) for row in resolved_peb_vaep_only],
+                )
+            if resolved_peb_gk_only:
+                # GK-only rows never clobber existing outfield/VAEP columns if the player already has a season row.
+                cur.executemany(
+                    """INSERT INTO agg.player_lem_season AS ps
+                         (season_id, player_id, source, n_matches, n_actions,
+                          arrival_raw_per_100, arrival_eb_per_100, choice_raw_per_100, choice_eb_per_100,
+                          residual_raw_per_100, residual_eb_per_100, total_epv_eb_per_100,
+                          epv_non_shot_arrival_raw_per_100, epv_non_shot_arrival_eb_per_100,
+                          epv_def_raw_per_100, epv_def_eb_per_100, se_arrival,
+                          n_spadl_actions, lem_vaep_raw_per_100, lem_vaep_eb_per_100,
+                          gk_shots_faced, gk_psxg_net, gk_fisher_info_linear, gk_score_var_quad,
+                          gk_theta_eb, gk_gsax_eb, run_id)
+                       VALUES (%s,%s,%s, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 0, NULL, NULL,
+                               %s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (season_id, player_id, source) DO UPDATE SET
+                         gk_shots_faced = EXCLUDED.gk_shots_faced,
+                         gk_psxg_net = EXCLUDED.gk_psxg_net,
+                         gk_fisher_info_linear = EXCLUDED.gk_fisher_info_linear,
+                         gk_score_var_quad = EXCLUDED.gk_score_var_quad,
+                         gk_theta_eb = EXCLUDED.gk_theta_eb,
+                         gk_gsax_eb = EXCLUDED.gk_gsax_eb,
+                         run_id = EXCLUDED.run_id, updated_at = now()
+                       WHERE (ps.gk_shots_faced, ps.gk_psxg_net, ps.gk_fisher_info_linear,
+                              ps.gk_score_var_quad, ps.gk_theta_eb, ps.gk_gsax_eb)
+                          IS DISTINCT FROM
+                             (EXCLUDED.gk_shots_faced, EXCLUDED.gk_psxg_net, EXCLUDED.gk_fisher_info_linear,
+                              EXCLUDED.gk_score_var_quad, EXCLUDED.gk_theta_eb, EXCLUDED.gk_gsax_eb)""",
+                    [(*row, run_id) for row in resolved_peb_gk_only],
                 )
 
     return {
@@ -671,13 +1043,14 @@ def ingest_lem_bundle(
         "player_matches_loaded": len(resolved_pm),
         "gk_matches_loaded": len(resolved_gm),
         "team_matches_loaded": len(resolved_tm),
-        "players_season_loaded": len(resolved_peb),
-        "gk_prior": gk_prior,
+        "players_season_loaded": total_season_loaded,
+        "lem_vaep_players_loaded": len(vaep_by_key),
+        "gk_prior": eff_gk_prior,
     }
 
 
 # ---------------------------------------------------------------------------
-# 4. Shadow Comparison Report (PLR xG vs xg-v3, PSxG GK vs Live GK, Arrival EB vs Score v11)
+# 4. Shadow Comparison Report (PLR xG vs xg-v3, PSxG GK vs Live GK, LEM-VAEP EB vs Score v11)
 # ---------------------------------------------------------------------------
 
 
@@ -716,6 +1089,34 @@ def compare_lem_shadow(conn, season_id: int, *, top_n: int = 25) -> dict[str, An
             "xg_v3_live": m_v3,
             "delta_ll": round(m_lem["log_loss"] - m_v3["log_loss"], 6),
         }
+
+    vaep_rows = conn.execute(
+        """SELECT pl.player_id, p.name, pl.position, pl.score::float8, pl.rank,
+                  ls.lem_vaep_eb_per_100::float8, ls.lem_vaep_raw_per_100::float8, ls.n_spadl_actions
+           FROM agg.player_lem_season ls
+           JOIN agg.player_level pl ON pl.season_id = ls.season_id AND pl.player_id = ls.player_id
+           JOIN core.players p ON p.id = ls.player_id
+           WHERE ls.season_id = %s::smallint
+             AND ls.source = %s
+             AND pl.eligible IS TRUE
+             AND ls.n_spadl_actions >= 150
+             AND ls.lem_vaep_eb_per_100 IS NOT NULL
+           ORDER BY ls.lem_vaep_eb_per_100 DESC""",
+        (sid, SOURCE_LABEL),
+    ).fetchall()
+    top_lem_vaep = [
+        {
+            "player_id": r[0],
+            "name": r[1],
+            "position": r[2],
+            "live_score_v11": round(r[3], 2),
+            "live_rank": int(r[4]),
+            "lem_vaep_eb_per_100": round(r[5], 4),
+            "lem_vaep_raw_per_100": round(r[6], 4) if r[6] is not None else None,
+            "n_spadl_actions": int(r[7]),
+        }
+        for r in vaep_rows[: int(top_n)]
+    ]
 
     player_rows = conn.execute(
         """SELECT pl.player_id, p.name, pl.position, pl.score::float8, pl.rank,
@@ -776,30 +1177,55 @@ def compare_lem_shadow(conn, season_id: int, *, top_n: int = 25) -> dict[str, An
     return {
         "season_id": sid,
         "shot_xg_comparison": shot_cmp,
+        "matched_vaep_players": len(vaep_rows),
         "matched_outfield_players": len(player_rows),
+        "top_lem_vaep_eb": top_lem_vaep,
         "top_arrival_eb": top_arrival,
         "top_gks_psxg_fisher": top_gks,
     }
 
 
+def _resolve_dsn(explicit_dsn: str | None) -> str:
+    dsn = explicit_dsn or os.environ.get("V2_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    if not dsn:
+        raise SystemExit("V2_DATABASE_URL (or --dsn) is required")
+    return dsn
+
+
 def _main(argv: list[str] | None = None) -> int:
-    from .store import connect
+    from .worker import connect
 
     parser = argparse.ArgumentParser(description="Vega-LEM v3.1 RDS sidecar sync CLI")
+    parser.add_argument("--dsn", default=None, help="PostgreSQL DSN (defaults to V2_DATABASE_URL)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ing = sub.add_parser("ingest", help="Ingest zstd Parquet bundle into agg.lem_* sidecar tables")
     p_ing.add_argument("--dir", required=True, help="Directory holding Vega-LEM v3.1 Parquet files")
+    p_ing.add_argument("--shots-dir", default=None, help="Optional directory containing phase2_shots_<split>.parquet")
     p_ing.add_argument("--split", required=True, help="Split name (e.g. dev, dev2, locked_test_v3, prod)")
     p_ing.add_argument("--season", type=int, default=None)
+    p_ing.add_argument("--gk-prior-mu", type=float, default=None, help="Frozen dev GK EB prior mu")
+    p_ing.add_argument("--gk-prior-tau2", type=float, default=None, help="Frozen dev GK EB prior tau2")
+    p_ing.add_argument("--critic-g3-passed", action="store_true", default=None)
     p_cmp = sub.add_parser("compare", help="Generate shadow comparison vs live xg-v3 & Score Vega v11")
     p_cmp.add_argument("--season", type=int, required=True)
     p_cmp.add_argument("--top", type=int, default=25)
     args = parser.parse_args(argv)
 
-    with connect() as conn:
+    with connect(_resolve_dsn(args.dsn)) as conn:
         if args.cmd == "ingest":
-            bundle = load_parquet_bundle(args.dir, args.split)
-            out = ingest_lem_bundle(conn, bundle, split=args.split, source_uri=str(Path(args.dir).resolve()), season_override=args.season)
+            bundle = load_parquet_bundle(args.dir, args.split, shots_dir=args.shots_dir)
+            gk_prior = None
+            if args.gk_prior_mu is not None and args.gk_prior_tau2 is not None:
+                gk_prior = {"mu": args.gk_prior_mu, "tau2": args.gk_prior_tau2}
+            out = ingest_lem_bundle(
+                conn,
+                bundle,
+                split=args.split,
+                source_uri=str(Path(args.dir).resolve()),
+                season_override=args.season,
+                gk_prior=gk_prior,
+                critic_g3_passed=args.critic_g3_passed,
+            )
         else:
             out = compare_lem_shadow(conn, args.season, top_n=args.top)
     print(json.dumps(out, indent=2, default=str))

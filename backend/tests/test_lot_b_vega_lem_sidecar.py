@@ -66,9 +66,15 @@ class LemSyncMathAndParquetTest(unittest.TestCase):
         self.assertGreater(eb["large_sample"]["shrinkage_weight"], eb["small_sample"]["shrinkage_weight"])
         self.assertGreater(eb["large_sample"]["theta_eb"], eb["small_sample"]["theta_eb"])
 
-    def test_parquet_bundle_roundtrip(self):
+    def test_parquet_bundle_roundtrip_and_fail_closed_contract(self):
         with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
+            root = Path(td)
+            exports = root / "production_exports"
+            exports.mkdir()
+            # Fail closed on empty directory
+            with self.assertRaises(FileNotFoundError):
+                lem_sync.load_parquet_bundle(exports, "dev2")
+            # Modal layout: phase2_shots in parent dir, production exports in child dir
             pq.write_table(pa.Table.from_pylist([
                 {
                     "match_id": "opta_m1", "event_id": "ev_1", "player_id": "opta_p1", "team_id": "opta_t1",
@@ -77,18 +83,46 @@ class LemSyncMathAndParquetTest(unittest.TestCase):
                     "xg_lem_v31": 0.42, "xg_lgbm_v31": 0.40, "xg_stack_v31": 0.41,
                     "psxg_lem_v31": 0.65, "psxg_place_v31": 0.63, "psxg_lgbm_v31": 0.64, "psxg_stack_v31": 0.64,
                 }
-            ]), d / "phase2_shots_dev2.parquet", compression="zstd")
+            ]), root / "phase2_shots_dev2.parquet", compression="zstd")
             pq.write_table(pa.Table.from_pylist([
                 {
                     "split": "dev2", "match_id": "opta_m1", "match_date": "2026-02-01", "player_id": "opta_p1",
                     "n_actions": 45, "epv_total": 0.35, "epv_arrival": 0.25, "epv_choice": 0.05,
                     "epv_residual": 0.05, "epv_non_shot_arrival": 0.14, "epv_def": 0.04,
                 }
-            ]), d / "player_match_v31_dev2.parquet", compression="zstd")
-            bundle = lem_sync.load_parquet_bundle(d, "dev2")
+            ]), exports / "player_match_v31_dev2.parquet", compression="zstd")
+            pq.write_table(pa.Table.from_pylist([
+                {
+                    "split": "dev2", "player_id": "opta_p1", "player_name": "P1", "position_group": "FWD",
+                    "n_spadl_actions": 420, "lem_vaep_raw_per_100": 0.91, "lem_vaep_eb_per_100": 0.74,
+                }
+            ]), exports / "player_lem_vaep_eb_v31_dev2.parquet", compression="zstd")
+            pq.write_table(pa.Table.from_pylist([
+                {
+                    "gk_player_id": "opta_gk1", "gk_player_name": "GK1", "n_matches": 10,
+                    "n_shots_faced": 38, "n_goals_conceded": 9, "save_pct": 0.76, "psxg_sum": 11.2,
+                    "gk_psxg_net": 2.2, "gk_fisher_info_linear": 6.8, "gk_score_var_quad": 6.8,
+                    "gsax_per_shot_raw": 0.058, "gsax_per_shot_eb": 0.041,
+                    "theta_eb": 0.18, "gsax_eb": 1.22, "shrinkage_weight": 0.55,
+                }
+            ]), exports / "gk_eb_v31_dev2.parquet", compression="zstd")
+            bundle = lem_sync.load_parquet_bundle(exports, "dev2")
             self.assertEqual(len(bundle["shots"]), 1)
             self.assertEqual(len(bundle["player_match"]), 1)
+            self.assertEqual(len(bundle["lem_vaep_eb"]), 1)
+            self.assertEqual(len(bundle["gk_eb"]), 1)
             self.assertEqual(bundle["gk_match"], [])
+
+        # Sentinel event_id rejection & CLI DSN helper
+        self.assertIsNone(lem_sync._parse_event_key({"event_id": -1}))
+        self.assertIsNone(lem_sync._parse_event_key({"event_id": 0}))
+        self.assertIsNone(lem_sync._parse_event_key({"event_id": ""}))
+        self.assertEqual(lem_sync._parse_event_key({"event_id": 12345}), "12345")
+        self.assertEqual(lem_sync._resolve_dsn("postgresql://unit-test"), "postgresql://unit-test")
+
+        # Empty bundle fails closed
+        with self.assertRaisesRegex(ValueError, "Empty Vega-LEM bundle"):
+            lem_sync.ingest_lem_bundle(None, {}, split="dev2")
 
     def test_ambiguous_multiseason_player_eb_rejected_without_explicit_season(self):
         """Codex #4858087718: reject multi-season player_eb lacking season_id unless season_override is passed."""
@@ -156,9 +190,9 @@ class LemSyncPgE2ETest(unittest.TestCase):
         t2 = self.x("INSERT INTO core.teams(name, country_code) VALUES ('Chelsea', 'ENG') RETURNING id").fetchone()[0]
 
         # Canonical player + merged duplicate player to test merged_into resolution!
-        p_canon = self.x("INSERT INTO core.players(name, position_id) VALUES ('Saka', 10) RETURNING id").fetchone()[0]
-        p_dup = self.x("INSERT INTO core.players(name, position_id, merged_into) VALUES ('Saka Dup', 10, %s) RETURNING id", (p_canon,)).fetchone()[0]
-        gk1 = self.x("INSERT INTO core.players(name, position_id) VALUES ('Raya', 1) RETURNING id").fetchone()[0]
+        p_canon = self.x("INSERT INTO core.players(name, position_id) VALUES ('Saka', 3) RETURNING id").fetchone()[0]
+        p_dup = self.x("INSERT INTO core.players(name, position_id, merged_into) VALUES ('Saka Dup', 3, %s) RETURNING id", (p_canon,)).fetchone()[0]
+        gk1 = self.x("INSERT INTO core.players(name, position_id) VALUES ('Raya', 11) RETURNING id").fetchone()[0]
         m1 = self.x(
             "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source) "
             "VALUES (%s, 2024, '2024-10-05', 'finished', %s, %s, 2, 1, 'opta') RETURNING id",
@@ -177,27 +211,42 @@ class LemSyncPgE2ETest(unittest.TestCase):
         ).fetchone()[0]
         self.x("INSERT INTO agg.shot_xg(season_id, match_id, shot_no, xg, model_id) VALUES (2024, %s, 1, 0.28, %s)", (m1, xm_id))
 
-        # Wire Opta provider_ids (pointing opta_p_dup to p_dup so merged_into -> p_canon is exercised!)
+        # Wire Opta provider_ids (both canonical op_saka_c and duplicate op_saka -> p_canon!)
         self.x(
             "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES "
             "('match', 'opta', 'om_1', %s, true), ('team', 'opta', 'ot_1', %s, true), ('team', 'opta', 'ot_2', %s, true), "
-            "('player', 'opta', 'op_saka', %s, true), ('player', 'opta', 'op_raya', %s, true)",
-            (m1, t1, t2, p_dup, gk1),
+            "('player', 'opta', 'op_saka', %s, true), ('player', 'opta', 'op_saka_c', %s, true), ('player', 'opta', 'op_raya', %s, true)",
+            (m1, t1, t2, p_dup, p_canon, gk1),
         )
 
         bundle = {
-            "shots": [{
-                "match_id": "om_1", "event_id": "ev_101", "player_id": "op_saka", "team_id": "ot_1", "gk_player_id": "op_raya",
-                "is_goal": True, "is_on_target": True, "is_blocked": False, "is_penalty": False,
-                "has_valid_xy": True, "has_gm_yz": True, "gk_ambiguous": False,
-                "xg_lem_v31": 0.44, "xg_lgbm_v31": 0.42, "xg_stack_v31": 0.43,
-                "psxg_lem_v31": 0.70, "psxg_place_v31": 0.68, "psxg_lgbm_v31": 0.69, "psxg_stack_v31": 0.69,
-            }],
-            "player_match": [{
-                "match_id": "om_1", "player_id": "op_saka", "n_actions": 62,
-                "epv_total": 0.55, "epv_arrival": 0.42, "epv_choice": 0.08, "epv_residual": 0.05,
-                "epv_non_shot_arrival": 0.19, "epv_def": 0.03,
-            }],
+            "shots": [
+                {
+                    "match_id": "om_1", "event_id": "ev_101", "player_id": "op_saka", "team_id": "ot_1", "gk_player_id": "op_raya",
+                    "is_goal": True, "is_on_target": True, "is_blocked": False, "is_penalty": False,
+                    "has_valid_xy": True, "has_gm_yz": True, "gk_ambiguous": False,
+                    "xg_lem_v31": 0.44, "xg_lgbm_v31": 0.42, "xg_stack_v31": 0.43,
+                    "psxg_lem_v31": 0.70, "psxg_place_v31": 0.68, "psxg_lgbm_v31": 0.69, "psxg_stack_v31": 0.69,
+                },
+                # Sentinel event_id=-1 must be discarded cleanly
+                {
+                    "match_id": "om_1", "event_id": -1, "player_id": "op_saka", "team_id": "ot_1",
+                    "is_goal": False, "is_on_target": False, "is_blocked": False, "is_penalty": False,
+                },
+            ],
+            "player_match": [
+                # Two merged Opta keys for Saka in the same match must aggregate instead of crashing!
+                {
+                    "match_id": "om_1", "player_id": "op_saka", "n_actions": 40,
+                    "epv_total": 0.35, "epv_arrival": 0.25, "epv_choice": 0.06, "epv_residual": 0.04,
+                    "epv_non_shot_arrival": 0.12, "epv_def": 0.02,
+                },
+                {
+                    "match_id": "om_1", "player_id": "op_saka_c", "n_actions": 22,
+                    "epv_total": 0.20, "epv_arrival": 0.17, "epv_choice": 0.02, "epv_residual": 0.01,
+                    "epv_non_shot_arrival": 0.07, "epv_def": 0.01,
+                },
+            ],
             "gk_match": [{
                 "match_id": "om_1", "gk_player_id": "op_raya", "n_shots_faced": 4, "n_goals_conceded": 1,
                 "psxg_sum": 1.65, "gk_psxg_net": 0.65, "gk_fisher_info_linear": 0.92, "gk_score_var_quad": 0.92,
@@ -207,13 +256,19 @@ class LemSyncPgE2ETest(unittest.TestCase):
                 "v10_mean": 0.042, "delta_k": 0.31, "epv_sum": 1.40, "epv_diff": 0.69,
                 "goals_for": 2, "goals_against": 1, "xg_for": 1.85, "xg_against": 0.95, "psxg_conceded": 1.65,
             }],
+            # Producer-exact Modal player_eb_v31 column names (matches, actions, arrival_eb_se_per_100, epv_eb_per_100)
             "player_eb": [{
-                "player_id": "op_saka", "n_matches": 1, "n_actions": 62,
-                "arrival_raw_per_100": 0.68, "arrival_eb_per_100": 0.52,
+                "player_id": "op_saka", "matches": 1, "actions": 62,
+                "arrival_raw_per_100": 0.68, "arrival_eb_per_100": 0.52, "arrival_eb_se_per_100": 0.09,
                 "choice_raw_per_100": 0.12, "choice_eb_per_100": 0.04,
                 "residual_raw_per_100": 0.08, "residual_eb_per_100": 0.02,
+                "epv_eb_per_100": 0.58,
                 "epv_non_shot_arrival_raw_per_100": 0.31, "epv_non_shot_arrival_eb_per_100": 0.24,
                 "epv_def_raw_per_100": 0.05, "epv_def_eb_per_100": 0.04,
+            }],
+            "lem_vaep_eb": [{
+                "split": "prod", "player_id": "op_saka", "n_spadl_actions": 260,
+                "lem_vaep_raw_per_100": 0.88, "lem_vaep_eb_per_100": 0.72,
             }],
         }
 
@@ -226,12 +281,30 @@ class LemSyncPgE2ETest(unittest.TestCase):
         self.assertEqual(res1["team_matches_loaded"], 1)
         self.assertEqual(res1["players_season_loaded"], 2)  # Saka + Raya GK
 
-        # Verify merged_into redirect resolved op_saka -> p_canon (NOT p_dup) and shot_no matched 1
+        # Verify merged_into redirect resolved op_saka -> p_canon (NOT p_dup), merged player_match summed to 62 actions,
+        # and real Modal columns (actions, matches, arrival_eb_se_per_100, lem_vaep_eb_per_100) populated cleanly!
         shot_pid, shot_no = self.x(
             "SELECT player_id, shot_no FROM agg.shot_lem_scores WHERE season_id = 2024 AND match_id = %s", (m1,)
         ).fetchone()
         self.assertEqual(shot_pid, p_canon)
         self.assertEqual(shot_no, 1)
+        self.assertEqual(
+            self.x("SELECT n_actions FROM agg.player_match_lem WHERE season_id = 2024 AND match_id = %s AND player_id = %s", (m1, p_canon)).fetchone()[0],
+            62,
+        )
+        n_m, n_a, se_a, n_spadl, vaep_eb = self.x(
+            "SELECT n_matches, n_actions, se_arrival::float8, n_spadl_actions, lem_vaep_eb_per_100::float8 "
+            "FROM agg.player_lem_season WHERE season_id = 2024 AND player_id = %s",
+            (p_canon,),
+        ).fetchone()
+        self.assertEqual((n_m, n_a, n_spadl), (1, 62, 260))
+        self.assertAlmostEqual(se_a, 0.09, places=5)
+        self.assertAlmostEqual(vaep_eb, 0.72, places=5)
+
+        # ON DELETE RESTRICT prevents accidental cascade wipe of sidecar tables via agg.lem_runs
+        with self.assertRaises(Exception):
+            with self.db.transaction():
+                self.x("DELETE FROM agg.lem_runs WHERE id = %s", (res1["run_id"],))
 
         # Live agg.shot_xg stayed completely untouched
         self.assertAlmostEqual(float(self.x("SELECT xg FROM agg.shot_xg WHERE season_id = 2024 AND match_id = %s", (m1,)).fetchone()[0]), 0.28, places=5)
@@ -332,6 +405,43 @@ class LemSyncPgE2ETest(unittest.TestCase):
             (p_canon,),
         ).fetchone()[0])
         self.assertAlmostEqual(arr_23, 0.61, places=5)
+
+        # Multi-split GK season reconciliation (G-11/M-8): second match in same season 2024 must sum BOTH matches!
+        m2 = self.x(
+            "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source) "
+            "VALUES (%s, 2024, '2024-10-12', 'finished', %s, %s, 1, 0, 'opta') RETURNING id",
+            (cs, t1, t2),
+        ).fetchone()[0]
+        self.x("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match', 'opta', 'om_2', %s, true)", (m2,))
+        split2_bundle = {
+            "gk_match": [{
+                "match_id": "om_2", "gk_player_id": "op_raya", "n_shots_faced": 6, "n_goals_conceded": 0,
+                "psxg_sum": 1.35, "gk_psxg_net": 1.35, "gk_fisher_info_linear": 1.08, "gk_score_var_quad": 1.08,
+            }],
+        }
+        lem_sync.ingest_lem_bundle(self.db, split2_bundle, split="dev2", gk_prior={"mu": 0.0, "tau2": 0.04}, now=now_t)
+        gk_sh_tot, gk_net_tot, gk_fi_tot = self.x(
+            "SELECT gk_shots_faced, gk_psxg_net::float8, gk_fisher_info_linear::float8 "
+            "FROM agg.player_lem_season WHERE season_id = 2024 AND player_id = %s",
+            (gk1,),
+        ).fetchone()
+        self.assertEqual(gk_sh_tot, 10)  # 4 (m1) + 6 (m2)
+        self.assertAlmostEqual(gk_net_tot, 2.00, places=5)  # 0.65 + 1.35
+        self.assertAlmostEqual(gk_fi_tot, 2.00, places=5)   # 0.92 + 1.08
+
+        # Duplicate canonical player_eb from merged Opta keys fails loudly instead of silently overwriting
+        with self.assertRaisesRegex(ValueError, "Duplicate canonical"):
+            lem_sync.ingest_lem_bundle(
+                self.db,
+                {
+                    "player_eb": [
+                        {"player_id": "op_saka", "season_id": 2024, "actions": 50, "matches": 1, "arrival_eb_per_100": 0.4},
+                        {"player_id": "op_saka_c", "season_id": 2024, "actions": 30, "matches": 1, "arrival_eb_per_100": 0.2},
+                    ]
+                },
+                split="dup_test",
+                now=now_t,
+            )
 
 
 if __name__ == "__main__":

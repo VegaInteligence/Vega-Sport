@@ -12,6 +12,7 @@ CREATE TABLE agg.lem_runs (
   status text NOT NULL CHECK (status IN ('running', 'published', 'superseded', 'failed')),
   source_uri text,
   config_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  critic_g3_passed boolean,
   gk_prior_mu real NOT NULL DEFAULT 0,
   gk_prior_tau2 real NOT NULL DEFAULT 0.01,
   shots_loaded integer NOT NULL DEFAULT 0,
@@ -47,7 +48,7 @@ CREATE TABLE agg.shot_lem_scores (
   psxg_place real,
   psxg_lgbm real,
   psxg_stack real,
-  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE CASCADE,
+  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE RESTRICT,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (season_id, match_id, provider_event_key)
 );
@@ -65,7 +66,7 @@ CREATE TABLE agg.player_match_lem (
   epv_residual real NOT NULL,
   epv_non_shot_arrival real NOT NULL,
   epv_def real NOT NULL,
-  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE CASCADE,
+  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE RESTRICT,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (season_id, match_id, player_id)
 );
@@ -83,7 +84,7 @@ CREATE TABLE agg.gk_match_lem (
   gk_psxg_net real NOT NULL,
   gk_fisher_info_linear real NOT NULL CHECK (gk_fisher_info_linear >= 0),
   gk_score_var_quad real NOT NULL CHECK (gk_score_var_quad >= 0),
-  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE CASCADE,
+  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE RESTRICT,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (season_id, match_id, gk_player_id)
 );
@@ -106,7 +107,7 @@ CREATE TABLE agg.team_match_lem (
   xg_for real NOT NULL,
   xg_against real NOT NULL,
   psxg_conceded real NOT NULL,
-  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE CASCADE,
+  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE RESTRICT,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (season_id, match_id, team_id)
 );
@@ -131,17 +132,21 @@ CREATE TABLE agg.player_lem_season (
   epv_def_raw_per_100 real NOT NULL,
   epv_def_eb_per_100 real NOT NULL,
   se_arrival real,
+  n_spadl_actions integer NOT NULL DEFAULT 0 CHECK (n_spadl_actions >= 0),
+  lem_vaep_raw_per_100 real,
+  lem_vaep_eb_per_100 real,
   gk_shots_faced integer NOT NULL DEFAULT 0,
   gk_psxg_net real,
   gk_fisher_info_linear real,
   gk_score_var_quad real,
   gk_theta_eb real,
   gk_gsax_eb real,
-  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE CASCADE,
+  run_id integer NOT NULL REFERENCES agg.lem_runs(id) ON DELETE RESTRICT,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (season_id, player_id, source)
 );
 CREATE INDEX player_lem_season_arrival ON agg.player_lem_season(season_id, arrival_eb_per_100 DESC);
+CREATE INDEX player_lem_season_vaep ON agg.player_lem_season(season_id, lem_vaep_eb_per_100 DESC NULLS LAST);
 
 -- Guard match_id references against tombstoned archive matches (141_archive_removal_guards.sql, §24).
 CREATE TRIGGER archive_removed_match_id
