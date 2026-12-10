@@ -2,8 +2,11 @@
 // Enforces an explicit HTTPS origin allowlist and rejects redirects to prevent SSRF.
 // Raster images only (no SVG, whatever the answer's type says), and a 2 MB cap held while
 // reading: the announced length first, then the bytes counted, never a whole body buffered.
+// A provider's portrait or crest is read from its copy on the API's origin, as the pages
+// show it (resolved-media.js), never from the provider.
 import { API_ORIGIN } from "../api-origin.js";
 import { resolveSiteUrl } from "../brand-config.js";
+import { directMediaCopy } from "../services/resolved-media.js";
 
 const IMAGE_TYPES = /^image\/(?:png|jpeg|webp|gif)$/;
 const RASTER_FORMATS = new Set(["png", "jpeg", "webp", "gif"]);
@@ -66,14 +69,18 @@ async function readCapped(response, max) {
   }
 }
 
-/** Fetches an allowlisted image and converts it to a bounded PNG data URL for Satori/next/og. */
+/** Fetches an allowlisted image and converts it to a bounded PNG data URL for Satori/next/og.
+ * Most portraits and crests of the API's data are on the provider's CDN: such an image is read
+ * from the API's copy of it, the same bytes named by their SHA-256 like the provider's file,
+ * and only that hash and the extension reach the address read. */
 export async function fetchCardImageDataUrl(
   url,
   { maxSide = 320, timeoutMs = 3000, env = process.env, fetcher = fetch } = {},
 ) {
-  if (!isAllowedCardImageUrl(url, env)) return null;
+  const address = directMediaCopy(url) || url;
+  if (!isAllowedCardImageUrl(address, env)) return null;
   try {
-    const response = await fetcher(url, {
+    const response = await fetcher(address, {
       signal: AbortSignal.timeout(timeoutMs),
       redirect: "error",
     });
