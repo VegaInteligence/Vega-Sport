@@ -177,8 +177,8 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "228_vega_lem_v31_sidecar.sql",
          # Lot C (Commercial B2B Scouting): Scouting Value Radar shadow tables (-- vega:online).
          "229_scouting_value_radar_shadow.sql",
-         # Lot D (Shadow Core Rankings): Score Vega v12 & League Levels v5 shadow tables (-- vega:online).
-         "230_score_v12_league_v5_shadow.sql",
+         # Lot D (Shadow Core Ranking): Score Vega v12 shadow tables (-- vega:online).
+         "230_score_v12_shadow.sql",
          # §92: what a match's forecast was published with (agg.match_forecast_terms, its archive guard and its read;
          # no other table changes; -- vega:online).
          "231_match_forecast_terms.sql"]

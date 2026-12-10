@@ -252,7 +252,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "227_ctthssm_shadow.sql",
                     "228_vega_lem_v31_sidecar.sql",
                     "229_scouting_value_radar_shadow.sql",
-                    "230_score_v12_league_v5_shadow.sql",
+                    "230_score_v12_shadow.sql",
                     "231_match_forecast_terms.sql")
 
 
