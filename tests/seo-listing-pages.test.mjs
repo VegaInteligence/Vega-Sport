@@ -22,6 +22,22 @@
 //     so is whether the id exists. Answering the directory's canonical would tell an engine, for the 5 minutes
 //     the page is kept, that this page is a copy of the directory. Expected: its own canonical then; the
 //     directory's canonical only when the catalogue was read and does not hold the id.
+// Found by the review of 10 December 2026 (every competition's page rendered on the branch's build):
+//  L9 The server took the manifest's 145 competitions for the catalogue, but the page only opens a competition
+//     the season holds, a cup the cup index answers to by its canonical id, or the World Cup. 22 addresses of
+//     the sitemap (UEFA Euro, l_v0000339…) carried a title of their own over « Compétition inconnue ou
+//     indisponible ». Expected: the server's catalogue is the page's (the same mergeCupCatalog and
+//     findCompetition): such an id has no name, the directory's canonical, and leaves the sitemap; a manifest
+//     that gives no chunks for the season, or a cup index that could not be read, proves nothing against an id.
+//  L10 « Classement » was promised for every competition; cups, super cups and friendlies have no table (59
+//     pages of 145 show one). Expected: the standings wording only where the page itself asks for a table
+//     (SPORTSCORE_LEAGUES); elsewhere « Matchs et résultats », and no « clubs » for national teams' competitions.
+//  L11 Three « Premier League », three « Serie A »: the same title for different pages. Expected: the country
+//     in the page's language after a name another competition of the catalogue shares; nothing after a unique one.
+//  L12 A nation's name: the home nations stayed in English in six languages (their code is not a region's), a
+//     team of the past took its successor's name outside French (West Germany → « Germany », the same title as
+//     Germany's page), and the region table names DR Congo « Congo - Kinshasa ». Expected: the site's own names
+//     for the home nations, a past team's own name, « DR Congo » as football says it; no two teams one title.
 //  L7 A competition or a nation must not become « an entity page » for the bars (routeEntitySegment): only a
 //     player's, a club's and a match's page are, and the phone's top bar depends on it.
 import test from "node:test";
@@ -33,9 +49,12 @@ import { publicPathname, routeEntitySegment } from "../dashboard/frontend/src/se
 import {
   buildSitemapEntries,
   listingCanonical,
+  listingDetails,
   listingMetadata,
   listingName,
+  sitemapCompetitions,
 } from "../dashboard/frontend/src/server/seo.js";
+import { SPORTSCORE_LEAGUES } from "../dashboard/frontend/src/services/sportscore-standings.js";
 
 const SITE = "https://vegasport.vercel.app";
 const LANGS = ["fr", "en", "es", "de", "it", "nl", "pt", "ru"];
@@ -174,4 +193,111 @@ test("SEO-L8: a catalogue that could not be read never makes a page a copy of th
   // No id, or another kind: the directory, or nothing.
   assert.equal(listingCanonical("competitions", "", read), "/competitions");
   assert.equal(listingCanonical("clubs", "t_486gYN", read), null);
+});
+
+// The live shapes, cut down (manifest of 10 December 2026; /api/cup-index?kind=supplemental).
+const SEASON = "2026/2027";
+const CATALOGUE = {
+  seasons: [
+    { id: SEASON, chunks: [{ leagueId: "l_3FJFUl" }, { leagueId: "l_4WFCIZ" }, { leagueId: "l_2Mh0jT" }, { leagueId: "l_v0000180" }] },
+    { id: "2025/2026", chunks: [{ leagueId: "l_v0000339" }] },
+  ],
+  competitions: [
+    { id: "l_3FJFUl", name: "Ligue 1", country: "FRA" },
+    { id: "l_4WFCIZ", name: "Premier League", country: "ENG" },
+    { id: "l_2Mh0jT", name: "Premier League", country: "RUS" },
+    { id: "l_v0000180", name: "Coupe de France", country: "FRA" },
+    { id: "l_v0000339", name: "UEFA Euro", country: "UEFA" }, // no chunk this season, no cup answers to it
+    { id: "l_v0000089", name: "Copa del Rey", country: "ESP" }, // no chunk: the cup index answers to it
+    { id: "l_1XLtP0", name: "World Cup", country: "INT" }, // no chunk: the World Cup always opens
+  ],
+};
+const CUPS = {
+  meta: {},
+  competitions: [
+    { name: "Copa del Rey", folder: "ESP_CUP_copa-del-rey", season: SEASON, tables: { results: { rows: 134 }, fixtures: { rows: 34 } }, country_code: "ESP", competition_id: "l_v0000089" },
+  ],
+};
+const withCups = { state: { season: SEASON }, resources: { manifest: CATALOGUE, "supplemental-cup-index": CUPS } };
+
+test("SEO-L9: the server's catalogue is the one the page can open", () => {
+  assert.equal(listingName("competitions", "l_3FJFUl", withCups), "Ligue 1");
+  assert.equal(listingName("competitions", "l_v0000089", withCups), "Copa del Rey", "a cup by its canonical id, under the manifest's name");
+  assert.equal(listingName("competitions", "l_1XLtP0", withCups), "World Cup");
+  assert.equal(listingName("competitions", "l_v0000339", withCups), null, "no chunk this season, no cup: the page says unknown");
+  assert.equal(listingCanonical("competitions", "l_v0000339", withCups), "/competitions");
+  assert.equal(listingCanonical("competitions", "l_v0000089", withCups), "/competitions?id=l_v0000089");
+  assert.equal(listingCanonical("competitions", "l_1XLtP0", withCups), "/competitions?id=l_1XLtP0");
+  assert.deepEqual(
+    sitemapCompetitions(CATALOGUE, SEASON, { supplemental: CUPS }).map((c) => c.id),
+    ["l_3FJFUl", "l_4WFCIZ", "l_2Mh0jT", "l_v0000180", "l_v0000089", "l_1XLtP0"],
+  );
+  // The cup index could not be read: nothing is proved against an id the season does not hold.
+  const noCups = { state: { season: SEASON }, resources: { manifest: CATALOGUE } };
+  assert.equal(listingName("competitions", "l_v0000089", noCups), null);
+  assert.equal(listingCanonical("competitions", "l_v0000089", noCups), "/competitions?id=l_v0000089");
+  assert.equal(listingName("competitions", "l_3FJFUl", noCups), "Ligue 1");
+  assert.ok(sitemapCompetitions(CATALOGUE, SEASON, {}).some((c) => c.id === "l_v0000339"), "unread: the sitemap keeps what it had");
+  // A manifest that gives no chunks for the season cannot tell: every competition it names is kept.
+  const noSeasons = { state: { season: SEASON }, resources: { manifest: { competitions: CATALOGUE.competitions }, "supplemental-cup-index": CUPS } };
+  assert.equal(listingName("competitions", "l_v0000339", noSeasons), "UEFA Euro");
+  assert.equal(sitemapCompetitions({ competitions: CATALOGUE.competitions }, SEASON, { supplemental: CUPS }).length, 7);
+  assert.deepEqual(sitemapCompetitions(null, SEASON, {}), []);
+});
+
+test("SEO-L10: standings are promised only where the page asks for a table", () => {
+  assert.ok(SPORTSCORE_LEAGUES.l_3FJFUl && !SPORTSCORE_LEAGUES.l_v0000180, "the fixture's premise");
+  assert.equal(listingDetails("competitions", "l_3FJFUl", withCups, "fr").standings, true);
+  assert.equal(listingDetails("competitions", "l_v0000180", withCups, "fr").standings, false);
+  const word = { fr: "classement", en: "standings", es: "clasificación", de: "tabelle", it: "classifica", nl: "stand", pt: "classificação", ru: "таблица" };
+  const clubs = { fr: "clubs", en: "clubs", es: "clubes", de: "klubs", it: "club", nl: "clubs", pt: "clubes", ru: "клубы" };
+  const titles = new Set();
+  for (const lang of LANGS) {
+    const league = listingMetadata("competitions", "l_3FJFUl", "Ligue 1", lang, { standings: true });
+    const cup = listingMetadata("competitions", "l_v0000180", "Coupe de France", lang, { standings: false });
+    const plain = listingMetadata("competitions", "l_v0000180", "Coupe de France", lang);
+    assert.ok(league.title.toLowerCase().includes(word[lang]), `${lang}: ${league.title}`);
+    assert.ok(league.description.toLowerCase().includes(word[lang]), `${lang}: ${league.description}`);
+    for (const text of [cup.title, cup.description, plain.title, plain.description]) {
+      assert.ok(!text.toLowerCase().includes(word[lang]), `${lang}: « ${text} » promises a table`);
+      assert.ok(!text.toLowerCase().split(/[^\p{L}]+/u).includes(clubs[lang]), `${lang}: « ${text} » promises clubs`);
+    }
+    assert.ok(cup.title.startsWith("Coupe de France — ") && cup.description.includes("Coupe de France"), lang);
+    titles.add(cup.title);
+  }
+  assert.equal(titles.size, LANGS.length, "one wording per language");
+});
+
+test("SEO-L11: a name two competitions share carries its country", () => {
+  assert.equal(listingDetails("competitions", "l_3FJFUl", withCups, "en").qualifier, null);
+  assert.equal(listingDetails("competitions", "l_4WFCIZ", withCups, "en").qualifier, "England");
+  assert.equal(listingDetails("competitions", "l_4WFCIZ", withCups, "fr").qualifier, "Angleterre");
+  assert.equal(listingDetails("competitions", "l_2Mh0jT", withCups, "de").qualifier, "Russland");
+  const english = listingMetadata("competitions", "l_4WFCIZ", "Premier League", "en", listingDetails("competitions", "l_4WFCIZ", withCups, "en"));
+  const russian = listingMetadata("competitions", "l_2Mh0jT", "Premier League", "en", listingDetails("competitions", "l_2Mh0jT", withCups, "en"));
+  assert.ok(english.title.startsWith("Premier League (England) — "), english.title);
+  assert.ok(russian.title.startsWith("Premier League (Russia) — "), russian.title);
+  assert.notEqual(english.title, russian.title);
+  assert.notEqual(english.description, russian.description);
+  assert.equal(english.alternates.canonical, "/competitions?id=l_4WFCIZ");
+  // Nothing known about the id: no qualifier, no table.
+  assert.deepEqual(listingDetails("competitions", "l_000000", withCups, "en"), { standings: false, qualifier: null });
+  assert.deepEqual(listingDetails("nations", "t_486gYN", withCups, "en"), { standings: false, qualifier: null });
+});
+
+test("SEO-L12: a nation's name in the page's language; no two teams one title", () => {
+  const shown = (name, lang) => listingMetadata("nations", "t_000001", name, lang).title.split(" — ")[0];
+  const england = { fr: "Angleterre", en: "England", es: "Inglaterra", de: "England", it: "Inghilterra", nl: "Engeland", pt: "Inglaterra", ru: "Англия" };
+  const congo = { fr: "RD Congo", en: "DR Congo", es: "RD Congo", de: "DR Kongo", it: "RD Congo", nl: "DR Congo", pt: "RD Congo", ru: "ДР Конго" };
+  for (const lang of LANGS) {
+    assert.equal(shown("England", lang), england[lang], lang);
+    assert.equal(shown("Congo DR", lang), congo[lang], lang);
+    assert.equal(shown("West Germany", lang), lang === "fr" ? "Allemagne de l’Ouest" : "West Germany", lang);
+    assert.equal(shown("Soviet Union", lang), lang === "fr" ? "URSS" : "Soviet Union", lang);
+    const teams = ["Germany", "West Germany", "East Germany", "Russia", "Soviet Union", "Czech Republic", "Czechoslovakia", "Netherlands", "Dutch East Indies", "Congo DR", "Zaire"];
+    assert.equal(new Set(teams.map((name) => shown(name, lang))).size, teams.length, `${lang}: ${teams.map((name) => shown(name, lang)).join(", ")}`);
+  }
+  assert.equal(shown("Northern Ireland", "de"), "Nordirland");
+  assert.equal(shown("Scotland", "es"), "Escocia");
+  assert.equal(shown("Wales", "it"), "Galles");
 });
