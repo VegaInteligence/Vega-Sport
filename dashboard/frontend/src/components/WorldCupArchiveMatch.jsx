@@ -16,6 +16,7 @@ import {
   stageLabel,
   useWorldCupMatch,
 } from "../services/worldcup-matches.js";
+import { creditHref } from "../services/worldcup-credit.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeCountry } from "../i18n/countries.js";
 import {
@@ -210,6 +211,8 @@ export default function WorldCupArchiveMatch({ matchKey }) {
     timeZone: "UTC",
   });
   const wcTitle = td("match.wcm.worldCupEdition", { edition });
+  // The source's address comes from the API's data: a link only to GitHub over https.
+  const source = creditHref(match.credit?.url);
   return (
     <div className="wcm">
       <nav className="wcm-crumb" aria-label={td("match.wcm.breadcrumbAria")}>
@@ -342,7 +345,7 @@ export default function WorldCupArchiveMatch({ matchKey }) {
       {match.credit && (
         <p className="wcm-credit">
           {td("match.wcm.creditLead")}{" "}
-          <a href={match.credit.url}>The Fjelstul World Cup Database</a>, © 2023
+          {source ? <a href={source}>The Fjelstul World Cup Database</a> : "The Fjelstul World Cup Database"}, © 2023
           Joshua C. Fjelstul, Ph.D., {td("match.wcm.creditLicense")}{" "}
           <a href="https://creativecommons.org/licenses/by-sa/4.0/legalcode">
             CC-BY-SA 4.0
