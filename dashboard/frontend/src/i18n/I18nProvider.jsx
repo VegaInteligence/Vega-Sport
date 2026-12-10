@@ -1,5 +1,5 @@
 "use client";
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, use, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_LANGUAGE,
   LANG_ASK_COOKIE,
@@ -54,6 +54,19 @@ const fallbackContext = {
 };
 
 const I18nContext = createContext(fallbackContext);
+
+// The browser has one page: the engine's language is the process's (setActiveLocale). A server renders pages in
+// several languages at once and streams them: there the engine (numbers, dates, its t()) reads the language of
+// the page being rendered from this context, so the server writes « 84.1 » where the browser will (an English
+// page was served « 84,1 »: React #418). Outside a render `use` throws, and the engine falls back to the process.
+if (typeof window === "undefined" && !globalThis.__vegaRenderLanguage) {
+  globalThis.__vegaRenderLanguage = Object.freeze({
+    current() {
+      const value = use(I18nContext);
+      return value && value !== fallbackContext ? { lang: value.lang, messages: value.messages } : null;
+    },
+  });
+}
 
 function languageCookie(name) {
   if (typeof document === "undefined" || !document.cookie) return null;

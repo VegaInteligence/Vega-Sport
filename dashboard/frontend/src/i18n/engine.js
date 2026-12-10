@@ -16,17 +16,31 @@ const listeners = new Set();
 
 export { loadExtraMessages };
 
+// On the server, the language of the page being rendered: the language provider installs a reader of its own
+// context (src/i18n/I18nProvider.jsx), so every part of a page, resumed whenever its data arrives, reads its page's
+// language, whatever else the process renders meanwhile. Null in the browser, outside a render (the reader can
+// only read during one) and above the provider. Failure modes R1-R5: tests/render-language.test.mjs.
+const rendering = () => {
+  const read = globalThis.__vegaRenderLanguage?.current;
+  if (typeof read !== "function") return null;
+  try {
+    return read() ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export function getActiveLanguage() {
-  return activeLanguage;
+  return rendering()?.lang || activeLanguage;
 }
 
 export function activeLocale() {
-  return localeOf(activeLanguage);
+  return localeOf(getActiveLanguage());
 }
 globalThis.__vegaActiveLocale = activeLocale;
 
 export function getActiveMessages() {
-  return activeMessages;
+  return rendering()?.messages || activeMessages;
 }
 
 export function setActiveLocale(lang, messages) {
@@ -82,8 +96,8 @@ export async function loadMessages(lang) {
   return merged;
 }
 
-export function translate(messages, key, vars, lang = activeLanguage) {
-  const dict = messages || activeMessages || frCoreMessages;
+export function translate(messages, key, vars, lang = getActiveLanguage()) {
+  const dict = messages || getActiveMessages() || frCoreMessages;
   const raw =
     dict[key] ??
     getCachedExtra(lang)?.[key] ??
@@ -97,7 +111,7 @@ export function translate(messages, key, vars, lang = activeLanguage) {
 }
 
 export function t(key, vars) {
-  return translate(activeMessages, key, vars);
+  return translate(getActiveMessages(), key, vars);
 }
 
 const numberFormatters = new Map();
@@ -105,7 +119,7 @@ function numberFormatKey(locale, options) {
   if (!options) return locale;
   return `${locale}|${options.style ?? ""}|${options.currency ?? ""}|${options.notation ?? ""}|${options.signDisplay ?? ""}|${options.useGrouping ?? ""}|${options.minimumFractionDigits ?? ""}|${options.maximumFractionDigits ?? ""}|${options.minimumIntegerDigits ?? ""}`;
 }
-export function formatLocaleNumber(value, lang = activeLanguage, options = {}) {
+export function formatLocaleNumber(value, lang = getActiveLanguage(), options = {}) {
   const num = Number(value);
   if (!Number.isFinite(num)) return "—";
   const locale = localeOf(lang);
@@ -118,7 +132,7 @@ export function formatLocaleNumber(value, lang = activeLanguage, options = {}) {
   return fmt.format(num);
 }
 
-export function formatLocalePercent(value, lang = activeLanguage, digits = 1) {
+export function formatLocalePercent(value, lang = getActiveLanguage(), digits = 1) {
   const num = Number(value);
   if (!Number.isFinite(num)) return "—";
   return formatLocaleNumber(num / 100, lang, {
@@ -135,7 +149,7 @@ function dateFormatKey(locale, options) {
 }
 export function formatLocaleDate(
   value,
-  lang = activeLanguage,
+  lang = getActiveLanguage(),
   options = { day: "numeric", month: "short", year: "numeric", timeZone: "Europe/Paris" },
 ) {
   if (!value || Number.isNaN(Date.parse(value))) return "—";
@@ -151,12 +165,12 @@ export function formatLocaleDate(
 
 /** A country's name from the site's own table, not the runtime's Intl data, which differs between the server and the
  * browsers (GH #443). */
-export function formatRegionName(iso2, lang = activeLanguage) {
+export function formatRegionName(iso2, lang = getActiveLanguage()) {
   if (typeof iso2 !== "string" || !/^[A-Za-z]{2}$/.test(iso2.trim())) return "";
   return regionName(iso2, lang) || iso2.trim().toUpperCase();
 }
 
-export function languageMeta(lang = activeLanguage) {
+export function languageMeta(lang = getActiveLanguage()) {
   return LANGUAGE_META[normalizeLanguage(lang) || DEFAULT_LANGUAGE];
 }
 
@@ -165,7 +179,7 @@ export function pluralKey(base, count) {
 }
 
 /** Locale-aware ordinal (1er/2e, 1st/2nd/3rd/4th, 1º, 1., 1e, 1-е). */
-export function formatOrdinal(value, lang = activeLanguage) {
+export function formatOrdinal(value, lang = getActiveLanguage()) {
   const n = Number(value);
   if (!Number.isFinite(n)) return "";
   const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
