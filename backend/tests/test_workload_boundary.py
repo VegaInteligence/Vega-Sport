@@ -249,7 +249,7 @@ class BoundaryCoversTheRolesTest(unittest.TestCase):
         self.assertEqual(readers, {"ssm", "secretsmanager"})
         for service in readers:
             self.assertEqual(decision(bounds, "kms:Decrypt", KEY, {"kms:ViaService": services[service]}), "allow", service)
-        for context in ({}, {"kms:ViaService": f"s3.{REGION}.amazonaws.com"}, {"kms:ViaService": f"ssm.us-east-1.amazonaws.com"}):
+        for context in ({}, {"kms:ViaService": f"s3.{REGION}.amazonaws.com"}, {"kms:ViaService": "ssm.us-east-1.amazonaws.com"}):
             self.assertEqual(decision(bounds, "kms:Decrypt", KEY, context), "implicit", context)
         kms = [s for s in bounds if any(a.lower().startswith("kms:") for a in s.actions)]
         self.assertEqual([a for s in kms for a in s.actions], ["kms:Decrypt"], "kms:Decrypt alone, in one statement")

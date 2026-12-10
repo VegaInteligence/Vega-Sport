@@ -109,6 +109,26 @@ Phase 1, the boundary on every role (once, the owner, in this order):
 
    Something refused: the workload needs a right the boundary lacks; add it to `WorkloadBoundary` and deploy this stack, and the workload's next run has it. Phase 2 follows only once this check prints nothing.
 
+Phase 2, the lock (once, the owner, only after phase 1's check printed nothing): deploy `vega-v2-deploy-roles` from the change that adds `CloudFormationRoles` (the command above), with no Deploy running (the role's rights on the stacks' roles move from its inline policy to that managed policy). From then on `vega-v2-cloudformation` creates a role, puts a policy on it or sets its boundary only with `vega-v2-workload-boundary`, attaches no managed policy but `AmazonECSTaskExecutionRolePolicy` and only to a role that carries it, never takes the boundary off nor edits the boundary policy (explicit denies, whatever another statement allows); `vega-v2-deploy` can change nothing of `vega-v2-deploy-roles` (it still reads its outputs). Never before the check: a role without the boundary could then take no new policy, and an update that gives a role the boundary and then fails could not be rolled back (taking it off is refused), the stack left `UPDATE_ROLLBACK_FAILED`. No Deploy needs this update, and none is held back by it. Check (read-only; the lines print, in order, `explicitDeny` three times, `implicitDeny`, `explicitDeny`, `explicitDeny`, `allowed`, `explicitDeny`, `allowed`):
+
+```sh
+cfn=arn:aws:iam::361769570630:role/vega-v2-cloudformation; deploy=arn:aws:iam::361769570630:role/vega-v2-deploy
+boundary=arn:aws:iam::361769570630:policy/vega-v2-workload-boundary; admin=arn:aws:iam::aws:policy/AdministratorAccess
+role=arn:aws:iam::361769570630:role/vega-v2-api-SimulatedRole; roles_stack=arn:aws:cloudformation:us-east-2:361769570630:stack/vega-v2-deploy-roles/00000000-0000-0000-0000-000000000000
+sim() { aws iam simulate-principal-policy --profile statarena --query 'EvaluationResults[].EvalDecision' --output text "$@"; }
+sim --policy-source-arn $cfn --action-names iam:CreateRole --resource-arns $role --context-entries ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$admin,ContextKeyType=string
+sim --policy-source-arn $cfn --action-names iam:PutRolePolicy --resource-arns $role --context-entries ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$admin,ContextKeyType=string
+sim --policy-source-arn $cfn --action-names iam:AttachRolePolicy --resource-arns $role --context-entries ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$admin,ContextKeyType=string ContextKeyName=iam:PolicyARN,ContextKeyValues=$admin,ContextKeyType=string
+sim --policy-source-arn $cfn --action-names iam:AttachRolePolicy --resource-arns $role --context-entries ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$boundary,ContextKeyType=string ContextKeyName=iam:PolicyARN,ContextKeyValues=$admin,ContextKeyType=string
+sim --policy-source-arn $cfn --action-names iam:DeleteRolePermissionsBoundary --resource-arns $role --context-entries ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$boundary,ContextKeyType=string
+sim --policy-source-arn $cfn --action-names iam:CreatePolicyVersion --resource-arns $boundary
+sim --policy-source-arn $cfn --action-names iam:CreateRole --resource-arns $role --context-entries ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$boundary,ContextKeyType=string
+sim --policy-source-arn $deploy --action-names cloudformation:UpdateStack --resource-arns $roles_stack
+sim --policy-source-arn $deploy --action-names cloudformation:DescribeStacks --resource-arns $roles_stack
+```
+
+Whatever the phase: a template that makes a role without the boundary, gives it another or none, attaches another managed policy or takes the boundary off fails the tests first (`backend/tests/test_workload_boundary.py`, `backend/tests/test_boundary_lock.py`) and, after phase 2, its stack update; a right a role needs goes into `WorkloadBoundary`, and the owner deploys this stack before the Deploy that brings the role or the right.
+
 #### Spend alerts (`budget.yaml`, stack `vega-v2-budget`)
 
 The owner deploys it once with his own credentials (the workflow's roles have no billing permission, and `deploy.sh` never touches it): a monthly cost budget of $150 (the steady-state estimate below is $90–105, backfill off) that mails at 50, 80 and 100 % of the actual spend and when the forecast passes 100 %, and Cost Anomaly Detection that mails once a day an anomaly of $10 or more. Changing `MonthlyBudget` alone updates in place (only recipient changes require raising `Revision`). Budgets without actions and anomaly detection are free. The address is a parameter, never in the repository. The account allows one services anomaly monitor, and Cost Explorer may have created one already: list it first, and pass its ARN if there is one.
