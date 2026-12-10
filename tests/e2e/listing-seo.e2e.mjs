@@ -40,6 +40,9 @@
 //     does): the tab's title and the canonical name the one shown; back, the document's own return.
 //  P13 What the titles say, served in French unless noted: a league « Classement », a cup « Matchs et résultats »
 //     and no « Classement » (L10), a shared name its country (L11), England in Spanish « Inglaterra » (L12).
+//  P14 A team of the past (West Germany): titled by its own name in French and in English (L12), and its drawn
+//     page holds no « NaN » (its header read the Elo history where a figure was expected: « Vega Elo NaN »,
+//     seen on 10 December 2026 for every nation the season does not rank).
 //  X1 No page error in the whole run. Console errors are kept in the evidence, not judged.
 //
 // Run (NEXT_PUBLIC_API_ORIGIN = the public API at build time):
@@ -90,6 +93,7 @@ const olderEdition = (manifest.seasons || []).find((item) => item.id !== season 
 const SAMPLES = { league: "l_3FJFUl", cup: "l_v0000180", shared: "l_4WFCIZ" };
 const sampleName = (id) => catalogue.find((c) => c.id === id)?.name || null;
 const england = nations.find((n) => n.name === "England") || null;
+const pastTeam = nations.find((n) => n.name === "West Germany") || null;
 const FRENCH_HEADINGS = ["Joueur de la saison", "Équipe de la journée", "Prochains matchs", "Derniers résultats"];
 const UNKNOWN = "Compétition inconnue";
 const inputs = {
@@ -97,7 +101,7 @@ const inputs = {
   nation: { id: nationId, name: nation?.name },
   season,
   olderEdition,
-  samples: { ...Object.fromEntries(Object.entries(SAMPLES).map(([key, id]) => [key, { id, name: sampleName(id) }])), england: england?.id || null },
+  samples: { ...Object.fromEntries(Object.entries(SAMPLES).map(([key, id]) => [key, { id, name: sampleName(id) }])), england: england?.id || null, pastTeam: pastTeam?.id || null },
 };
 
 const head = (html) => ({
@@ -379,6 +383,27 @@ try {
         !/classement|clubs/i.test(`${cup.title} ${cup.description}`) &&
         Boolean(shared.title?.startsWith(`${sampleName(SAMPLES.shared)} (Angleterre) — `)) &&
         Boolean(englandEs?.title?.startsWith("Inglaterra — ")),
+    );
+  }
+  {
+    const route = pastTeam ? `/nations?id=${pastTeam.id}` : null;
+    const run = route ? await visit("P14", route, { names: ["Allemagne de l’Ouest"], shot: true }) : null;
+    const english = route ? await served(route, "en") : null;
+    const page = route ? await newPage("P14-text") : null;
+    let text = "";
+    if (page) {
+      await page.goto(base + route, { waitUntil: "load" });
+      await page.locator(".nation-page h1").first().waitFor({ state: "visible", timeout: 30000 }).catch(() => {});
+      await page.waitForTimeout(2500);
+      text = await page.locator(".nation-page").first().innerText().catch(() => "");
+      await page.context().close();
+    }
+    const nan = text.split("\n").filter((line) => /\bNaN\b/.test(line));
+    check(
+      "P14",
+      "A team of the past: its own name in the French and the English title; no « NaN » on its drawn page",
+      { route, french: run?.served.title || null, english: english?.title || null, drawn: run?.drawn.nation || null, textLength: text.length, nan, errors: run?.errors || [] },
+      Boolean(route) && run.errors.length === 0 && Boolean(run.served.title?.startsWith("Allemagne de l’Ouest — ")) && Boolean(english.title?.startsWith("West Germany — ")) && text.length > 200 && nan.length === 0,
     );
   }
 } catch (error) {
