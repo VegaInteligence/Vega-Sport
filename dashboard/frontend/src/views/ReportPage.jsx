@@ -11,6 +11,7 @@ import { useResource } from "../services/resources.js";
 import {
   reportImageUrl,
   reportSlug,
+  reportUrl,
   REPORT_TITLES,
 } from "../services/reports.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -30,9 +31,7 @@ export default function ReportPage() {
   const resource = useResource(
     `report:${id}:${season}`,
     () =>
-      fetch(
-        `/api/rapport?${new URLSearchParams({ id, ...(season ? { season } : {}) })}`,
-      ).then((r) =>
+      fetch(reportUrl(id, season)).then((r) =>
         r.ok
           ? r.json()
           : Promise.reject(

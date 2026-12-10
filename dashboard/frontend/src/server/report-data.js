@@ -7,6 +7,8 @@ import { API_ORIGIN } from "../api-origin.js";
 import { edgeKeyHeaders } from "./api-edge-key.js";
 import { upstreamFetch } from "./bun-proxy.js";
 import { careerMoves } from "../services/career-moves.js";
+import { reportImageUrl, reportUrl } from "../services/reports.js";
+import { SUPPORTED_LANGUAGES } from "../i18n/config.js";
 
 const ID = { player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/, club: /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/, match: /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/ };
 const SEASON = /^\d{4}\/\d{4}$/;
@@ -248,22 +250,82 @@ export async function apiGet(path, params = {}, { fetchImpl = fetch, timeout = 1
   return response.json();
 }
 
+// The query of each route, its parameters in the order the site writes them (services/reports.js).
+const QUERY = { report: ["id", "season"], image: ["id", "n", "season", "lang"] };
+
+/** A report route's query as the site writes it (services/reports.js), or null (400): a parameter
+ * the site does not send, one given twice or out of order, a value spelled otherwise (another
+ * encoding: each spelling would be a new copy in the CDN's cache), an image's n other than 1 to 6,
+ * a language other than the site's eight. Whether the id and the season exist is the loader's to
+ * say (404). */
+export function reportQuery(url, route) {
+  const order = QUERY[route];
+  if (!order) return null;
+  let last = -1;
+  for (const key of url.searchParams.keys()) {
+    const at = order.indexOf(key);
+    if (at <= last) return null;
+    last = at;
+  }
+  const id = url.searchParams.get("id") ?? "", season = url.searchParams.get("season");
+  if (route === "report") return written(url, reportUrl(id, season)) ? { id, season } : null;
+  const n = url.searchParams.get("n") ?? "", lang = url.searchParams.get("lang");
+  if (!/^[1-6]$/.test(n) || (lang !== null && !SUPPORTED_LANGUAGES.includes(lang))) return null;
+  return written(url, reportImageUrl(id, Number(n), season, lang)) ? { id, n: Number(n), season, lang } : null;
+}
+
+// The site writes a season's slash %2F (URLSearchParams); a link written by hand may keep it whole.
+function written(url, address) {
+  const search = address.slice(address.indexOf("?"));
+  return url.search === search || url.search === search.replace("%2F", "/");
+}
+
+/** The seasons the site publishes (the manifest's), read at most every ten minutes per process and
+ * reader. A manifest without any is not kept: the next report asks again. */
+const SEASONS_TTL_MS = 10 * 60_000;
+const seasonsRead = new WeakMap();
+export function publishedSeasons(get = apiGet, now = Date.now()) {
+  const kept = seasonsRead.get(get);
+  if (kept && now - kept.at < SEASONS_TTL_MS) return kept.seasons;
+  const seasons = Promise.resolve(get("/api/dashboard/manifest")).then((manifest) => {
+    const ids = new Set((manifest?.seasons || []).map((entry) => entry?.id).filter((id) => SEASON.test(id || "")));
+    if (!ids.size) throw new Error("API manifest without seasons");
+    return ids;
+  });
+  seasonsRead.set(get, { at: now, seasons });
+  seasons.catch(() => {
+    if (seasonsRead.get(get)?.seasons === seasons) seasonsRead.delete(get);
+  });
+  return seasons;
+}
+
+// The read of each kind that says whether the entity exists: one row, and a 404 the API's CDN keeps
+// a minute for an id it does not know. Nothing heavier is read before it.
+const ENTITY = { player: (id) => `/api/players/${id}`, club: (id) => `/api/teams/${id}`, match: (id) => `/api/matches/${id}` };
+
 const quiet = (promise) => promise.catch(() => null);
 
-export async function loadReport(id, { season, get = apiGet, today = new Date() } = {}) {
+/** A report, or null (404) for an id of no kind, a season the site does not publish or an entity the
+ * API does not know: the season is checked first, then the entity is read, and only then the rest. */
+export async function loadReport(id, { season = null, get = apiGet, today = new Date() } = {}) {
   const kind = reportKind(id);
   if (!kind) return null;
-  const s = SEASON.test(season || "") ? season : currentSeason(today);
+  let s = currentSeason(today);
+  if (season != null) {
+    if (!SEASON.test(season) || !(await publishedSeasons(get)).has(season)) return null;
+    s = season;
+  }
+  const entity = await get(ENTITY[kind](id));
+  if (!entity) return null;
   if (kind === "player") {
-    const [read, power, profile, values, transfers] = await Promise.all([
+    const [read, power, values, transfers] = await Promise.all([
       get("/api/read/player", { season: s, player: id, leagues: "all", detail: "summary", limit: "100" }),
       quiet(get("/api/rankings/level/player", { season: s, player: id })),
-      quiet(get(`/api/players/${id}`)),
       quiet(get("/api/player-market-values", { id })),
       quiet(get(`/api/players/${id}/transfers`)),
     ]);
     if (!read) return null;
-    return buildPlayerReport({ id, season: s, read, power, profile, values, transfers }, today);
+    return buildPlayerReport({ id, season: s, read, power, profile: entity, values, transfers }, today);
   }
   if (kind === "club") {
     const [read, clubs] = await Promise.all([
@@ -283,13 +345,11 @@ export async function loadReport(id, { season, get = apiGet, today = new Date() 
     return buildClubReport({ id, season: s, read, clubs, projection,
       forecasts: Object.fromEntries(unread.map((f, i) => [f.id, forecasts[i]]).filter(([, f]) => f)) }, today);
   }
-  const [match, stats, grades, live] = await Promise.all([
-    get(`/api/matches/${id}`),
+  const [stats, grades, live] = await Promise.all([
     quiet(get(`/api/matches/${id}/stats`)),
     quiet(get("/api/rankings/match", { match: id })),
     quiet(get("/api/forecasts/live", { match: id })),
   ]);
-  if (!match) return null;
   const forecast = live?.points?.length ? null : await quiet(get("/api/forecasts/match", { match: id }));
-  return buildMatchReport({ id, match, stats, grades, live, forecast }, today);
+  return buildMatchReport({ id, match: entity, stats, grades, live, forecast }, today);
 }

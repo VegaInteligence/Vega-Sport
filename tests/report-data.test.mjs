@@ -120,6 +120,9 @@ test("GH139-h/i: the club report's next matches take their forecast from the clu
         asked.push(params.match);
         return shares[params.match] && { match: params.match, forecast: { ...shares[params.match], homeGoals: 1.6, awayGoals: 1, score: [1, 0] } };
       }
+      // A season the site publishes and a club the API knows (report-endpoints.test.mjs: S1, E1).
+      if (path === "/api/dashboard/manifest") return { seasons: [{ id: "2026/2027" }] };
+      if (path === `/api/teams/${club}`) return { data: { id: club, name: "Real Madrid" } };
       if (path !== "/api/read/club") return null;
       return { data: { teams: [{ id: club, name: "Real Madrid" }], competitions: [{ id: "l1", name: "LaLiga", country: "ESP" }], matches: [], appearances: [],
         fixtures: [

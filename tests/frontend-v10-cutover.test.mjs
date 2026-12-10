@@ -85,6 +85,9 @@ test("CUT-7: SSR bootstrap, report-data, onboarding, and history switch to /api/
     season: "2025/2026",
     get: async (p) => {
       called.push(p);
+      // A season the site publishes and a player the API knows (report-endpoints.test.mjs: S1, E1).
+      if (p === "/api/dashboard/manifest") return { seasons: [{ id: "2025/2026" }] };
+      if (p === "/api/players/p_aaaab1") return { data: { id: "p_aaaab1", name: "Player" } };
       if (p === "/api/read/player") return { data: { matches: [], appearances: [] } };
       if (p === "/api/rankings/level/player") {
         return {
