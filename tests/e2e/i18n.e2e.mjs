@@ -27,7 +27,7 @@
 //      L2 browser en-US, country FR -> 1 document en; cookie en; nothing stored.
 //      L3 browser ja-JP, country NL -> 1 document nl (the country answers a browser outside the 8); cookie nl.
 //      L4 a cookie the old rule wrote (nl, nothing stored), browser fr-FR, country NL -> 2 documents, nl then fr;
-//         cookie fr; stored fr; next: fr.
+//         cookie fr; nothing stored (an adoption is not a choice); next: fr.
 //      L5 a choice (cookie nl + stored nl), browser fr-FR, country NL -> 1 document nl; stays Dutch; next: nl.
 //      L6 the cookie nl alone with no country header (a local run) -> 1 document nl; nothing stored; next: nl.
 //      L7 storage refuses (an init script makes Storage.prototype.setItem throw): cookie nl alone, browser fr-FR,
@@ -438,7 +438,8 @@ try {
       locale: "fr-FR",
       country: "NL",
       cookie: "nl",
-      expected: { documents: ["nl", "fr"], lang: "fr", cookie: "fr", stored: "fr", next: "fr" },
+      // An adoption is not a choice: nothing is stored, so the browser is followed again if its language changes.
+      expected: { documents: ["nl", "fr"], lang: "fr", cookie: "fr", stored: null, next: "fr" },
     }),
   );
   await block("L5", () =>
