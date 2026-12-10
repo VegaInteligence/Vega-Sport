@@ -328,20 +328,27 @@ export default function CompetitionsPage() {
   const shownName = id && id !== servedId ? selected?.name || "" : "";
   useEffect(() => {
     if (!servedId || !shownName) return undefined;
+    // The <title> node itself, never `document.title`: its setter creates a <title> when there is none. And the
+    // served head comes back only where it is still ours: leaving the page by a soft navigation, Next puts the next
+    // page's <title> in place before this cleanup runs (/matchs read « Ligue 1 — … », listing-seo.e2e.mjs, P15).
+    const node = document.querySelector("title");
     const link = document.querySelector('link[rel="canonical"]');
-    const served = { title: document.title, href: link?.getAttribute("href") ?? null };
-    document.title = `${shownName} — ${BRAND_NAME}`;
+    const served = { title: node?.textContent ?? null, href: link?.getAttribute("href") ?? null };
+    const written = `${shownName} — ${BRAND_NAME}`;
+    if (node) node.textContent = written;
+    let ownHref = null;
     if (link && served.href) {
       try {
         const own = new URL(served.href, window.location.href);
         own.search = "";
         own.searchParams.set("id", id);
-        link.setAttribute("href", own.href);
+        ownHref = own.href;
+        link.setAttribute("href", ownHref);
       } catch {}
     }
     return () => {
-      document.title = served.title;
-      if (link && served.href) link.setAttribute("href", served.href);
+      if (node?.isConnected && node.textContent === written && served.title != null) node.textContent = served.title;
+      if (link?.isConnected && ownHref && link.getAttribute("href") === ownHref) link.setAttribute("href", served.href);
     };
   }, [servedId, shownName, id]);
   // The bar's lists (§ 82): the page's row (« À la une », or « Mes compétitions » by § 78), then every competition
