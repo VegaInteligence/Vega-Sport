@@ -1,4 +1,6 @@
-// /confidentialite: the text of the privacy page (reviewed text of 24 November 2026). Edit by hand: one entry per
+// /confidentialite: the text of the privacy page (reviewed text of 24 November 2026; on 10 December 2026 the storage
+// table was completed from the code, tests/privacy-storage-table.test.mjs, and « Votre langue » added: to be reread
+// by the owner). Edit by hand: one entry per
 // section, in reading order; the page (src/views/LegalPage.jsx) numbers them and builds the Sommaire from `id` and
 // `short` (or `title`). Write ordinary apostrophes and spaces: the page sets the French typography (Legal.jsx).
 // Inside a body: <p>, <ul>/<li>, <strong>, <code>, links, <LegalTable>, <LegalField> and <Ref to="id" />, which
@@ -17,7 +19,7 @@ export const privacy = {
   title: "Confidentialité",
   description:
     "Les données que Vega Sport traite, avec ou sans compte, la connexion avec Google, les prestataires, les cookies, la suppression du compte et vos droits.",
-  updated: "2026-11-24",
+  updated: "2026-12-10",
   intro: (
     <>
       Cette page explique quelles données le site Vega Sport (
@@ -107,7 +109,8 @@ export const privacy = {
           <ul>
             <li>
               <strong>Vos choix restent dans votre navigateur</strong> (thème,
-              compétitions suivies, pays, « Ma sélection », recherches :{" "}
+              langue, compétitions suivies, pays, « Ma sélection », recherches
+              :{" "}
               <Ref to="cookies" />
               ). Un cookie en reprend une partie pour afficher l'accueil
               directement avec eux.
@@ -121,6 +124,13 @@ export const privacy = {
               elle-même et ne demande pas votre position. Ce code reste dans
               votre navigateur ; il n'est pas enregistré sur nos serveurs. Vous
               pouvez choisir un autre pays, ou « Aucun pays ».
+            </li>
+            <li>
+              <strong>Votre langue.</strong> Le site s'affiche dans la langue
+              que demande votre navigateur. S'il n'en demande aucune des huit
+              proposées, il prend celle du pays ci-dessus. Vous pouvez en
+              choisir une autre en bas de page : ce choix reste dans votre
+              navigateur.
             </li>
             <li>
               <strong>Mesure d'audience et de performance.</strong> Le site
@@ -394,6 +404,24 @@ export const privacy = {
                 "1 an",
               ],
               [
+                <code>vega.lang</code>,
+                "Cookie",
+                "Langue d'affichage",
+                "1 an",
+              ],
+              [
+                <code>vega.lang.ask</code>,
+                "Cookie",
+                "Langue demandée par votre navigateur, si elle diffère",
+                "5 minutes au plus",
+              ],
+              [
+                <code>statarena.language</code>,
+                "Stockage local",
+                "Langue choisie",
+                "Jusqu'à effacement",
+              ],
+              [
                 <code>__Secure-neon-auth.session_token</code>,
                 "Cookie (compte)",
                 "Votre session",
@@ -436,9 +464,48 @@ export const privacy = {
                 "Jusqu'à effacement",
               ],
               [
-                <code>statarena.visitor-country.v1</code>,
+                <>
+                  <code>statarena.visitor-country.v1</code>,{" "}
+                  <code>statarena.visitor-country.v1.at</code>
+                </>,
                 "Stockage local",
-                "Pays détecté",
+                "Pays détecté, date de la détection",
+                "Jusqu'à effacement",
+              ],
+              [
+                <code>vega.consent-region.v1</code>,
+                "Stockage local et de session",
+                "Bandeau à proposer ou non, selon votre région",
+                "24 heures",
+              ],
+              [
+                <>
+                  <code>vega.fantasy.v1</code>,{" "}
+                  <code>vega.fantasy.squads.v1</code>
+                </>,
+                "Stockage local",
+                "Ligues de fantasy reliées, vos équipes",
+                "Jusqu'à effacement",
+              ],
+              [
+                <>
+                  <code>vega.notifications.v1</code>,{" "}
+                  <code>vega.device.push.v1</code>
+                </>,
+                "Stockage local",
+                "Réglages des notifications",
+                "Jusqu'à effacement",
+              ],
+              [
+                <code>vega.match-alerts.v1</code>,
+                "Stockage local",
+                "Matchs ajoutés à votre agenda",
+                "Jusqu'à effacement",
+              ],
+              [
+                <code>vega.preview-feedback.v1</code>,
+                "Stockage local",
+                "Vos avis sur les avant-matchs",
                 "Jusqu'à effacement",
               ],
               [
@@ -457,10 +524,21 @@ export const privacy = {
                 <>
                   <code>vega.preselect.v1</code>,{" "}
                   <code>statarena:page-seasons:v1</code>,{" "}
-                  <code>vega:back-labels</code>
+                  <code>vega:back-labels</code>,{" "}
+                  <code>vega:tabs</code>
                 </>,
                 "Stockage de session",
-                "Filtres, saisons, pages visitées",
+                "Filtres, saisons, pages visitées, onglet en cours",
+                "Fermeture de l'onglet",
+              ],
+              [
+                <>
+                  <code>vega:calendar-folded</code>,{" "}
+                  <code>vega:broadcast-country</code>,{" "}
+                  <code>vega.fantasy.autosync.v1</code>
+                </>,
+                "Stockage de session",
+                "Groupes repliés du calendrier, pays choisi pour les diffuseurs, dernière synchronisation fantasy",
                 "Fermeture de l'onglet",
               ],
             ]}
