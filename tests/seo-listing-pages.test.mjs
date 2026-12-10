@@ -44,6 +44,9 @@
 //     before: its skeleton, then the asked view and only its reads. `focus` changes nothing the page is made of.
 //  L14 /loc/<lang>/competitions/e/% : decodeURIComponent threw in the proxy and the answer was a 500. Expected:
 //     the redirect to the public section, without the id.
+//  L16 The title named a competition by the manifest's entry while the page's heading names the catalogue's: the
+//     French World Cup page was titled « World Cup » over the heading « Coupe du monde », and seven cups found by
+//     the cup index the same (review of 10 December 2026). Expected: the title names what the page draws.
 //  L7 A competition or a nation must not become « an entity page » for the bars (routeEntitySegment): only a
 //     player's, a club's and a match's page are, and the phone's top bar depends on it.
 import test from "node:test";
@@ -61,6 +64,7 @@ import {
   sitemapCompetitions,
 } from "../dashboard/frontend/src/server/seo-listing.js";
 import { SPORTSCORE_LEAGUES } from "../dashboard/frontend/src/services/sportscore-standings.js";
+import { findCompetition, mergeCupCatalog } from "../dashboard/frontend/src/services/cup-catalog.js";
 
 const SITE = "https://vegasport.vercel.app";
 const LANGS = ["fr", "en", "es", "de", "it", "nl", "pt", "ru"];
@@ -245,12 +249,17 @@ const CUPS = {
     { name: "Copa del Rey", folder: "ESP_CUP_copa-del-rey", season: SEASON, tables: { results: { rows: 134 }, fixtures: { rows: 34 } }, country_code: "ESP", competition_id: "l_v0000089" },
   ],
 };
+const SEASON_HELD = new Set(CATALOGUE.seasons[0].chunks.map((chunk) => chunk.leagueId));
 const withCups = { state: { season: SEASON }, resources: { manifest: CATALOGUE, "supplemental-cup-index": CUPS } };
 
 test("SEO-L9: the server's catalogue is the one the page can open", () => {
   assert.equal(listingName("competitions", "l_3FJFUl", withCups), "Ligue 1");
-  assert.equal(listingName("competitions", "l_v0000089", withCups), "Copa del Rey", "a cup by its canonical id, under the manifest's name");
-  assert.equal(listingName("competitions", "l_1XLtP0", withCups), "World Cup");
+  // L16: the name the page draws: its catalogue's entry (CompetitionsPage: findCompetition over mergeCupCatalog).
+  const drawn = (id) => findCompetition(mergeCupCatalog(CATALOGUE.competitions.filter((c) => SEASON_HELD.has(c.id)), CUPS, null), id)?.name;
+  assert.ok(drawn("l_v0000089") && drawn("l_1XLtP0"), "the fixture's premise");
+  assert.equal(listingName("competitions", "l_v0000089", withCups), drawn("l_v0000089"), "a cup by its canonical id, under the page's name");
+  assert.equal(listingName("competitions", "l_1XLtP0", withCups), drawn("l_1XLtP0"));
+  assert.notEqual(listingName("competitions", "l_1XLtP0", withCups), "World Cup", "the manifest's name is not the one the page draws");
   assert.equal(listingName("competitions", "l_v0000339", withCups), null, "no chunk this season, no cup: the page says unknown");
   assert.equal(listingCanonical("competitions", "l_v0000339", withCups), "/competitions");
   assert.equal(listingCanonical("competitions", "l_v0000089", withCups), "/competitions?id=l_v0000089");

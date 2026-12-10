@@ -23,7 +23,7 @@
 //  P6 The two directories, Vercel's document: their own title and canonical as before; no page error.
 //  P7 /sitemap.xml: competitions by `?id=`, none by `?league=`. Sampled addresses (the first two, the last, and
 //     two the season does not hold, opened through the cup index): each answers its own canonical and draws a
-//     competition, never « Compétition inconnue ». A competition of the manifest the sitemap leaves out (the
+//     competition, never « Compétition inconnue », under the name its title gives (L16). A competition of the manifest the sitemap leaves out (the
 //     page cannot open it) is served the directory's title and canonical (L9).
 //  P8 A direct visit to the internal address /loc/fr/competitions/e/<id> ends on /competitions?id=<id>; one that
 //     is not valid percent-encoding (…/e/%) ends on /competitions, not on a 500 (L14).
@@ -275,7 +275,7 @@ try {
       byId.length > 0 &&
         byLeague.length === 0 &&
         sampled.length >= Math.min(3, byId.length) &&
-        sampled.every((item) => item.canonical === item.route && !item.unknown && item.errors.length === 0 && Boolean(item.drawnH1[0]) && item.drawnH1[0] !== "Compétitions") &&
+        sampled.every((item) => item.canonical === item.route && !item.unknown && item.errors.length === 0 && Boolean(item.drawnH1[0]) && item.drawnH1[0] !== "Compétitions" && Boolean(item.title?.startsWith(`${item.drawnH1[0]} — `))) &&
         leftOut.every((item) => item.canonical === "/competitions" && item.title?.startsWith("Compétitions")),
     );
   }
