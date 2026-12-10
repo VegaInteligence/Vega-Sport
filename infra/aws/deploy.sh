@@ -435,6 +435,16 @@ else
        exit 1 ;;
   esac
 fi
+# The stacks' roles carry the permissions boundary vega-v2-workload-boundary (infra/aws/README.md, The workload boundary),
+# which the roles stack creates and lets vega-v2-cloudformation set, and names in its output WorkloadBoundary. A run that
+# deploys a stack holding roles needs it: all, api, worker, and auto, which may become any of them; the alerts hold none.
+if [ "$COMPONENTS" != alerts ]; then
+  case "$(output vega-v2-deploy-roles WorkloadBoundary)" in
+    arn:aws:iam::*:policy/vega-v2-workload-boundary) ;;
+    *) echo "deploy: stack vega-v2-deploy-roles: its output WorkloadBoundary is not the policy vega-v2-workload-boundary: the roles of the stacks this run deploys carry that permissions boundary, which the roles stack creates and lets vega-v2-cloudformation set; the owner updates the stack from the Mac with infra/aws/deploy-roles.yaml (infra/aws/README.md, The workload boundary); nothing is changed" >&2
+       exit 1 ;;
+  esac
+fi
 # Who deploys: a GitHub run (its run and attempt), else a workstation's: host:<this machine>:<its process>:<a token of its
 # own, 32 random hex digits>. A workstation's run holds, from here, a lock every command it starts inherits (descriptor 9
 # on <DEPLOY_LOCK_DIR, /tmp>/vega-deploy-<token>.lock, infra/aws/run_lock.py): while any process of the run lives, it is

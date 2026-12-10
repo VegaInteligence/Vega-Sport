@@ -587,6 +587,11 @@ Outputs:
   # and a full Deploy does not (it accepts 2 or 3). The owner updates this stack.
   DeployStateBucket: {Value: !Ref DeployStateBucket}
   DeployGrants: {Value: '3'}
+  # Read by deploy.sh's preflight: the permissions boundary the stacks' roles name (WorkloadBoundary), which a run that
+  # deploys a stack holding roles requires (all, api, worker, auto; infra/aws/README.md, The workload boundary). An output
+  # of its own rather than a DeployGrants 4: the Deploy of the commits before it accepts DeployGrants 2 or 3 only, and
+  # its auto mode picks the worker alone on 3 only, so the owner can update this stack before that change is merged.
+  WorkloadBoundary: {Value: !Ref WorkloadBoundary}
   PilotRoleArn: {Value: !GetAtt PilotRole.Arn}
   DeployRoleArn: {Value: !GetAtt DeployRole.Arn}
   CloudFormationRoleArn: {Value: !GetAtt CloudFormationRole.Arn}
