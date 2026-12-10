@@ -15,6 +15,7 @@ import WebVitalsReporter from "../src/components/WebVitalsReporter.jsx";
 import { useBackMemory } from "../src/services/back-navigation.js";
 import { seedBootstrapResources } from "../src/services/resources.js";
 import LoadingPage from "../src/components/LoadingPage.jsx";
+import DetailsSeed from "../src/components/DetailsSeed.jsx";
 
 const ENTITY_BOOTSTRAPPED_PATHS = new Set(["/joueurs", "/clubs", "/matchs"]);
 const DIRECTORY_BOOTSTRAPPED_PATHS = new Set([
@@ -61,6 +62,8 @@ export default function Providers({
   entity = false,
   renderedAt = null,
   staticQuery = "",
+  details = null,
+  detailsLang = null,
 }) {
   const rawPathname = usePathname();
   const pathname = publicPathname(rawPathname);
@@ -78,7 +81,11 @@ export default function Providers({
     );
     // A player's, a club's or a match's own page (`entity`) tells its bars so: the path cannot, it differs
     // between Vercel's render and the browser's (src/hooks/useEntityRoute.js).
-    const page = entity ? <EntityRouteContext.Provider value={true}>{seed}</EntityRouteContext.Provider> : seed;
+    const routed = entity ? <EntityRouteContext.Provider value={true}>{seed}</EntityRouteContext.Provider> : seed;
+    // A page's own details pack (a non-French listing page, src/server/listing-route.jsx). Seeded here rather than by
+    // the route: a page that imports DetailsSeed itself gets chunks of its own, a copy of its directory's code (35 KB
+    // gzip over CI's JavaScript budget, 10 December 2026).
+    const page = details && detailsLang ? <DetailsSeed lang={detailsLang} details={details}>{routed}</DetailsSeed> : routed;
     return staticRender ? <StaticRenderContext.Provider value={staticRender}>{page}</StaticRenderContext.Provider> : page;
   }
   useBackMemory();

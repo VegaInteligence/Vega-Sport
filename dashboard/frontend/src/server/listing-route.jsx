@@ -4,7 +4,6 @@ import { prepareDirectoryBootstrap } from "./directory-bootstrap.js";
 import { listingCanonical, listingDetails, listingMetadata, listingName } from "./seo-listing.js";
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "../i18n/config.js";
 import { loadServerDetails } from "../i18n/details-server.js";
-import DetailsSeed from "../components/DetailsSeed.jsx";
 
 /* A competition's and a nation's own static page (/competitions?id=, /nations?id=; proxy.js sends their documents
  * here). The view is the directory's, drawn at once for the id: its HTML is made with that one parameter of the
@@ -55,21 +54,16 @@ export async function renderListingRoute(kind, Page, params) {
     loadBootstrap(kind),
     lang !== DEFAULT_LANGUAGE ? loadServerDetails(lang) : null,
   ]);
-  const content = (
+  return (
     <Providers
       scoped
       bootstrap={bootstrap}
       renderedAt={bootstrap?.createdAt ?? Date.now()}
       staticQuery={id ? `id=${id}` : ""}
+      details={details}
+      detailsLang={details ? lang : null}
     >
       <Page />
     </Providers>
-  );
-  return details ? (
-    <DetailsSeed lang={lang} details={details}>
-      {content}
-    </DetailsSeed>
-  ) : (
-    content
   );
 }
