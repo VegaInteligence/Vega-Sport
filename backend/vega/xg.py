@@ -97,7 +97,10 @@ def extract_preshot_qualifiers(raw_qualifiers):
             continue
         name = PRESHOT_QUALIFIER_MAP.get(qid)
         if name is not None:
-            out[name] = True if str(val).lower() not in ("0", "false", "") else False
+            if isinstance(val, bool):
+                out[name] = val
+            else:
+                out[name] = str(val).strip().lower() not in ("0", "false")
     return out
 
 

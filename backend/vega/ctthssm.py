@@ -20,6 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,10 @@ import numpy as np
 
 MODEL_VERSION = "ctthssm-v3.1"
 DEFAULT_ARM_NAME = "A0_v3_PureOpta_NP"
+A3_ARM_NAME = "A3_SquadMeanMV"
 DEFAULT_EPOCH = date(2019, 1, 1)
-MAX_GOALS = 10
+MAX_GOALS = 15
+GK_POSITION_IDS = frozenset({0, 11})
 
 _SEVERE_KEYWORDS: tuple[str, ...] = (
     "cruciate", "acl", "achilles", "fracture", "broken", "torn", "rupture", "surgery", "meniscus", "ligament",
@@ -49,6 +52,7 @@ class CTTHSSMConfig:
     q_inf_club: float = 0.022
     q_inf_player: float = 0.35
     disp_create: float = 0.32
+    disp_goals: float = 1.00
     kappa_club: float = 0.0012
     kappa_player: float = 0.00085
     player_weight: float = 0.78
@@ -109,11 +113,29 @@ class TMOffsetConfig:
         )
 
 
+# Pre-2025 calibrated arms from Vega-Prediction `v3_1_phase1_report.json` (n = 23,570 matches):
+# - A0_PURE_OPTA_CONFIG: strictly MV-free Pure-Opta arm (feeds Lot C fair-value & Lot D v12 with zero MV circularity).
+# - A3_SQUAD_MEAN_MV_CONFIG: winning T-60 & J-2 forecast arm (age/rust OFF, zero-end_date causal injury rule ON).
+A0_PURE_OPTA_CONFIG = TMOffsetConfig(arm_name=DEFAULT_ARM_NAME)
+A3_SQUAD_MEAN_MV_CONFIG = TMOffsetConfig(
+    arm_name=A3_ARM_NAME,
+    use_frozen_mv_offset=True,
+    beta_mv_att=0.06682,
+    beta_mv_def=0.06501,
+    mv_lag_days=7,
+    mv_within_squad=True,
+    mv_high_cov_only=False,
+    use_squad_mv_offset=True,
+    beta_squad_mv_att=0.04626,
+    beta_squad_mv_def=0.04501,
+)
+
+
 def load_config_from_json(path: str | Path) -> tuple[CTTHSSMConfig, TMOffsetConfig]:
     """Load versioned CT-THSSM + calibrated TM offset config from a JSON artifact."""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    core_raw = payload.get("core", payload.get("ctthssm", {}))
-    tm_raw = payload.get("tm_offsets", payload.get("offsets", {}))
+    core_raw = payload.get("core", payload.get("ctthssm", payload.get("frozen_v3_cfg", {})))
+    tm_raw = payload.get("tm_offsets", payload.get("offsets", payload.get("off_cfg", {})))
     core_fields = {f for f in CTTHSSMConfig.__dataclass_fields__}
     tm_fields = {f for f in TMOffsetConfig.__dataclass_fields__}
     core_cfg = CTTHSSMConfig(**{k: v for k, v in core_raw.items() if k in core_fields})
@@ -744,6 +766,16 @@ def build_match_stints(
     """
     h_on = list(dict.fromkeys(home_starters[:11]))
     a_on = list(dict.fromkeys(away_starters[:11]))
+    h_has_full_xi = len(h_on) == 11
+    a_has_full_xi = len(a_on) == 11
+    if not h_has_full_xi:
+        h_on = []
+    if not a_has_full_xi:
+        a_on = []
+    h_dismissed: set[str] = set()
+    a_dismissed: set[str] = set()
+    h_anon_reds = 0
+    a_anon_reds = 0
 
     # Pass 1: determine exact first-half end including stoppage time
     h1_end = 45.0
@@ -763,7 +795,7 @@ def build_match_stints(
         if t > max_t:
             max_t = t
         etype = ev.get("event_type")
-        if etype in ("substitution", "red_card"):
+        if etype in ("substitution", "red_card", "second_yellow"):
             tid = ev.get("team_id")
             p1 = str(ev["player_id"]) if ev.get("player_id") is not None else None
             p2 = str(ev["related_player_id"]) if ev.get("related_player_id") is not None else None
@@ -814,8 +846,8 @@ def build_match_stints(
             "dur": dur,
             "h_players": list(h_on),
             "a_players": list(a_on),
-            "n_h": len(h_on),
-            "n_a": len(a_on),
+            "n_h": max(7, 11 - len(h_dismissed) - h_anon_reds),
+            "n_a": max(7, 11 - len(a_dismissed) - a_anon_reds),
             "yh_xg": yh,
             "ya_xg": ya,
         })
@@ -823,12 +855,26 @@ def build_match_stints(
     for t_ev, batch in grouped:
         _emit(cur_t, t_ev)
         for etype, tid, p1, p2 in batch:
-            roster = h_on if tid == home_team_id else (a_on if tid == away_team_id else None)
-            if roster is None:
+            is_home_ev = tid == home_team_id
+            is_away_ev = tid == away_team_id
+            if not is_home_ev and not is_away_ev:
                 continue
-            if etype == "red_card" and p1 is not None and p1 in roster:
-                roster.remove(p1)
-            elif etype == "substitution":
+            roster = h_on if is_home_ev else a_on
+            if etype in ("red_card", "second_yellow"):
+                dismissed = h_dismissed if is_home_ev else a_dismissed
+                if p1 is not None:
+                    # Only count on-pitch dismissals (or any dismissal when lineup sheet is missing)
+                    has_full = h_has_full_xi if is_home_ev else a_has_full_xi
+                    if (not has_full) or (p1 in roster):
+                        dismissed.add(p1)
+                    if p1 in roster:
+                        roster.remove(p1)
+                else:
+                    if is_home_ev:
+                        h_anon_reds += 1
+                    else:
+                        a_anon_reds += 1
+            elif etype == "substitution" and roster:
                 # PitchAPI/Opta conventions can store either (out, in) or (in, out): handle both unambiguously.
                 if p1 in roster and p2 is not None and p2 not in roster:
                     roster[roster.index(p1)] = p2
@@ -844,8 +890,8 @@ def build_match_stints(
             "dur": total_dur,
             "h_players": list(h_on),
             "a_players": list(a_on),
-            "n_h": max(1, len(h_on)),
-            "n_a": max(1, len(a_on)),
+            "n_h": max(7, 11 - len(h_dismissed) - h_anon_reds),
+            "n_a": max(7, 11 - len(a_dismissed) - a_anon_reds),
             "yh_xg": yh,
             "ya_xg": ya,
         })
@@ -906,6 +952,7 @@ class CTTHSSMEngine:
         self.p_last_squad_day: dict[str, int] = {}
         self.team_matches_seen: dict[str, int] = defaultdict(int)
         self.team_last_match_day: dict[str, int] = {}
+        self.team_last_xi: dict[str, list[str]] = {}
         self.as_of_date: date | None = None
         self.matches_processed: int = 0
         self._tm_idx: dict[str, dict[str, Any]] = {}
@@ -1077,12 +1124,16 @@ class CTTHSSMEngine:
                 for ck in (f"ca:{ht}", f"cd:{ht}", f"ca:{at}", f"cd:{at}"):
                     self.st_cr.ensure_and_advance(ck, cur_d, kappa=self.cfg.kappa_club, q_inf=self.cfg.q_inf_club)
 
-                h_st = [str(p) for p in m.get("h_starters", [])[:11]]
-                a_st = [str(p) for p in m.get("a_starters", [])[:11]]
+                h_st = list(dict.fromkeys(str(p) for p in m.get("h_starters", [])[:11]))
+                a_st = list(dict.fromkeys(str(p) for p in m.get("a_starters", [])[:11]))
                 if not h_st and m.get("stints"):
-                    h_st = [str(p) for p in m["stints"][0]["h_players"][:11]]
+                    h_st = list(dict.fromkeys(str(p) for p in m["stints"][0]["h_players"][:11]))
                 if not a_st and m.get("stints"):
-                    a_st = [str(p) for p in m["stints"][0]["a_players"][:11]]
+                    a_st = list(dict.fromkeys(str(p) for p in m["stints"][0]["a_players"][:11]))
+                if len(h_st) < 11:
+                    h_st = []
+                if len(a_st) < 11:
+                    a_st = []
 
                 for ep in h_st + a_st:
                     self.st_cr.ensure_and_advance(f"pa:{ep}", cur_d, kappa=self.cfg.kappa_player, q_inf=self.cfg.q_inf_player)
@@ -1213,21 +1264,22 @@ class CTTHSSMEngine:
 
                 yh_match_xg = 0.0
                 ya_match_xg = 0.0
+                disp_cur = self.cfg.disp_create if m.get("has_xg_coverage", True) else self.cfg.disp_goals
                 for st_obj in iter_stints:
                     dur_s = float(st_obj["dur"])
                     if dur_s <= 0.1:
                         continue
                     frac = dur_s / max(denom_dur, 45.0)
-                    hp = [str(p) for p in st_obj.get("h_players", [])]
-                    ap = [str(p) for p in st_obj.get("a_players", [])]
+                    hp = list(dict.fromkeys(str(p) for p in st_obj.get("h_players", [])))
+                    ap = list(dict.fromkeys(str(p) for p in st_obj.get("a_players", [])))
                     for p in hp + ap:
                         if self.st_cr.t.get(f"pa:{p}") != cur_d:
                             self.st_cr.ensure_and_advance(f"pa:{p}", cur_d, kappa=self.cfg.kappa_player, q_inf=self.cfg.q_inf_player)
                         if self.st_cr.t.get(f"pd:{p}") != cur_d:
                             self.st_cr.ensure_and_advance(f"pd:{p}", cur_d, kappa=self.cfg.kappa_player, q_inf=self.cfg.q_inf_player)
 
-                    nh_s = max(1, int(st_obj.get("n_h", len(hp) or 11)))
-                    na_s = max(1, int(st_obj.get("n_a", len(ap) or 11)))
+                    nh_s = max(7, int(st_obj.get("n_h", 11)))
+                    na_s = max(7, int(st_obj.get("n_a", 11)))
                     red_diff = float(nh_s - na_s)
                     pw_hs = (self.cfg.player_weight / float(len(hp))) if hp else 0.0
                     pw_as = (self.cfg.player_weight / float(len(ap))) if ap else 0.0
@@ -1255,7 +1307,7 @@ class CTTHSSMEngine:
                         lam_s = math.exp(eta_s) * frac
                         Pv = P_b @ vs
                         s_var = float(max(0.0, vs @ Pv))
-                        den = lam_s * s_var + self.cfg.disp_create
+                        den = lam_s * s_var + disp_cur
                         alpha = (y_obs - lam_s) / den
                         beta = lam_s / den
                         mu_new = mu_b + Pv * alpha
@@ -1314,6 +1366,10 @@ class CTTHSSMEngine:
                 for p_raw, c_id in [(p, ht) for p in h_subs] + [(p, at) for p in a_subs]:
                     self.p_last_squad_day[p_raw] = cur_d
                     self.p_last_club.setdefault(p_raw, c_id)
+                if len(h_st) == 11:
+                    self.team_last_xi[ht] = list(h_st)
+                if len(a_st) == 11:
+                    self.team_last_xi[at] = list(a_st)
                 self.team_matches_seen[ht] += 1
                 self.team_matches_seen[at] += 1
                 self.team_last_match_day[ht] = cur_d
@@ -1357,14 +1413,17 @@ class CTTHSSMEngine:
         ds = _as_iso_date(match_date)
         cur_d = (date.fromisoformat(ds) - self.epoch).days
         ht, at, comp = str(home_team_id), str(away_team_id), str(competition_key)
-        h_list = [str(p) for p in (home_xi or [])[:11]]
-        a_list = [str(p) for p in (away_xi or [])[:11]]
-        team_prior = (not h_list) or (not a_list)
-        if team_prior:
-            h_list, a_list = [], []
-            eff_source = "team_prior"
-        else:
-            eff_source = xi_source
+        h_list = list(dict.fromkeys(str(p) for p in (home_xi or [])[:11]))
+        a_list = list(dict.fromkeys(str(p) for p in (away_xi or [])[:11]))
+        used_fallback = False
+        if not h_list:
+            h_list = list(self.team_last_xi.get(ht, ()))
+            used_fallback = True
+        if not a_list:
+            a_list = list(self.team_last_xi.get(at, ()))
+            used_fallback = True
+        eff_source = "team_prior" if used_fallback else xi_source
+        team_prior = (not h_list) and (not a_list)
 
         ha_w = 0.0 if is_neutral else 0.5
         pw_h = (self.cfg.player_weight / float(len(h_list))) if h_list else 0.0
@@ -1380,7 +1439,7 @@ class CTTHSSMEngine:
 
         tm_h_off = tm_a_off = 0.0
         if self.tm_cfg.any_active:
-            if not team_prior:
+            if h_list or a_list:
                 h_offs = [self._player_offsets(p, cur_d, ht, comp, mutate=False) for p in h_list]
                 a_offs = [self._player_offsets(p, cur_d, at, comp, mutate=False) for p in a_list]
                 tm_h_off = pw_h * sum(x[0] for x in h_offs) - pw_a * sum(x[1] for x in a_offs)
@@ -1449,7 +1508,9 @@ class CTTHSSMEngine:
         is_neutral: bool = False,
     ) -> dict[str, Any]:
         """J-2 K-sample Gumbel-top-k probable-XI Monte Carlo scoreline mixture."""
-        if not home_candidates or not away_candidates:
+        h_has_gk = any(bool(c.get("is_gk", False)) for c in home_candidates)
+        a_has_gk = any(bool(c.get("is_gk", False)) for c in away_candidates)
+        if len(home_candidates) < 11 or len(away_candidates) < 11 or not h_has_gk or not a_has_gk:
             return self.predict_match(
                 home_team_id, away_team_id, competition_key, match_date,
                 is_neutral=is_neutral, xi_source="team_prior",
@@ -1482,10 +1543,10 @@ class CTTHSSMEngine:
 
         mix_grid /= float(len(h_xis))
         summary = summarize_score_grid(mix_grid)
-        # Total uncertainty combines within-XI epistemic variance and across-XI lineup uncertainty (law of total variance)
+        # Total uncertainty combines within-XI creation epistemic variance and across-XI goal-rate lineup variance
         mean_hg, mean_ag = float(np.mean(hg_vals)), float(np.mean(ag_vals))
-        ep_var_h = float(np.mean(np.square(sd_h_vals))) + float(np.var(np.log(np.maximum(0.05, hxg_vals))))
-        ep_var_a = float(np.mean(np.square(sd_a_vals))) + float(np.var(np.log(np.maximum(0.05, axg_vals))))
+        ep_var_h = float(np.mean(np.square(sd_h_vals))) + float(np.var(np.log(np.maximum(0.05, hg_vals))))
+        ep_var_a = float(np.mean(np.square(sd_a_vals))) + float(np.var(np.log(np.maximum(0.05, ag_vals))))
         return {
             "xi_source": "probable",
             "home_win": summary["home_win"],
@@ -1525,12 +1586,14 @@ class CTTHSSMEngine:
             home_team_id, away_team_id, competition_key, match_date,
             home_xi=home_xi, away_xi=away_xi, is_neutral=is_neutral, xi_source="confirmed",
         )
-        new_h = [str(p) for p in home_xi]
-        new_a = [str(p) for p in away_xi]
+        new_h = list(dict.fromkeys(str(p) for p in home_xi))
+        new_a = list(dict.fromkeys(str(p) for p in away_xi))
         out_s, in_s = str(out_player_id), str(in_player_id)
         target = new_h if side == "home" else new_a
         if out_s not in target:
             raise ValueError(f"Player {out_s} not found in {side}_xi")
+        if in_s != out_s and (in_s in new_h or in_s in new_a):
+            raise ValueError(f"Replacement player {in_s} is already in an active XI")
         target[target.index(out_s)] = in_s
 
         cf = self.predict_match(
@@ -1568,32 +1631,54 @@ class CTTHSSMEngine:
 # ---------------------------------------------------------------------------
 
 
-def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
-    """Load finished club matches with partition-pruned lineups, events, and shots (W3 compliant)."""
+def load_training_matches(
+    conn,
+    seasons: list[int],
+    *,
+    universe: str = "men",
+    as_of_date: date | None = None,
+) -> list[dict[str, Any]]:
+    """Load finished club matches with partition-pruned lineups, events, and shots (W3 compliant).
+
+    Filters strictly to club matches (`is_national IS NOT TRUE`) within `universe` (`c.gender`) so
+    continental club competitions (UCL/UEL/Libertadores) are kept while national teams and cross-gender
+    fixtures never contaminate shared club latents.
+    """
     if not seasons:
         return []
     season_list = sorted({int(s) for s in seasons})
+    date_clause = "AND m.match_date < %s" if as_of_date is not None else ""
+    q_params: list[Any] = [season_list, str(universe)]
+    if as_of_date is not None:
+        q_params.append(as_of_date)
     match_rows = conn.execute(
-        """SELECT m.id, m.season_id, cs.competition_id, m.match_date,
-                  coalesce(th.merged_into, m.home_team_id) AS home_team_id,
-                  coalesce(ta.merged_into, m.away_team_id) AS away_team_id,
-                  coalesce(m.home_score_90, m.home_score, 0) AS home_goals,
-                  coalesce(m.away_score_90, m.away_score, 0) AS away_goals,
-                  coalesce(m.is_neutral, false) AS is_neutral,
-                  coalesce(mc.shots = 'ok', false) AS shots_ok
-           FROM core.matches m
-           JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
-             AND cs.archive_key IS NULL
-           JOIN core.teams th ON th.id = m.home_team_id
-           JOIN core.teams ta ON ta.id = m.away_team_id
-           LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
-           WHERE m.season_id = ANY(%s::smallint[])
-             AND m.status = 'finished'
-             AND m.match_date IS NOT NULL
-             AND m.home_team_id IS NOT NULL
-             AND m.away_team_id IS NOT NULL
-           ORDER BY m.match_date, m.id""",
-        (season_list,),
+        f"""SELECT m.id, m.season_id, cs.competition_id, m.match_date,
+                   coalesce(th.merged_into, m.home_team_id) AS home_team_id,
+                   coalesce(ta.merged_into, m.away_team_id) AS away_team_id,
+                   coalesce(m.home_score_90, m.home_score) AS home_goals,
+                   coalesce(m.away_score_90, m.away_score) AS away_goals,
+                   coalesce(m.is_neutral, false) AS is_neutral,
+                   coalesce(mc.shots = 'ok', false) AS shots_ok
+            FROM core.matches m
+            JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+              AND cs.archive_key IS NULL
+            JOIN core.competitions c ON c.id = cs.competition_id
+            JOIN core.teams th ON th.id = m.home_team_id
+            JOIN core.teams ta ON ta.id = m.away_team_id
+            LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
+            WHERE m.season_id = ANY(%s::smallint[])
+              AND m.status = 'finished'
+              AND m.match_date IS NOT NULL
+              AND m.home_team_id IS NOT NULL
+              AND m.away_team_id IS NOT NULL
+              AND coalesce(m.home_score_90, m.home_score) IS NOT NULL
+              AND coalesce(m.away_score_90, m.away_score) IS NOT NULL
+              AND c.gender = %s
+              AND th.is_national IS NOT TRUE
+              AND ta.is_national IS NOT TRUE
+              {date_clause}
+            ORDER BY m.match_date, m.id""",
+        q_params,
     ).fetchall()
     if not match_rows:
         return []
@@ -1644,7 +1729,7 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
         elif tid == rec["away_team_id"]:
             (rec["a_starters"] if is_starter else rec["a_subs"]).append(p_s)
 
-    # Partition-pruned core.match_events scan (substitutions + red cards only)
+    # Partition-pruned core.match_events scan (substitutions + red cards + second yellows)
     for mid, tid, etype, minute, m_add, period, pid, rel_pid in conn.execute(
         """SELECT e.match_id,
                   coalesce(t.merged_into, e.team_id) AS team_id,
@@ -1657,7 +1742,7 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
            LEFT JOIN core.players p2 ON p2.id = e.related_player_id
            WHERE e.season_id = ANY(%s::smallint[])
              AND e.match_id = ANY(%s::integer[])
-             AND e.event_type IN ('substitution', 'red_card')
+             AND e.event_type IN ('substitution', 'red_card', 'second_yellow')
            ORDER BY e.match_id, e.seq""",
         (season_list, match_ids),
     ).fetchall():
@@ -1702,10 +1787,15 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for mid in match_ids:
         rec = by_mid[mid]
+        rec["h_starters"] = list(dict.fromkeys(rec["h_starters"]))
+        rec["a_starters"] = list(dict.fromkeys(rec["a_starters"]))
+        rec["h_subs"] = list(dict.fromkeys(rec["h_subs"]))
+        rec["a_subs"] = list(dict.fromkeys(rec["a_subs"]))
         shots_ok = rec.pop("_shots_ok")
         shots_raw = rec.pop("_shots")
         non_og_shots = [sh for sh in shots_raw if not sh["is_own_goal"] and sh["period"] not in ("extra_time", "penalties")]
-        has_xg = any(sh["xg"] is not None for sh in non_og_shots) or (shots_ok and not non_og_shots)
+        # Require COMPLETE shot xG coverage (never partially scored shots) or verified zero-shot match
+        has_xg = (bool(non_og_shots) and all(sh["xg"] is not None for sh in non_og_shots)) or (shots_ok and not non_og_shots)
         rec["has_xg_coverage"] = bool(has_xg)
         rec["stints"] = build_match_stints(
             rec["home_team_id"], rec["away_team_id"],
@@ -1719,8 +1809,13 @@ def load_training_matches(conn, seasons: list[int]) -> list[dict[str, Any]]:
     return out
 
 
-def load_tm_players(conn, player_ids: list[int]) -> dict[str, dict[str, Any]]:
-    """Load strictly dated Transfermarkt valuations, injuries, and DOBs for canonical player IDs."""
+def load_tm_players(
+    conn,
+    player_ids: list[int],
+    *,
+    as_of_date: date | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load strictly dated Transfermarkt valuations, injuries, and DOBs via SARGable target_players CTE."""
     if not player_ids:
         return {}
     pids = sorted({int(p) for p in player_ids})
@@ -1732,27 +1827,51 @@ def load_tm_players(conn, player_ids: list[int]) -> dict[str, dict[str, Any]]:
     ).fetchall():
         out[str(pid)]["dob"] = dob.isoformat()
 
+    mv_asof = "AND v.as_of <= %s" if as_of_date is not None else ""
+    mv_params: list[Any] = [pids, pids]
+    if as_of_date is not None:
+        mv_params.append(as_of_date)
     for pid, vdate, val in conn.execute(
-        """SELECT coalesce(p.merged_into, v.player_id) AS pid, v.valued_at, v.value_eur
-           FROM core.player_market_values v
-           JOIN core.players p ON p.id = v.player_id
-           WHERE coalesce(p.merged_into, v.player_id) = ANY(%s::integer[])
-             AND v.valued_at IS NOT NULL AND v.value_eur > 0
-           ORDER BY 1, 2""",
-        (pids,),
+        f"""WITH target_players AS (
+              SELECT id, coalesce(merged_into, id) AS canon_id
+              FROM core.players
+              WHERE id = ANY(%s::integer[]) OR merged_into = ANY(%s::integer[])
+            )
+            SELECT tp.canon_id AS pid, v.valued_at, v.value_eur
+            FROM target_players tp
+            JOIN core.player_market_values v ON v.player_id = tp.id
+            WHERE v.source = 'transfermarkt'
+              AND v.absent_since IS NULL
+              AND v.valued_at IS NOT NULL
+              AND v.value_eur > 0
+              {mv_asof}
+            ORDER BY 1, 2""",
+        mv_params,
     ).fetchall():
         rec = out.get(str(pid))
         if rec is not None:
             rec["valuations"].append((vdate.isoformat(), float(val)))
 
+    inj_asof = "AND i.as_of <= %s" if as_of_date is not None else ""
+    inj_params: list[Any] = [pids, pids]
+    if as_of_date is not None:
+        inj_params.append(as_of_date)
     for pid, sdate, edate, label in conn.execute(
-        """SELECT coalesce(p.merged_into, i.player_id) AS pid, i.start_date, i.end_date, coalesce(i.label, i.kind::text, '')
-           FROM core.player_injuries i
-           JOIN core.players p ON p.id = i.player_id
-           WHERE coalesce(p.merged_into, i.player_id) = ANY(%s::integer[])
-             AND i.start_date IS NOT NULL
-           ORDER BY 1, 2""",
-        (pids,),
+        f"""WITH target_players AS (
+              SELECT id, coalesce(merged_into, id) AS canon_id
+              FROM core.players
+              WHERE id = ANY(%s::integer[]) OR merged_into = ANY(%s::integer[])
+            )
+            SELECT tp.canon_id AS pid, i.start_date, i.end_date, coalesce(i.label, i.kind::text, '')
+            FROM target_players tp
+            JOIN core.player_injuries i ON i.player_id = tp.id
+            WHERE i.source = 'transfermarkt'
+              AND i.absent_since IS NULL
+              AND i.start_date IS NOT NULL
+              AND (i.kind IS NULL OR i.kind <> 'suspension')
+              {inj_asof}
+            ORDER BY 1, 2""",
+        inj_params,
     ).fetchall():
         rec = out.get(str(pid))
         if rec is not None:
@@ -1774,6 +1893,7 @@ def refresh_shadow(
     *,
     config: CTTHSSMConfig | None = None,
     tm_config: TMOffsetConfig | None = None,
+    universe: str = "men",
     upcoming_horizon_days: int = 14,
     k_probable_samples: int = 16,
     now: datetime | None = None,
@@ -1781,26 +1901,20 @@ def refresh_shadow(
     """Run full CT-THSSM v3.1 + NeighborProp shadow pass and persist sidecar states + v5 forecasts.
 
     Strictly shadow: writes ONLY to `agg.ctthssm_*`, `agg.match_forecast_v5`, and `agg.match_forecast_v5_log`.
-    Every recurring upsert guards writes with `IS DISTINCT FROM` (W2) to prevent MVCC bloat.
+    Persists OU-decayed player/team states evaluated at a common `as_of_date` and captures a post-read
+    clock (`clock_timestamp()` when `now` is None) before certifying any pre-kickoff `match_forecast_v5_log` row.
     """
     from psycopg.types.json import Jsonb
 
-    now_utc = now or datetime.now(timezone.utc)
+    start_utc = now or datetime.now(timezone.utc)
+    as_of_cutoff = start_utc.date()
     cfg = config or CTTHSSMConfig()
-    tm_cfg = tm_config or TMOffsetConfig()
+    tm_cfg = tm_config or A3_SQUAD_MEAN_MV_CONFIG
     engine = CTTHSSMEngine(cfg, tm_cfg)
 
-    matches = load_training_matches(conn, seasons)
-    seen_pids: set[int] = set()
-    for m in matches:
-        for p in (*m["h_starters"], *m["a_starters"], *m["h_subs"], *m["a_subs"]):
-            if p.isdigit():
-                seen_pids.add(int(p))
-    tm_players = load_tm_players(conn, sorted(seen_pids)) if (seen_pids and tm_cfg.any_active) else {}
-    fit_res = engine.fit_chronological(matches, tm_players=tm_players)
-
+    matches = load_training_matches(conn, seasons, universe=universe, as_of_date=as_of_cutoff)
     season_list = sorted({int(s) for s in seasons})
-    horizon_end = now_utc + timedelta(days=int(upcoming_horizon_days))
+    horizon_end = start_utc + timedelta(days=int(upcoming_horizon_days))
     upcoming = conn.execute(
         """SELECT m.id, m.season_id, cs.competition_id,
                   coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS kickoff_at,
@@ -1811,14 +1925,18 @@ def refresh_shadow(
            FROM core.matches m
            JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
              AND cs.archive_key IS NULL
+           JOIN core.competitions c ON c.id = cs.competition_id
            JOIN core.teams th ON th.id = m.home_team_id
            JOIN core.teams ta ON ta.id = m.away_team_id
            WHERE m.season_id = ANY(%s::smallint[])
              AND m.status = 'not_started'
+             AND c.gender = %s
+             AND th.is_national IS NOT TRUE
+             AND ta.is_national IS NOT TRUE
              AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') > %s
              AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') <= %s
            ORDER BY 4, 1""",
-        (season_list, now_utc, horizon_end),
+        (season_list, str(universe), start_utc, horizon_end),
     ).fetchall()
 
     up_mids = [r[0] for r in upcoming]
@@ -1826,27 +1944,39 @@ def refresh_shadow(
     probable_cands: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
     probable_absent: dict[tuple[int, int], set[str]] = defaultdict(set)
     if up_mids:
+        # Require explicit core.lineups.confirmed IS TRUE before certifying xi_source = 'confirmed'
         for mid, tid, pid in conn.execute(
             """SELECT lp.match_id,
                       coalesce(t.merged_into, lp.team_id) AS team_id,
                       coalesce(p.merged_into, lp.player_id) AS player_id
                FROM core.lineup_players lp
+               JOIN core.lineups l
+                 ON l.season_id = lp.season_id AND l.match_id = lp.match_id AND l.team_id = lp.team_id
+                AND l.confirmed IS TRUE
                JOIN core.players p ON p.id = lp.player_id
                LEFT JOIN core.teams t ON t.id = lp.team_id
                WHERE lp.season_id = ANY(%s::smallint[])
+                 AND l.season_id = ANY(%s::smallint[])
                  AND lp.match_id = ANY(%s::integer[])
                  AND lp.is_starter IS TRUE
                ORDER BY lp.match_id, lp.player_id""",
-            (season_list, up_mids),
+            (season_list, season_list, up_mids),
         ).fetchall():
             confirmed_xis[(mid, tid)].append(str(pid))
 
-        for mid, tid, pid, role_kind, pos_id, share in conn.execute(
+        # Check live injury freshness (>14d stale -> gracefully skip injury exclusions per bdef4560 J2 rule)
+        latest_inj = conn.execute(
+            "SELECT max(as_of) FROM core.player_injuries WHERE source = 'transfermarkt' AND absent_since IS NULL"
+        ).fetchone()[0]
+        inj_fresh = latest_inj is not None and (as_of_cutoff - latest_inj).days <= 14
+
+        for mid, tid, pid, role_kind, pos_id, p_pos_id, share in conn.execute(
             """SELECT mp.match_id,
                       coalesce(t.merged_into, mp.team_id) AS team_id,
                       coalesce(p.merged_into, mp.player_id) AS player_id,
                       mp.role,
-                      coalesce(mp.position_id, p.position_id) AS pos_id,
+                      mp.position_id AS slot_pos_id,
+                      p.position_id AS player_pos_id,
                       coalesce(mp.share, 0.5)::float8
                FROM agg.match_probable_lineup_players mp
                JOIN core.players p ON p.id = mp.player_id
@@ -1857,59 +1987,83 @@ def refresh_shadow(
             (up_mids,),
         ).fetchall():
             if role_kind == "absent":
-                probable_absent[(mid, tid)].add(str(pid))
+                if inj_fresh:
+                    probable_absent[(mid, tid)].add(str(pid))
             else:
+                eff_pos = pos_id if pos_id is not None else p_pos_id
                 probable_cands[(mid, tid)].append({
                     "player_id": str(pid),
-                    "is_gk": pos_id == 1,
+                    "is_gk": eff_pos in GK_POSITION_IDS,
                     "start_prob": max(0.05, min(0.95, float(share))),
                 })
 
-        # Enrich probable-XI candidate pool with active non-absent squad alternatives so K=16 Gumbel-top-k
-        # samples genuine lineup uncertainty rather than repeating the exact same 11 players.
-        if probable_cands:
-            now_day = (now_utc.date() - engine.epoch).days
-            squad_by_team: dict[str, list[str]] = defaultdict(list)
-            alt_int_ids: set[int] = set()
-            for p_str, club_str in engine.p_last_club.items():
-                last_d = engine.p_last_squad_day.get(p_str)
-                if last_d is not None and (now_day - last_d) <= 90:
-                    squad_by_team[club_str].append(p_str)
-                    if p_str.isdigit():
-                        alt_int_ids.add(int(p_str))
-            gk_ids: set[str] = set()
-            if alt_int_ids:
-                for (gpid,) in conn.execute(
-                    "SELECT id FROM core.players WHERE id = ANY(%s::integer[]) AND position_id = 1",
-                    (sorted(alt_int_ids),),
-                ).fetchall():
-                    gk_ids.add(str(gpid))
-            for (mid, tid), cands in probable_cands.items():
-                existing_p = {c["player_id"] for c in cands}
-                absent_p = probable_absent.get((mid, tid), set())
-                for alt_p in sorted(squad_by_team.get(str(tid), ())):
-                    if alt_p in existing_p or alt_p in absent_p:
-                        continue
-                    cands.append({
-                        "player_id": alt_p,
-                        "is_gk": alt_p in gk_ids,
-                        "start_prob": 0.15,
-                    })
+    # Union training + upcoming debutant player IDs before loading TM valuations so cold-start debutants get priors
+    seen_pids: set[int] = set()
+    for m in matches:
+        for p in (*m["h_starters"], *m["a_starters"], *m["h_subs"], *m["a_subs"]):
+            if p.isdigit():
+                seen_pids.add(int(p))
+    for plist in confirmed_xis.values():
+        for p in plist:
+            if p.isdigit():
+                seen_pids.add(int(p))
+    for clist in probable_cands.values():
+        for c in clist:
+            if c["player_id"].isdigit():
+                seen_pids.add(int(c["player_id"]))
 
-    config_payload = {"core": asdict(cfg), "tm_offsets": asdict(tm_cfg)}
+    tm_players = load_tm_players(conn, sorted(seen_pids), as_of_date=as_of_cutoff) if (seen_pids and tm_cfg.any_active) else {}
+    fit_res = engine.fit_chronological(matches, tm_players=tm_players)
+
+    # Enrich probable-XI candidate pool with active non-absent squad alternatives (using real GK_POSITION_IDS {0, 11})
+    if probable_cands:
+        now_day = (as_of_cutoff - engine.epoch).days
+        squad_by_team: dict[str, list[str]] = defaultdict(list)
+        alt_int_ids: set[int] = set()
+        for p_str, club_str in engine.p_last_club.items():
+            last_d = engine.p_last_squad_day.get(p_str)
+            if last_d is not None and (now_day - last_d) <= 90:
+                squad_by_team[club_str].append(p_str)
+                if p_str.isdigit():
+                    alt_int_ids.add(int(p_str))
+        gk_ids: set[str] = set()
+        if alt_int_ids:
+            for (gpid,) in conn.execute(
+                "SELECT id FROM core.players WHERE id = ANY(%s::integer[]) AND position_id IN (0, 11)",
+                (sorted(alt_int_ids),),
+            ).fetchall():
+                gk_ids.add(str(gpid))
+        for (mid, tid), cands in probable_cands.items():
+            existing_p = {c["player_id"] for c in cands}
+            absent_p = probable_absent.get((mid, tid), set())
+            for alt_p in sorted(squad_by_team.get(str(tid), ())):
+                if alt_p in existing_p or alt_p in absent_p:
+                    continue
+                cands.append({
+                    "player_id": alt_p,
+                    "is_gk": alt_p in gk_ids,
+                    "start_prob": 0.15,
+                })
+
+    # Capture post-training / post-lineup-read clock so pre-kickoff audit log can never certify a post-kickoff read
+    log_now = now if now is not None else conn.execute("SELECT clock_timestamp()").fetchone()[0]
+
+    config_payload = {"core": asdict(cfg), "tm_offsets": asdict(tm_cfg), "universe": str(universe)}
     team_ids_seen = sorted({int(t) for t in engine.team_matches_seen if t.isdigit()})
     player_ids_seen = sorted(
         {int(p) for p in engine.p_appearances if p.isdigit()}
         | {int(k[3:]) for k in engine.st_cr.m if k.startswith("pa:") and k[3:].isdigit()}
     )
+    state_as_of = engine.as_of_date or as_of_cutoff
+    state_day = (state_as_of - engine.epoch).days
 
     with conn.transaction():
-        # Reuse existing published run if state_hash & config are identical (zero MVCC churn on repeat!)
+        # Reuse existing published run for this (version, arm_name, universe) if state_hash & config match
         existing = conn.execute(
             """SELECT id, state_hash, config_json FROM agg.ctthssm_runs
-               WHERE version = %s AND status = 'published'
+               WHERE version = %s AND arm_name = %s AND universe = %s AND status = 'published'
                ORDER BY id DESC LIMIT 1""",
-            (MODEL_VERSION,),
+            (MODEL_VERSION, tm_cfg.arm_name, str(universe)),
         ).fetchone()
         same_run = (
             existing is not None
@@ -1920,27 +2074,46 @@ def refresh_shadow(
             run_id = int(existing[0])
         else:
             conn.execute(
-                "UPDATE agg.ctthssm_runs SET status = 'superseded' WHERE version = %s AND status = 'published'",
-                (MODEL_VERSION,),
+                """UPDATE agg.ctthssm_runs SET status = 'superseded'
+                   WHERE version = %s AND arm_name = %s AND universe = %s AND status = 'published'""",
+                (MODEL_VERSION, tm_cfg.arm_name, str(universe)),
+            )
+            # Prune heavy per-run state snapshots for superseded runs while preserving agg.ctthssm_runs metadata
+            conn.execute(
+                """DELETE FROM agg.ctthssm_team_states
+                   WHERE run_id IN (
+                     SELECT id FROM agg.ctthssm_runs
+                     WHERE version = %s AND arm_name = %s AND universe = %s AND status = 'superseded'
+                   )""",
+                (MODEL_VERSION, tm_cfg.arm_name, str(universe)),
+            )
+            conn.execute(
+                """DELETE FROM agg.ctthssm_player_states
+                   WHERE run_id IN (
+                     SELECT id FROM agg.ctthssm_runs
+                     WHERE version = %s AND arm_name = %s AND universe = %s AND status = 'superseded'
+                   )""",
+                (MODEL_VERSION, tm_cfg.arm_name, str(universe)),
             )
             run_id = int(
                 conn.execute(
                     """INSERT INTO agg.ctthssm_runs
-                         (version, arm_name, status, as_of_date, config_json, rho_dc,
+                         (version, arm_name, universe, status, as_of_date, config_json, rho_dc,
                           matches_processed, teams_tracked, players_tracked, state_hash, started_at, finished_at)
-                       VALUES (%s, %s, 'published', %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+                       VALUES (%s, %s, %s, 'published', %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
                        RETURNING id""",
                     (
                         MODEL_VERSION,
                         tm_cfg.arm_name,
-                        engine.as_of_date,
+                        str(universe),
+                        state_as_of,
                         Jsonb(config_payload),
                         cfg.rho_dc,
                         engine.matches_processed,
                         len(team_ids_seen),
                         len(player_ids_seen),
                         fit_res["state_hash"],
-                        now_utc,
+                        start_utc,
                     ),
                 ).fetchone()[0]
             )
@@ -1949,15 +2122,27 @@ def refresh_shadow(
                 for tid in team_ids_seen:
                     ts = str(tid)
                     lmd = engine.epoch + timedelta(days=engine.team_last_match_day[ts]) if ts in engine.team_last_match_day else None
+                    m_t, P_t = engine.st_cr.peek_decayed(
+                        [f"ca:{ts}", f"cd:{ts}"], state_day,
+                        kappa_fn=engine._kappa_cr, q_inf_fn=engine._qinf_cr, init_mean_fn=engine._init_cr,
+                    )
+                    if engine.st_cv is not None:
+                        mc_t, _ = engine.st_cv.peek_decayed(
+                            [f"cva:{ts}", f"cvd:{ts}"], state_day,
+                            kappa_fn=engine._kappa_cv, q_inf_fn=engine._qinf_cv, init_mean_fn=lambda _: 0.0,
+                        )
+                        cv_o, cv_d = float(mc_t[0]), float(mc_t[1])
+                    else:
+                        cv_o = cv_d = 0.0
                     team_rows.append((
                         run_id,
                         tid,
-                        float(engine.st_cr.m.get(f"ca:{ts}", 0.0)),
-                        float(engine.st_cr.m.get(f"cd:{ts}", 0.0)),
-                        math.sqrt(max(1e-10, float(engine.st_cr.v.get(f"ca:{ts}", cfg.q_inf_club)))),
-                        math.sqrt(max(1e-10, float(engine.st_cr.v.get(f"cd:{ts}", cfg.q_inf_club)))),
-                        float(engine.st_cv.m.get(f"cva:{ts}", 0.0)) if engine.st_cv else 0.0,
-                        float(engine.st_cv.m.get(f"cvd:{ts}", 0.0)) if engine.st_cv else 0.0,
+                        float(m_t[0]),
+                        float(m_t[1]),
+                        math.sqrt(max(1e-10, float(P_t[0, 0]))),
+                        math.sqrt(max(1e-10, float(P_t[1, 1]))),
+                        cv_o,
+                        cv_d,
                         lmd,
                         int(engine.team_matches_seen[ts]),
                     ))
@@ -1972,13 +2157,10 @@ def refresh_shadow(
                              cv_off = EXCLUDED.cv_off, cv_def = EXCLUDED.cv_def,
                              last_match_date = EXCLUDED.last_match_date, matches_seen = EXCLUDED.matches_seen,
                              updated_at = now()
-                           WHERE t.mu_off IS DISTINCT FROM EXCLUDED.mu_off
-                              OR t.mu_def IS DISTINCT FROM EXCLUDED.mu_def
-                              OR t.sd_off IS DISTINCT FROM EXCLUDED.sd_off
-                              OR t.sd_def IS DISTINCT FROM EXCLUDED.sd_def
-                              OR t.cv_off IS DISTINCT FROM EXCLUDED.cv_off
-                              OR t.cv_def IS DISTINCT FROM EXCLUDED.cv_def
-                              OR t.matches_seen IS DISTINCT FROM EXCLUDED.matches_seen""",
+                           WHERE (t.mu_off, t.mu_def, t.sd_off, t.sd_def, t.cv_off, t.cv_def, t.last_match_date, t.matches_seen)
+                              IS DISTINCT FROM
+                                 (EXCLUDED.mu_off, EXCLUDED.mu_def, EXCLUDED.sd_off, EXCLUDED.sd_def,
+                                  EXCLUDED.cv_off, EXCLUDED.cv_def, EXCLUDED.last_match_date, EXCLUDED.matches_seen)""",
                         team_rows,
                     )
             if player_ids_seen:
@@ -1988,16 +2170,29 @@ def refresh_shadow(
                     lt_raw = engine.p_last_club.get(ps)
                     lt_id = int(lt_raw) if (lt_raw and lt_raw.isdigit()) else None
                     lsd = engine.epoch + timedelta(days=engine.p_last_squad_day[ps]) if ps in engine.p_last_squad_day else None
+                    # Persist OU-decayed states evaluated at the common run `state_as_of` date (A-27)
+                    m_p, P_p = engine.st_cr.peek_decayed(
+                        [f"pa:{ps}", f"pd:{ps}"], state_day,
+                        kappa_fn=engine._kappa_cr, q_inf_fn=engine._qinf_cr, init_mean_fn=engine._init_cr,
+                    )
+                    if engine.st_cv is not None:
+                        mc_p, _ = engine.st_cv.peek_decayed(
+                            [f"cvpa:{ps}", f"cvpd:{ps}"], state_day,
+                            kappa_fn=engine._kappa_cv, q_inf_fn=engine._qinf_cv, init_mean_fn=lambda _: 0.0,
+                        )
+                        cv_o, cv_d = float(mc_p[0]), float(mc_p[1])
+                    else:
+                        cv_o = cv_d = 0.0
                     player_rows.append((
                         run_id,
                         pid,
                         lt_id,
-                        float(engine.st_cr.m.get(f"pa:{ps}", 0.0)),
-                        float(engine.st_cr.m.get(f"pd:{ps}", 0.0)),
-                        math.sqrt(max(1e-10, float(engine.st_cr.v.get(f"pa:{ps}", cfg.q_inf_player)))),
-                        math.sqrt(max(1e-10, float(engine.st_cr.v.get(f"pd:{ps}", cfg.q_inf_player)))),
-                        float(engine.st_cv.m.get(f"cvpa:{ps}", 0.0)) if engine.st_cv else 0.0,
-                        float(engine.st_cv.m.get(f"cvpd:{ps}", 0.0)) if engine.st_cv else 0.0,
+                        float(m_p[0]),
+                        float(m_p[1]),
+                        math.sqrt(max(1e-10, float(P_p[0, 0]))),
+                        math.sqrt(max(1e-10, float(P_p[1, 1]))),
+                        cv_o,
+                        cv_d,
                         float(engine.frozen_z_mv.get(ps, 0.0)),
                         int(engine.p_appearances[ps]),
                         lsd,
@@ -2017,22 +2212,21 @@ def refresh_shadow(
                              frozen_z_mv = EXCLUDED.frozen_z_mv, appearances = EXCLUDED.appearances,
                              last_squad_date = EXCLUDED.last_squad_date, top_neighbors = EXCLUDED.top_neighbors,
                              updated_at = now()
-                           WHERE p.mu_off IS DISTINCT FROM EXCLUDED.mu_off
-                              OR p.mu_def IS DISTINCT FROM EXCLUDED.mu_def
-                              OR p.sd_off IS DISTINCT FROM EXCLUDED.sd_off
-                              OR p.sd_def IS DISTINCT FROM EXCLUDED.sd_def
-                              OR p.appearances IS DISTINCT FROM EXCLUDED.appearances
-                              OR p.last_team_id IS DISTINCT FROM EXCLUDED.last_team_id""",
+                           WHERE (p.last_team_id, p.mu_off, p.mu_def, p.sd_off, p.sd_def,
+                                  p.cv_off, p.cv_def, p.frozen_z_mv, p.appearances, p.last_squad_date, p.top_neighbors)
+                              IS DISTINCT FROM
+                                 (EXCLUDED.last_team_id, EXCLUDED.mu_off, EXCLUDED.mu_def, EXCLUDED.sd_off, EXCLUDED.sd_def,
+                                  EXCLUDED.cv_off, EXCLUDED.cv_def, EXCLUDED.frozen_z_mv, EXCLUDED.appearances, EXCLUDED.last_squad_date, EXCLUDED.top_neighbors)""",
                         player_rows,
                     )
 
-        # Predict & persist upcoming shadow forecasts (confirmed XI > probable mixture > team prior)
+        # Predict & persist upcoming shadow forecasts (confirmed 11v11 > probable >=11 w/ GK > team_prior)
         forecast_rows = []
         log_rows = []
         for mid, sid, cid, kickoff_at, mdate, ht, at, is_neut in upcoming:
-            h_conf = confirmed_xis.get((mid, ht), [])
-            a_conf = confirmed_xis.get((mid, at), [])
-            if len(h_conf) >= 7 and len(a_conf) >= 7:
+            h_conf = list(dict.fromkeys(confirmed_xis.get((mid, ht), [])))
+            a_conf = list(dict.fromkeys(confirmed_xis.get((mid, at), [])))
+            if len(h_conf) == 11 and len(a_conf) == 11:
                 pred = engine.predict_match(
                     ht, at, cid, mdate,
                     home_xi=h_conf, away_xi=a_conf, is_neutral=bool(is_neut), xi_source="confirmed",
@@ -2067,10 +2261,10 @@ def refresh_shadow(
                 MODEL_VERSION,
                 tm_cfg.arm_name,
                 run_id,
-                now_utc,
+                log_now,
             ))
-            if kickoff_at > now_utc:
-                log_rows.append((*forecast_rows[-1][:-1], kickoff_at, now_utc, now_utc))
+            if kickoff_at > log_now:
+                log_rows.append((*forecast_rows[-1][:-1], kickoff_at, log_now, log_now))
 
         if forecast_rows:
             with conn.cursor() as cur:
@@ -2081,7 +2275,7 @@ def refresh_shadow(
                           epistemic_sd_home, epistemic_sd_away, rho_dc,
                           likely_home, likely_away, model_version, arm_name, run_id, computed_at)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT (season_id, match_id, xi_source) DO UPDATE SET
+                       ON CONFLICT (season_id, match_id, arm_name, xi_source) DO UPDATE SET
                          home_win = EXCLUDED.home_win, draw = EXCLUDED.draw, away_win = EXCLUDED.away_win,
                          home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals,
                          home_xg = EXCLUDED.home_xg, away_xg = EXCLUDED.away_xg,
@@ -2089,16 +2283,48 @@ def refresh_shadow(
                          epistemic_sd_away = EXCLUDED.epistemic_sd_away,
                          rho_dc = EXCLUDED.rho_dc,
                          likely_home = EXCLUDED.likely_home, likely_away = EXCLUDED.likely_away,
-                         model_version = EXCLUDED.model_version, arm_name = EXCLUDED.arm_name,
+                         model_version = EXCLUDED.model_version,
                          run_id = EXCLUDED.run_id, computed_at = EXCLUDED.computed_at
                        WHERE (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals,
                               f.home_xg, f.away_xg, f.epistemic_sd_home, f.epistemic_sd_away,
-                              f.rho_dc, f.likely_home, f.likely_away, f.model_version, f.arm_name, f.run_id)
+                              f.rho_dc, f.likely_home, f.likely_away, f.model_version)
                           IS DISTINCT FROM
                              (EXCLUDED.home_win, EXCLUDED.draw, EXCLUDED.away_win, EXCLUDED.home_goals, EXCLUDED.away_goals,
                               EXCLUDED.home_xg, EXCLUDED.away_xg, EXCLUDED.epistemic_sd_home, EXCLUDED.epistemic_sd_away,
-                              EXCLUDED.rho_dc, EXCLUDED.likely_home, EXCLUDED.likely_away, EXCLUDED.model_version, EXCLUDED.arm_name, EXCLUDED.run_id)""",
+                              EXCLUDED.rho_dc, EXCLUDED.likely_home, EXCLUDED.likely_away, EXCLUDED.model_version)""",
                     forecast_rows,
+                )
+
+        # Prune stale/finished/superseded-xi_source upcoming rows in agg.match_forecast_v5
+        # scoped strictly to (season_list, arm_name, universe); agg.match_forecast_v5_log stays append-only.
+        active_v5_keys = {(int(r[0]), int(r[1]), str(r[2])) for r in forecast_rows}
+        existing_v5 = conn.execute(
+            """SELECT f.season_id, f.match_id, f.xi_source
+               FROM agg.match_forecast_v5 f
+               JOIN core.matches m ON m.season_id = f.season_id AND m.id = f.match_id
+               JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+               JOIN core.competitions c ON c.id = cs.competition_id
+               JOIN core.teams th ON th.id = m.home_team_id
+               JOIN core.teams ta ON ta.id = m.away_team_id
+               WHERE f.season_id = ANY(%s::smallint[])
+                 AND m.season_id = ANY(%s::smallint[])
+                 AND f.arm_name = %s
+                 AND c.gender = %s
+                 AND th.is_national IS NOT TRUE
+                 AND ta.is_national IS NOT TRUE""",
+            (season_list, season_list, tm_cfg.arm_name, str(universe)),
+        ).fetchall()
+        stale_v5 = [
+            (int(sid), int(mid), tm_cfg.arm_name, str(xsrc))
+            for sid, mid, xsrc in existing_v5
+            if (int(sid), int(mid), str(xsrc)) not in active_v5_keys
+        ]
+        if stale_v5:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """DELETE FROM agg.match_forecast_v5
+                       WHERE season_id = %s AND match_id = %s AND arm_name = %s AND xi_source = %s""",
+                    stale_v5,
                 )
 
         if log_rows:
@@ -2111,7 +2337,7 @@ def refresh_shadow(
                           likely_home, likely_away, model_version, arm_name, run_id,
                           kickoff_at, first_computed_at, computed_at)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT (season_id, match_id, xi_source) DO UPDATE SET
+                       ON CONFLICT (season_id, match_id, arm_name, xi_source) DO UPDATE SET
                          home_win = EXCLUDED.home_win, draw = EXCLUDED.draw, away_win = EXCLUDED.away_win,
                          home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals,
                          home_xg = EXCLUDED.home_xg, away_xg = EXCLUDED.away_xg,
@@ -2119,21 +2345,23 @@ def refresh_shadow(
                          epistemic_sd_away = EXCLUDED.epistemic_sd_away,
                          rho_dc = EXCLUDED.rho_dc,
                          likely_home = EXCLUDED.likely_home, likely_away = EXCLUDED.likely_away,
-                         model_version = EXCLUDED.model_version, arm_name = EXCLUDED.arm_name,
+                         model_version = EXCLUDED.model_version,
                          run_id = EXCLUDED.run_id, kickoff_at = EXCLUDED.kickoff_at,
                          computed_at = EXCLUDED.computed_at
                        WHERE (l.home_win, l.draw, l.away_win, l.home_goals, l.away_goals,
                               l.home_xg, l.away_xg, l.epistemic_sd_home, l.epistemic_sd_away,
-                              l.rho_dc, l.likely_home, l.likely_away, l.model_version, l.arm_name, l.run_id, l.kickoff_at)
+                              l.rho_dc, l.likely_home, l.likely_away, l.model_version, l.kickoff_at)
                           IS DISTINCT FROM
                              (EXCLUDED.home_win, EXCLUDED.draw, EXCLUDED.away_win, EXCLUDED.home_goals, EXCLUDED.away_goals,
                               EXCLUDED.home_xg, EXCLUDED.away_xg, EXCLUDED.epistemic_sd_home, EXCLUDED.epistemic_sd_away,
-                              EXCLUDED.rho_dc, EXCLUDED.likely_home, EXCLUDED.likely_away, EXCLUDED.model_version, EXCLUDED.arm_name, EXCLUDED.run_id, EXCLUDED.kickoff_at)""",
+                              EXCLUDED.rho_dc, EXCLUDED.likely_home, EXCLUDED.likely_away, EXCLUDED.model_version, EXCLUDED.kickoff_at)""",
                     log_rows,
                 )
 
     return {
         "run_id": run_id,
+        "arm_name": tm_cfg.arm_name,
+        "universe": str(universe),
         "reused_run": same_run,
         "matches_processed": engine.matches_processed,
         "teams_tracked": len(team_ids_seen),
@@ -2163,15 +2391,22 @@ def _outcome_metrics(p_h: float, p_d: float, p_a: float, hg: int, ag: int) -> tu
     return ll, rps, brier
 
 
-def compare_shadow_vs_v4(conn, *, xi_source: str | None = None, top_n: int = 20) -> dict[str, Any]:
-    """Compare shadow `agg.match_forecast_v5_log` against live `agg.match_forecast_log` (forecast-v4)."""
-    params: list[Any] = []
+def compare_shadow_vs_v4(
+    conn,
+    *,
+    arm_name: str = A3_ARM_NAME,
+    xi_source: str | None = None,
+    top_n: int = 20,
+) -> dict[str, Any]:
+    """Compare shadow `agg.match_forecast_v5_log` against live `agg.match_forecast_log` strictly 1 row/match."""
+    params: list[Any] = [str(arm_name)]
     xi_clause = ""
     if xi_source is not None:
         xi_clause = "AND v5.xi_source = %s"
         params.append(xi_source)
     rows = conn.execute(
-        f"""SELECT v5.match_id, v5.season_id, v5.xi_source,
+        f"""SELECT DISTINCT ON (v5.season_id, v5.match_id)
+                   v5.match_id, v5.season_id, v5.xi_source,
                    v5.home_win, v5.draw, v5.away_win, v5.home_goals, v5.away_goals,
                    v4.home_win, v4.draw, v4.away_win, v4.home_goals, v4.away_goals,
                    coalesce(m.home_score_90, m.home_score) AS home_score_reg,
@@ -2183,23 +2418,28 @@ def compare_shadow_vs_v4(conn, *, xi_source: str | None = None, top_n: int = 20)
             JOIN core.teams ht ON ht.id = m.home_team_id
             JOIN core.teams at ON at.id = m.away_team_id
             WHERE m.status = 'finished'
+              AND v5.arm_name = %s
               AND coalesce(m.home_score_90, m.home_score) IS NOT NULL
               AND coalesce(m.away_score_90, m.away_score) IS NOT NULL
               {xi_clause}
-            ORDER BY v5.kickoff_at DESC, v5.match_id DESC""",
+            ORDER BY v5.season_id, v5.match_id,
+                     CASE v5.xi_source WHEN 'confirmed' THEN 1 WHEN 'probable' THEN 2 ELSE 3 END""",
         params,
     ).fetchall()
     if not rows:
-        return {"matched_finished": 0, "v5": None, "v4": None, "delta_ll": None, "biggest_disagreements": []}
+        return {"arm_name": arm_name, "matched_finished": 0, "v5": None, "v4": None, "delta_ll": None, "by_xi_source": {}, "biggest_disagreements": []}
 
     ll5, rps5, br5 = [], [], []
     ll4, rps4, br4 = [], [], []
+    by_src: dict[str, dict[str, list[float]]] = defaultdict(lambda: {"ll5": [], "ll4": []})
     disagreements = []
     for mid, sid, xsrc, h5, d5, a5, hg5, ag5, h4, d4, a4, hg4, ag4, hg, ag, hname, aname in rows:
         m5 = _outcome_metrics(h5, d5, a5, hg, ag)
         m4 = _outcome_metrics(h4, d4, a4, hg, ag)
         ll5.append(m5[0]); rps5.append(m5[1]); br5.append(m5[2])
         ll4.append(m4[0]); rps4.append(m4[1]); br4.append(m4[2])
+        by_src[str(xsrc)]["ll5"].append(m5[0])
+        by_src[str(xsrc)]["ll4"].append(m4[0])
         max_gap = max(abs(h5 - h4), abs(d5 - d4), abs(a5 - a4))
         disagreements.append({
             "match_id": mid,
@@ -2215,36 +2455,72 @@ def compare_shadow_vs_v4(conn, *, xi_source: str | None = None, top_n: int = 20)
 
     disagreements.sort(key=lambda r: -r["max_prob_gap"])
     mean_ll5, mean_ll4 = float(np.mean(ll5)), float(np.mean(ll4))
+    by_xi_summary = {
+        src: {
+            "n": len(vals["ll5"]),
+            "v5_ll": round(float(np.mean(vals["ll5"])), 5),
+            "v4_ll": round(float(np.mean(vals["ll4"])), 5),
+            "delta_ll": round(float(np.mean(vals["ll5"]) - np.mean(vals["ll4"])), 5),
+        }
+        for src, vals in sorted(by_src.items())
+    }
     return {
+        "arm_name": arm_name,
         "matched_finished": len(rows),
         "v5": {"log_loss": round(mean_ll5, 5), "rps": round(float(np.mean(rps5)), 5), "brier": round(float(np.mean(br5)), 5)},
         "v4": {"log_loss": round(mean_ll4, 5), "rps": round(float(np.mean(rps4)), 5), "brier": round(float(np.mean(br4)), 5)},
         "delta_ll": round(mean_ll5 - mean_ll4, 5),
+        "by_xi_source": by_xi_summary,
         "biggest_disagreements": disagreements[: int(top_n)],
     }
 
 
+def _resolve_dsn(explicit_dsn: str | None) -> str:
+    dsn = explicit_dsn or os.environ.get("V2_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    if not dsn:
+        raise SystemExit("V2_DATABASE_URL (or --dsn) is required")
+    return dsn
+
+
 def _main(argv: list[str] | None = None) -> int:
-    from .store import connect
+    from .worker import connect
 
     parser = argparse.ArgumentParser(description="CT-THSSM v3.1 + NeighborProp shadow CLI")
+    parser.add_argument("--dsn", default=None, help="PostgreSQL DSN (defaults to V2_DATABASE_URL)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ref = sub.add_parser("refresh", help="Run shadow CT-THSSM refresh into agg.ctthssm_* & agg.match_forecast_v5")
     p_ref.add_argument("--seasons", required=True, help="Comma-separated season_id list (e.g. 2024,2025,2026)")
-    p_ref.add_argument("--config", default=None, help="Optional JSON config path for calibrated TM offsets")
+    p_ref.add_argument("--arm", choices=("A3", "A0", "both"), default="both", help="Arm to publish (default: both A3 + A0)")
+    p_ref.add_argument("--universe", choices=("men", "women"), default="men")
+    p_ref.add_argument("--config", default=None, help="Optional JSON config path overriding arm offsets")
     p_ref.add_argument("--horizon-days", type=int, default=14)
     p_cmp = sub.add_parser("compare", help="Compare shadow v5 vs live forecast-v4 on finished matches")
+    p_cmp.add_argument("--arm", default=A3_ARM_NAME)
     p_cmp.add_argument("--xi-source", default=None)
     p_cmp.add_argument("--top", type=int, default=20)
     args = parser.parse_args(argv)
 
-    with connect() as conn:
+    with connect(_resolve_dsn(args.dsn)) as conn:
         if args.cmd == "refresh":
             seasons = [int(s.strip()) for s in args.seasons.split(",") if s.strip()]
-            cfg, tm_cfg = load_config_from_json(args.config) if args.config else (None, None)
-            out = refresh_shadow(conn, seasons, config=cfg, tm_config=tm_cfg, upcoming_horizon_days=args.horizon_days)
+            if args.config:
+                cfg, tm_cfg = load_config_from_json(args.config)
+                out = refresh_shadow(
+                    conn, seasons, config=cfg, tm_config=tm_cfg,
+                    universe=args.universe, upcoming_horizon_days=args.horizon_days,
+                )
+            elif args.arm == "both":
+                out = {
+                    "A0": refresh_shadow(conn, seasons, tm_config=A0_PURE_OPTA_CONFIG, universe=args.universe, upcoming_horizon_days=args.horizon_days),
+                    "A3": refresh_shadow(conn, seasons, tm_config=A3_SQUAD_MEAN_MV_CONFIG, universe=args.universe, upcoming_horizon_days=args.horizon_days),
+                }
+            else:
+                tm_cfg = A3_SQUAD_MEAN_MV_CONFIG if args.arm == "A3" else A0_PURE_OPTA_CONFIG
+                out = refresh_shadow(
+                    conn, seasons, tm_config=tm_cfg, universe=args.universe, upcoming_horizon_days=args.horizon_days,
+                )
         else:
-            out = compare_shadow_vs_v4(conn, xi_source=args.xi_source, top_n=args.top)
+            out = compare_shadow_vs_v4(conn, arm_name=args.arm, xi_source=args.xi_source, top_n=args.top)
     print(json.dumps(out, indent=2, default=str))
     return 0
 

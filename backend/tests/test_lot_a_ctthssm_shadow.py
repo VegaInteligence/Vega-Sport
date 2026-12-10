@@ -34,9 +34,9 @@ class OptaLeakQuarantineTest(unittest.TestCase):
             self.assertIn(qid, xg.POSTSHOT_QUALIFIER_IDS)
         self.assertEqual(xg.LEAKED_PRESHOT_QUALIFIER_IDS, frozenset({"214", "113", "154"}))
         parsed = xg.extract_preshot_qualifiers(
-            "214:1,113:1,154:1,146:92,147:48,230:97,231:50,15:1,22:1,29:1,108:1"
+            "214:1,113:1,154:1,146:92,147:48,230:97,231:50,15:,22:1,29:0,108:false"
         )
-        self.assertEqual(parsed, {"header": True, "regular_play": True, "assisted": True, "volley": True})
+        self.assertEqual(parsed, {"header": True, "regular_play": True, "assisted": False, "volley": False})
 
 
 class CTTHSSMUnitMathTest(unittest.TestCase):
@@ -266,6 +266,63 @@ class CTTHSSMUnitMathTest(unittest.TestCase):
         self.assertGreater(p_home["home_win"], p_home["away_win"])
         self.assertAlmostEqual(p_neut["home_win"], p_neut["away_win"], places=6)
 
+    def test_tier1_peer_review_regressions(self):
+        # 1. Missing away starters must keep n_a=11 (never red_diff=+10!) and second_yellow reduces n_h to 10 once
+        h_st = [str(10 + i) for i in range(11)]
+        stints = ctthssm.build_match_stints(
+            1, 2, h_st, [],
+            events=[
+                {"event_type": "second_yellow", "team_id": 1, "minute": 40, "minute_added": 0, "period": "first_half", "player_id": 10},
+                {"event_type": "red_card", "team_id": 1, "minute": 40, "minute_added": 0, "period": "first_half", "player_id": 10},
+            ],
+            shots=[{"team_id": 1, "minute": 60, "minute_added": 0, "period": "second_half", "xg": 0.4, "is_own_goal": False}],
+        )
+        self.assertEqual(len(stints), 2)
+        self.assertEqual(stints[0]["n_h"], 11)
+        self.assertEqual(stints[0]["n_a"], 11)
+        self.assertEqual(stints[1]["n_h"], 10)
+        self.assertEqual(stints[1]["n_a"], 11)
+        self.assertEqual(stints[0]["a_players"], [])
+
+        # 2. team_prior uses last known XI instead of zeroing player latents
+        a_st = [str(30 + i) for i in range(11)]
+        eng = ctthssm.CTTHSSMEngine()
+        eng.fit_chronological([
+            {"match_id": 1, "competition": "1", "match_date": "2025-09-01", "home_team_id": 1, "away_team_id": 2,
+             "home_goals": 3, "away_goals": 0, "h_starters": h_st, "a_starters": a_st, "h_subs": [], "a_subs": [],
+             "stints": ctthssm.build_match_stints(1, 2, h_st, a_st, [], [{"team_id": 1, "minute": 20, "minute_added": 0, "period": "first_half", "xg": 2.4, "is_own_goal": False}])},
+        ])
+        self.assertEqual(eng.team_last_xi["1"], h_st)
+        p_prior = eng.predict_match(1, 2, "1", "2025-09-08", xi_source="team_prior")
+        p_exact = eng.predict_match(1, 2, "1", "2025-09-08", home_xi=h_st, away_xi=a_st, xi_source="confirmed")
+        self.assertAlmostEqual(p_prior["home_xg"], p_exact["home_xg"], places=8)
+        self.assertEqual(p_prior["xi_source"], "team_prior")
+
+        # 3. Counterfactual swap rejects duplicating an already-active player
+        with self.assertRaises(ValueError):
+            eng.simulate_counterfactual_swap(
+                1, 2, "1", "2025-09-08", h_st, a_st,
+                side="home", out_player_id=h_st[0], in_player_id=h_st[1],
+            )
+
+        # 4. J-2 probable mixture falls back cleanly when <11 candidates or missing GK
+        bad_cands = [{"player_id": p, "is_gk": False, "start_prob": 0.9} for p in h_st]
+        fb = eng.predict_j2_probable_mixture(1, 2, "1", "2025-09-08", bad_cands, bad_cands, "seed:fb")
+        self.assertEqual(fb["xi_source"], "team_prior")
+
+        # 5. load_config_from_json accepts research off_cfg / frozen_v3_cfg keys and _resolve_dsn validates
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "v31.json"
+            p.write_text(json.dumps({
+                "frozen_v3_cfg": {"rho_dc": -0.055},
+                "off_cfg": {"arm_name": "A3_SquadMeanMV", "beta_mv_att": 0.06682, "beta_squad_mv_att": 0.04626},
+            }), encoding="utf-8")
+            c_cfg, t_cfg = ctthssm.load_config_from_json(p)
+            self.assertAlmostEqual(c_cfg.rho_dc, -0.055)
+            self.assertEqual(t_cfg.arm_name, "A3_SquadMeanMV")
+            self.assertAlmostEqual(t_cfg.beta_squad_mv_att, 0.04626)
+        self.assertEqual(ctthssm._resolve_dsn("postgresql://unit-test"), "postgresql://unit-test")
+
 
 DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
@@ -295,11 +352,11 @@ class CTTHSSMPgE2ETest(unittest.TestCase):
         t2 = self.x("INSERT INTO core.teams(name, country_code) VALUES ('Chelsea', 'ENG') RETURNING id").fetchone()[0]
 
         h_pids = [
-            self.x("INSERT INTO core.players(name, position_id, birth_date) VALUES (%s, %s, '1999-05-01') RETURNING id", (f"H{i}", 1 if i == 0 else 10)).fetchone()[0]
+            self.x("INSERT INTO core.players(name, position_id, birth_date) VALUES (%s, %s, '1999-05-01') RETURNING id", (f"H{i}", 11 if i == 0 else 2)).fetchone()[0]
             for i in range(12)
         ]
         a_pids = [
-            self.x("INSERT INTO core.players(name, position_id, birth_date) VALUES (%s, %s, '2000-03-10') RETURNING id", (f"A{i}", 1 if i == 0 else 10)).fetchone()[0]
+            self.x("INSERT INTO core.players(name, position_id, birth_date) VALUES (%s, %s, '2000-03-10') RETURNING id", (f"A{i}", 11 if i == 0 else 2)).fetchone()[0]
             for i in range(11)
         ]
         self.x(
@@ -320,12 +377,12 @@ class CTTHSSMPgE2ETest(unittest.TestCase):
         for idx, pid in enumerate(h_pids):
             self.x(
                 "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, position_id) VALUES (2024, %s, %s, %s, %s, %s)",
-                (m_fin, t1, pid, idx < 11, 1 if idx == 0 else 10),
+                (m_fin, t1, pid, idx < 11, 11 if idx == 0 else 2),
             )
         for idx, pid in enumerate(a_pids):
             self.x(
                 "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, position_id) VALUES (2024, %s, %s, %s, true, %s)",
-                (m_fin, t2, pid, 1 if idx == 0 else 10),
+                (m_fin, t2, pid, 11 if idx == 0 else 2),
             )
         self.x(
             "INSERT INTO core.match_events(season_id, match_id, team_id, seq, event_type, minute, period, player_id, related_player_id) "
@@ -346,15 +403,19 @@ class CTTHSSMPgE2ETest(unittest.TestCase):
             "VALUES (%s, 2024, '2024-09-20', '2024-09-20T18:00:00Z', 'not_started', %s, %s, 'pitchapi') RETURNING id",
             (cs, t1, t2),
         ).fetchone()[0]
+        self.x(
+            "INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2024, %s, %s, 'home', true), (2024, %s, %s, 'away', true)",
+            (m_up, t1, m_up, t2),
+        )
         for idx, pid in enumerate(h_pids[:11]):
             self.x(
                 "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, position_id) VALUES (2024, %s, %s, %s, true, %s)",
-                (m_up, t1, pid, 1 if idx == 0 else 10),
+                (m_up, t1, pid, 11 if idx == 0 else 2),
             )
         for idx, pid in enumerate(a_pids[:11]):
             self.x(
                 "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, position_id) VALUES (2024, %s, %s, %s, true, %s)",
-                (m_up, t2, pid, 1 if idx == 0 else 10),
+                (m_up, t2, pid, 11 if idx == 0 else 2),
             )
 
         # Check 0 Temp Written Blocks on partition-pruned loaders
@@ -365,38 +426,81 @@ class CTTHSSMPgE2ETest(unittest.TestCase):
             plan = self.x(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql_q}", params).fetchone()[0][0]["Plan"]
             self.assertEqual(_max_temp_written_blocks(plan), 0)
 
-        # First shadow refresh
-        tm_cfg = ctthssm.TMOffsetConfig(arm_name="A5_Test", use_frozen_mv_offset=True, beta_mv_att=0.04, beta_mv_def=0.02)
-        res1 = ctthssm.refresh_shadow(self.db, [2024], tm_config=tm_cfg, now=now_t)
+        # First shadow refresh (A3_SquadMeanMV default) + parallel MV-free A0 coexistence
+        res1 = ctthssm.refresh_shadow(self.db, [2024], tm_config=ctthssm.A3_SQUAD_MEAN_MV_CONFIG, now=now_t)
+        res_a0 = ctthssm.refresh_shadow(self.db, [2024], tm_config=ctthssm.A0_PURE_OPTA_CONFIG, now=now_t)
         self.assertFalse(res1["reused_run"])
+        self.assertFalse(res_a0["reused_run"])
+        self.assertNotEqual(res1["run_id"], res_a0["run_id"])
         self.assertEqual(res1["matches_processed"], 1)
         self.assertEqual(res1["forecasts_written"], 1)
+        self.assertEqual(
+            self.x("SELECT count(*) FROM agg.ctthssm_runs WHERE status = 'published'").fetchone()[0],
+            2,
+        )
         # Strict shadow guarantee: agg.match_forecasts stays untouched!
         self.assertEqual(self.x("SELECT count(*) FROM agg.match_forecasts").fetchone()[0], 0)
+        self.assertEqual(
+            self.x(
+                "SELECT xi_source FROM agg.match_forecast_v5 WHERE season_id = 2024 AND match_id = %s AND arm_name = %s",
+                (m_up, ctthssm.A3_ARM_NAME),
+            ).fetchone()[0],
+            "confirmed",
+        )
 
-        xmin_f1 = self.x("SELECT xmin::text FROM agg.match_forecast_v5 WHERE season_id = 2024 AND match_id = %s", (m_up,)).fetchone()[0]
-        xmin_l1 = self.x("SELECT xmin::text FROM agg.match_forecast_v5_log WHERE season_id = 2024 AND match_id = %s", (m_up,)).fetchone()[0]
+        xmin_f1 = self.x(
+            "SELECT xmin::text FROM agg.match_forecast_v5 WHERE season_id = 2024 AND match_id = %s AND arm_name = %s",
+            (m_up, ctthssm.A3_ARM_NAME),
+        ).fetchone()[0]
+        xmin_l1 = self.x(
+            "SELECT xmin::text FROM agg.match_forecast_v5_log WHERE season_id = 2024 AND match_id = %s AND arm_name = %s",
+            (m_up, ctthssm.A3_ARM_NAME),
+        ).fetchone()[0]
 
         # Second identical shadow refresh must reuse run and leave xmin untouched (zero MVCC churn!)
-        res2 = ctthssm.refresh_shadow(self.db, [2024], tm_config=tm_cfg, now=now_t + timedelta(minutes=10))
+        res2 = ctthssm.refresh_shadow(self.db, [2024], tm_config=ctthssm.A3_SQUAD_MEAN_MV_CONFIG, now=now_t + timedelta(minutes=10))
         self.assertTrue(res2["reused_run"])
         self.assertEqual(res2["run_id"], res1["run_id"])
-        xmin_f2 = self.x("SELECT xmin::text FROM agg.match_forecast_v5 WHERE season_id = 2024 AND match_id = %s", (m_up,)).fetchone()[0]
-        xmin_l2 = self.x("SELECT xmin::text FROM agg.match_forecast_v5_log WHERE season_id = 2024 AND match_id = %s", (m_up,)).fetchone()[0]
+        xmin_f2 = self.x(
+            "SELECT xmin::text FROM agg.match_forecast_v5 WHERE season_id = 2024 AND match_id = %s AND arm_name = %s",
+            (m_up, ctthssm.A3_ARM_NAME),
+        ).fetchone()[0]
+        xmin_l2 = self.x(
+            "SELECT xmin::text FROM agg.match_forecast_v5_log WHERE season_id = 2024 AND match_id = %s AND arm_name = %s",
+            (m_up, ctthssm.A3_ARM_NAME),
+        ).fetchone()[0]
         self.assertEqual(xmin_f1, xmin_f2)
         self.assertEqual(xmin_l1, xmin_l2)
 
-        # Finish m_up and seed forecast-v4 log to verify shadow comparison report
+        # ON DELETE RESTRICT protects historical match_forecast_v5_log from accidental run deletion
+        with self.assertRaises(Exception):
+            with self.db.transaction():
+                self.x("DELETE FROM agg.ctthssm_runs WHERE id = %s", (res1["run_id"],))
+
+        # Finish m_up and seed forecast-v4 log to verify shadow comparison report + stale v5 cleanup
         self.x("UPDATE core.matches SET status = 'finished', home_score = 2, away_score = 1 WHERE id = %s", (m_up,))
         self.x(
             "INSERT INTO agg.match_forecast_log(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, rho, home_elo, away_elo, home_form, away_form, model_version, kickoff_at, first_computed_at, computed_at) "
             "VALUES (%s, 2024, 0.45, 0.28, 0.27, 1.4, 1.1, -0.05, 1800, 1780, 0, 0, 'forecast-v4', '2024-09-20T18:00:00Z', '2024-09-15T12:00:00Z', '2024-09-15T12:00:00Z')",
             (m_up,),
         )
-        cmp_rep = ctthssm.compare_shadow_vs_v4(self.db)
+        cmp_rep = ctthssm.compare_shadow_vs_v4(self.db, arm_name=ctthssm.A3_ARM_NAME)
         self.assertEqual(cmp_rep["matched_finished"], 1)
         self.assertIsNotNone(cmp_rep["delta_ll"])
+        self.assertIn("confirmed", cmp_rep["by_xi_source"])
         self.assertEqual(len(cmp_rep["biggest_disagreements"]), 1)
+
+        # Next refresh after m_up finishes prunes stale agg.match_forecast_v5 while preserving match_forecast_v5_log
+        res3 = ctthssm.refresh_shadow(self.db, [2024], tm_config=ctthssm.A3_SQUAD_MEAN_MV_CONFIG, now=datetime(2024, 9, 22, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(res3["matches_processed"], 2)
+        self.assertEqual(
+            self.x("SELECT count(*) FROM agg.match_forecast_v5 WHERE arm_name = %s", (ctthssm.A3_ARM_NAME,)).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.x("SELECT count(*) FROM agg.match_forecast_v5_log WHERE arm_name = %s", (ctthssm.A3_ARM_NAME,)).fetchone()[0],
+            1,
+        )
 
 
 if __name__ == "__main__":
