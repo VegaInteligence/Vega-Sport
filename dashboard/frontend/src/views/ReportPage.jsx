@@ -104,10 +104,8 @@ function Thread({ report, season, lang }) {
   const { t, td, locale } = useI18n();
   const [copied, setCopied] = useState(false);
   const text = localizeReportThread(report, td, lang, locale);
-  const urls = [1, 2, 3, 4, 5, 6].map((n) => {
-    const base = reportImageUrl(report.id, n, season);
-    return lang && lang !== "fr" ? `${base}&lang=${encodeURIComponent(lang)}` : base;
-  });
+  // Each image names the page's language, French too: the CDN keeps such an address for everyone.
+  const urls = [1, 2, 3, 4, 5, 6].map((n) => reportImageUrl(report.id, n, season, lang));
   const all = () =>
     urls.forEach((url, i) => {
       const a = document.createElement("a");
