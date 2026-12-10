@@ -481,12 +481,15 @@ class PackageInstallTest(unittest.TestCase):
         self.assertEqual([where for where, code in installs if "--ignore-scripts" not in code.split()], [])
 
     def test_the_lambda_packages_need_no_install_script(self):
-        for package in ("backend/api", "backend/account"):
-            lock = json.loads((ROOT / package / "package-lock.json").read_text())
+        # Whole paths: a bare file name in a deploy module would tie every file of that name to the Deploy's CI suites
+        # (backend/ci/changed_suites.py, named_by).
+        for manifest, lockfile in (("backend/api/package.json", "backend/api/package-lock.json"),
+                                   ("backend/account/package.json", "backend/account/package-lock.json")):
+            lock = json.loads((ROOT / lockfile).read_text())
             scripted = [name for name, entry in lock.get("packages", {}).items() if entry.get("hasInstallScript")]
-            self.assertEqual(scripted, [], f"{package}: a dependency with an install script would break --ignore-scripts")
-            own = json.loads((ROOT / package / "package.json").read_text()).get("scripts", {})
-            self.assertFalse({"preinstall", "install", "postinstall", "prepare"} & set(own), f"{package}: its own install scripts")
+            self.assertEqual(scripted, [], f"{lockfile}: a dependency with an install script would break --ignore-scripts")
+            own = json.loads((ROOT / manifest).read_text()).get("scripts", {})
+            self.assertFalse({"preinstall", "install", "postinstall", "prepare"} & set(own), f"{manifest}: its own install scripts")
 
 
 if __name__ == "__main__":
