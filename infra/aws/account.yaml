@@ -95,7 +95,7 @@ Resources:
       VpcConfig:
         # database.yaml: AccountSG, egress 5432 to the database only, exported as vega-v2-account-sg.
         SecurityGroupIds: [!ImportValue vega-v2-account-sg]
-        SubnetIds: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+        SubnetIds: [subnet-0233a9567335f56ce]
       LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
       Tags: [{Key: project, Value: vega-v2}]
   FrontRole:

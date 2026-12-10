@@ -519,6 +519,154 @@ class TestAwsCostOptimization(unittest.TestCase):
             self.assertIsNone(_resolve_recent_days(None, mode="sync", force=False))
             self.assertEqual(_resolve_recent_days(45, mode="sync", force=False), 45)
 
+    def test_FM_COST_9_detail_views_uses_targeted_batch_get_item_not_full_scan(self):
+        from vega.live.adapters import LiveAdapter
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor
+        from vega.live.store import DynamoStore, MemoryStore, VIEW_PREFIX
+
+        # 1) DynamoStore.detail_views(matches=...) MUST call batch_get_item (NEVER scan!),
+        # return {} with 0 calls when matches=[], chunk >100 keys, retry UnprocessedKeys, and filter expired items.
+        calls = {"scan": 0, "batch": []}
+
+        class FakeDdb:
+            def __init__(self, responses):
+                self._resps = list(responses)
+
+            def scan(self, **kw):
+                calls["scan"] += 1
+                return {"Items": []}
+
+            def batch_get_item(self, **kw):
+                calls["batch"].append(kw)
+                return self._resps.pop(0)
+
+        # Empty matches -> 0 DynamoDB calls
+        empty_ddb = FakeDdb([])
+        dstore_empty = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=empty_ddb)
+        self.assertEqual(dstore_empty.detail_views(now=1000.0, matches=[]), {})
+        self.assertEqual(calls["scan"], 0)
+        self.assertEqual(calls["batch"], [])
+
+        # Targeted matches with UnprocessedKeys retry + expired item filtered out
+        fake_ddb = FakeDdb([
+            {
+                "Responses": {
+                    "s": [
+                        {
+                            "match": {"S": f"{VIEW_PREFIX}m_live1"},
+                            "target": {"S": "m_live1"},
+                            "detail_viewed_at": {"N": "995"},
+                            "expires_at": {"N": "1100"},
+                        },
+                        {
+                            "match": {"S": f"{VIEW_PREFIX}m_expired"},
+                            "target": {"S": "m_expired"},
+                            "detail_viewed_at": {"N": "800"},
+                            "expires_at": {"N": "950"},
+                        },
+                    ]
+                },
+                "UnprocessedKeys": {
+                    "s": {"Keys": [{"match": {"S": f"{VIEW_PREFIX}m_live2"}}]}
+                },
+            },
+            {
+                "Responses": {
+                    "s": [
+                        {
+                            "match": {"S": f"{VIEW_PREFIX}m_live2"},
+                            "target": {"S": "m_live2"},
+                            "detail_viewed_at": {"N": "998"},
+                            "expires_at": {"N": "1120"},
+                        }
+                    ]
+                },
+                "UnprocessedKeys": {},
+            },
+        ])
+        dstore = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=fake_ddb)
+        got = dstore.detail_views(now=1000.0, matches=["m_live1", "m_expired", "m_live2", "m_live1"])
+        self.assertEqual(got, {"m_live1": 995.0, "m_live2": 998.0})
+        self.assertEqual(calls["scan"], 0, "targeted detail_views must NEVER call full-table Scan")
+        self.assertEqual(len(calls["batch"]), 2, "must batch_get_item and retry UnprocessedKeys")
+        # Deduplicated keys on first batch
+        first_keys = [k["match"]["S"] for k in calls["batch"][0]["RequestItems"]["s"]["Keys"]]
+        self.assertEqual(first_keys, [f"{VIEW_PREFIX}m_live1", f"{VIEW_PREFIX}m_expired", f"{VIEW_PREFIX}m_live2"])
+
+        # 2) Ingestor._refresh_detail_views passes ONLY active non-finished/non-settled match keys
+        seen_matches = []
+        mem = MemoryStore()
+        orig_dv = mem.detail_views
+
+        def spy_dv(*, now=None, matches=None):
+            seen_matches.append(None if matches is None else list(matches))
+            return orig_dv(now=now, matches=matches)
+
+        mem.detail_views = spy_dv
+
+        class IdleAdapter(LiveAdapter):
+            name = "pitchapi"
+            provider = "pitchapi"
+            def fixtures(self, start, end): return []
+            def poll(self, fixture): return None
+
+        now = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
+        mem.touch_detail_view("m_inplay", now=now.timestamp())
+        mem.touch_detail_view("m_done", now=now.timestamp())
+        ing = Ingestor(None, IdleAdapter(), mem, MemoryPublisher(), clock=lambda: now, owner="o1")
+        ing._states_cache = {
+            "m_inplay": {"match": "m_inplay", "status": "in_play", "expires_at": int(now.timestamp()) + 3600},
+            "m_sched": {"match": "m_sched", "status": "scheduled", "expires_at": int(now.timestamp()) + 3600},
+            "m_done": {"match": "m_done", "status": "finished", "core_complete_at": _iso(now), "expires_at": int(now.timestamp()) + 3600},
+            "m_fin_unsettled": {"match": "m_fin_unsettled", "status": "finished", "expires_at": int(now.timestamp()) + 3600},
+            "m_oos": {"match": "m_oos", "status": "in_play", "out_of_scope": True, "expires_at": int(now.timestamp()) + 3600},
+        }
+        ing._refresh_detail_views(now)
+        self.assertEqual(len(seen_matches), 1)
+        self.assertEqual(set(seen_matches[0]), {"m_inplay", "m_sched"})
+        self.assertIn("detail_viewed_at", ing._states_cache["m_inplay"])
+        self.assertNotIn("detail_viewed_at", ing._states_cache["m_done"])
+
+        # 3) live.yaml IngestorRole MUST grant dynamodb:BatchGetItem
+        live_yaml = (AWS_DIR / "live.yaml").read_text()
+        self.assertIn("'dynamodb:BatchGetItem'", live_yaml)
+
+    def test_FM_COST_10_live_schedules_and_worker_service_use_fargate_spot(self):
+        live_yaml = (AWS_DIR / "live.yaml").read_text()
+        worker_yaml = (AWS_DIR / "worker.yaml").read_text()
+
+        # Both IngestorSchedule and RolloverSchedule in live.yaml must use FARGATE_SPOT with FARGATE fallback
+        self.assertNotIn("LaunchType: FARGATE", live_yaml)
+        self.assertGreaterEqual(live_yaml.count("CapacityProvider: FARGATE_SPOT"), 2)
+        self.assertGreaterEqual(live_yaml.count("CapacityProvider: FARGATE,"), 2)
+
+        # Worker Service in worker.yaml must use FARGATE_SPOT with FARGATE fallback
+        service_blk = worker_yaml.split("\n  Service:\n", 1)[1].split("\n  BackfillService:\n", 1)[0]
+        self.assertNotIn("LaunchType: FARGATE", service_blk)
+        self.assertIn("CapacityProvider: FARGATE_SPOT", service_blk)
+        self.assertIn("CapacityProvider: FARGATE,", service_blk)
+
+    def test_FM_COST_11_lambda_api_and_account_pinned_to_rds_az_subnet(self):
+        api_yaml = (AWS_DIR / "api.yaml").read_text()
+        account_yaml = (AWS_DIR / "account.yaml").read_text()
+
+        self.assertIn(f"SubnetIds: [{RDS_AZ_SUBNET}]", api_yaml)
+        self.assertNotIn("subnet-04c9af303f55d9718", api_yaml)
+        self.assertNotIn("subnet-0e72516f361932c15", api_yaml)
+
+        self.assertIn(f"SubnetIds: [{RDS_AZ_SUBNET}]", account_yaml)
+        self.assertNotIn("subnet-04c9af303f55d9718", account_yaml)
+        self.assertNotIn("subnet-0e72516f361932c15", account_yaml)
+
+    def test_FM_COST_12_deploy_sh_supports_ssm_waf_deploy_opt_out(self):
+        deploy_sh = (AWS_DIR / "deploy.sh").read_text()
+        self.assertIn("/vega/v2/waf-deploy", deploy_sh)
+        self.assertIn("WAF_DEPLOY=off", deploy_sh)
+        self.assertIn("waf_preflight", deploy_sh)
+        # Keep original waf stack deploy line intact for backwards compatibility when WAF_DEPLOY=on
+        self.assertIn("stack vega-v2-waf waf.yaml --region us-east-1", deploy_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

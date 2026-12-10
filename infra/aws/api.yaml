@@ -89,7 +89,7 @@ Resources:
           V2_OPS_KEY: !Ref OpsKey
       VpcConfig:
         SecurityGroupIds: [!ImportValue vega-v2-api-sg]
-        SubnetIds: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+        SubnetIds: [subnet-0233a9567335f56ce]
       # GH #192: JSON logs with SystemLogLevel WARN drop START/END/REPORT noise while keeping raw stdout JSON (GH204).
       LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
       Tags: [{Key: project, Value: vega-v2}]

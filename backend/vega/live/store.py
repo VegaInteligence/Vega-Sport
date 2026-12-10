@@ -426,15 +426,20 @@ class MemoryStore:
         }
         return True
 
-    def detail_views(self, *, now=None):
+    def detail_views(self, *, now=None, matches=None):
         now_ts = time.time() if now is None else float(now)
         out = {}
+        allowed = None if matches is None else set(m for m in matches if isinstance(m, str) and m)
+        if allowed is not None and not allowed:
+            return out
         for k, v in self.tables[STATE].items():
             if not (isinstance(k, str) and k.startswith(VIEW_PREFIX)):
                 continue
             if (v.get("expires_at") or 0) <= now_ts:
                 continue
             target = v.get("target") or k[len(VIEW_PREFIX):]
+            if allowed is not None and target not in allowed:
+                continue
             viewed_at = v.get("detail_viewed_at")
             if target and isinstance(viewed_at, (int, float)) and not isinstance(viewed_at, bool):
                 out[target] = float(viewed_at)
@@ -1170,9 +1175,39 @@ class DynamoStore:
         self.client.put_item(TableName=self.names[STATE], Item=self._item(item))
         return True
 
-    def detail_views(self, *, now=None):
+    def detail_views(self, *, now=None, matches=None):
         now_ts = time.time() if now is None else float(now)
         out = {}
+        # FM-COST-9: when caller passes active match keys, use targeted BatchGetItem on backup#view#<m>
+        # instead of scanning the entire StateTable (avoids reading ~130 KB of audit#handoff# blobs every 15 s).
+        if matches is not None:
+            targets = list(dict.fromkeys(m for m in matches if isinstance(m, str) and m))
+            if not targets:
+                return out
+            table = self.names[STATE]
+            for offset in range(0, len(targets), 100):
+                keys = [{"match": {"S": f"{VIEW_PREFIX}{m}"}} for m in targets[offset : offset + 100]]
+                pending = {table: {"Keys": keys}}
+                for attempt in range(5):
+                    resp = self.client.batch_get_item(RequestItems=pending)
+                    for raw in (resp.get("Responses") or {}).get(table, []):
+                        item = self._plain(raw)
+                        key = item.get("match")
+                        if not (isinstance(key, str) and key.startswith(VIEW_PREFIX)):
+                            continue
+                        if (item.get("expires_at") or 0) <= now_ts:
+                            continue
+                        target = item.get("target") or key[len(VIEW_PREFIX):]
+                        viewed_at = item.get("detail_viewed_at")
+                        if target and isinstance(viewed_at, (int, float)) and not isinstance(viewed_at, bool):
+                            out[target] = float(viewed_at)
+                    unproc = (resp.get("UnprocessedKeys") or {}).get(table)
+                    if not unproc or not unproc.get("Keys"):
+                        break
+                    pending = {table: unproc}
+                    if attempt < 4:
+                        time.sleep(0.05 * (attempt + 1))
+            return out
         start = None
         while True:
             args = {

@@ -415,6 +415,23 @@ panna_preflight() {
 }
 if [ "$COMPONENTS" = all ]; then panna_preflight; fi
 # --- end of the PannaData switch ---
+# --- WAF opt-out switch (FM-COST-12) ---
+# SSM /vega/v2/waf-deploy (String): absent or on deploys vega-v2-waf (default); off skips it and clears WebAclArn.
+WAF_DEPLOY=on
+waf_preflight() {
+  local switch
+  switch=$(ssm_value /vega/v2/waf-deploy)
+  case "$switch" in
+    ""|None|on) WAF_DEPLOY=on; return 0 ;;
+    off)
+      WAF_DEPLOY=off
+      echo "waf: off (/vega/v2/waf-deploy is off): vega-v2-waf is skipped and WebAclArn is cleared"
+      return 0 ;;
+    *) echo "waf: /vega/v2/waf-deploy holds neither value allowed: it must be on or off; nothing is changed" >&2; exit 1 ;;
+  esac
+}
+if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = api ]; then waf_preflight; fi
+# --- end of the WAF switch ---
 
 # --- The Deploy's grants and its own state (GH157, GH157.3) -----------------------------------------------------------
 # The roles of deploy-roles.yaml are the owner's (the workflow cannot update them): this Deploy needs their grants of
@@ -952,7 +969,10 @@ if [ "$COMPONENTS" = auto ]; then
     load_pitchapi_key
     account_preflight
     panna_preflight
+    waf_preflight
     trap on_exit EXIT
+  elif [ "$COMPONENTS" = api ]; then
+    waf_preflight
   fi
 fi
 # A partial run starts only from a state no full Deploy left unfinished, before any operation is awaited or a migrate
@@ -2148,12 +2168,17 @@ deploy_api_pkg_and_waf() {
   # The distribution's per-address limit (waf.yaml). A web ACL of CloudFront scope lives in
   # us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
   # (/vega/v2/edge-key) takes the site's own reads out of the counts.
-  echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept}, probes ${WAF_PROBES:-kept})"
-  waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
-  waf_probes=(); [ -n "${WAF_PROBES:-}" ] && waf_probes=(ProbeRules="$WAF_PROBES")
-  stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"} ${waf_probes[@]+"${waf_probes[@]}"}
-  local_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
-    --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
+  if [ "$WAF_DEPLOY" = off ]; then
+    echo "== 7b. Web ACL of the distribution skipped (/vega/v2/waf-deploy is off)"
+    local_acl=
+  else
+    echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept}, probes ${WAF_PROBES:-kept})"
+    waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
+    waf_probes=(); [ -n "${WAF_PROBES:-}" ] && waf_probes=(ProbeRules="$WAF_PROBES")
+    stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"} ${waf_probes[@]+"${waf_probes[@]}"}
+    local_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
+      --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
+  fi
   # END VI-35 web ACL
   printf '%s' "$local_key" >"$out_dir/api_key"
   printf '%s' "$local_acl" >"$out_dir/web_acl"

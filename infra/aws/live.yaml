@@ -277,7 +277,7 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query', 'dynamodb:Scan']
+                Action: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query', 'dynamodb:Scan']
                 Resource: [!GetAtt StateTable.Arn, !GetAtt EventsTable.Arn, !GetAtt StatsTable.Arn]
               - Effect: Allow
                 Action: 'appsync:EventPublish'
@@ -371,7 +371,9 @@ Resources:
         EcsParameters:
           TaskDefinitionArn: !Ref IngestorTask
           TaskCount: 1
-          LaunchType: FARGATE
+          CapacityProviderStrategy:
+            - {CapacityProvider: FARGATE_SPOT, Weight: 4}
+            - {CapacityProvider: FARGATE, Weight: 1}
           NetworkConfiguration:
             AwsvpcConfiguration:
               AssignPublicIp: ENABLED
@@ -396,7 +398,9 @@ Resources:
         EcsParameters:
           TaskDefinitionArn: !Ref IngestorTask
           TaskCount: 1
-          LaunchType: FARGATE
+          CapacityProviderStrategy:
+            - {CapacityProvider: FARGATE_SPOT, Weight: 4}
+            - {CapacityProvider: FARGATE, Weight: 1}
           NetworkConfiguration:
             AwsvpcConfiguration:
               AssignPublicIp: ENABLED

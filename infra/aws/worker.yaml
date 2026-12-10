@@ -475,7 +475,9 @@ Resources:
       Cluster: !Ref Cluster
       TaskDefinition: !Ref WorkerTask
       DesiredCount: !Ref DesiredCount
-      LaunchType: FARGATE
+      CapacityProviderStrategy:
+        - {CapacityProvider: FARGATE_SPOT, Weight: 4}
+        - {CapacityProvider: FARGATE, Weight: 1}
       # One worker at a time: replace, never overlap (the planner and leases allow
       # overlap, but a single process keeps the PitchAPI rate predictable).
       DeploymentConfiguration:

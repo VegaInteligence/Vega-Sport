@@ -747,8 +747,20 @@ class Ingestor:
         if self._last_views_refresh is not None and (now - self._last_views_refresh).total_seconds() < DETAIL_VIEWS_REFRESH_INTERVAL:
             self._apply_detail_views_to_cache()
             return
+        now_ts = now.timestamp()
+        active_matches = [
+            m
+            for m, st in self._states_cache.items()
+            if (st.get("expires_at") or 0) > now_ts
+            and not st.get("replaced_by")
+            and not st.get("core_complete_at")
+            and not st.get("out_of_scope")
+            and not st.get("key_retired")
+            and st.get("status") not in ("finished", "abandoned")
+        ]
         try:
-            self._detail_views = dict(fn(now=now.timestamp()) or {})
+            kwargs = _supported_kwargs(fn, {"now": now_ts, "matches": active_matches})
+            self._detail_views = dict(fn(**kwargs) or {})
             self._last_views_refresh = now
             self._apply_detail_views_to_cache()
         except Exception as err:
