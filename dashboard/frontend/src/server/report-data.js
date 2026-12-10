@@ -5,6 +5,7 @@
  */
 import { API_ORIGIN } from "../api-origin.js";
 import { edgeKeyHeaders } from "./api-edge-key.js";
+import { upstreamFetch } from "./bun-proxy.js";
 import { careerMoves } from "../services/career-moves.js";
 
 const ID = { player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/, club: /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/, match: /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/ };
@@ -235,11 +236,13 @@ function apiOrigin() {
   return process.env.ORION_API_ORIGIN || (process.env.NODE_ENV === "development" ? "http://127.0.0.1:8765" : API_ORIGIN);
 }
 
-/** A read of the API: its JSON, or null when it has nothing (404); anything else throws. */
+/** A read of the API: its JSON, or null when it has nothing (404); anything else throws. It holds
+ * one of the proxy's four upstream permits (bun-proxy.js), waiting for one within its timeout, and
+ * keeps the site's edge key: the server reads for every visitor from a few shared addresses. */
 export async function apiGet(path, params = {}, { fetchImpl = fetch, timeout = 15000 } = {}) {
   const url = new URL(path, apiOrigin());
   for (const [key, value] of Object.entries(params)) if (value != null) url.searchParams.set(key, value);
-  const response = await fetchImpl(url, { headers: { Accept: "application/json", ...edgeKeyHeaders() }, signal: AbortSignal.timeout(timeout) });
+  const response = await upstreamFetch(url, { method: "GET", headers: { Accept: "application/json", ...edgeKeyHeaders() }, signal: AbortSignal.timeout(timeout) }, fetchImpl);
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`API ${response.status} ${path}`);
   return response.json();
