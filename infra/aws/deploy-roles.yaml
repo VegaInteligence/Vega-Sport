@@ -3,7 +3,9 @@ Description: >-
   Roles of the deployment workflow (.github/workflows/deploy.yml). The workflow
   assumes vega-v2-deploy through the existing GitHub OIDC provider, only from the
   v2-production environment of this repository; CloudFormation changes the vega-v2-*
-  stacks with vega-v2-cloudformation, limited to their resources.
+  stacks with vega-v2-cloudformation, limited to their resources. Every role those
+  stacks create carries the permissions boundary vega-v2-workload-boundary. Deployed
+  by an administrator by hand (infra/aws/README.md), never by the workflow.
 Parameters:
   GitHubSubject:
     Type: String
@@ -93,6 +95,27 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
                   # VI-38: CloudFormation names them vega-v2-account-<Id>-<random>.
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
+              # The workload boundary (WorkloadBoundary, below; infra/aws/README.md, The workload boundary): AWS::IAM::Role's
+              # update handler sets it on a role of these stacks that lacks it, the boundary alone; the rollback of that
+              # update takes it off again (both are in the handler's documented update permissions,
+              # backend/tests/fixtures/cfn-handlers.json).
+              - Sid: RoleBoundary
+                Effect: Allow
+                Action: 'iam:PutRolePermissionsBoundary'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
+                Condition: {StringEquals: {'iam:PermissionsBoundary': !Ref WorkloadBoundary}}
+              - Sid: RoleBoundaryRollback
+                Effect: Allow
+                Action: 'iam:DeleteRolePermissionsBoundary'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
               - Sid: ServiceLinkedRoles
                 Effect: Allow
@@ -271,6 +294,118 @@ Resources:
             Resource:
               - !Sub 'arn:${AWS::Partition}:s3:::vega-v2-media-${AWS::AccountId}-${AWS::Region}'
               - !Sub 'arn:${AWS::Partition}:s3:::${ReleaseBucket}'
+  # The permissions boundary of every role of the stacks vega-v2-api, vega-v2-worker, vega-v2-live and vega-v2-account
+  # (their templates name it on each role; infra/aws/README.md, The workload boundary). A role's rights are its own
+  # policies cut to this one, whatever a template gives it: vega-v2-cloudformation, to which vega-v2-deploy hands any
+  # vega-v2-* template, can no longer make a role (and a function or a task that runs with it) an account administrator.
+  # The union of what those 14 roles do: their logs, the network interfaces of the functions in the VPC, the image pull
+  # (AmazonECSTaskExecutionRolePolicy, which the two execution roles attach), the /vega/v2/* parameters and the base's
+  # master secret with the KMS decryption behind them (through SSM and Secrets Manager only), the image copies, the
+  # archive sources (read only), the live tables, broadcast and schedule, the tasks the stacks start in the cluster
+  # vega-v2 and the passing of their roles to ECS tasks, the account store's invocation. No wildcard action, nothing of
+  # STS, nothing of IAM but that passing. A workload that needs a new right needs it here first
+  # (backend/tests/test_workload_boundary.py fails otherwise): the owner deploys this stack before the Deploy that needs it.
+  WorkloadBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: vega-v2-workload-boundary
+      Description: Permissions boundary of the roles of the stacks vega-v2-api, vega-v2-worker, vega-v2-live and vega-v2-account
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LogStreams
+            Effect: Allow
+            Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/vega-v2-*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/vega-v2-*'
+          # The network interfaces of the functions in the VPC (the read API, the account store): Lambda names no resource.
+          - Sid: FunctionNetwork
+            Effect: Allow
+            Action: ['ec2:CreateNetworkInterface', 'ec2:DescribeNetworkInterfaces', 'ec2:DescribeSubnets', 'ec2:DeleteNetworkInterface',
+                     'ec2:AssignPrivateIpAddresses', 'ec2:UnassignPrivateIpAddresses']
+            Resource: '*'
+          - Sid: ImagePullLogin
+            Effect: Allow
+            Action: 'ecr:GetAuthorizationToken'
+            Resource: '*'
+          - Sid: ImagePull
+            Effect: Allow
+            Action: ['ecr:BatchCheckLayerAvailability', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchGetImage']
+            Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/vega-v2-worker'
+          - Sid: Parameters
+            Effect: Allow
+            Action: ['ssm:GetParameters', 'ssm:GetParameter']
+            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/vega/v2/*'
+          # The base's master secret, which RDS manages and names rds!db-<id> (the migrate task's login).
+          - Sid: MasterSecret
+            Effect: Allow
+            Action: 'secretsmanager:GetSecretValue'
+            Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-*'
+          - Sid: SecretsDecrypt
+            Effect: Allow
+            Action: 'kms:Decrypt'
+            Resource: '*'
+            Condition: {StringEquals: {'kms:ViaService': [!Sub 'ssm.${AWS::Region}.amazonaws.com', !Sub 'secretsmanager.${AWS::Region}.amazonaws.com']}}
+          - Sid: MediaCopies
+            Effect: Allow
+            Action: ['s3:GetObject', 's3:PutObject']
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::vega-v2-media-${AWS::AccountId}-${AWS::Region}/data/sources/v2/images/*'
+          # The archive import's pinned sources (worker.yaml ArchiveRole): the release bucket unless ARCHIVE_SOURCES_BUCKET
+          # names another, hence any bucket, read only, under these three folders.
+          - Sid: ArchiveSources
+            Effect: Allow
+            Action: 's3:GetObject'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::*/data/sources/openfootball/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::*/data/sources/engsoccerdata/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::*/data/sources/worldclub/*'
+          - Sid: SourceListing
+            Effect: Allow
+            Action: 's3:ListBucket'
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::*'
+            Condition: {StringLike: {'s3:prefix': 'data/sources/*'}}
+          - Sid: LiveStore
+            Effect: Allow
+            Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem',
+                     'dynamodb:Query', 'dynamodb:Scan']
+            Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/vega-v2-live-*'
+          - Sid: LiveBroadcast
+            Effect: Allow
+            Action: 'appsync:EventPublish'
+            Resource: !Sub 'arn:${AWS::Partition}:appsync:${AWS::Region}:${AWS::AccountId}:apis/*/channelNamespace/live'
+          - Sid: IngestorSchedule
+            Effect: Allow
+            Action: 'scheduler:GetSchedule'
+            Resource: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/vega-v2-live-*'
+          # The tasks the stacks start themselves, in the cluster vega-v2 only: the daily pass (worker.yaml TaskRole),
+          # PannaData's sync (PannaScheduleRole), the live ingestor (live.yaml SchedulerRole); the worker lists its tasks.
+          - Sid: StartTasks
+            Effect: Allow
+            Action: 'ecs:RunTask'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-daily:*'
+              - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-panna-sync:*'
+              - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-live:*'
+            Condition: {ArnEquals: {'ecs:cluster': !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'}}
+          - Sid: ListClusterTasks
+            Effect: Allow
+            Action: 'ecs:ListTasks'
+            Resource: '*'
+            Condition: {ArnEquals: {'ecs:cluster': !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'}}
+          # The only right on IAM: those tasks' roles, to ECS tasks alone (never vega-v2-cloudformation, -deploy or -pilot).
+          - Sid: PassTaskRoles
+            Effect: Allow
+            Action: 'iam:PassRole'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
+            Condition: {StringEquals: {'iam:PassedToService': 'ecs-tasks.amazonaws.com'}}
+          # The account front invokes the store, that function alone (account.yaml FrontRole).
+          - Sid: InvokeStore
+            Effect: Allow
+            Action: 'lambda:InvokeFunction'
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:vega-v2-account-store'
   # The Deploy's state (FAILURE_MODES_OPTIMISATIONS.md GH157.3): one object, state.json, read and written with
   # conditional requests by deploy.sh (infra/aws/deploy_state.py). Here, in the owner's stack, so that it exists before
   # anything a Deploy creates: one lock and one state for a first install as for any Deploy. Versioned: each state
