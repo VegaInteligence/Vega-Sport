@@ -22,7 +22,7 @@
 import { editionArtworkFields } from "../edition-artwork.mjs";
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
-import { editionsVersion, versionGate, versionParam } from "../publication.mjs";
+import { editionsVersion, generationParam, versionGate, versionParam } from "../publication.mjs";
 
 const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
@@ -330,11 +330,11 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
   validateParams(p, ["league", "season", "generation", "detail", "v"]);
   const league = p.get("league"),
     season = p.get("season"),
-    pinned = p.get("generation"),
     detail = p.get("detail") || "full";
   if (!LEAGUE.test(league || "") || !SEASON.test(season || "")) reject(400, "Filtres invalides.");
   if (!["full", "nav"].includes(detail)) reject(400, "Détail invalide.");
-  if (pinned !== null && !/^\d{1,18}$/.test(pinned)) reject(400, "Filtres invalides.");
+  // The publication's own text, or a 400 before any query (publication.mjs).
+  const pinned = generationParam(p);
   if (detail !== "nav" && p.has("v")) reject(400, "Filtres invalides.");
   const isNav = detail === "nav";
   // Edition-versioned 304 fast-path for detail=nav (GH #394 SP-5): matches the exact

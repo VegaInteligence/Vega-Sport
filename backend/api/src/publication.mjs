@@ -14,6 +14,21 @@ export const bindValue = (values, value) => {
 
 const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/;
 
+/**
+ * `generation` names a publication: api.publication.generation, a bigint the reads compare as its text
+ * (checkReadGeneration) or cast in their fence. Anything else can never be one and is refused before any query: a
+ * leading zero was read through then refused 409, more than a bigint failed the fence's cast (503), and each such
+ * value was one more entry of the distribution's cache (security review of 23 November 2026). The site sends the
+ * text PostgreSQL gives (the manifest's publicationVersion, a read's meta.generation): canonical.
+ */
+const MAX_GENERATION = 9223372036854775807n;
+export function generationParam(params) {
+  const generation = params.get("generation");
+  if (generation !== null && (!/^(?:0|[1-9]\d{0,18})$/.test(generation) || BigInt(generation) > MAX_GENERATION))
+    reject(400, "Publication invalide.");
+  return generation;
+}
+
 export function parseReadScope(params) {
   const season = params.get("season");
   if (!/^\d{4}(?:\/\d{4})?$/.test(season || "")) reject(400, "Saison invalide.");
@@ -30,8 +45,7 @@ export function parseReadScope(params) {
     if (!LEAGUE.test(league)) reject(400, "Compétition invalide.");
     leagueIds = leagueIds === null || leagueIds.includes(league) ? [league] : [];
   }
-  const generation = params.get("generation");
-  if (generation !== null && !/^\d{1,20}$/.test(generation)) reject(400, "Publication invalide.");
+  generationParam(params);
   return { season, leagueIds };
 }
 

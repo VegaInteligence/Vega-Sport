@@ -19,6 +19,7 @@ import {
   bindValue,
   checkReadGeneration,
   editionsVersion,
+  generationParam,
   publicationSql,
   readResponse,
   readValidator,
@@ -60,8 +61,7 @@ const num = (v) => (v == null ? null : Number(v));
 function season(params) {
   const value = params.get("season");
   if (!/^\d{4}\/\d{4}$/.test(value || "")) reject(400, "Saison invalide.");
-  const generation = params.get("generation");
-  if (generation !== null && !/^\d{1,20}$/.test(generation)) reject(400, "Publication invalide.");
+  generationParam(params);
   return value;
 }
 
