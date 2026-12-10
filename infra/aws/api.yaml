@@ -251,9 +251,11 @@ Resources:
           AccessControlAllowOrigins: {Items: ['*']}
           OriginOverride: true
   # The family of each request in the access logs (FAILURE_MODES_OPTIMISATIONS.md GH149; edge-logs.yaml): its route,
-  # each identifier written id, else other. Never the path, an identifier, the query, a cookie or a header; the request
-  # goes on unchanged (no cache key, header, path or origin changes). backend/api/test/edge-logs.test.mjs runs this code
-  # as CloudFront does and fails when a route of the read API has no family here, or a family no route.
+  # each identifier written id, else other. Never the path, an identifier, the query, a cookie or a header. The request
+  # goes on with its path, headers, cookies and origin; on /api/ but /api/ops/*, its query, so the cache key, is made
+  # canonical (canonicalizeQuery): tracking parameters dropped, names sorted (GH148), the manifest's `v` dropped
+  # (security review). backend/api/test/edge-logs.test.mjs runs this code as CloudFront does and fails when a route of
+  # the read API has no family here, or a family no route.
   EdgeFamily:
     Type: AWS::CloudFront::Function
     Properties:
@@ -303,14 +305,21 @@ Resources:
           return FAMILIES[name] === true ? name : 'other';
         }
         const DROP_PARAM = /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|_ga$|_gl$)/i;
+        // The manifest is the current one whatever `v` a page adds (FootballContext.jsx): there `v` goes, in any form the
+        // API reads as v (CloudFront gives the names as sent, %76 too), so that every value shares one cache entry.
+        const MANIFEST = '/api/dashboard/manifest';
+        function named(key) {
+          try { return decodeURIComponent(key); } catch (e) { return key; }
+        }
         function canonicalizeQuery(req) {
           const qs = req.querystring;
           if (!qs || req.uri.indexOf('/api/') !== 0 || req.uri.indexOf('/api/ops/') === 0) return;
           const keys = Object.keys(qs);
           if (keys.length === 0) return;
+          const manifest = req.uri === MANIFEST;
           const kept = [];
           for (let i = 0; i < keys.length; i++) {
-            if (!DROP_PARAM.test(keys[i])) kept.push(keys[i]);
+            if (!DROP_PARAM.test(keys[i]) && !(manifest && named(keys[i]) === 'v')) kept.push(keys[i]);
           }
           kept.sort();
           let changed = kept.length !== keys.length;

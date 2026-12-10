@@ -193,6 +193,38 @@ test("GH148: EdgeFamily canonicalizes query parameter order and strips tracking 
   assert.deepEqual(ops.request.querystring, opsCopy);
 });
 
+// The manifest's `v` (security review of 23 November 2026): the read API answers the current manifest whatever `v` it is
+// sent (abuse.test.mjs), and the site adds to it the `v` of a page's own address (FootballContext.jsx, a versioned link);
+// its own refreshes read the bare path. Each value was one more cache entry and one more MANIFEST_SQL: the function
+// drops `v` on that path, before the cache key is made, and keeps it everywhere else (there it names a version).
+test("the manifest is one cache entry whatever `v` a page adds; `v` stays on every other path", () => {
+  // The function's own objects belong to its context: compared as the JSON CloudFront would read.
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const keys = new Set();
+  for (const query of [{ v: "1" }, { v: "20261210" }, { v: "x".repeat(64) }, { v: "" }, { "%76": "1" }]) {
+    const { result, logged } = family(event("/api/dashboard/manifest", { query }));
+    assert.equal(logged, "dashboard.manifest");
+    assert.equal(result.uri, "/api/dashboard/manifest");
+    assert.deepEqual(plain(result.querystring), {}, JSON.stringify(query));
+    keys.add(JSON.stringify([result.uri, result.querystring]));
+  }
+  assert.equal(keys.size, 1, "one cache key");
+  // CloudFront gives the names as sent (production, 10 December 2026: /api/health?utm%5Fsource=x reached the API, which
+  // refused utm_source): `%76` is the API's v; `%2576` (its %76), `V` and a broken escape are not, and go on for the API
+  // to refuse (a 400, kept ten seconds). Repeated, or beside tracking parameters, `v` goes all the same.
+  const others = family(event("/api/dashboard/manifest", { query: { "%2576": "1", V: "1", "%7": "1", junk: "1" } })).result;
+  assert.deepEqual(plain(Object.keys(others.querystring)), ["%2576", "%7", "V", "junk"]);
+  const repeated = event("/api/dashboard/manifest", { query: { v: "1", utm_source: "x", junk: "1" } });
+  repeated.request.querystring.v.multiValue = [{ value: "1" }, { value: "2" }];
+  assert.deepEqual(plain(family(repeated).result.querystring), { junk: { value: "1" } });
+  // Untouched on every other path, the manifest's own neighbours included.
+  for (const uri of ["/api/read/home", "/api/seasons/partition", "/api/fixtures/season", "/api/dashboard/manifest/", "/api/dashboard/%6Danifest", "/live/config"]) {
+    const given = event(uri, { query: { v: "abc" } });
+    const copy = structuredClone(given.request);
+    assert.deepEqual(family(given).result, copy, uri);
+  }
+});
+
 // What the delivery writes for one request (edge-logs.yaml's fields, JSON; values as strings, as CloudFront writes them).
 const AT = Date.parse("2026-11-26T00:10:00Z");
 const record = (logged, behaviour, result, { status = 200, method = "GET", bytes = 1000, taken = 0.02, at = AT } = {}) => ({

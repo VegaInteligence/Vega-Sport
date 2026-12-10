@@ -10,6 +10,9 @@
 //   -> refused (400) before any query, HEAD and revalidations included; the site's searches (always a season) and the
 //   lists without text are read as before; a search by text runs with a 3 s statement timeout (db.mjs,
 //   PLANNER_SETTINGS), a list without text as before (one statement, the session's 8 s);
+// - the manifest answered the current publication whatever `v` it was sent, each value one more cache entry and one
+//   more MANIFEST_SQL -> the distribution drops `v` on that path (edge-logs.test.mjs runs the function); here, what that
+//   rests on: the manifest's answer does not depend on `v`;
 // - junk parameters reached the function at every request -> a 400 of the API's own validation says the distribution
 //   may answer it again ten seconds (s-maxage=10; CloudFront keeps a 400 only when the origin says so), the browser
 //   not at all, and nothing longer while the function fails (stale-if-error=0, where transport.mjs would add a day);
@@ -117,6 +120,22 @@ test("a text search of the fixtures runs under the short statement timeout, a li
   for (const query of ["season=2025/2026&q=lyon", "season=2025/2026", "league=l_3FJFUl&q=Lyon&status=played&order=desc", "teams=t_aaaaa1,t_aaaaa2"])
     assert.equal((await get(handle, `/api/fixtures?${query}`)).status, 200, query);
   assert.deepEqual(calls.map((c) => c.options?.plan ?? []), [["searchTimeout"], [], ["searchTimeout"], []]);
+});
+
+test("the manifest answers the current publication whatever `v` is (what the distribution's dropping it rests on)", async () => {
+  const row = {
+    version: "7", published_at: new Date("2026-12-10T00:00:00Z"), model_ver: "1:1",
+    editions: [], competitions: [], countries: [], inplay_model: null,
+  };
+  const { calls, handle } = counting(() => [row]);
+  const bodies = new Set();
+  for (const query of ["", "?v=7", "?v=20261210", "?v=anything"]) {
+    const response = await get(handle, "/api/dashboard/manifest" + query);
+    assert.equal(response.status, 200, query);
+    bodies.add(await response.text());
+  }
+  assert.equal(bodies.size, 1, "one answer");
+  assert.equal(calls.length, 4);
 });
 
 test("a refused parameter may be kept ten seconds by the distribution, never by the browser", async () => {
