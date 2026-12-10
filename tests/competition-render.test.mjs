@@ -109,6 +109,8 @@ test("competition page renders a result-derived league table and its limits", as
     "../hooks/useFavourites.js": { __esModule: true, default: () => ({ clubs: new Set(), players: new Set(), order: { clubs: [], players: [] } }) },
     // GH #443: the real module; outside a static page it passes the query through.
     "../hooks/useStaticRender.js": await import("../dashboard/frontend/src/hooks/useStaticRender.js"),
+    // The brand's name, for the head of a competition chosen in the page.
+    "../brand-config.js": await import("../dashboard/frontend/src/brand-config.js"),
   };
   stubs["./UI.jsx"] = UI;
   stubs["./NationalFlag.jsx"] = { __esModule: true, default: () => null };

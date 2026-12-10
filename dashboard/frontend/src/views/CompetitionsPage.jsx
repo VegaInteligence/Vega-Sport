@@ -1,7 +1,8 @@
 "use client";
 import "../competitions-pills.css";
 import { useSearchParams } from "next/navigation";
-import { useStaticQuery } from "../hooks/useStaticRender.js";
+import { useStaticQuery, useStaticRender } from "../hooks/useStaticRender.js";
+import { BRAND_NAME } from "../brand-config.js";
 import BackLink from "../components/BackLink.jsx";
 import Link from "next/link";
 import React, { useState, useEffect, useMemo } from "react";
@@ -164,7 +165,9 @@ export default function CompetitionsPage() {
   const { t } = useI18n();
   const research = useResearch(),
     favourites = useFavourites();
-  // No address while the static page hydrates, as its HTML was made without it (GH #443); then the address's competition.
+  // While the static page hydrates, the address its HTML was made with (GH #443): none on the directory's page,
+  // the id alone on a competition's own (listing-route.jsx; the proxy sends there only an address that asks for
+  // nothing more: no edition, view, team or season). Then the real address.
   const params = useStaticQuery(useSearchParams());
   const id = params.get("id");
   const requestedEdition = params.get("edition") || "";
@@ -317,6 +320,30 @@ export default function CompetitionsPage() {
       : null);
   // By its own id or the canonical id it answers to (l_v…, VI-30): the URL keeps the id it was asked with.
   const selected = findCompetition(id ? expandedCatalog : catalog, chosenId);
+  // The head is the document's: on a competition's own page it names that competition. Another one chosen here
+  // (pushState, no request) kept the first one's title and canonical in the tab, the history and a bookmark.
+  // While the page shows another competition than its HTML was made for, the head names that one; back on the
+  // first, or away from the page, the document's own head returns.
+  const servedId = useStaticRender()?.query?.get("id") || "";
+  const shownName = id && id !== servedId ? selected?.name || "" : "";
+  useEffect(() => {
+    if (!servedId || !shownName) return undefined;
+    const link = document.querySelector('link[rel="canonical"]');
+    const served = { title: document.title, href: link?.getAttribute("href") ?? null };
+    document.title = `${shownName} — ${BRAND_NAME}`;
+    if (link && served.href) {
+      try {
+        const own = new URL(served.href, window.location.href);
+        own.search = "";
+        own.searchParams.set("id", id);
+        link.setAttribute("href", own.href);
+      } catch {}
+    }
+    return () => {
+      document.title = served.title;
+      if (link && served.href) link.setAttribute("href", served.href);
+    };
+  }, [servedId, shownName, id]);
   // The bar's lists (§ 82): the page's row (« À la une », or « Mes compétitions » by § 78), then every competition
   // grouped by country, as the former « Toutes les compétitions » page.
   const lists = [

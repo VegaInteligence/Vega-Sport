@@ -17,7 +17,9 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 export default function NationsPage() {
   const f = useFootballData();
   const { t } = useI18n();
-  // The static page is made without its query: draw the index until it has hydrated, then the nation (GH #443).
+  // The directory's static page is made without its query: the index until it has hydrated, then the nation
+  // (GH #443). A nation's own page (/nations?id= alone) is made with the id and draws the nation at once; the
+  // rest of the address (season, nationView) is never known while it hydrates.
   const params = useStaticQuery(useSearchParams());
   const id = params?.get("id") || "";
   const [query, setQuery] = useState("");
