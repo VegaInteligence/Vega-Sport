@@ -207,6 +207,10 @@ export async function fixturePage(req, p, read) {
     q.length > 200
   )
     reject(400, "Filtres invalides.");
+  // A search by text reads every fixture of its scope through a LIKE no index serves: without a league, a season or
+  // two clubs, every fixture of the base, under the 8 s timeout. Refused before any query (security review of
+  // 23 November 2026); the site always sends a season with it (match-pages.js, calendar-week.js).
+  if (q && !leagues.length && !seasons.length && !teams.length) reject(400, "Une recherche demande une compétition, une saison ou deux clubs.");
   const args = pageArgs(p, 50, ["fixtures", leagues, seasons, status, from, to, q, ...(order === "desc" ? [order] : []), ...(teams.length ? [{ teams }] : [])]),
     binds = [],
     terms = [];
