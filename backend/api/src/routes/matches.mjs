@@ -265,7 +265,12 @@ export async function fixturePage(req, p, read) {
   const direction = order.toUpperCase();
   const rows = `SELECT ${FIXTURE_COLUMNS},${FORECAST_COLUMN} FROM api.fixtures f ${terms.length ? "WHERE " + terms.join(" AND ") : ""}
  ORDER BY f.day ${direction} NULLS LAST,f.id ${direction} LIMIT ${bind(args.limit + 1)}`;
-  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${fixturePublication}) g`, binds);
+  // A search by text is given 3 s, not the reader's 8 (db.mjs, PLANNER_SETTINGS.searchTimeout); a list, its one statement.
+  const [r] = await read(
+    `SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${fixturePublication}) g`,
+    binds,
+    q ? { plan: ["searchTimeout"] } : {},
+  );
   if (!r) reject(503, "Publication indisponible.");
   const pagination = nextPage(r.rows, r, args);
   return send(req, { data: { matches: r.rows.slice(0, args.limit).map(fixture) }, pagination }, 200, {

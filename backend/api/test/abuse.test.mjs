@@ -8,10 +8,12 @@
 //   9223372036854775807 is read (whether it is the current publication is the base's to say);
 // - /api/fixtures?q=… without a league, a season or two clubs searched every fixture of the base under the 8 s timeout
 //   -> refused (400) before any query, HEAD and revalidations included; the site's searches (always a season) and the
-//   lists without text are read as before.
+//   lists without text are read as before; a search by text runs with a 3 s statement timeout (db.mjs,
+//   PLANNER_SETTINGS), a list without text as before (one statement, the session's 8 s).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHandler } from "../src/handler.mjs";
+import { PLANNER_SETTINGS } from "../src/db.mjs";
 
 /** A handler whose reader records each statement with its values and options. */
 function counting(answer = () => []) {
@@ -92,4 +94,12 @@ test("a text search of the fixtures needs a league, a season or two clubs: refus
   // No text: every list reads as before, with a scope or none.
   for (const query of ["status=played", "from=2025-09-07&to=2025-09-14", "season=2025/2026"])
     assert.equal((await get(handle, `/api/fixtures?${query}`)).status, 200, query);
+});
+
+test("a text search of the fixtures runs under the short statement timeout, a list without text does not", async () => {
+  assert.equal(PLANNER_SETTINGS.searchTimeout, "statement_timeout = 3000");
+  const { calls, handle } = counting(() => PAGE);
+  for (const query of ["season=2025/2026&q=lyon", "season=2025/2026", "league=l_3FJFUl&q=Lyon&status=played&order=desc", "teams=t_aaaaa1,t_aaaaa2"])
+    assert.equal((await get(handle, `/api/fixtures?${query}`)).status, 200, query);
+  assert.deepEqual(calls.map((c) => c.options?.plan ?? []), [["searchTimeout"], [], ["searchTimeout"], []]);
 });

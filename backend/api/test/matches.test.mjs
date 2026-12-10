@@ -2,7 +2,7 @@
 // main) on the seed of test/seed.py.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { get, skip } from "./context.mjs";
+import { context, get, skip } from "./context.mjs";
 
 const fixtures = "/api/fixtures?league=l_3FJFUl&season=2025/2026";
 const ids = (body) => body.data.matches.map((m) => m.id);
@@ -61,6 +61,16 @@ test("fixtures: the meetings of two clubs, whatever the season", { skip }, async
   // A cursor of the two clubs' pages is not one of the league's.
   const first = (await get("/api/fixtures?teams=t_aaaaa1,t_aaaaa4&limit=1")).body;
   assert.equal(first.pagination.nextCursor, null);
+});
+
+// A search by text (q) is given 3 s, not the session's 8 (db.mjs, PLANNER_SETTINGS.searchTimeout; security review of
+// 23 November 2026), set for its own read-only transaction on PostgreSQL itself; the next statement has the 8 s again.
+test("fixtures: a search by text runs under 3 s; the session keeps its 8 s", { skip }, async () => {
+  const timeout = "SELECT current_setting('statement_timeout') AS timeout, current_setting('transaction_read_only') AS ro";
+  assert.deepEqual(await context.reader.read(timeout, [], { plan: ["searchTimeout"] }), [{ timeout: "3s", ro: "on" }]);
+  assert.deepEqual(await context.reader.read(timeout), [{ timeout: "8s", ro: "on" }]);
+  // Racing Club plays the seed's first, fourth and sixth matches (test/seed.py).
+  assert.deepEqual(ids((await get(fixtures + "&q=Racing")).body), ["m_aaaaa1", "m_aaaaa4", "m_aaaaa6"]);
 });
 
 test("fixtures: invalid filters", { skip }, async () => {
