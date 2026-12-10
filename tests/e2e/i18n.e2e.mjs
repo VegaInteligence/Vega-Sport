@@ -5,10 +5,13 @@
 //  L1-L5 The browser's language before the country (10 December 2026; failure modes B1-B7 in tests/i18n-core.test.mjs):
 //     L1 browser fr-FR at a Dutch address -> French, vega.lang=fr. L2 browser en-US at a French address -> English.
 //     L3 browser ja-JP at a Dutch address -> Dutch (the country still answers a browser outside the 8).
-//     L4 a cookie the old rule wrote (vega.lang=nl, nothing stored) with a browser fr-FR -> the page is asked again
-//        once and comes back French, cookie and storage say fr, and the next load is served French. L5 a choice made (cookie nl + stored nl) with
-//        a browser fr-FR -> stays Dutch.
-//  E2 Visit with cookie vega.lang=fr + x-vercel-ip-country: RU -> stays <html lang="fr">, French nav & footer, cookie stays fr.
+//     L4 a cookie the old rule wrote (vega.lang=nl, nothing stored) with a browser fr-FR, where the hosting names
+//        a country -> the proxy says so (vega.lang.ask), the page is asked again once and comes back French, cookie
+//        and storage say fr, and the next load is served French. L5 a choice made (cookie nl + stored nl) with a
+//        browser fr-FR -> stays Dutch. L6 the same cookie alone with no country header (a local run, every other
+//        suite) -> stays Dutch, nothing stored (failure modes A1-A5 in tests/i18n-language-ask.test.mjs).
+//  E2 Visit with a chosen French (cookie vega.lang=fr and its stored copy, as a choice writes both) +
+//     x-vercel-ip-country: RU, browser ru-RU -> stays <html lang="fr">, French nav & footer, cookie stays fr.
 //  E3 First visit with x-vercel-ip-country: JP (no cookie), browser ja-JP -> <html lang="en">, English nav & footer, vega.lang=en cookie.
 //  E4 Footer LanguagePicker cycles through all 8 languages (fr, en, es, de, it, nl, pt, ru): immediate UI switch,
 //     <html lang> updated, vega.lang cookie persisted across reload, Russian Cyrillic rendered with self-hosted font,
@@ -137,6 +140,13 @@ try {
       extraHTTPHeaders: { "x-vercel-ip-country": "RU", "accept-language": "ru-RU,ru;q=0.9" },
     });
     await context.addCookies([{ name: "vega.lang", value: "fr", domain: baseUrl.hostname, path: "/" }]);
+    // A choice writes the cookie and a stored copy (applyLanguage); the cookie alone would be the proxy's, which a
+    // browser asking for another language corrects (L4).
+    await context.addInitScript(() => {
+      try {
+        window.localStorage.setItem("statarena.language", "fr");
+      } catch {}
+    });
     const page = await context.newPage();
     await attachErrorTracking(page, "E2-FR-in-RU");
     await page.goto(`${base}/`, { waitUntil: "load" });
@@ -195,7 +205,7 @@ try {
       const context = await browser.newContext({
         viewport: desktop,
         locale,
-        extraHTTPHeaders: { "x-vercel-ip-country": country },
+        ...(country ? { extraHTTPHeaders: { "x-vercel-ip-country": country } } : {}),
       });
       if (cookie) await context.addCookies([{ name: "vega.lang", value: cookie, domain: baseUrl.hostname, path: "/" }]);
       if (stored) {
@@ -273,6 +283,12 @@ try {
       cookie: "nl",
       stored: "nl",
       expected: { served: "nl", lang: "nl", cookie: "nl", stored: "nl", reloadServed: "nl" },
+    });
+    await visit("L6-cookie-nl-browser-fr-no-country", {
+      locale: "fr-FR",
+      country: null,
+      cookie: "nl",
+      expected: { served: "nl", lang: "nl", cookie: "nl", stored: null, reloadServed: "nl" },
     });
   }
 
