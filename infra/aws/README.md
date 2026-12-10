@@ -60,7 +60,7 @@ aws cloudformation deploy --profile statarena --region us-east-2 --stack-name ve
 gh api -X PUT repos/VegaInteligence/Vega-Sport/environments/v2-production
 ```
 
-`deploy-roles.yaml` creates `vega-v2-deploy` (assumable only by the **Deploy** workflow of this repository, in the `v2-production` environment, through the existing GitHub OIDC provider) and `vega-v2-cloudformation` (the service role CloudFormation uses, limited to the `vega-v2-*` resources). Both trusts name the workflow: after renaming a workflow, deploy this stack again before the workflow runs.
+`deploy-roles.yaml` creates `vega-v2-deploy` (assumable only by the **Deploy** workflow of this repository, in the `v2-production` environment, through the existing GitHub OIDC provider), `vega-v2-cloudformation` (the service role CloudFormation uses, limited to the `vega-v2-*` resources) and `vega-v2-workload-boundary`, the permissions boundary of every role the stacks create (below, The workload boundary). Both trusts name the workflow: after renaming a workflow, deploy this stack again before the workflow runs.
 
 It also creates `vega-v2-pilot`, assumable only by the **Isolated pilot** workflow run from `main` (`refs/heads/main`), which reads `/vega/v2/pitchapi-pilot-key` and nothing else (FAILURE_MODES_OPTIMISATIONS.md, GH194). That parameter is the pilot's own PitchAPI key, with its own quota if the provider's plan gives one, never a copy of the worker's `/vega/v2/pitchapi-key`; without it the pilot stops before any provider call. The owner creates it once and deploys this stack (the Deploy workflow cannot), from the Mac:
 
@@ -73,6 +73,41 @@ Delete that file once the parameter is written. Until this stack is deployed, th
 A stack the workflow has changed once keeps `vega-v2-cloudformation` as its role: later changes use it from a workstation too, where the script passes no role. A template change that needs a permission the role lacks therefore stops both paths, and its rollback fails the same way (the live stack on 10 November 2026: the role could not renew the browser key). Add the permission to `deploy-roles.yaml` and deploy that stack first; `aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::361769570630:role/vega-v2-cloudformation --action-names … --resource-arns …` tells beforehand (an action that takes no resource answers only when asked with `*`). A stack left in `UPDATE_ROLLBACK_FAILED` is recovered, once the role is right, with `aws cloudformation continue-update-rollback --stack-name <stack>`.
 
 A run is checked on what it deployed, not on its colour: its log ends with `done`, and `aws lambda get-function-configuration --function-name vega-v2-api --query LastModified` gives the time of the run. Its last step (12) reads the home's personal read for a followed club, a followed player and both, through the distribution (`infra/aws/smoke-favourites.mjs`, FAILURE_MODES_OPTIMISATIONS.md, GH220.3): whom it follows (the home's player of the week and the team of his match, else the top of its leaders and his club, else the same in the season before; `SMOKE_TEAM=t_… SMOKE_PLAYER=p_…` to name them), then one line per read, each 200, private, the club and the player found where the read puts them. The manifest or the home unavailable, malformed or unreachable, an answer missing what was followed, or seasons without a player to follow: the run ends there, everything above deployed, without `done`. The only `skipped`: a base that holds no season yet, as `/api/health` confirms (503 `pending`).
+
+#### The workload boundary (`vega-v2-workload-boundary`)
+
+`vega-v2-cloudformation` creates the roles of the stacks `vega-v2-api`, `vega-v2-worker`, `vega-v2-live` and `vega-v2-account` (named `<stack>-<logical id>-<random>`), and `vega-v2-deploy` hands it any template of a `vega-v2-*` stack. Until December 2026 it could give those roles any policy: a template could create a role with `AdministratorAccess` and run a function or a task with it, which made both roles account administrators in effect (security review of 23 November 2026). Every one of those roles now carries the permissions boundary `vega-v2-workload-boundary` (`deploy-roles.yaml`, `WorkloadBoundary`): a role's rights are its own policies cut to the boundary, whatever a template gives it.
+
+The boundary is the union of what the 14 roles do (api 1, worker 6, live 5, account 2): their logs, the network interfaces of the functions in the VPC, the image pull and task logs of `AmazonECSTaskExecutionRolePolicy`, the `/vega/v2/*` parameters and the base's master secret with the KMS decryption behind them (through SSM and Secrets Manager only), the image copies, the archive sources (read only), the live tables, broadcast and schedule, the tasks the stacks start in the cluster `vega-v2` and the passing of their roles to ECS tasks, the account store's invocation. No wildcard action, nothing of STS, nothing of IAM but that passing, which no pattern extends to `vega-v2-cloudformation`, `vega-v2-deploy` or `vega-v2-pilot`. `backend/tests/test_workload_boundary.py` checks each role, as deployed, against it.
+
+From now on, a new role of those stacks carries `PermissionsBoundary` (the line its siblings have), and a role that needs a new right needs it in the boundary first: add it to `WorkloadBoundary` (the test fails until then), the owner deploys this stack, then the Deploy runs. A run that deploys a stack holding roles (`all`, `api`, `worker`, `auto`) stops before any change unless the roles stack names the boundary (its output `WorkloadBoundary`).
+
+Phase 1, the boundary on every role (once, the owner, in this order):
+
+1. before the change is merged, deploy `vega-v2-deploy-roles` from that change's `deploy-roles.yaml` (the command above, from a checkout of its branch). It only adds: the boundary policy, `vega-v2-cloudformation`'s right to set it on a role of the four stacks (and to take it off in the rollback of that update, so that a failed update is undone cleanly), and the output `WorkloadBoundary`. Nothing is denied and `DeployGrants` stays 3: the Deploys of the commits before the change run as they did;
+2. merge the change;
+3. run the **Deploy** with components `all`: CloudFormation sets the boundary on the 14 roles in place (no role is replaced). `worker.yaml` changed, so this Deploy stops and restarts the worker and the backfill as for any change of that template. The account API's stack is deployed only while `/vega/v2/account-deploy` is `on`;
+4. check (read-only). No role of the four stacks lacks the boundary: this prints nothing.
+
+   ```sh
+   for r in $(aws iam list-roles --profile statarena --query "Roles[?starts_with(RoleName,'vega-v2-api-')||starts_with(RoleName,'vega-v2-worker-')||starts_with(RoleName,'vega-v2-live-')||starts_with(RoleName,'vega-v2-account-')].RoleName" --output text); do
+     [ "$(aws iam get-role --profile statarena --role-name "$r" --query Role.PermissionsBoundary.PermissionsBoundaryArn --output text)" = arn:aws:iam::361769570630:policy/vega-v2-workload-boundary ] || echo "$r"
+   done
+   ```
+
+   A role it prints belongs to a stack this Deploy did not update (the account API's while its switch is `off`), or to none of ours (`aws iam list-role-tags --role-name <role>`, the stacks' resources): the first takes the boundary by hand, and its stack keeps it at its next update (`aws iam put-role-permissions-boundary --profile statarena --role-name <role> --permissions-boundary arn:aws:iam::361769570630:policy/vega-v2-workload-boundary`); the second is deleted, not kept. Then no workload is refused anything since the Deploy: the live ingestor (when `LIVE_PROVIDER` is set) and webhook, the worker's dispatch of the daily pass, PannaData's schedule (when enabled), the account front's calls to the store. Run it the next day, once the daily pass has run (its night window) and PannaData's sync (22:00 UTC): it prints the group names alone, and two zeros (or none) for the schedules' failed starts.
+
+   ```sh
+   since=$(( ($(date +%s) - 26 * 3600) * 1000 ))
+   for g in /ecs/vega-v2-live /aws/lambda/vega-v2-live-webhook /aws/lambda/vega-v2-live-read /ecs/vega-v2-worker /aws/lambda/vega-v2-account-front /aws/lambda/vega-v2-account-store /aws/lambda/vega-v2-api; do
+     echo "== $g"
+     aws logs filter-log-events --profile statarena --region us-east-2 --log-group-name "$g" --start-time "$since" --filter-pattern '?AccessDenied ?AccessDeniedException ?"not authorized to perform"' --query 'events[].message' --output text
+   done
+   aws cloudwatch get-metric-statistics --profile statarena --region us-east-2 --namespace AWS/Scheduler --metric-name TargetErrorCount --dimensions Name=ScheduleGroup,Value=default --start-time $(( $(date +%s) - 26 * 3600 )) --end-time "$(date +%s)" --period 93600 --statistics Sum --query 'Datapoints[].Sum' --output text
+   aws cloudwatch get-metric-statistics --profile statarena --region us-east-2 --namespace AWS/Events --metric-name FailedInvocations --dimensions Name=RuleName,Value=vega-v2-panna-daily --start-time $(( $(date +%s) - 26 * 3600 )) --end-time "$(date +%s)" --period 93600 --statistics Sum --query 'Datapoints[].Sum' --output text
+   ```
+
+   Something refused: the workload needs a right the boundary lacks; add it to `WorkloadBoundary` and deploy this stack, and the workload's next run has it. Phase 2 follows only once this check prints nothing.
 
 #### Spend alerts (`budget.yaml`, stack `vega-v2-budget`)
 
@@ -181,6 +216,11 @@ The batch of 26 November 2026 needs new grants and a bucket: the roles stack cre
 VI-135 grants `ecr:GetDownloadUrlForLayer` on `vega-v2-worker` so the worker mode can compare the image artifacts.
 After the change reaches `main`, apply the roles stack with the One-time setup command to publish `DeployGrants` 3
 before using worker mode. Full mode accepts grants versions 2 and 3.
+
+The workload boundary (December 2026, One-time setup, The workload boundary) is no `DeployGrants` version: the roles
+stack names it in an output of its own, `WorkloadBoundary`, which every run but `alerts` requires. The Deploy of a commit
+before it reads only `DeployGrants` (2 or 3, the worker alone and `auto` 3): the owner deploys the roles stack before the
+merge without stopping any Deploy.
 
 The worker collects whatever fails around the collection: the planner, the calculator, the image copies and the daily pass log their error and the loop goes on (`planner error=…`, `calculator error=…`, `media error=…`, `daily step=<step> error=… retry_at=…`). A step of the daily pass that failed (`analyze`, `archives`, `due`, `sources`, `elo`, `season <id>`) is tried again an hour later, not at the next round. An error of ours shows as `WORKER_<CLASS>@<file>:<line>`, a database error as `DATABASE_<sqlstate>`.
 
