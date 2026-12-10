@@ -18,6 +18,10 @@
 //  L6 The internal address leaks: a direct visit to `/loc/<lang>/competitions/e/<id>` must be sent back to
 //     `/competitions?id=<id>` (the same for nations), and the site's own reading of a path (publicPathname)
 //     must answer `/competitions` and `/nations` for it — Vercel renders a static page with that internal path.
+//  L8 The catalogue could not be read when the page was made (the API slow or down): the name is unknown, but
+//     so is whether the id exists. Answering the directory's canonical would tell an engine, for the 5 minutes
+//     the page is kept, that this page is a copy of the directory. Expected: its own canonical then; the
+//     directory's canonical only when the catalogue was read and does not hold the id.
 //  L7 A competition or a nation must not become « an entity page » for the bars (routeEntitySegment): only a
 //     player's, a club's and a match's page are, and the phone's top bar depends on it.
 import test from "node:test";
@@ -26,7 +30,12 @@ import { compile } from "./support/render-component.mjs";
 import * as i18nConfig from "../dashboard/frontend/src/i18n/config.js";
 import * as homePrefs from "../dashboard/frontend/src/services/home-bootstrap-preferences.js";
 import { publicPathname, routeEntitySegment } from "../dashboard/frontend/src/services/route-data.js";
-import { buildSitemapEntries, listingMetadata, listingName } from "../dashboard/frontend/src/server/seo.js";
+import {
+  buildSitemapEntries,
+  listingCanonical,
+  listingMetadata,
+  listingName,
+} from "../dashboard/frontend/src/server/seo.js";
 
 const SITE = "https://vegasport.vercel.app";
 const LANGS = ["fr", "en", "es", "de", "it", "nl", "pt", "ru"];
@@ -73,7 +82,7 @@ test("SEO-L2/L3: a competition's and a nation's page have their own title, descr
     assert.ok(competition.openGraph.title.includes("Ligue 1"));
     assert.equal(competition.openGraph.locale, i18nConfig.LANGUAGE_META[lang].ogLocale);
     const nation = listingMetadata("nations", "t_486gYN", "Spain", lang);
-    const shown = lang === "fr" ? "Espagne" : "Spain";
+    const shown = { fr: "Espagne", en: "Spain", es: "España", de: "Spanien", it: "Spagna", nl: "Spanje", pt: "Espanha", ru: "Испания" }[lang];
     assert.ok(nation.title.startsWith(`${shown} — `), `${lang}: ${nation.title}`);
     assert.ok(nation.description.includes(shown), lang);
     assert.equal(nation.alternates.canonical, "/nations?id=t_486gYN");
@@ -141,4 +150,28 @@ test("SEO-L6/L7: the internal address never shows, and stays a directory for the
   // Unchanged: the three entity pages.
   assert.equal(publicPathname("/loc/fr/joueurs/e/p_2e0FPo"), "/joueurs");
   assert.deepEqual(routeEntitySegment("/loc/fr/clubs/e/t_32jSEF"), { id: "t_32jSEF", season: "" });
+});
+
+test("SEO-L8: a catalogue that could not be read never makes a page a copy of the directory", () => {
+  const read = {
+    state: { season: "2026/2027" },
+    resources: {
+      manifest: { competitions: [{ id: "l_3FJFUl", name: "Ligue 1" }] },
+      "nations:2026/2027": { nations: [{ id: "t_486gYN", name: "Spain" }] },
+    },
+  };
+  // Read, and it holds the id: its own address.
+  assert.equal(listingCanonical("competitions", "l_3FJFUl", read), "/competitions?id=l_3FJFUl");
+  assert.equal(listingCanonical("nations", "t_486gYN", read), "/nations?id=t_486gYN");
+  // Read, and it does not hold the id: the directory.
+  assert.equal(listingCanonical("competitions", "l_000000", read), "/competitions");
+  assert.equal(listingCanonical("nations", "t_000000", read), "/nations");
+  // Not read (no bootstrap, no manifest, no nations for the season, an empty list): its own address.
+  for (const unread of [null, {}, { resources: {} }, { state: { season: "2026/2027" }, resources: { manifest: {} } }, { state: { season: "2026/2027" }, resources: { manifest: { competitions: [] }, "nations:2026/2027": { nations: [] } } }]) {
+    assert.equal(listingCanonical("competitions", "l_3FJFUl", unread), "/competitions?id=l_3FJFUl");
+    assert.equal(listingCanonical("nations", "t_486gYN", unread), "/nations?id=t_486gYN");
+  }
+  // No id, or another kind: the directory, or nothing.
+  assert.equal(listingCanonical("competitions", "", read), "/competitions");
+  assert.equal(listingCanonical("clubs", "t_486gYN", read), null);
 });
