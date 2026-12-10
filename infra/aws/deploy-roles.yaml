@@ -22,8 +22,9 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: cloudformation.amazonaws.com}, Action: 'sts:AssumeRole'}]
-      # The two buckets (CloudFormationBuckets, below): a policy of their own.
-      ManagedPolicyArns: [!Ref CloudFormationBuckets]
+      # The two buckets (CloudFormationBuckets, below) and the stacks' roles within the workload boundary
+      # (CloudFormationRoles, below): policies of their own.
+      ManagedPolicyArns: [!Ref CloudFormationBuckets, !Ref CloudFormationRoles]
       Policies:
         - PolicyName: V2Stacks
           PolicyDocument:
@@ -85,38 +86,7 @@ Resources:
                 Effect: Allow
                 Action: ['logs:DescribeLogGroups']
                 Resource: '*'
-              - Sid: Roles
-                Effect: Allow
-                Action: ['iam:CreateRole', 'iam:DeleteRole', 'iam:GetRole', 'iam:PassRole', 'iam:PutRolePolicy', 'iam:DeleteRolePolicy',
-                         'iam:GetRolePolicy', 'iam:AttachRolePolicy', 'iam:DetachRolePolicy', 'iam:TagRole', 'iam:UntagRole',
-                         'iam:UpdateAssumeRolePolicy', 'iam:ListRolePolicies', 'iam:ListAttachedRolePolicies']
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
-                  # VI-38: CloudFormation names them vega-v2-account-<Id>-<random>.
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
-              # The workload boundary (WorkloadBoundary, below; infra/aws/README.md, The workload boundary): AWS::IAM::Role's
-              # update handler sets it on a role of these stacks that lacks it, the boundary alone; the rollback of that
-              # update takes it off again (both are in the handler's documented update permissions,
-              # backend/tests/fixtures/cfn-handlers.json).
-              - Sid: RoleBoundary
-                Effect: Allow
-                Action: 'iam:PutRolePermissionsBoundary'
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
-                Condition: {StringEquals: {'iam:PermissionsBoundary': !Ref WorkloadBoundary}}
-              - Sid: RoleBoundaryRollback
-                Effect: Allow
-                Action: 'iam:DeleteRolePermissionsBoundary'
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
+              # The stacks' roles: CloudFormationRoles (below), within the workload boundary.
               - Sid: ServiceLinkedRoles
                 Effect: Allow
                 Action: 'iam:CreateServiceLinkedRole'
@@ -294,6 +264,66 @@ Resources:
             Resource:
               - !Sub 'arn:${AWS::Partition}:s3:::vega-v2-media-${AWS::AccountId}-${AWS::Region}'
               - !Sub 'arn:${AWS::Partition}:s3:::${ReleaseBucket}'
+  # What vega-v2-cloudformation may do to the stacks' roles (vega-v2-worker-*, -api-*, -live-*, -account-*; VI-38:
+  # CloudFormation names the account's vega-v2-account-<Id>-<random>), a policy of its own (the role's inline policies are
+  # near IAM's 10 240 characters). Creating a role, giving it rights or setting its boundary only with the boundary
+  # vega-v2-workload-boundary (WorkloadBoundary, below); attaching AmazonECSTaskExecutionRolePolicy alone; never taking
+  # the boundary off nor changing the boundary policy, whatever another statement allows. Without these a template, which
+  # vega-v2-deploy hands to this role, could make a role with AdministratorAccess and run a function or a task with it
+  # (security review of 23 November 2026; infra/aws/README.md, The workload boundary, phase 2: deployed once every role
+  # carries the boundary, since the roles' updates are then allowed only on roles that carry it).
+  CloudFormationRoles:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: vega-v2-cloudformation-roles
+      Description: What vega-v2-cloudformation may do to the stacks' roles, within the permissions boundary vega-v2-workload-boundary.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Roles
+            Effect: Allow
+            Action: ['iam:DeleteRole', 'iam:GetRole', 'iam:PassRole', 'iam:DeleteRolePolicy', 'iam:GetRolePolicy', 'iam:DetachRolePolicy',
+                     'iam:TagRole', 'iam:UntagRole', 'iam:UpdateAssumeRolePolicy', 'iam:ListRolePolicies', 'iam:ListAttachedRolePolicies']
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
+          # AWS::IAM::Role's handlers create a role with its boundary, put its policies, and set the boundary on a role
+          # that lacks it (backend/tests/fixtures/cfn-handlers.json): with this boundary only.
+          - Sid: BoundedRoles
+            Effect: Allow
+            Action: ['iam:CreateRole', 'iam:PutRolePolicy', 'iam:PutRolePermissionsBoundary']
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
+            Condition: {StringEquals: {'iam:PermissionsBoundary': !Ref WorkloadBoundary}}
+          # The only managed policy the stacks attach (the two ECS execution roles), to a role that carries the boundary.
+          - Sid: BoundedManagedPolicy
+            Effect: Allow
+            Action: 'iam:AttachRolePolicy'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-live-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-account-*'
+            Condition: {StringEquals: {'iam:PermissionsBoundary': !Ref WorkloadBoundary}, ArnEquals: {'iam:PolicyARN': !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'}}
+          # A role made, given rights or bounded with another boundary or none: refused, whatever allows it.
+          - Sid: OnlyBoundedRoles
+            Effect: Deny
+            Action: ['iam:CreateRole', 'iam:PutRolePolicy', 'iam:AttachRolePolicy', 'iam:PutRolePermissionsBoundary']
+            Resource: '*'
+            Condition: {StringNotEquals: {'iam:PermissionsBoundary': !Ref WorkloadBoundary}}
+          - Sid: BoundaryStays
+            Effect: Deny
+            Action: 'iam:DeleteRolePermissionsBoundary'
+            Resource: '*'
+          - Sid: BoundaryUnchanged
+            Effect: Deny
+            Action: ['iam:CreatePolicyVersion', 'iam:SetDefaultPolicyVersion', 'iam:DeletePolicyVersion', 'iam:DeletePolicy']
+            Resource: !Ref WorkloadBoundary
   # The permissions boundary of every role of the stacks vega-v2-api, vega-v2-worker, vega-v2-live and vega-v2-account
   # (their templates name it on each role; infra/aws/README.md, The workload boundary). A role's rights are its own
   # policies cut to this one, whatever a template gives it: vega-v2-cloudformation, to which vega-v2-deploy hands any
@@ -444,6 +474,16 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # This stack (vega-v2-deploy-roles) matches stack/vega-v2-*/* below: it is the owner's, by hand. Every action
+              # that changes a stack is refused on it; the reads stay (deploy.sh's preflight reads its outputs with
+              # DescribeStacks, which a deny of cloudformation:* would refuse too).
+              - Sid: NotTheRolesStack
+                Effect: Deny
+                Action: ['cloudformation:Create*', 'cloudformation:Update*', 'cloudformation:Delete*', 'cloudformation:Execute*',
+                         'cloudformation:Set*', 'cloudformation:Cancel*', 'cloudformation:Continue*', 'cloudformation:Rollback*',
+                         'cloudformation:Signal*', 'cloudformation:Tag*', 'cloudformation:Untag*', 'cloudformation:Record*',
+                         'cloudformation:Detect*']
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/vega-v2-deploy-roles/*'
               - Sid: Stacks
                 Effect: Allow
                 Action: ['cloudformation:CreateStack', 'cloudformation:UpdateStack', 'cloudformation:CreateChangeSet',
