@@ -116,9 +116,10 @@ test("GH151-a & GH156-a: deterministic 404 is briefly cached (60s API, 30s live)
   assert.equal(notFound.status, 404);
   assert.match(notFound.headers.get("cache-control"), /public.*s-maxage=60\b/);
 
+  // Since the security review (abuse.test.mjs): a refused parameter is kept ten seconds by the edge, by no browser.
   const badParam = await handle(new Request("https://api.test/api/search?q=a&season=bad"));
   assert.equal(badParam.status, 400);
-  assert.equal(badParam.headers.get("cache-control"), "no-store");
+  assert.equal(badParam.headers.get("cache-control"), "public, max-age=0, s-maxage=10, stale-if-error=0");
 
   const broken = createHandler({ read: async () => { throw new Error("db down"); } });
   const err503 = await broken(new Request("https://api.test/api/health"));

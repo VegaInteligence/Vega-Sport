@@ -20,7 +20,7 @@
 //          league: 404.
 //  GH137-i another release of the read API (VEGA_RELEASE): another tag for the same rows; the same release: the same tag.
 //  GH137-j the last archived season (2020/21, its next season PitchAPI's 2021/22) and the edition holding the most matches.
-//  GH137-m 400 and 404: no-store.
+//  GH137-m 404: its minute at the edge (GH151-a); 400: ten seconds at the edge, never in a browser (security review).
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -291,7 +291,7 @@ test("GH137-g tags that are not this answer's", { skip }, async () => {
   for (const held of [tag.slice(2), `W/"x", ${tag}`, "*"]) assert.equal((await get(bl2015, { "if-none-match": held })).response.status, 304, held);
 });
 
-test("GH137-h GH137-m refused before any 304, and never kept by the edge", { skip }, async () => {
+test("GH137-h GH137-m refused before any 304, and kept by the edge no longer than the error says", { skip }, async () => {
   const tag = await tagOf(bl2015);
   for (const held of ["*", tag]) {
     for (const [p, status] of [[bl2015 + "&x=1", 400], [bl2015 + "&season=2015%2F2016", 400], [path("l_1Isor4", "2014/2015"), 404],
@@ -299,7 +299,7 @@ test("GH137-h GH137-m refused before any 304, and never kept by the edge", { ski
       const { response } = await get(p, { "if-none-match": held });
       assert.equal(response.status, status, `${p} ${held}`);
       if (status === 404) assert.match(response.headers.get("cache-control"), /public.*s-maxage=60\b/, p);
-      else assert.equal(response.headers.get("cache-control"), "no-store", p);
+      else assert.equal(response.headers.get("cache-control"), "public, max-age=0, s-maxage=10, stale-if-error=0", p);
     }
     const head = await context.handle(new Request("https://api.test" + path("l_1Isor4", "2014/2015"), { method: "HEAD", headers: { "if-none-match": held } }));
     assert.equal(head.status, 404);
