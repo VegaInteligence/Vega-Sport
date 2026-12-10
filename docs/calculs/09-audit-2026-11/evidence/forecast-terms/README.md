@@ -78,3 +78,12 @@ npm test --prefix backend/api
 - Rien n'est mesuré après mise en service : la dernière ligne du tableau des mesures est un calcul fait avec le modèle minute par minute de production, pas une lecture de la production corrigée.
 - Les pronostics relus avec des compositions confirmées avant la mise en service restent ceux de l'Elo seul ; ils sont servis tels qu'ils ont été écrits.
 - La base locale est un PostgreSQL 18.6 jetable ; sans Docker, les modules de déploiement et les tests qui lisent le journal du serveur sont passés par la CI seulement.
+
+## En production (10 décembre 2026)
+
+Déployé par le run Deploy 48454445585 (commit `709c68d253`, migration 231 appliquée, fin à 02:24 UTC). `prod_live_check.py` sur les mêmes 60 matchs des 10 et 11 décembre :
+
+- avant (02:12 UTC) : `prod_live_check-before-deploy-2026-12-10.out`, écart sur la victoire à domicile de 3,3 points en moyenne, 15,2 au plus ;
+- après (02:26 UTC) : `prod_live_check-after-deploy-2026-12-10.out`, 0,4 point en moyenne et au plus ; les buts attendus du direct égalent ceux publiés sur les 60 matchs.
+
+La table des termes se remplit au prochain recalcul des pronostics par le worker : la grille et le pronostic avec compositions la liront alors.
