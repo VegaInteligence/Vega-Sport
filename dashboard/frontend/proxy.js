@@ -87,8 +87,9 @@ function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCoo
     return `${INTERNAL_PREFIX}/${lang}/not-found-page`;
   }
   if (cleanPath === "/") {
-    // Client-side soft navigations (`RSC: 1`) already have `FootballProvider` & cached resources mounted:
-    // serve the build-time static `/home-shell` (~8 KB edge HIT) instead of blocking on uncached SSR/ISR.
+    // Client-side soft navigations (`RSC: 1`): serve the build-time static `/home-shell` (~8 KB edge HIT) instead of
+    // blocking on uncached SSR/ISR. It brings no server data and waits for the layout's FootballProvider to read the
+    // manifest, which a link from the legal pages, the Wiki or a 404 mounts only with the click.
     if (isRsc) return `${INTERNAL_PREFIX}/${lang}/home-shell`;
     const rawFocus = (searchParams.get("focus") || "").trim();
     const rawSeason = (searchParams.get("season") || "").trim();
