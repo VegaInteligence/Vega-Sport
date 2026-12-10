@@ -2,7 +2,7 @@
  "source": "https://schema.cloudformation.us-east-2.amazonaws.com/CloudformationSchema.zip",
  "read_on": "2026-12-10",
  "zip_sha256": "24f99878860615d6efcde8422930593374896b94523df2fc5e68b634a6455fab",
- "why": "AWS's documented permissions of CloudFormation's resource handlers for the types the Deploy's templates create and the CloudFormation role must manage: the two buckets of worker.yaml and the media bucket's policy (GH157-r), the alert stacks' dashboard, alarms, insight rule and EventBridge rules (GH204-e), the stacks' roles and their permissions boundary (test_workload_boundary.py). Regenerate: download the zip, read handlers.*.permissions of each file.",
+ "why": "AWS's documented permissions of CloudFormation's resource handlers for the types the Deploy's templates create and the CloudFormation role must manage: the two buckets of worker.yaml and the media bucket's policy (GH157-r), the alert stacks' dashboard, alarms, insight rule and EventBridge rules (GH204-e), the stacks' roles and their permissions boundary (test_workload_boundary.py), the read API's CloudFront resources, the base's instance and the access logs' delivery source (test_cloudformation_handlers.py). Regenerate: download the zip, read handlers.*.permissions of each file.",
  "types": {
   "AWS::S3::Bucket": {
    "file": "aws-s3-bucket.json",
@@ -325,6 +325,293 @@
      "iam:UpdateAssumeRolePolicy",
      "iam:UpdateRole",
      "iam:UpdateRoleDescription"
+    ]
+   }
+  },
+  "AWS::CloudFront::CachePolicy": {
+   "file": "aws-cloudfront-cachepolicy.json",
+   "file_sha256": "d1b79501c0af8aabfad345bcee54b6b14db2b2f9c995c133af62c2e3798a9ae1",
+   "handlers": {
+    "create": [
+     "cloudfront:CreateCachePolicy"
+    ],
+    "delete": [
+     "cloudfront:DeleteCachePolicy",
+     "cloudfront:GetCachePolicy"
+    ],
+    "list": [
+     "cloudfront:ListCachePolicies"
+    ],
+    "read": [
+     "cloudfront:GetCachePolicy"
+    ],
+    "update": [
+     "cloudfront:GetCachePolicy",
+     "cloudfront:UpdateCachePolicy"
+    ]
+   }
+  },
+  "AWS::CloudFront::Distribution": {
+   "file": "aws-cloudfront-distribution.json",
+   "file_sha256": "e31efc5761497cd2b6ce91aeda7893790fb038deeb5b2ee3a8686df708112c6f",
+   "handlers": {
+    "create": [
+     "cloudfront:CreateConnectionGroup",
+     "cloudfront:CreateDistribution",
+     "cloudfront:CreateDistributionWithTags",
+     "cloudfront:GetConnectionGroup",
+     "cloudfront:GetDistribution",
+     "cloudfront:GetDistributionConfig",
+     "cloudfront:GetVpcOrigin",
+     "cloudfront:TagResource"
+    ],
+    "delete": [
+     "cloudfront:DeleteDistribution",
+     "cloudfront:GetDistribution",
+     "cloudfront:GetDistributionConfig"
+    ],
+    "list": [
+     "cloudfront:ListDistributions",
+     "cloudfront:ListTagsForResource"
+    ],
+    "read": [
+     "cloudfront:GetDistribution",
+     "cloudfront:GetDistributionConfig",
+     "cloudfront:ListTagsForResource"
+    ],
+    "update": [
+     "cloudfront:CreateConnectionGroup",
+     "cloudfront:GetConnectionGroup",
+     "cloudfront:GetDistribution",
+     "cloudfront:GetDistributionConfig",
+     "cloudfront:GetVpcOrigin",
+     "cloudfront:ListTagsForResource",
+     "cloudfront:TagResource",
+     "cloudfront:UntagResource",
+     "cloudfront:UpdateDistribution",
+     "cloudfront:UpdateDistributionWithStagingConfig"
+    ]
+   }
+  },
+  "AWS::CloudFront::Function": {
+   "file": "aws-cloudfront-function.json",
+   "file_sha256": "e9ecc313524e40f8a2efed0cee1db43dcd13704df05a86eb10a6477250fdf8b6",
+   "handlers": {
+    "create": [
+     "cloudfront:CreateFunction",
+     "cloudfront:DescribeFunction",
+     "cloudfront:PublishFunction",
+     "cloudfront:TagResource"
+    ],
+    "delete": [
+     "cloudfront:DeleteFunction",
+     "cloudfront:DescribeFunction"
+    ],
+    "list": [
+     "cloudfront:ListFunctions"
+    ],
+    "read": [
+     "cloudfront:DescribeFunction",
+     "cloudfront:GetFunction",
+     "cloudfront:ListTagsForResource"
+    ],
+    "update": [
+     "cloudfront:DescribeFunction",
+     "cloudfront:PublishFunction",
+     "cloudfront:TagResource",
+     "cloudfront:UntagResource",
+     "cloudfront:UpdateFunction"
+    ]
+   }
+  },
+  "AWS::CloudFront::OriginAccessControl": {
+   "file": "aws-cloudfront-originaccesscontrol.json",
+   "file_sha256": "7571d3fc29b40cccb40817b5014c0829f57bb0a433ab278ab402d46f594b8a3b",
+   "handlers": {
+    "create": [
+     "cloudfront:CreateOriginAccessControl"
+    ],
+    "delete": [
+     "cloudfront:DeleteOriginAccessControl",
+     "cloudfront:GetOriginAccessControl"
+    ],
+    "list": [
+     "cloudfront:ListOriginAccessControls"
+    ],
+    "read": [
+     "cloudfront:GetOriginAccessControl"
+    ],
+    "update": [
+     "cloudfront:GetOriginAccessControl",
+     "cloudfront:UpdateOriginAccessControl"
+    ]
+   }
+  },
+  "AWS::CloudFront::OriginRequestPolicy": {
+   "file": "aws-cloudfront-originrequestpolicy.json",
+   "file_sha256": "b1ad67ab8887ccd7847abd441f96c22bacd2540147b20a88c4cd08fc643a313d",
+   "handlers": {
+    "create": [
+     "cloudfront:CreateOriginRequestPolicy"
+    ],
+    "delete": [
+     "cloudfront:DeleteOriginRequestPolicy",
+     "cloudfront:GetOriginRequestPolicy"
+    ],
+    "list": [
+     "cloudfront:ListOriginRequestPolicies"
+    ],
+    "read": [
+     "cloudfront:GetOriginRequestPolicy"
+    ],
+    "update": [
+     "cloudfront:GetOriginRequestPolicy",
+     "cloudfront:UpdateOriginRequestPolicy"
+    ]
+   }
+  },
+  "AWS::CloudFront::ResponseHeadersPolicy": {
+   "file": "aws-cloudfront-responseheaderspolicy.json",
+   "file_sha256": "cce3cd7decb4be11ca5b9fb8f66d8f8ad3152298f7b6f489928501acb3a3c923",
+   "handlers": {
+    "create": [
+     "cloudfront:CreateResponseHeadersPolicy"
+    ],
+    "delete": [
+     "cloudfront:DeleteResponseHeadersPolicy",
+     "cloudfront:GetResponseHeadersPolicy"
+    ],
+    "list": [
+     "cloudfront:ListResponseHeadersPolicies"
+    ],
+    "read": [
+     "cloudfront:GetResponseHeadersPolicy"
+    ],
+    "update": [
+     "cloudfront:GetResponseHeadersPolicy",
+     "cloudfront:UpdateResponseHeadersPolicy"
+    ]
+   }
+  },
+  "AWS::RDS::DBInstance": {
+   "file": "aws-rds-dbinstance.json",
+   "file_sha256": "c6b4684c12d07a97acce24f467126e6089c48896901da6e976ef5ced6d84d569",
+   "handlers": {
+    "create": [
+     "ec2:DescribeAccountAttributes",
+     "ec2:DescribeAvailabilityZones",
+     "ec2:DescribeInternetGateways",
+     "ec2:DescribeSecurityGroups",
+     "ec2:DescribeSubnets",
+     "ec2:DescribeVpcAttribute",
+     "ec2:DescribeVpcs",
+     "iam:CreateServiceLinkedRole",
+     "iam:GetRole",
+     "iam:ListRoles",
+     "iam:PassRole",
+     "kms:CreateGrant",
+     "kms:DescribeKey",
+     "rds:AddRoleToDBInstance",
+     "rds:AddTagsToResource",
+     "rds:CreateDBInstance",
+     "rds:CreateDBInstanceReadReplica",
+     "rds:DescribeDBClusterSnapshots",
+     "rds:DescribeDBClusters",
+     "rds:DescribeDBInstanceAutomatedBackups",
+     "rds:DescribeDBInstances",
+     "rds:DescribeDBSnapshots",
+     "rds:DescribeEvents",
+     "rds:ModifyDBInstance",
+     "rds:RebootDBInstance",
+     "rds:RestoreDBInstanceFromDBSnapshot",
+     "rds:RestoreDBInstanceToPointInTime",
+     "rds:StartDBInstanceAutomatedBackupsReplication",
+     "secretsmanager:CreateSecret",
+     "secretsmanager:TagResource"
+    ],
+    "delete": [
+     "rds:AddTagsToResource",
+     "rds:CreateDBSnapshot",
+     "rds:DeleteDBInstance",
+     "rds:DescribeDBInstances"
+    ],
+    "list": [
+     "rds:DescribeDBInstances"
+    ],
+    "read": [
+     "ec2:DescribeAccountAttributes",
+     "ec2:DescribeAvailabilityZones",
+     "ec2:DescribeInternetGateways",
+     "ec2:DescribeSecurityGroups",
+     "ec2:DescribeSubnets",
+     "ec2:DescribeVpcAttribute",
+     "ec2:DescribeVpcs",
+     "rds:DescribeDBInstances"
+    ],
+    "update": [
+     "ec2:DescribeAccountAttributes",
+     "ec2:DescribeAvailabilityZones",
+     "ec2:DescribeInternetGateways",
+     "ec2:DescribeSecurityGroups",
+     "ec2:DescribeSubnets",
+     "ec2:DescribeVpcAttribute",
+     "ec2:DescribeVpcs",
+     "iam:CreateServiceLinkedRole",
+     "iam:GetRole",
+     "iam:ListRoles",
+     "iam:PassRole",
+     "kms:CreateGrant",
+     "kms:DescribeKey",
+     "rds:AddRoleToDBInstance",
+     "rds:AddTagsToResource",
+     "rds:DescribeDBClusters",
+     "rds:DescribeDBEngineVersions",
+     "rds:DescribeDBInstanceAutomatedBackups",
+     "rds:DescribeDBInstances",
+     "rds:DescribeDBParameterGroups",
+     "rds:DescribeEvents",
+     "rds:ModifyDBInstance",
+     "rds:PromoteReadReplica",
+     "rds:RebootDBInstance",
+     "rds:RemoveRoleFromDBInstance",
+     "rds:RemoveTagsFromResource",
+     "rds:StartDBInstanceAutomatedBackupsReplication",
+     "rds:StopDBInstanceAutomatedBackupsReplication",
+     "secretsmanager:CreateSecret",
+     "secretsmanager:TagResource"
+    ]
+   }
+  },
+  "AWS::Logs::DeliverySource": {
+   "file": "aws-logs-deliverysource.json",
+   "file_sha256": "6c664503a2b7f10701ce4f6b4fb3771116c1d67f3bc9c4c43c1640f9f27bd780",
+   "handlers": {
+    "create": [
+     "autoloop:AllowVendedLogDeliveryForResource",
+     "codewhisperer:AllowVendedLogDeliveryForResource",
+     "logs:AllowVendedLogDeliveryForResource",
+     "logs:GetDeliverySource",
+     "logs:ListTagsForResource",
+     "logs:PutDeliverySource",
+     "logs:TagResource",
+     "workmail:AllowVendedLogDeliveryForResource"
+    ],
+    "delete": [
+     "logs:DeleteDeliverySource"
+    ],
+    "list": [
+     "logs:DescribeDeliverySources"
+    ],
+    "read": [
+     "logs:GetDeliverySource",
+     "logs:ListTagsForResource"
+    ],
+    "update": [
+     "logs:GetDeliverySource",
+     "logs:ListTagsForResource",
+     "logs:PutDeliverySource",
+     "logs:TagResource",
+     "logs:UntagResource"
     ]
    }
   }
