@@ -154,7 +154,10 @@ export function readLanguage() {
 }
 
 /** Persists the visitor's language in cookie + localStorage (kept across IP/country changes) and notifies listeners. */
-export function applyLanguage(lang, { emit = true } = {}) {
+/** A language for this browser: the cookie the proxy reads, and (`store`) its stored copy, which marks a choice
+ *  (I18nProvider, languageCorrection). `store: false` writes only the cookie: the page adopting the language the
+ *  browser asks for, which is not a choice. */
+export function applyLanguage(lang, { emit = true, store = true } = {}) {
   const normalized = normalizeLanguage(lang);
   if (!normalized) return null;
   if (typeof document !== "undefined") {
@@ -164,14 +167,16 @@ export function applyLanguage(lang, { emit = true } = {}) {
       document.cookie = `${LANG_COOKIE}=${normalized}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
     } catch {}
   }
-  try {
-    window.localStorage.setItem(LANG_STORAGE_KEY, normalized);
-  } catch {
-    // The copy could not be written: an older one must not stay, it would be taken for the choice on the next
-    // page and bring the former language back (I18nProvider, languageCorrection).
+  if (store) {
     try {
-      window.localStorage.removeItem(LANG_STORAGE_KEY);
-    } catch {}
+      window.localStorage.setItem(LANG_STORAGE_KEY, normalized);
+    } catch {
+      // The copy could not be written: an older one must not stay, it would be taken for the choice on the next
+      // page and bring the former language back (I18nProvider, languageCorrection). One already right stays.
+      try {
+        if (window.localStorage.getItem(LANG_STORAGE_KEY) !== normalized) window.localStorage.removeItem(LANG_STORAGE_KEY);
+      } catch {}
+    }
   }
   if (emit && typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(LANG_EVENT, { detail: normalized }));

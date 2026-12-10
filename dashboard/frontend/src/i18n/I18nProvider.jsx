@@ -207,9 +207,12 @@ export function I18nProvider({
     const target = languageCorrection({ current: safeInitial, stored, asked, canStore: storageKeepsLanguage() });
     if (!target) return undefined;
     if (hasValidLanguageCookie() && !documentWasReloaded()) {
-      applyLanguage(target, { emit: false });
-      // Asked again only when both took the language: no second reload can follow.
-      if (languageCookie(LANG_COOKIE) === target && readStoredLanguage() === target) {
+      // A stored choice comes back whole. An adoption is not a choice: only the cookie is written, so the
+      // browser is followed again if its language changes (an adoption stored as a choice never was).
+      applyLanguage(target, { emit: false, store: Boolean(stored) });
+      // Asked again only when what was written reads back: no second reload can follow.
+      const kept = languageCookie(LANG_COOKIE) === target && (!stored || readStoredLanguage() === target);
+      if (kept) {
         window.location.reload();
         return undefined;
       }
