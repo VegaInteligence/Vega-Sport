@@ -292,6 +292,27 @@ class BoundaryShapeTest(unittest.TestCase):
         self.assertLessEqual(len(text), LIMIT, f"{len(text)} characters (whitespace not counted: {size})")
 
 
+class PolicySizeTest(unittest.TestCase):
+    """IAM's limits, whitespace not counted: a role's inline policies together 10,240 characters, a managed policy 6,144.
+    An update of the roles stack beyond either fails; vega-v2-cloudformation's inline policy is near its limit (8,753
+    characters on 10 December 2026, before the boundary's statements)."""
+
+    def test_the_roles_stack_s_policies_fit_iam_s_limits(self):
+        roles = roles_stack()
+
+        def size(document):
+            return len(re.sub(r"\s", "", json.dumps(roles.render(document), separators=(",", ":"))))
+        sizes = {}
+        for logical, resource in roles.resources.items():
+            props = resource.get("Properties") or {}
+            if resource["Type"] == "AWS::IAM::Role":
+                sizes[logical] = (sum(size(p["PolicyDocument"]) for p in props.get("Policies") or []), 10240)
+            elif resource["Type"] == "AWS::IAM::ManagedPolicy":
+                sizes[logical] = (size(props["PolicyDocument"]), 6144)
+        self.assertIn("CloudFormationRole", sizes)
+        self.assertEqual({k: v for k, v in sizes.items() if v[0] > v[1]}, {}, sizes)
+
+
 class CloudFormationRoleSetsTheBoundaryTest(unittest.TestCase):
     def role(self):
         roles = roles_stack()
