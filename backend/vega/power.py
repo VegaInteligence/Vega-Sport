@@ -797,22 +797,53 @@ def league_means(strengths, leagues):
     return {league: (total / n, n) for league, (total, n) in sums.items()}
 
 
+# A league's latest season stands for the league once the clubs seen in it number this share of the previous
+# season's, or have played this many league matches each on average (a league cut down by more than a quarter never
+# reaches the share). Below both the season has barely begun: its first matches are no sample of the league, and a
+# 20-club league read on its opening match moved by 135 Elo for a round
+# (docs/FAILURE_MODES_LOT0_SCHEMA_AND_LEAGUE_V41.md L0-8).
+SEASON_OPEN_SHARE = 0.75
+SEASON_OPEN_MATCHES = 4
+
+
+def league_cohorts(matches):
+    """{league: (clubs of its latest season, clubs of the season before it in the base or None, latest season,
+    league matches of the latest season)} from the league matches (neither complementary nor international)."""
+    members, played = defaultdict(set), defaultdict(int)
+    for m in matches:
+        if not m[10] and not m[11] and not _is_non_league(m):
+            members[(m[9], m[1])].update((m[3], m[4]))
+            played[(m[9], m[1])] += 1
+    seasons = defaultdict(list)
+    for league, season in members:
+        seasons[league].append(season)
+    out = {}
+    for league, held in seasons.items():
+        held.sort()
+        out[league] = (members[(league, held[-1])], members[(league, held[-2])] if len(held) > 1 else None, held[-1],
+                       played[(league, held[-1])])
+    return out
+
+
+def season_is_open(clubs, previous, played):
+    """Whether a league's latest season stands for the league: `clubs` seen in it against the `previous` season's
+    (falsy for a league's first season in the base), or `played` league matches enough for the clubs seen."""
+    return not previous or clubs >= SEASON_OPEN_SHARE * previous or 2 * played >= SEASON_OPEN_MATCHES * clubs
+
+
 def current_league_means(strengths, matches, *, fallback_leagues=None):
     """League Levels v4.1 current league level L_j(u): mean current Elo of each domestic
     league's actual latest-season participants M_j(u) (fixes the ~-35 Elo home_leagues drag
-    from clubs relegated in earlier seasons). Falls back to `fallback_leagues` only for native
-    leagues that have no latest-season member present in `strengths`."""
-    latest_season = {}
-    members = defaultdict(set)
-    for m in matches:
-        if not m[10] and not m[11] and not _is_non_league(m):
-            league, season = m[9], m[1]
-            if league not in latest_season or season > latest_season[league]:
-                latest_season[league] = season
-            members[(league, season)].update((m[3], m[4]))
+    from clubs relegated in earlier seasons). A latest season barely begun (season_is_open) does
+    not stand for the league yet: until it does, the previous season's clubs, at their strengths
+    as they stand (L0-8). Falls back to `fallback_leagues` only for native leagues that have no
+    latest-season member present in `strengths`."""
     out = {}
-    for league, season in latest_season.items():
-        values = [strengths[team] for team in members[(league, season)] if team in strengths]
+    for league, (latest, previous, _, played) in league_cohorts(matches).items():
+        values = [strengths[team] for team in latest if team in strengths]
+        before = [strengths[team] for team in previous if team in strengths] if previous else []
+        if not season_is_open(len(values), len(before), played):
+            values = before
         if values:
             out[league] = (sum(values) / len(values), len(values))
     if fallback_leagues is not None:
@@ -822,41 +853,51 @@ def current_league_means(strengths, matches, *, fallback_leagues=None):
     return out
 
 
+def _season_levels(rows, matches, opening):
+    """{(league, season): (mean, clubs)} over the clubs that played the league that season, each at its strength
+    before its first match of the season (`opening`) or after its last. A league's latest season barely begun
+    (season_is_open) has no opening level, and its level is the league's as it stands: the previous season's clubs
+    at their strengths now, what current_league_means reads."""
+    marks, current = {}, {}
+    for _, team, season, _, before, after, _, _ in rows:
+        if opening:
+            marks.setdefault((season, team), before)
+        else:
+            marks[(season, team)] = after
+        current[team] = after
+    members = defaultdict(set)
+    for m in matches:
+        if not m[10] and not m[11] and not _is_non_league(m):
+            members[(m[9], m[1])].update((m[3], m[4]))
+    cohorts = league_cohorts(matches)
+    out = {}
+    for (league, season), teams in members.items():
+        values = [marks[(season, team)] for team in teams if (season, team) in marks]
+        _, previous, latest_season, played = cohorts[league]
+        if season == latest_season and previous:
+            standing = [current[team] for team in previous if team in current]
+            if not season_is_open(len(values), len(standing), played):
+                values = [] if opening else standing
+        if values:
+            out[(league, season)] = (sum(values) / len(values), len(values))
+    return out
+
+
 def league_seasons(rows, matches):
     """Each league's level at the end of each season: {(league, season): (mean, clubs)},
     the mean strength, after their last match of the season, of the clubs that played the
     league that season (a relegated club leaves it, a promoted one joins). `rows` are
     elo_updates', in match order; a league match is neither complementary nor
-    international."""
-    last, members = {}, defaultdict(set)
-    for _, team, season, _, _, after, _, _ in rows:
-        last[(season, team)] = after
-    for m in matches:
-        if not m[10] and not m[11] and not _is_non_league(m):
-            members[(m[9], m[1])].update((m[3], m[4]))
-    out = {}
-    for (league, season), teams in members.items():
-        values = [last[(season, team)] for team in teams if (season, team) in last]
-        if values:
-            out[(league, season)] = (sum(values) / len(values), len(values))
-    return out
+    international. A league's latest season barely begun is written at the league's level
+    as it stands (L0-8d); earlier seasons are written whatever their size."""
+    return _season_levels(rows, matches, opening=False)
 
 
 def league_seasons_opening(rows, matches):
     """Anti-leakage opening level L_{j,s}^open of each domestic league-season: mean `elo_before`
-    at each club's first match of season `s` across the actual domestic participants of `(league, s)`."""
-    first, members = {}, defaultdict(set)
-    for _, team, season, _, before, _, _, _ in rows:
-        first.setdefault((season, team), before)
-    for m in matches:
-        if not m[10] and not m[11] and not _is_non_league(m):
-            members[(m[9], m[1])].update((m[3], m[4]))
-    out = {}
-    for (league, season), teams in members.items():
-        values = [first[(season, team)] for team in teams if (season, team) in first]
-        if values:
-            out[(league, season)] = (sum(values) / len(values), len(values))
-    return out
+    at each club's first match of season `s` across the actual domestic participants of `(league, s)`.
+    None for a league's latest season barely begun (L0-8g): two clubs' first match is no opening level."""
+    return _season_levels(rows, matches, opening=True)
 
 
 def is_measured_league(se, *, links, movers, was_measured=False, is_anchor=False):

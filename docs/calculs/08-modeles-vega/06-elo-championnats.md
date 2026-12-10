@@ -23,6 +23,19 @@ On sépare définitivement les **trois grandeurs** :
 
 *(Action immédiate indépendante de `v5` : corriger `agg.league_levels.level` pour lire les membres de la saison en cours $L_j(u)$, exclure explicitement les coupes domestiques et de la ligue — `Taça da Liga`, `Coppa Italia`, `FA Cup`, `Coupe de France`, etc. via un garde-fou dédié `is_non_league_competition`, même lorsque `core.competitions.kind IS NULL` — de `agg.league_levels` et `/api/rankings/leagues`, et corriger la variance signée de l'a priori de division en $|t - u|\,\tau_b^2$ via des incréments adjacents indépendants $\ell_{t+1} - \ell_t \sim \mathcal{N}(-b, \tau_b^2)$.)*
 
+### Une saison qui vient de commencer (10 décembre 2026)
+
+Les « membres actuels » $M_j(u)$ sont les clubs qui ont joué la dernière saison du championnat dans la base. Tant que cette saison ne compte que ses premiers matchs, ces clubs ne sont pas le championnat : lu sur son match d'ouverture, un championnat de 20 clubs dont les deux premiers s'affrontent passait de 1 807,5 à 1 942,5 (+135 Elo) le temps d'une journée, et la ligne de la saison dans `agg.league_level_seasons`, que le Score Vega lit en premier, portait la même valeur.
+
+La dernière saison d'un championnat ne vaut pour lui qu'une fois **ouverte** (`power.season_is_open`) :
+
+- les clubs vus dans cette saison sont au moins 75 % de ceux de la saison précédente du championnat dans la base (`SEASON_OPEN_SHARE`) ;
+- ou ils ont joué en moyenne 4 matchs de championnat chacun (`SEASON_OPEN_MATCHES`), pour un championnat réduit de plus d'un quart, qui n'atteindrait jamais la part.
+
+Jusque-là, `agg.league_levels.level` est la moyenne des clubs de la saison précédente, à leur Elo du moment, et la ligne de la nouvelle saison dans `agg.league_level_seasons` porte ce même niveau (sans `opening_level`). Dès l'ouverture, ce sont les clubs de la nouvelle saison : un relégué sort, un promu entre. Les saisons antérieures sont écrites telles quelles, quel que soit leur nombre de clubs, et un championnat qui n'a qu'une saison dans la base se lit sur les clubs vus.
+
+Mesuré sur `/api/rankings/leagues` le 10 décembre 2026 (77 championnats servis) : deux étaient lus sur 2 clubs, NB I (2026/2027, 2 clubs contre 12 en 2025/2026) et Irish Premier (2025/2026, 2 clubs contre 10 en 2023/2024, la saison 2024/2025 manquant dans la base). Cas d'échec : `docs/FAILURE_MODES_LOT0_SCHEMA_AND_LEAGUE_V41.md` L0-8 ; preuves : `docs/calculs/09-audit-2026-11/evidence/league-level-season-start/`.
+
 ---
 
 ## 2. Base prouvée (`League Levels v4`) et diagnostic du biais de `level_pass()`
