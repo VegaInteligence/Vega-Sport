@@ -38,6 +38,12 @@
 //     team of the past took its successor's name outside French (West Germany → « Germany », the same title as
 //     Germany's page), and the region table names DR Congo « Congo - Kinshasa ». Expected: the site's own names
 //     for the home nations, a past team's own name, « DR Congo » as football says it; no two teams one title.
+//  L13 The page is made with the id alone. An address that also asks for an edition, a view, a team or a season
+//     was drawn for the id first (this season, « Classement », six reads nobody asked), then replaced by what
+//     it asks (review of 10 December 2026, traced). Expected: such an address keeps the directory's page, as
+//     before: its skeleton, then the asked view and only its reads. `focus` changes nothing the page is made of.
+//  L14 /loc/<lang>/competitions/e/% : decodeURIComponent threw in the proxy and the answer was a 500. Expected:
+//     the redirect to the public section, without the id.
 //  L7 A competition or a nation must not become « an entity page » for the bars (routeEntitySegment): only a
 //     player's, a club's and a match's page are, and the phone's top bar depends on it.
 import test from "node:test";
@@ -137,7 +143,16 @@ test("SEO-L5: a document with a well-formed id goes to its own static page; the 
   const cold = (path) => rewritten(proxy(makeReq(`${SITE}${path}`, { headers, cookies })));
   const soft = (path) => rewritten(proxy(makeReq(`${SITE}${path}`, { headers: { ...headers, rsc: "1" }, cookies })));
   assert.equal(cold("/competitions?id=l_3FJFUl"), "/loc/fr/competitions/e/l_3FJFUl");
-  assert.equal(cold("/competitions?id=l_v0000012&view=matchs"), "/loc/fr/competitions/e/l_v0000012");
+  assert.equal(cold("/competitions?id=l_v0000012&focus=all"), "/loc/fr/competitions/e/l_v0000012");
+  assert.equal(cold("/competitions?id=l_v0000012&utm_source=x"), "/loc/fr/competitions/e/l_v0000012");
+  // L13: what the page is not made with keeps the directory's page.
+  for (const extra of ["view=matchs", "edition=2023%2F2024", "team=t_486gYN", "season=2025%2F2026", "edition=2023%2F2024&view=matchs"]) {
+    assert.equal(cold(`/competitions?id=l_3FJFUl&${extra}`), "/loc/fr/competitions", extra);
+  }
+  assert.equal(cold("/competitions?season=2026%2F2027&focus=europe&id=l_3FJFUl"), "/loc/fr/competitions");
+  assert.equal(cold("/nations?id=t_486gYN&season=2024%2F2025"), "/loc/fr/nations");
+  assert.equal(cold("/nations?id=t_486gYN&nationView=matchs"), "/loc/fr/nations");
+  assert.equal(cold("/competitions?id=l_3FJFUl&view="), "/loc/fr/competitions/e/l_3FJFUl", "an empty parameter asks nothing");
   assert.equal(cold("/nations?id=t_486gYN"), "/loc/fr/nations/e/t_486gYN");
   assert.equal(soft("/competitions?id=l_3FJFUl"), "/loc/fr/competitions");
   assert.equal(soft("/nations?id=t_486gYN"), "/loc/fr/nations");
@@ -165,6 +180,18 @@ test("SEO-L6/L7: the internal address never shows, and stays a directory for the
     assert.equal(location.searchParams.get("id"), id);
     assert.equal(publicPathname(internal), publicPath);
     assert.equal(routeEntitySegment(internal), null);
+  }
+  // L14: a segment that is not valid percent-encoding is not an id; the section is answered, not a 500.
+  for (const [internal, publicPath] of [
+    ["/loc/fr/competitions/e/%", "/competitions"],
+    ["/loc/fr/nations/e/%E0%A4%A", "/nations"],
+    ["/loc/fr/joueurs/e/%", "/joueurs"],
+  ]) {
+    const response = proxy(makeReq(`${SITE}${internal}`));
+    assert.equal(response.status, 307, internal);
+    const location = new URL(response.headers.get("location"));
+    assert.equal(location.pathname, publicPath);
+    assert.equal(location.searchParams.get("id"), null);
   }
   // Unchanged: the three entity pages.
   assert.equal(publicPathname("/loc/fr/joueurs/e/p_2e0FPo"), "/joueurs");
