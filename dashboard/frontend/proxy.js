@@ -39,6 +39,13 @@ const ENTITY_ID_PATTERNS = {
   "/matchs": /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
 };
 
+// A competition's and a nation's own page: the directory's view, served from its own static page so its title
+// and canonical are its own (src/server/listing-route.jsx). Other ids (a cup of the archives) keep the directory.
+const LISTING_ID_PATTERNS = {
+  "/competitions": /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
+  "/nations": /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
+};
+
 function parseDefaultHomeCookie(rawCookie) {
   if (!rawCookie) return { custom: false, season: "" };
   const decoded = decodeHomeState(rawCookie);
@@ -105,6 +112,11 @@ function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCoo
     }
     return `${INTERNAL_PREFIX}/${lang}${cleanPath}`;
   }
+  const listingPattern = LISTING_ID_PATTERNS[cleanPath];
+  if (listingPattern && !isRsc) {
+    const rawId = (searchParams.get("id") || "").trim();
+    if (listingPattern.test(rawId)) return `${INTERNAL_PREFIX}/${lang}${cleanPath}/e/${rawId}`;
+  }
   return `${INTERNAL_PREFIX}/${lang}${cleanPath}`;
 }
 
@@ -132,6 +144,10 @@ export function proxy(request) {
       if (/^\d{4}-\d{4}$/.test(rawSeason || "")) {
         redirectUrl.searchParams.set("season", rawSeason.replace("-", "/"));
       }
+    } else if (/^\/(?:competitions|nations)\/e\/[^/]+$/.test(stripped)) {
+      const [, section, rawId] = stripped.match(/^\/(competitions|nations)\/e\/([^/]+)$/);
+      stripped = `/${section}`;
+      redirectUrl.searchParams.set("id", decodeURIComponent(rawId));
     } else if (/^\/(joueurs|clubs|matchs)\/(?:d|s)$/.test(stripped)) {
       stripped = stripped.slice(0, -2);
     } else if (

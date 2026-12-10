@@ -53,11 +53,23 @@ function routeHasServerBootstrap(rawPathname, params) {
  *   the shared cache and (only on cold SSR hydration before the persistent provider has `manifest`)
  *   provides the initial request-scoped SSR context for zero-skeleton byte-0 paint.
  */
-export default function Providers({ children, bootstrap, home = false, scoped = false, entity = false, renderedAt = null }) {
+export default function Providers({
+  children,
+  bootstrap,
+  home = false,
+  scoped = false,
+  entity = false,
+  renderedAt = null,
+  staticQuery = "",
+}) {
   const rawPathname = usePathname();
   const pathname = publicPathname(rawPathname);
   // A static page (renderedAt given by its route): hydrate as its HTML was made, without the query (GH #439).
-  const staticRender = useMemo(() => (renderedAt == null ? null : { renderedAt }), [renderedAt]);
+  // `staticQuery`: the part of the address the HTML was made with (src/server/listing-route.jsx).
+  const staticRender = useMemo(
+    () => (renderedAt == null ? null : { renderedAt, query: staticQuery ? new URLSearchParams(staticQuery) : null }),
+    [renderedAt, staticQuery],
+  );
   if (home || scoped) {
     const seed = (
       <BootstrapSeed rawPathname={rawPathname} pathname={pathname} bootstrap={bootstrap}>

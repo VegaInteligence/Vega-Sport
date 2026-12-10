@@ -4,7 +4,9 @@
  * the real query and the real time; otherwise React raises #418 and renders the whole tree again. */
 import { createContext, useContext, useSyncExternalStore } from "react";
 
-/** Set by a static page's route: { renderedAt }, the time its HTML was made. Null on other pages. */
+/** Set by a static page's route: { renderedAt, query }, the time its HTML was made and the part of the address
+ * it was made with (a competition's or a nation's id, src/server/listing-route.jsx; none elsewhere). Null on
+ * other pages. */
 export const StaticRenderContext = createContext(null);
 export const useStaticRender = () => useContext(StaticRenderContext);
 
@@ -25,8 +27,10 @@ export function useStaticHydration() {
   return Boolean(staticRender) && !hydrated;
 }
 
-/** The address's query to draw with (`useSearchParams()`): none while a static page hydrates, as its HTML was
- * made, then the real one. */
+/** The address's query to draw with (`useSearchParams()`): while a static page hydrates, the one its HTML was
+ * made with (none on most pages), then the real one. */
 export function useStaticQuery(query) {
-  return useStaticHydration() ? NO_QUERY : query;
+  const staticRender = useStaticRender();
+  const hydrated = useHydrated();
+  return staticRender && !hydrated ? staticRender.query || NO_QUERY : query;
 }

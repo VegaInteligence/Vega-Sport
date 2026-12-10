@@ -10,6 +10,9 @@ export function publicPathname(pathname) {
     if (clean === "/home-dynamic" || clean === "/home-shell" || clean.startsWith("/home/")) return "/";
     const entityMatch = /^(\/(?:joueurs|clubs|matchs))\/(?:e\/[^/]+|d|s)$/.exec(clean);
     if (entityMatch) return entityMatch[1];
+    // A competition's and a nation's own static page (proxy.js): still the directory's address, never an entity.
+    const listingMatch = /^(\/(?:competitions|nations))\/e\/[^/]+$/.exec(clean);
+    if (listingMatch) return listingMatch[1];
   }
   return clean;
 }
