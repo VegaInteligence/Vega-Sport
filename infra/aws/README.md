@@ -475,7 +475,7 @@ The base (`vega-football-db-postgres`) was filled from the sources themselves; t
 | Item | Approx. per month |
 |---|---|
 | RDS `db.t4g.medium` single-AZ (`us-east-2a`, `subnet-0233a9567335f56ce`) | ~$47 |
-| gp3 120 GB (`MaxAllocatedStorage` 300 GB), automated backups (7 d) & Performance Insights (7 d free) | ~$14 |
+| gp3 120 GB (`MaxAllocatedStorage` 300 GB), automated backups (2 d) & Performance Insights (7 d free) | ~$14 |
 | Secrets Manager (managed master secret) | $0.40 |
 | Fargate ARM 0.5 vCPU / 4 GB, always on (the worker; 0.25 vCPU / 2 GB and ~$11 until 2026-11-13) | ~$22 |
 | Public IPv4 of the worker task | ~$3.6 |
