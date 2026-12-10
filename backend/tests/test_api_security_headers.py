@@ -9,8 +9,10 @@ Failure modes, and what is expected:
 - the security headers overriding the CORS the site depends on -> CorsConfig unchanged:
   any origin, GET/HEAD/OPTIONS, no credentials, the same exposed headers;
 - a behavior left without the policy -> the default behavior, api/league-history (its own cache
-  policy, FAILURE_MODES_OPTIMISATIONS.md, GH137), live/config (its own cache policy, GH145) and live/* use it (data/*,
-  the image copies, and api/ops/* are left as they are: see the security headers report).
+  policy, FAILURE_MODES_OPTIMISATIONS.md, GH137), live/config (its own cache policy, GH145), live/* and api/ops/* use it
+  (data/*, the image copies, has MediaHeaders). api/ops/* since the security review (10 Dec 2026): the private status
+  page (VegaInteligence/Vega-Status, lib/ops.ts) reads it from its server only, where none of these headers applies, and
+  the policy's CORS is what transport.mjs already sends; the behavior still allows no OPTIONS.
 """
 import re
 import unittest
@@ -68,12 +70,29 @@ class ApiSecurityHeadersTest(unittest.TestCase):
 
     def test_the_reads_carry_the_policy(self):
         distribution = block("Distribution")
-        self.assertEqual(distribution.count("ResponseHeadersPolicyId: !Ref ViewerHeaders"), 5)
-        for pattern in ("live/config", r"live/\*", "api/league-history", "api/read/home-favourites"):
+        self.assertEqual(distribution.count("ResponseHeadersPolicyId: !Ref ViewerHeaders"), 6)
+        for pattern in ("live/config", r"live/\*", r"api/ops/\*", "api/league-history", "api/read/home-favourites"):
             behavior = re.search(rf"- PathPattern: {pattern}\n((?:            .*\n)+)", distribution).group(1)
             self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", behavior, pattern)
         default = re.search(r"DefaultCacheBehavior:\n((?:          .*\n)+)", distribution).group(1)
         self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", default)
+
+    def test_the_status_page_keeps_its_reads(self):
+        """api/ops/*: the policy added, nothing else of the behavior changed (no cache, its key, no OPTIONS)."""
+        ops = re.search(r"- PathPattern: api/ops/\*\n((?:            .*\n)+)", block("Distribution")).group(1)
+        self.assertEqual(
+            ops,
+            """            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: false
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
+            OriginRequestPolicyId: !Ref OpsHeaders
+            ResponseHeadersPolicyId: !Ref ViewerHeaders
+""",
+        )
 
     def test_media_assets_carry_cors_and_security_headers(self):
         media = block("MediaHeaders")

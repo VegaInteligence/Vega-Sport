@@ -400,7 +400,8 @@ Resources:
             CachePolicyId: !Ref LiveCache
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
             ResponseHeadersPolicyId: !Ref ViewerHeaders
-          # Operations reads of the private status page (managed CachingDisabled policy).
+          # Operations reads of the private status page (managed CachingDisabled policy), with the API's security headers:
+          # the page reads them from its server only (Vega-Status, lib/ops.ts), where none of them applies.
           - PathPattern: api/ops/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -410,6 +411,7 @@ Resources:
             CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
             OriginRequestPolicyId: !Ref OpsHeaders
+            ResponseHeadersPolicyId: !Ref ViewerHeaders
           # The archived seasons: the default behaviour, kept up to an hour (LeagueHistoryCache). This path only.
           - PathPattern: api/league-history
             TargetOriginId: api
