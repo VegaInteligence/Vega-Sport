@@ -28,6 +28,7 @@ import numpy as np
 
 MODEL_VERSION = "ctthssm-v3.1"
 DEFAULT_ARM_NAME = "A0_v3_PureOpta_NP"
+A0_ARM_NAME = DEFAULT_ARM_NAME
 A3_ARM_NAME = "A3_SquadMeanMV"
 DEFAULT_EPOCH = date(2019, 1, 1)
 MAX_GOALS = 15
