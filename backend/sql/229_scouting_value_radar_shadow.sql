@@ -1,5 +1,5 @@
 -- Lot C (Commercial B2B Scouting & Transfer Radar): shadow sidecar tables combining
--- Lot A (CT-THSSM v3.1 player impact) + Lot B (Vega-LEM v3.1 Arrival EB, Choice EB excluded)
+-- Lot A (CT-THSSM v3.1 MV-free A0 player impact) + Lot B (Vega-LEM v3.1 LEM-VAEP SPADL EB + PSxG GK EB)
 -- + Transfermarkt (core.player_market_values, player_contracts, player_injuries).
 -- 100% additive shadow mode: zero changes to agg.player_breakouts, agg.player_team_fit, or api.* views.
 -- Zero REFERENCES onto pre-existing core.* / agg.* tables so this migration acquires no blocking locks.
@@ -31,6 +31,8 @@ CREATE TABLE agg.scouting_value_radar (
   universe text NOT NULL DEFAULT 'men',
   age_years real,
   minutes real NOT NULL DEFAULT 0,
+  n_spadl_actions integer NOT NULL DEFAULT 0,
+  lem_vaep_eb real,
   arrival_eb real,
   non_shot_arrival_eb real,
   def_epv_eb real,
@@ -42,7 +44,10 @@ CREATE TABLE agg.scouting_value_radar (
   ctthssm_sd real,
   live_own_v11 real,
   market_value_eur bigint,
+  mv_staleness_days integer,
+  mv_is_stale boolean NOT NULL DEFAULT false,
   predicted_value_eur bigint,
+  value_gap_log real,
   value_gap_pct real,
   contract_expires_on date,
   contract_months_left real,
@@ -50,12 +55,12 @@ CREATE TABLE agg.scouting_value_radar (
   injury_days_24m integer NOT NULL DEFAULT 0,
   breakout_v4_prob real,
   scouting_score real NOT NULL,
-  run_id integer NOT NULL REFERENCES agg.scouting_radar_runs(id) ON DELETE CASCADE,
+  run_id integer NOT NULL REFERENCES agg.scouting_radar_runs(id) ON DELETE RESTRICT,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (season_id, player_id)
 );
 CREATE INDEX scouting_value_radar_gap
-  ON agg.scouting_value_radar(season_id, universe, value_gap_pct DESC NULLS LAST);
+  ON agg.scouting_value_radar(season_id, universe, value_gap_log DESC NULLS LAST);
 CREATE INDEX scouting_value_radar_breakout
   ON agg.scouting_value_radar(season_id, universe, breakout_v4_prob DESC NULLS LAST)
   WHERE age_years <= 23.5;
