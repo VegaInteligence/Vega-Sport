@@ -7,7 +7,7 @@ import { API_ORIGIN } from "../api-origin.js";
 import { edgeKeyHeaders } from "./api-edge-key.js";
 import { upstreamFetch } from "./bun-proxy.js";
 import { careerMoves } from "../services/career-moves.js";
-import { reportImageUrl, reportUrl } from "../services/reports.js";
+import { reportImageUrl, reportUrl } from "../services/report-urls.js";
 import { SUPPORTED_LANGUAGES } from "../i18n/config.js";
 
 const ID = {

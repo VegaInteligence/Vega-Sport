@@ -33,14 +33,7 @@ export const REPORT_TITLES = {
   ],
 };
 
-// The routes accept these addresses as written here and no other spelling (src/server/report-data.js, reportQuery).
-export function reportUrl(id, season) {
-  return `/api/rapport?${new URLSearchParams({ id, ...(season ? { season } : {}) })}`;
-}
-
-export function reportImageUrl(id, n, season, lang) {
-  return `/api/rapport/image?${new URLSearchParams({ id, n: String(n), ...(season ? { season } : {}), ...(lang ? { lang } : {}) })}`;
-}
+export { reportImageUrl, reportUrl } from "./report-urls.js";
 
 export function reportSlug(report) {
   const name = (report?.title || "rapport")
