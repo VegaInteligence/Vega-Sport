@@ -180,12 +180,16 @@ try {
     await attachErrorTracking(page, "E2b-storage-fallback");
     await page.goto(`${base}/`, { waitUntil: "load" });
     await waitForShellReady(page);
-    await page.waitForFunction(() => document.documentElement.lang === "fr", null, { timeout: 10000 });
-    await page.waitForFunction(
-      (expectedHome) => document.querySelector(".main-nav")?.innerText.includes(expectedHome),
-      EXPECT.fr.home,
-      { timeout: 10000 },
-    );
+    // A wait that fails is a FAIL line below, not the end of the file (the page is asked again once: the proxy
+    // wrote a cookie for the address before the stored choice was read).
+    await page.waitForFunction(() => document.documentElement.lang === "fr", null, { timeout: 10000 }).catch(() => {});
+    await page
+      .waitForFunction(
+        (expectedHome) => document.querySelector(".main-nav")?.innerText.includes(expectedHome),
+        EXPECT.fr.home,
+        { timeout: 10000 },
+      )
+      .catch(() => {});
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
     const ck = await cookieValue(context);
@@ -198,9 +202,11 @@ try {
     await context.close();
   }
 
-  // L1-L5: the browser's language before the address's country.
+  // L1-L6: the browser's language before the address's country.
   {
     const baseUrl = new URL(base);
+    // The header Chromium sends for each locale used below.
+    const ACCEPT = { "fr-FR": "fr-FR,fr;q=0.9", "en-US": "en-US,en;q=0.9", "ja-JP": "ja-JP,ja;q=0.9" };
     const visit = async (id, { locale, country, cookie = null, stored = null, expected }) => {
       const context = await browser.newContext({
         viewport: desktop,
@@ -217,8 +223,18 @@ try {
       }
       const page = await context.newPage();
       await attachErrorTracking(page, id);
-      const response = await page.goto(`${base}/`, { waitUntil: "load" });
-      const served = ((await response.text()).match(/<html[^>]*\blang="([a-z]{2})"/) || [])[1] || null;
+      // What the server answers this visitor, read outside the page: the page may be asked again as soon as it
+      // runs (L4), and the browser then no longer holds the first document's body.
+      const servedLang = async () => {
+        const headers = { "accept-language": ACCEPT[locale] };
+        if (country) headers["x-vercel-ip-country"] = country;
+        const cookies = await context.cookies(base);
+        if (cookies.length) headers.cookie = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+        const html = await (await fetch(`${base}/`, { headers, redirect: "manual" })).text();
+        return (html.match(/<html[^>]*\blang="([a-z]{2})"/) || [])[1] || null;
+      };
+      const served = await servedLang();
+      await page.goto(`${base}/`, { waitUntil: "load" });
       await waitForShellReady(page);
       await page
         .waitForFunction((lang) => document.documentElement.lang === lang, expected.lang, { timeout: 10000 })
@@ -248,8 +264,7 @@ try {
         kept === expected.stored &&
         actual.hasHome;
       if (expected.reloadServed) {
-        const again = await page.reload({ waitUntil: "load" });
-        actual.reloadServed = ((await again.text()).match(/<html[^>]*\blang="([a-z]{2})"/) || [])[1] || null;
+        actual.reloadServed = await servedLang();
         ok = ok && actual.reloadServed === expected.reloadServed;
       }
       check(id, expected, actual, ok);
