@@ -1,3 +1,5 @@
+import "../competitions-pills.css";
+import "../openfootball-history.css";
 import React, { useEffect, useMemo, useRef } from "react";
 import BackLink from "./BackLink.jsx";
 import Link from "next/link";
@@ -9,7 +11,7 @@ import {
   archiveSeason,
   supportsBoundedArchive,
 } from "../services/catalog-client.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useDebouncedValue from "../hooks/useDebouncedValue.js";
 import {
   archiveRows,
@@ -20,10 +22,12 @@ import {
 import { date } from "../services/format.js";
 import { useResource } from "../services/resources.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
+import { publicPathname } from "../services/route-data.js";
 import { AsyncState, Card, Empty, Pager, Skeleton } from "./UI.jsx";
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const PAGE_SIZE = 50;
 
@@ -42,13 +46,14 @@ export function ArchiveResults({
   matchHref,
   onOpen,
 }) {
+  const { t, formatDate } = useI18n();
   const pages =
       pagination?.pages ?? Math.max(1, Math.ceil(rows.length / PAGE_SIZE)),
     current = pagination?.page ?? Math.min(page, pages),
     visible = pagination
       ? rows
       : rows.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
-  if (!rows.length) return <Empty>Aucun match pour cette sélection.</Empty>;
+  if (!rows.length) return <Empty>{t("archives.emptySelection")}</Empty>;
   // § 82: one block a day, one line a match, the score in a pill; no table sliding sideways on a phone.
   const days = [];
   for (const match of visible) {
@@ -61,7 +66,7 @@ export function ArchiveResults({
       <div className="archive-days archive-results">
         {days.map((day, index) => (
           <section key={`${day.date}:${index}`} className="archive-day">
-            <h2 className="archive-day-date">{date(day.date)}</h2>
+            <h2 className="archive-day-date">{formatDate ? formatDate(day.date) : date(day.date)}</h2>
             <div className="archive-day-rows">
               {day.matches.map((match) => {
                 const open = Boolean(
@@ -86,7 +91,7 @@ export function ArchiveResults({
                       {match.competition}
                       {match.dateNote && (
                         <small className="historical-score-note">
-                          Date non vérifiée
+                          {t("archives.unverifiedDate")}
                         </small>
                       )}
                     </span>
@@ -99,7 +104,7 @@ export function ArchiveResults({
                           href={matchHref(match)}
                           prefetch={false}
                           onClick={(event) => event.stopPropagation()}
-                          aria-label={`Buts de ${match.team1} – ${match.team2}`}
+                          aria-label={t("archives.goalsAria", { home: match.team1, away: match.team2 })}
                         >
                           {score}
                         </Link>
@@ -132,10 +137,11 @@ export function ArchiveResults({
 
 /** The page's title, with the archives' bar on its right (§ 82, piste B). */
 export function ArchiveHeading({ children }) {
+  const { t } = useI18n();
   return (
     <div className="page-heading archive-heading">
       <div className="page-heading-copy">
-        <h1 className="page-title">Archives</h1>
+        <h1 className="page-title">{t("nav.archives")}</h1>
       </div>
       {children}
     </div>
@@ -152,6 +158,7 @@ function goalSide(match, goal) {
 
 /** Sub-page: the goals of one archived match. */
 export function ArchiveMatchDetail({ match, backHref }) {
+  const { t, formatDate } = useI18n();
   return (
     <Card
       className="archive-match"
@@ -159,7 +166,7 @@ export function ArchiveMatchDetail({ match, backHref }) {
         <span className="archive-match-title">
           <span>{match.competition}</span>
           <small>
-            {date(match.date)}
+            {formatDate ? formatDate(match.date) : date(match.date)}
             {match.round ? ` · ${match.round}` : ""}
           </small>
         </span>
@@ -169,7 +176,7 @@ export function ArchiveMatchDetail({ match, backHref }) {
           <BackLink
             className="inline-link"
             href={backHref}
-            label="Retour aux archives"
+            label={t("archives.backToArchives")}
           />
         )
       }
@@ -197,7 +204,7 @@ export function ArchiveMatchDetail({ match, backHref }) {
                 {goal.minute ? `${goal.minute}′` : "—"}
               </span>
               <span className="archive-goal-copy">
-                <strong>{goal.player || "Buteur inconnu"}</strong>
+                <strong>{goal.player || t("archives.unknownScorer")}</strong>
                 <small>{goal.team || "—"}</small>
               </span>
               <span className="archive-goal-score">
@@ -221,6 +228,7 @@ function SeasonArchive({
   generation,
   indexState,
 }) {
+  const { t } = useI18n();
   const competition = params.get("ac") || "all";
   const query = params.get("aq") || "";
   const settledQuery = useDebouncedValue(query.trim());
@@ -301,12 +309,12 @@ function SeasonArchive({
           {(value) => {
             if (bounded && value.data.publicationChanged)
               return (
-                <Card title="Archives actualisées">
-                  <p>Retrouvez ce match dans la liste des archives.</p>
+                <Card title={t("archives.updatedTitle")}>
+                  <p>{t("archives.updatedText")}</p>
                   <BackLink
                     className="inline-link"
                     href={hrefWith({ m: null, av: null })}
-                    label="Retour aux archives"
+                    label={t("archives.backToArchives")}
                   />
                 </Card>
               );
@@ -319,10 +327,10 @@ function SeasonArchive({
                 backHref={hrefWith({ m: null })}
               />
             ) : (
-              <Card title="Match introuvable">
-                <Empty>Aucun but archivé pour ce match.</Empty>
-                <Link className="inline-link" href={hrefWith({ m: null })}>
-                  ← Retour aux archives
+              <Card title={t("archives.matchNotFound")}>
+                <Empty>{t("archives.noArchivedGoals")}</Empty>
+                <Link prefetch={false} className="inline-link" href={hrefWith({ m: null })}>
+                  ← {t("archives.backToArchives")}
                 </Link>
               </Card>
             );
@@ -338,7 +346,7 @@ function SeasonArchive({
           <div className="home-settings archive-bar">
             <SeasonSelect
               bare
-              label="Saison des archives"
+              label={t("archives.seasonAria")}
               value={entry.id}
               seasons={seasons.map(({ id }) => id)}
               disabled={Boolean(indexState && !indexState.value)}
@@ -353,7 +361,7 @@ function SeasonArchive({
             />
             <CompetitionPicker
               bare
-              label="Compétition des archives"
+              label={t("archives.competitionAria")}
               value={competition}
               competitions={competitions}
               disabled={!facets}
@@ -364,8 +372,8 @@ function SeasonArchive({
             <Icon name="search" />
             <input
               type="search"
-              aria-label="Rechercher une équipe ou un buteur dans les archives"
-              placeholder="Équipe ou buteur…"
+              aria-label={t("archives.searchAria")}
+              placeholder={t("archives.searchPlaceholder")}
               value={query}
               maxLength={100}
               onChange={(event) =>
@@ -378,8 +386,8 @@ function SeasonArchive({
       <div className="archive-card">
         {indexState?.error && (
           <p role="status" className="notice notice-warning">
-            La liste des saisons est indisponible.{" "}
-            <button onClick={indexState.retry}>Réessayer</button>
+            {t("archives.seasonsUnavailable")}{" "}
+            <button onClick={indexState.retry}>{t("errors.retry")}</button>
           </p>
         )}
         <div
@@ -449,8 +457,9 @@ function SeasonList({
 }
 
 export default function Archive() {
-  const f = useFootball();
-  const pathname = usePathname();
+  const f = useFootballData();
+  const { t } = useI18n();
+  const pathname = publicPathname(usePathname());
   const params = useSearchParams();
   const generation =
     f?.manifest?.publicationVersion ||
@@ -534,7 +543,7 @@ export default function Archive() {
           return (
             <>
               <ArchiveHeading />
-              <Empty>Aucune archive disponible.</Empty>
+              <Empty>{t("archives.noArchives")}</Empty>
             </>
           );
         const id = (params.get("as") || "").replace("-", "/");

@@ -1,0 +1,18 @@
+# Modes de défaillance — GH #416 / VI-216 (Unification UI des 4 Piliers)
+
+Document rédigé **avant** les tests et le code (règle TDD stricte `AGENTS.md`). Inventorie les modes de défaillance, cas limites et propriétés attendues pour l'unification visuelle des 4 piliers sur les pages existantes de Vega-Sport.
+
+## Contrainte explicite utilisateur (validée 2026-12-05)
+
+- **Aucune mention de version d'algorithme ni de nom technique interne** dans les libellés visibles de l'interface (`v8`, `v9`, `v9.1`, `v10`, `v2`, `VOR`, `CTMC`, `Shin`, `Dixon-Coles`, `EB`, etc.).
+
+## Matrice des modes de défaillance
+
+| ID | Mode de défaillance | Cas limite | Résultat attendu |
+|---|---|---|---|
+| **UI4-1** | L'annuaire `/joueurs` affiche deux colonnes sur `/100` côte à côte (`Score Vega` et `Note Vega` de saison) par défaut. | Chargement par défaut de `/joueurs` (`DEFAULT_COLUMNS`). | `DEFAULT_COLUMNS` n'inclut plus `"grade"` ; seul `Score Vega` (`/100`) apparaît comme colonne de niveau saison par défaut. |
+| **UI4-2** | Les notes **match par match** s'affichent sur `/100` (`81`, `75`, `70`), entrant en collision visuelle avec `Score Vega` (`/100`). | Note brute `81.0`, `75.0`, `48.5004`, `100`, `0`, `null`, `NaN`, valeurs hors bornes. | `matchGrade10(value)` convertit exactement sur `[0, 10]` (`value / 10`), `formatMatchGrade10` affiche 1 décimale (`8,1`, `7,5`, `4,9`, `10,0`, `0,0`) et renvoie `null` sur non-fini. Le seuil de mise en valeur (`>= GRADE_HIGH`) est préservé à l'identique (`>= 70` brut = `>= 7,0 / 10`). |
+| **UI4-3** | La fiche joueur (`Vue d'ensemble`) affiche trois noms différents sur `/100` (`Note Vega 75 sur 100`, `Indice Vega 98 sur 100`, `Indice Vega par rôle`). | Joueur avec `grade = 75` et `score = 98` (mesuré ou provisoire). | Bandeau haut : `Note / match` affiché sur `/10` (`7,5` / `sur 10`). Carte principale : `Score Vega` (`/100`, jamais `Indice Vega`). Barres descriptives : `Profil par rôle` (jamais `Indice Vega par rôle`). |
+| **UI4-4** | L'onglet `Matchs` du joueur, la feuille de match (`/matchs`) et l'accueil (`HomePlayers`) affichent les notes de match sur `/100`. | Graphique `Note par match`, tableau `Par compétition`, tableau des matchs, `MatchDetail`, `MatchPlayersBoard`, `HomePlayers`. | Tous les affichages de note de match utilisent l'échelle `/10` (`domain={[0, 10]}`, `ticks={[2.5, 5, 7.5, 10]}`, pastilles `8,1`, `7,5`, libellé `Note /10`, infobulle `Note du match sur 10`). |
+| **UI4-5** | La fiche club (`/clubs`) appelle à la fois la force globale et les centiles de phase « Indice Vega » et présente `ClubSubstitutions` comme un impact causal. | Club de Ligue 1 avec force club, phases tactiques, effectif et substitutions. | En-tête club : `Force Club` (jamais `Indice Vega`). Section phases : `Profil tactique` + `Centiles par phase de jeu` (jamais `Indice Vega par phase de jeu`). Tableau effectif : `Score Vega` (jamais `Note Vega`). Bloc substitutions : titre `Évolution du score après le 1er changement` et libellé de delta neutre non causal (`{delta} constatés après la 1re entrée`). |
+| **UI4-6** | `/classement-joueurs` (Ballon d'Or) et `/power-ranking` partagent les mêmes libellés génériques (`Score`), sans distinguer niveau actuel et saison Ballon d'Or, ou fuient des noms/versions techniques d'algorithmes. | Textes FR (`fr.js`, `details-fr.js`) et autres locales (`en.js`, `de.js`, `es.js`, `it.js`, `nl.js`, `pt.js`, `ru.js`). | `/classement-joueurs` affiche `Score de la saison` et des critères humains simples (`Individuel`, `Collectif`, `Grands matchs`) ; `/power-ranking` affiche `Score Vega` (Joueurs) et `Force Club` (Clubs). Aucune chaîne UI visible ne mentionne `v8`, `v9`, `v10`, `v2`, `VOR`, `CTMC`, `Shin`, `Dixon-Coles` ou `EB`. |

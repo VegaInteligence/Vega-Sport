@@ -198,19 +198,21 @@ class LevelsTest(unittest.TestCase):
     def test_49k_the_defence_talent_is_bounded(self):
         refs = references(lam=1375.0)
         high, plain = [0.0] * NB, [0.0] * NB
-        high[DEFENCE] = 6.0 * 1250 / 90  # + 6 sd per 90 over 1,250 minutes
+        high[DEFENCE] = 6.0 * 1250 / 90  # + 6 sd per 90 over 1,250 minutes -> raw 2.857 SD (above softcap t=2.5)
         plain[DEFENCE] = 1.5 * 1250 / 90
         now = {(1, CB, 1): cell(1250.0, high), (2, CB, 1): cell(1250.0, plain), (3, CB, 1): cell(1250.0)}
         out = level.levels(now, {}, refs, {p: person() for p in (1, 2, 3)})
         kept = 1250 / (1250 + 1375.0)
-        self.assertGreater(6.0 * kept, level.DEFENCE_BOUND)
-        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][DEFENCE], level.DEFENCE_BOUND)
+        raw_high = 6.0 * kept
+        self.assertGreater(raw_high, level.SOFTCAP_THRESHOLD)
+        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][DEFENCE], level.unified_engine.softcap(raw_high))
+        self.assertLess(out[1]["positions"][CB]["talents"][DEFENCE], level.DEFENCE_BOUND)
         self.assertAlmostEqual(out[2]["positions"][CB]["talents"][DEFENCE], 1.5 * kept)
-        # The bound is the defence's alone: the same rate in creation is kept whole.
+        # v11: symmetric softcap(2.5, 4.0) applies identically to defence and creation (no ±2.0 CB glass ceiling).
         creation = [0.0] * NB
         creation[1] = 6.0 * 1250 / 90
         out = level.levels({(1, CB, 1): cell(1250.0, creation), (3, CB, 1): cell(1250.0)}, {}, refs, {1: person(), 3: person()})
-        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][1], 6.0 * kept)
+        self.assertAlmostEqual(out[1]["positions"][CB]["talents"][1], level.unified_engine.softcap(raw_high))
 
     def test_49l_a_second_position_is_acquired_at_450_minutes_over_two_seasons(self):
         refs = references()
@@ -243,26 +245,31 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual(out[1]["position"], GK)
         self.assertEqual(level.KEEPER_LAMBDA, 13291.0)
         self.assertAlmostEqual(out[1]["positions"][GK]["value"], level.GOAL * 0.2 * 3000 / (3000 + 13291.0))
-        # Centred on the keepers: the two differ by the value, around zero.
+        # Centred on the keepers: the two differ by the value, and their blocks sum to zero.
         self.assertAlmostEqual(out[1]["own"] - out[2]["own"], out[1]["positions"][GK]["value"])
-        self.assertAlmostEqual(out[1]["own"] + out[2]["own"], 0.0)
+        self.assertAlmostEqual(out[1]["blocks"] + out[2]["blocks"], 0.0)
 
     def test_49n_the_club_adds_psi_and_the_score_follows_one_curve(self):
         refs = references()
         now = {(p, CM, p): cell(1800.0) for p in (1, 2, 3)}
-        out = level.levels(now, {}, refs, {1: person(club=1.0, team=1), 2: person(club=0.0, team=2), 3: person(club=-1.0, team=3)})
-        self.assertEqual(level.PSI, 10.0)
-        self.assertAlmostEqual(out[1]["level"] - out[2]["level"], 10.0)
-        self.assertAlmostEqual(out[1]["club"], 10.0)
-        self.assertAlmostEqual(out[2]["score"], 50.0)  # the median of the reference population
-        self.assertAlmostEqual(out[1]["score"], 100 / (1 + 10 ** (-10.0 / 36)))
-        self.assertAlmostEqual(out[3]["score"], 100 / (1 + 10 ** (10.0 / 36)))
+        # At neutral start share (0.5), starts = 0 so club gap equals PSI_BY_POSITION[CM] and score is anchored at SCORE_ANCHOR = 0.0.
+        out = level.levels(now, {}, refs, {1: person(share=0.5, club=1.0, team=1), 2: person(share=0.5, club=0.0, team=2), 3: person(share=0.5, club=-1.0, team=3)})
+        psi_cm = level.PSI_BY_POSITION[CM]
+        self.assertEqual(level.PSI, 5.0)
+        self.assertAlmostEqual(out[1]["level"] - out[2]["level"], psi_cm)
+        self.assertAlmostEqual(out[1]["club"], psi_cm)
+        self.assertAlmostEqual(out[2]["score"], 50.0)  # fixed inter-season anchor at level 0.0
+        self.assertAlmostEqual(out[1]["score"], 100 / (1 + 10 ** (-psi_cm / 36)))
+        self.assertAlmostEqual(out[3]["score"], 100 / (1 + 10 ** (psi_cm / 36)))
         self.assertEqual([out[p]["rank"] for p in (1, 2, 3)], [1, 2, 3])
         self.assertEqual([out[p]["position_rank"] for p in (1, 2, 3)], [1, 2, 3])
-        # A starter is above a substitute of the same play: E_s between never and always.
+        # A starter is above a substitute of the same play: probit-transformed starts symmetric around 0.5.
         out = level.levels(now, {}, refs, {1: person(share=1.0), 2: person(share=0.5), 3: person(share=0.0)})
-        self.assertAlmostEqual(out[1]["starts"] - out[3]["starts"], level.E_STARTS)
+        self.assertGreater(out[1]["starts"], 0.0)
         self.assertAlmostEqual(out[2]["starts"], 0.0)
+        self.assertLess(out[3]["starts"], 0.0)
+        self.assertAlmostEqual(out[1]["starts"], level.start_share_prior(1.0, 0.0))
+        self.assertAlmostEqual(out[3]["starts"], level.start_share_prior(0.0, 0.0))
         for r in out.values():
             self.assertAlmostEqual(r["level"], r["blocks"] + r["starts"] + r["club"])
             self.assertAlmostEqual(r["own"], r["blocks"] + r["starts"])
@@ -340,8 +347,8 @@ class LevelsTest(unittest.TestCase):
         self.assertAlmostEqual(out[4]["positions"][GK]["value"], 0.0)
         self.assertAlmostEqual(out[3]["positions"][GK]["value"], level.GOAL * 90 * 2.0 / (1499 + 13291.0))
         self.assertAlmostEqual(out[5]["positions"][GK]["value"], level.GOAL * 90 * (2.0 + 0.5 * 4.0) / (1499 + 0.5 * 3000 + 13291.0))
-        # The keepers' centre is the mean of all six, measured or not: their blocks add up to nothing.
-        self.assertAlmostEqual(sum(out[p]["blocks"] for p in keepers), 0.0)
+        # Measured keepers (1, 2) define the keepers' centre (unmeasured keepers never pull it down).
+        self.assertAlmostEqual(sum(out[p]["blocks"] for p in (1, 2)), 0.0)
         self.assertEqual(sorted(out[p]["position_rank"] for p in keepers), list(range(1, 7)))
         self.assertTrue(all(0 <= out[p]["score"] <= 100 and out[p]["rank"] >= 1 for p in out))
 
@@ -392,16 +399,25 @@ class LevelsTest(unittest.TestCase):
 
     def test_54f_full_backs_alone_keep_their_order_and_their_scores(self):
         now = {(p, FB, p): cell(1800.0) for p in (1, 2, 3)}
-        out = level.levels(now, {}, references(), {1: person(club=1.0, team=1), 2: person(club=0.0, team=2), 3: person(club=-1.0, team=3)})
+        out = level.levels(now, {}, references(), {1: person(share=0.5, club=1.0, team=1), 2: person(share=0.5, club=0.0, team=2), 3: person(share=0.5, club=-1.0, team=3)})
         self.assertEqual([round(out[p]["blocks"], 6) for p in (1, 2, 3)], [-1.05] * 3)
         self.assertEqual([out[p]["rank"] for p in (1, 2, 3)], [1, 2, 3])
-        self.assertAlmostEqual(out[2]["score"], 50.0)  # the median moves with them
-        self.assertAlmostEqual(out[1]["score"], 100 / (1 + 10 ** (-10.0 / 36)))
+        # v10 uses fixed inter-season anchor SCORE_ANCHOR = 0.0 (never moves with cohort median).
+        self.assertAlmostEqual(out[2]["score"], 100 / (1 + 10 ** (1.05 / 36)))
+        self.assertAlmostEqual(out[1]["score"], level.score_from_level(out[1]["level"]))
+        self.assertGreater(out[1]["score"], out[2]["score"])
+        self.assertGreater(out[2]["score"], out[3]["score"])
 
     def test_54g_the_version_and_the_settings_of_the_v9_1(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v9.1")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         self.assertEqual((level.SETTINGS["keeper_lambda"], level.SETTINGS["keeper_measured_share"]), (13291.0, 0.5))
         self.assertEqual(level.SETTINGS["position_offsets"], {"men": {"full_back": -1.05}})
+        self.assertEqual(level.SETTINGS["score_anchor"], 0.0)
+        self.assertEqual(level.SETTINGS["dom_club_weight"], 0.85)
+        self.assertEqual(level.SETTINGS["start_share_cap"], 2.5)
+        self.assertEqual(level.SETTINGS["keeper_bias_prior_shots"], 75.0)
+        self.assertEqual(level.SETTINGS["softcap_threshold"], 2.5)
+        self.assertEqual(level.SETTINGS["block_bound"], 4.0)
         # As the base keeps and compares them (agg.level_runs.settings, stale).
         self.assertEqual(json.loads(json.dumps(level.SETTINGS)), level.SETTINGS)
 

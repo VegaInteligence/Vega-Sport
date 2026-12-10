@@ -60,7 +60,7 @@ Sous le graphique du momentum (la pression minute par minute que publie la sourc
 
 ## Profil d'un joueur dans le match
 
-Centiles de la performance par rapport aux performances du même poste dans la saison, et rang de sa note parmi les joueurs du match : voir [Centiles et cohortes](../05-joueurs/02-centiles-et-cohortes.md) et [Note du match](../02-metriques-attendues/04-note-du-match.md).
+Centiles de la performance par rapport aux performances du même poste dans la saison, et rang de sa note parmi les joueurs du match : voir [Centiles et cohortes](../05-joueurs/02-centiles-et-cohortes.md) et [Note du match](../08-modeles-vega/04-note-du-match.md).
 
 ## Discipline d'un joueur
 

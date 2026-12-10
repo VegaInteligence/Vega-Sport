@@ -142,6 +142,53 @@ test("GH202-c the services: as deployed, else what differs, after the tries", as
   assert.match(refused.out, /^services: FAILED after 3 tries: describe-services AccessDeniedException$/m);
 });
 
+// VI-135: a worker-only Deploy checks the worker and the backfill alone (deploy.sh, DEPLOY_COMPONENTS=worker): no origin,
+// no release, nothing asked over HTTP; a release without the distribution that serves it is refused before any call.
+test("GH202-f the services alone, as a worker-only Deploy checks them", async () => {
+  const alone = async (args, services) => {
+    const aws = await fakeAws([services]);
+    try {
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [SCRIPT, ...args], { timeout: 120_000, env: { ...process.env, PATH: `${aws.dir}:${process.env.PATH}` } });
+      return { code: 0, out: stdout + stderr, calls: await aws.calls() };
+    } catch (error) {
+      return { code: error.code, out: (error.stdout || "") + (error.stderr || ""), calls: await aws.calls() };
+    }
+  };
+  const well = await alone(["--services", WANT, ...QUICK], healthy);
+  assert.equal(well.code, 0, well.out);
+  assert.deepEqual(well.out.trim().split("\n").map((line) => line.split(":")[0]), ["services"]);
+  assert.match(well.out, /^services: vega-v2-worker 1\/1 on vega-v2-worker:57, vega-v2-backfill 0\/0 on vega-v2-backfill:31 \(try 1 of 3\)$/m);
+  const started = await alone(["--services", WANT, ...QUICK], { ...healthy, "vega-v2-backfill": service("vega-v2-backfill", 1, 1, TD("vega-v2-backfill", 31)) });
+  assert.equal(started.code, 1, started.out);
+  assert.match(started.out, /^services: FAILED after 3 tries: .*vega-v2-backfill: desired 1, not 0/m);
+  for (const args of [["--release", RELEASE, "--services", WANT], ["--release", RELEASE], []]) {
+    const refused = await alone([...args, ...QUICK], healthy);
+    assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.out}`);
+    assert.match(refused.out, /^usage: node infra\/aws\/verify-deploy\.mjs /m);
+    assert.equal(refused.calls, 0, args.join(" "));
+  }
+});
+
+// GH202-g (VI-135 / GH #297): an api-only Deploy checks the served release alone without calling ECS.
+test("GH202-g the release alone, as an api-only Deploy checks it", async () => {
+  const aws = await fakeAws([healthy]);
+  const env = { PATH: `${aws.dir}:${process.env.PATH}` };
+  const okOrigin = await origin((u) => (u.pathname === "/api/health" ? json(200, { source: "AWS", status: "ok", revision: "7", release: RELEASE }) : null));
+  const pass = await verify(okOrigin, ["--release", RELEASE, ...QUICK], env);
+  assert.equal(pass.code, 0, pass.out);
+  assert.deepEqual(pass.out.trim().split("\n").map((line) => line.split(":")[0]), ["release"]);
+  assert.match(pass.out, /^release: 200 ok, 444444444444 served \(try 1 of 3\)$/m);
+  assert.equal(await aws.calls(), 0, "release-only check must not call aws ecs");
+  const staleOrigin = await origin((u) => (u.pathname === "/api/health" ? json(200, { source: "AWS", status: "ok", revision: "7", release: OLD }) : null));
+  const fail = await verify(staleOrigin, ["--release", RELEASE, ...QUICK], env);
+  assert.equal(fail.code, 1, fail.out);
+  assert.match(fail.out, /^release: FAILED after 3 tries: the distribution serves 333333333333, not 444444444444$/m);
+  assert.equal(await aws.calls(), 0);
+  // Origin without --release is still refused.
+  const noRelease = await verify(okOrigin, [...QUICK], env);
+  assert.equal(noRelease.code, 2, noRelease.out);
+});
+
 test("GH202-d nothing but /api/health asked: no read of the home or of its favourites; the list's arguments refused", async () => {
   const aws = await fakeAws([healthy]);
   const env = { PATH: `${aws.dir}:${process.env.PATH}` };

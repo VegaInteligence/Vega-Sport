@@ -8,7 +8,7 @@
 //     competition's card follows the row directly, the same for both (desktop and phone).
 //  S1 While the page loads (every API response delayed), the competition skeleton is shown and the
 //     Vega logo loader never is (desktop and phone).
-//  S2 Its shape: desktop, a table of at least 18 rows with three cards to its right; phone (≤ 1050 px),
+//  S2 Its shape: desktop, a table of at least 18 rows with two cards to its right; phone (≤ 1050 px),
 //     one column (the cards under the table) and no sideways scroll.
 //  F1 No saved choice, browser in French, the visitor-country answer held back 6 s: the page is ready
 //     with Ligue 1 less than 2 s after that request started (it no longer waits for it).
@@ -165,8 +165,8 @@ for (const kind of ["desktop", "phone"]) {
   const seen = await page.evaluate(() => window.__seen);
   check(`S1 skeleton, never the logo (${kind})`, { logo: 0, skeleton: "> 0" }, seen, seen.logo === 0 && seen.skeleton > 0);
   const shape = seen.shape || {};
-  check(`S2 skeleton shape (${kind})`, kind === "desktop" ? "≥ 18 rows, 3 cards beside" : "≥ 18 rows, 3 cards below, no overflow", shape,
-    shape.rows >= 18 && shape.cards === 3 && (kind === "desktop" ? shape.cardsBeside : shape.cardsBelow && shape.overflow <= 0));
+  check(`S2 skeleton shape (${kind})`, kind === "desktop" ? "≥ 18 rows, 2 cards beside" : "≥ 18 rows, 2 cards below, no overflow", shape,
+    shape.rows >= 18 && shape.cards === 2 && (kind === "desktop" ? shape.cardsBeside : shape.cardsBelow && shape.overflow <= 0));
   await ctx.close();
 }
 
@@ -202,24 +202,32 @@ for (const kind of ["desktop", "phone"]) {
   await ctx.close();
 }
 
-// M1 … M6 — the matchday and the next one.
+// M1 … M6 — the matchday and the next one (§ 90.3: #matchday-choice is now a SelectPill trigger opening a dialog).
 async function matchdays(page) {
-  return page.evaluate(() => {
-    const select = document.querySelector("#matchday-choice");
-    const options = [...(select?.options || [])].map((o) => o.textContent.trim());
+  await page.locator("#matchday-choice").click();
+  await page.locator("dialog[open] .select-pill-option").first().waitFor({ timeout: 8000 });
+  const picker = await page.evaluate(() => {
+    const opts = [...document.querySelectorAll("dialog[open] .select-pill-option")];
+    const options = opts.map((o) => o.textContent.trim());
+    const index = opts.findIndex((o) => o.getAttribute("aria-pressed") === "true");
+    return { index, options };
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(100);
+  return page.evaluate(({ index, options }) => {
     const next = document.querySelectorAll(".matchday-schedule .matchday-next");
     const nextHeading = next[0]?.querySelector("h3, h4");
     return {
-      index: select?.selectedIndex ?? -1, options: options.length,
-      current: options[select?.selectedIndex ?? -1] || null,
+      index, options: options.length,
+      current: options[index] || null,
       // The unlabelled rest of the calendar is never shown as « the next matchday ».
-      expectedNext: [options[(select?.selectedIndex ?? -1) + 1]].find((label) => label && label !== "Journée non renseignée") || null,
+      expectedNext: [options[index + 1]].find((label) => label && label !== "Journée non renseignée") || null,
       nextBlocks: next.length, nextHeading: nextHeading?.textContent.trim() || null,
       nextHeadingVisible: Boolean(nextHeading && nextHeading.getBoundingClientRect().height > 0 && getComputedStyle(nextHeading).display !== "none"),
       currentRows: document.querySelectorAll(".matchday-schedule > .match-row, .matchday-schedule .matchday-current .match-row").length,
       nextRows: next[0]?.querySelectorAll(".match-row").length || 0,
     };
-  });
+  }, picker);
 }
 {
   const ctx = await context("desktop", { country: { value: null } });
@@ -238,7 +246,8 @@ async function matchdays(page) {
   s = await matchdays(page);
   check("M2 the arrow moves one matchday", { index: before + 1, nextHeading: s.expectedNext }, s,
     s.index === before + 1 && (s.expectedNext ? s.nextHeading === s.expectedNext : s.nextBlocks === 0));
-  await page.locator("#matchday-choice").selectOption({ index: s.options - 1 });
+  await page.locator("#matchday-choice").click();
+  await page.locator("dialog[open] .select-pill-option").last().click();
   await page.waitForTimeout(300);
   s = await matchdays(page);
   check("M3 last matchday: one block", { nextBlocks: 0 }, s, s.index === s.options - 1 && s.nextBlocks === 0);
@@ -279,10 +288,12 @@ async function matchdays(page) {
   for (const start = Date.now(); Date.now() - start < 30000; ) {
     const now = await page.evaluate(() => {
       const select = document.querySelector("#matchday-choice");
-      const options = [...(select?.options || [])].map((o) => o.textContent.trim());
+      const count = Number(select?.dataset.optionCount || 0);
+      const label = select?.textContent.trim() || "";
       const main = document.querySelector("#main");
       return {
-        options,
+        count,
+        label,
         note: /n’est pas précisée|Recherche des journées en cours/.test(document.querySelector(".matchday-schedule")?.textContent || ""),
         ready: main?.getAttribute("data-page-ready") === "true" && !main.querySelector("[data-page-loading]"),
         loading: Boolean(main?.querySelector("[data-page-loading]")),
@@ -290,12 +301,12 @@ async function matchdays(page) {
     }).catch(() => null);
     if (now) {
       seen.samples++;
-      const unnamed = now.options.length === 1 && now.options[0] === "Journée non renseignée";
+      const unnamed = now.count === 1 && now.label === "Journée non renseignée";
       if (unnamed) seen.unnamedOnly++;
       if (now.note) seen.unnamedNote++;
       if (unnamed && now.ready) seen.readyWhileUnnamed++;
-      if (!now.options.length && now.loading) seen.loadingWhileWaiting++;
-      if (now.options.length > 1) break;
+      if (!now.count && now.loading) seen.loadingWhileWaiting++;
+      if (now.count > 1) break;
     }
     await page.waitForTimeout(50);
   }

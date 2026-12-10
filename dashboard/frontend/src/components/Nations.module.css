@@ -33,14 +33,6 @@
 .search {
   flex: 0 1 300px;
   min-width: 0;
-  height: 2.25rem;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
-  color: var(--ink);
-  font: inherit;
-  font-size: var(--text-sm);
 }
 .tableCard {
   padding: 6px 8px;
@@ -333,7 +325,11 @@ a.match:hover {
   scroll-snap-align: start;
 }
 a.tile:hover {
-  background: color-mix(in srgb, var(--surface-subtle) 80%, var(--ink-strong) 6%);
+  background: color-mix(
+    in srgb,
+    var(--surface-subtle) 80%,
+    var(--ink-strong) 6%
+  );
 }
 .tile[data-final] {
   box-shadow: inset 0 0 0 1px #f2c230;
@@ -459,7 +455,7 @@ a.tile:hover {
   padding: 11px 8px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
   color: inherit;
   transition:
@@ -519,7 +515,11 @@ a.run:focus-visible {
 }
 .run[data-tone="gold"] {
   border-color: color-mix(in srgb, var(--tone) 55%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 16%, transparent), color-mix(in srgb, var(--tone) 4%, transparent));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tone) 16%, transparent),
+    color-mix(in srgb, var(--tone) 4%, transparent)
+  );
 }
 .link {
   padding: 0;
@@ -696,4 +696,18 @@ a.run:focus-visible {
 :global(.team-page) .bigMark {
   width: var(--media-64);
   height: var(--media-64);
+}
+@media (max-width: 640px) {
+  :global(.team-page) .form {
+    gap: 2px;
+  }
+  :global(.team-page) .record b,
+  :global(.team-page) .form b,
+  :global(.team-page) .result {
+    min-width: 16px;
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    font-size: 10px;
+  }
 }

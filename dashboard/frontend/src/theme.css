@@ -26,11 +26,11 @@
   --media-64: 64px;
   --media-96: 96px;
 
-  --radius-xs: 0;
-  --radius-sm: 0;
-  --radius: 0;
-  --radius-lg: 0;
-  --radius-xl: 0;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 16px;
 
   --control-h: 34px;
   --header-h: 56px;
@@ -38,18 +38,19 @@
   --section-gap: 20px;
   --match-carousel-gap: 6px;
 }
-/* Phones: the desktop scale (10 to 13px) is too small to read at arm's length,
-   and a 34px control is too small for a thumb. Text steps up two pixels, to a
-   12px floor and a 15px body; titles keep their size. */
+/* Phones (GH #422, owner on 6 Dec 2026: « beaucoup trop gros [...] on ne peut pas garder les mêmes
+   tailles »): one pixel over the desktop scale, an 11px floor and a 14px body, not the desktop's
+   sizes plus two; controls 32px (the tap areas stay apart by their gaps). The phone's own sizes of
+   titles, figures, cards and rows: phone-density.css. */
 @media (max-width: 640px) {
   :root {
-    --text-2xs: 12px;
-    --text-xs: 13px;
-    --text-sm: 14px;
-    --text-md: 15px;
-    --text-lg: 17px;
+    --text-2xs: 11px;
+    --text-xs: 12px;
+    --text-sm: 13px;
+    --text-md: 14px;
+    --text-lg: 16px;
 
-    --control-h: 44px;
+    --control-h: 32px;
   }
 }
 :root,

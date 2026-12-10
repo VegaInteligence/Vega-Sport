@@ -6,7 +6,7 @@ its time in a CI log (`unittest -v`: each result line's timestamp minus the prev
 counts in its first test).
 
   gh api repos/VegaInteligence/Vega-Sport/actions/jobs/<job id>/logs > deploy.log   # one log per Suites (...) job
-  python backend/ci/durations.py deploy.log python-1.log python-2.log > backend/ci/durations.json
+  python backend/ci/durations.py deploy-*.log python-*.log > backend/ci/durations.json
 
 Refresh it when the parts drift apart (a part's step lasting far more than another's); a unit the file does not know
 weighs the median of its group's, so a new test never fails a run.
@@ -17,7 +17,18 @@ import json
 import re
 import sys
 
-UNIT_BY_METHOD = ("test_deploy_flow",)
+UNIT_BY_METHOD = (
+    "test_deploy_flow",
+    "test_account_deploy",
+    "test_panna_deploy",
+    "test_panna",
+    "test_panna_s1",
+    "test_panna_phase2_ownership_r2_e2e",
+    "test_panna_phase3_and_track3_e2e",
+    "test_pannadata_native_e2e",
+    "test_panna_phase2_reconcile_r2_e2e",
+    "test_panna_phase2c_e2e",
+)
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z ?")
 TEST_ID = re.compile(r"\((test_\w+\.\w+\.\w+)\)")
 RESULT = re.compile(r"(?:^| \.\.\. )(?:ok|FAIL|ERROR|skipped\b.*|expected failure|unexpected success)$")

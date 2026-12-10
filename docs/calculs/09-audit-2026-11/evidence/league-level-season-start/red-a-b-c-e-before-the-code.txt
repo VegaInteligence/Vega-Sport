@@ -1,0 +1,51 @@
+test_l0_1_current_league_means_excludes_relegated_2021_cohort_and_includes_promoted (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_1_current_league_means_excludes_relegated_2021_cohort_and_includes_promoted) ... ok
+test_l0_2_is_non_league_competition_blocks_domestic_cups_when_kind_null_and_preserves_all_real_leagues (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_2_is_non_league_competition_blocks_domestic_cups_when_kind_null_and_preserves_all_real_leagues) ... ok
+test_l0_2b_domestic_cup_with_null_kind_excluded_from_home_leagues_current_means_and_seasons (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_2b_domestic_cup_with_null_kind_excluded_from_home_leagues_current_means_and_seasons) ... ok
+test_l0_3_league_seasons_opening_captures_pre_season_elo_before_first_match (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_3_league_seasons_opening_captures_pre_season_elo_before_first_match) ... ok
+test_l0_4_prior_only_league_without_links_or_movers_is_never_measured (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_4_prior_only_league_without_links_or_movers_is_never_measured) ... ok
+test_l0_6_migration_225_exists_covers_required_columns_and_passes_db_guardrails (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_6_migration_225_exists_covers_required_columns_and_passes_db_guardrails) ... ok
+test_l0_8_a_new_season_s_first_matches_do_not_stand_for_the_league (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_8_a_new_season_s_first_matches_do_not_stand_for_the_league) ... FAIL
+test_l0_8d_no_season_row_for_a_latest_season_barely_begun (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_8d_no_season_row_for_a_latest_season_barely_begun) ... FAIL
+test_l0_e2e_refresh_elo_excludes_null_kind_cup_uses_current_members_and_exposes_api_views (test_lot0_schema_and_league_v41.Lot0LivePgE2ETest.test_l0_e2e_refresh_elo_excludes_null_kind_cup_uses_current_members_and_exposes_api_views) ... skipped 'VEGA_V2_MODELS_TEST_DSN required for live PG E2E'
+
+======================================================================
+FAIL: test_l0_8_a_new_season_s_first_matches_do_not_stand_for_the_league (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_8_a_new_season_s_first_matches_do_not_stand_for_the_league)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_lot0_schema_and_league_v41.py", line 66, in test_l0_8_a_new_season_s_first_matches_do_not_stand_for_the_league
+    self.assertEqual(power.current_league_means(strengths, opening)[1], (whole, 20))
+AssertionError: Tuples differ: (1895.0, 2) != (1805.0, 20)
+
+First differing element 0:
+1895.0
+1805.0
+
+- (1895.0, 2)
+?    ^
+
++ (1805.0, 20)
+?    ^      +
+
+
+======================================================================
+FAIL: test_l0_8d_no_season_row_for_a_latest_season_barely_begun (test_lot0_schema_and_league_v41.Lot0LeagueLevelsV41Test.test_l0_8d_no_season_row_for_a_latest_season_barely_begun)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_lot0_schema_and_league_v41.py", line 90, in test_l0_8d_no_season_row_for_a_latest_season_barely_begun
+    self.assertEqual(sorted(season for _, season in seasons), [2024, 2025])  # no 2026 row of two clubs
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [2024, 2025, 2026] != [2024, 2025]
+
+First list contains 1 additional elements.
+First extra element 2:
+2026
+
+- [2024, 2025, 2026]
+?            ------
+
++ [2024, 2025]
+
+----------------------------------------------------------------------
+Ran 9 tests in 1.734s
+
+FAILED (failures=2, skipped=1)

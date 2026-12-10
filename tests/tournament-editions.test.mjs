@@ -265,7 +265,10 @@ test("13. the flags of the old editions", () => {
   assert.equal(nationalTeamName("Spain", "1950"), "Espagne");
   // Every code has an image.
   const root = new URL("../dashboard/", import.meta.url);
-  const css = fs.readFileSync(new URL("frontend/src/competition-selector.css", root), "utf8");
+  const css =
+    fs.readFileSync(new URL("frontend/src/national-flags.css", root), "utf8") +
+    "\n" +
+    fs.readFileSync(new URL("frontend/src/competition-selector.css", root), "utf8");
   const teams = ["Spain", "West Germany", "East Germany", "Soviet Union", "Czechoslovakia", "Yugoslavia", "Zaire", "Dutch East Indies", "Serbia and Montenegro", "Northern Ireland", "Wales", "Cuba", "Haiti", "Kuwait", "North Korea", "Israel", "El Salvador", "Bulgaria"];
   for (const name of teams) for (const year of ["1930", "1958", "1974", "1990", "2006"]) {
     const code = flag(name, year);

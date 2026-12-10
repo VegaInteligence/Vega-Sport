@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from vega import transfermarkt as tm
+from template_base import fresh, is_disposable_local_dsn
 
 try:
     import psycopg
@@ -196,14 +197,9 @@ class FakeApi:
 class ReaderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from vega.store import connect_local, migrate
-
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_sources_test":
-            raise RuntimeError("dedicated local sources DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_sources_test",), prefixes=("vega_v2_sources_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable sources test DB required")
+        cls.db = fresh(DSN)
         x = cls.db.execute
         x("INSERT INTO core.countries(code) VALUES ('FRA')")
         x("INSERT INTO core.seasons(id, label) VALUES (2026, '2026/2027') ON CONFLICT DO NOTHING")
@@ -424,6 +420,219 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(reader.step(), "gave_up")
         self.assertEqual(q("SELECT kind, never_read FROM api.provider_reader_progress WHERE kind = 'squad'"), [("squad", 0)])
 
+    def test_p1_10_key_and_entity_quarantine_across_team_player_enqueue_focus_squad(self):
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            now = x("SELECT now()").fetchone()[0]
+            reader = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+
+            # Seed dedicated clubs & players for quarantine isolation (913 is a clean player on entity-quarantined club 92!)
+            x("INSERT INTO core.teams(id, name, country_code) VALUES (91, 'Club Q Key', 'FRA'), (92, 'Club Q Entity', 'FRA'), (93, 'Club Q Reep', 'FRA'), (94, 'Club Clean', 'FRA')")
+            x("INSERT INTO core.players(id, name, birth_date) VALUES (910, 'Player Q Entity', '1999-01-10'), (911, 'Player Q Reep', '1999-02-10'), (912, 'Player Clean', '1999-03-10'), (913, 'Player On Q Club', '1999-04-10')")
+            x("""INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, kickoff_at, match_date)
+                 VALUES (9100, 30, 2026, 'pitchapi', 'finished', 91, 92, now() - interval '2 days', current_date - 2),
+                        (9101, 30, 2026, 'pitchapi', 'finished', 93, 94, now() - interval '2 days', current_date - 2),
+                        (9102, 30, 2026, 'pitchapi', 'not_started', 91, 92, now() + interval '2 days', current_date + 2),
+                        (9103, 30, 2026, 'pitchapi', 'not_started', 93, 94, now() + interval '2 days', current_date + 2)""")
+            for m_id, t_id, p_id in ((9100, 91, 910), (9100, 92, 913), (9101, 93, 911), (9101, 94, 912)):
+                x("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played) VALUES (2026, %s, %s, %s, 90)", (m_id, t_id, p_id))
+
+            # Link clubs & players in core.provider_ids (all is_current=true)
+            x("""INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES
+                 ('team', 'transfermarkt', '9101', 91, true),
+                 ('team', 'transfermarkt', '9102', 92, true),
+                 ('team', 'transfermarkt', '9103', 93, true),
+                 ('team', 'transfermarkt', '9104', 94, true),
+                 ('player', 'transfermarkt', '9910', 910, true),
+                 ('player', 'transfermarkt', '9911', 911, true),
+                 ('player', 'transfermarkt', '9912', 912, true),
+                 ('player', 'transfermarkt', '9913', 913, true)""")
+
+            # 1. Club 91: key-level quarantine on '9101' in ops.provider_links
+            x("""INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                 VALUES ('team', 'transfermarkt', '9101', 91, 'club_votes', now(), 'wrong_club')""")
+            # 2. Club 92: entity-level quarantine via a DIFFERENT retired key '91020' on entity_id=92!
+            x("""INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                 VALUES ('team', 'transfermarkt', '91020', 92, 'club_votes', now(), 'wrong_club')""")
+            # 3. Club 93: quarantined in ops.reep_links!
+            x("""INSERT INTO ops.reep_links(entity_type, target_provider, target_key, entity_id, reep_id, release_stamp,
+                   release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status, status_reason)
+                 VALUES ('team', 'transfermarkt', '9103', 93, 'R_TQ93', '2026-11-23.1', %s, 'reverse', 'tier0a', 'opta', 'optat9300000000000000001', 'quarantined', 'manual_quarantine')""",
+              ("a" * 64,))
+            # 4. Player 910: entity-level quarantine via DIFFERENT key '99100' on entity_id=910!
+            x("""INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                 VALUES ('player', 'transfermarkt', '99100', 910, 'snapshot', now(), 'birth_date_differs')""")
+            # 5. Player 911: quarantined in ops.reep_links!
+            x("""INSERT INTO ops.reep_links(entity_type, target_provider, target_key, entity_id, reep_id, release_stamp,
+                   release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status, status_reason)
+                 VALUES ('player', 'transfermarkt', '9911', 911, 'R_PQ911', '2026-11-23.1', %s, 'reverse', 'tier0a', 'opta', 'optap9110000000000000001', 'quarantined', 'manual_quarantine')""",
+              ("a" * 64,))
+
+            # team_of MUST reject key-level, entity-level, and ops.reep_links quarantines, and allow clean club 94!
+            self.assertIsNone(reader.team_of("9101"))
+            self.assertIsNone(reader.team_of("9102"))
+            self.assertIsNone(reader.team_of("9103"))
+            self.assertEqual(reader.team_of("9104"), 94)
+
+            # player_of MUST reject entity-level and ops.reep_links quarantines, and allow clean player 912!
+            self.assertIsNone(reader.player_of("9910"))
+            self.assertIsNone(reader.player_of("9911"))
+            self.assertEqual(reader.player_of("9912"), 912)
+
+            # write_values & write_transfers for clean player 912 MUST NOT attach quarantined club 91/92/93 as team_id!
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at) VALUES ('values', '9912', 1, now()), ('transfers', '9912', 1, now())")
+            reader.write_values([("9912", 1)], {"history": [
+                {"clubId": 9101, "marketValue": {"value": 1000000, "determined": "2026-01-01"}},
+                {"clubId": 9102, "marketValue": {"value": 2000000, "determined": "2026-02-01"}},
+                {"clubId": 9103, "marketValue": {"value": 3000000, "determined": "2026-03-01"}},
+                {"clubId": 9104, "marketValue": {"value": 4000000, "determined": "2026-04-01"}},
+            ]})
+            vals = x("SELECT provider_club, team_id FROM core.player_market_values WHERE player_id = 912 ORDER BY valued_at").fetchall()
+            self.assertEqual(vals, [("9101", None), ("9102", None), ("9103", None), ("9104", 94)])
+
+            reader.write_transfers([("9912", 1)], {"history": {"pending": [], "terminated": [
+                {"id": 991201, "transferSource": {"clubId": 9101}, "transferDestination": {"clubId": 9102},
+                 "typeDetails": {"type": "STANDARD"}, "details": {"date": "2026-07-01", "fee": {"value": 500000}}},
+                {"id": 991202, "transferSource": {"clubId": 9103}, "transferDestination": {"clubId": 9104},
+                 "typeDetails": {"type": "STANDARD"}, "details": {"date": "2026-08-01", "fee": {"value": 600000}}},
+            ]}})
+            trs = x("SELECT source_key, from_team_id, to_team_id FROM core.player_transfers WHERE player_id = 912 ORDER BY source_key").fetchall()
+            self.assertEqual(trs, [("991201", None, None), ("991202", None, 94)])
+
+            # enqueue() MUST skip entity-quarantined players (9910, 9911) AND quarantined club squads (9101, 9102, 9103)!
+            x("DELETE FROM ops.transfermarkt_reads WHERE provider_key LIKE '991%' OR provider_key LIKE '910%'")
+            reader.enqueue(now)
+            queued_p = {r[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE provider_key IN ('9910', '9911', '9912')").fetchall()}
+            self.assertEqual(queued_p, {"9912"})
+            queued_sq = {r[0].split(":")[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE kind = 'squad' AND provider_key LIKE '910%'").fetchall()}
+            self.assertEqual(queued_sq, {"9104"})
+
+            # focus() MUST exclude entity-quarantined clubs (92 -> clean player 913!) and players (9910, 9911) and keep clean club 94's player 9912!
+            for pk in ("9910", "9911", "9912", "9913"):
+                for knd in ("injuries", "suspensions"):
+                    x("""INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, focus_until)
+                         VALUES (%s, %s, 1, now() + interval '5 days', now() + interval '1 day')
+                         ON CONFLICT (kind, provider_key) DO UPDATE SET focus_until = now() + interval '1 day'""", (knd, pk))
+            reader.focus(now)
+            focused_keys = {r[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE provider_key IN ('9910', '9911', '9912', '9913') AND focus_until IS NOT NULL").fetchall()}
+            self.assertEqual(focused_keys, {"9912"})
+
+    def test_p1_10_priority9_reverse_tm_not_starved_by_priority1_search(self):
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            now = x("SELECT now()").fetchone()[0]
+            x("DELETE FROM ops.transfermarkt_reads")
+            # Seed 25 due priority-1 /quick-search units + 3 due priority-9 reverse-TM profiles + 2 due priority-9 clubs
+            for i in range(25):
+                x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at) VALUES ('search', %s, 1, now() - interval '1 hour')", (str(5000 + i),))
+            for pk in ("990001", "990002", "990003"):
+                x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at) VALUES ('profile', %s, 9, now() - interval '10 minutes')", (pk,))
+            for ck in ("880001", "880002"):
+                x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at) VALUES ('club', %s, 9, now() - interval '10 minutes')", (ck,))
+
+            reader = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            dispatched = []
+            for _ in range(tm.LOW_PRIORITY_FAIRNESS_EVERY + 2):
+                kind, units = reader.next_units()
+                dispatched.append((kind, units))
+                for k, _p in units:
+                    x("UPDATE ops.transfermarkt_reads SET next_due_at = now() + interval '1 day', read_at = now() WHERE kind = %s AND provider_key = %s", (kind, k))
+
+            # Priority-1 search STILL goes first (high-priority not harmed!), AND priority-9 profile batch IS dispatched within fairness window!
+            self.assertEqual(dispatched[0][0], "search")
+            p9_turns = [(i, k, u) for i, (k, u) in enumerate(dispatched) if k in ("profile", "club")]
+            self.assertTrue(p9_turns, f"priority-9 reverse TM was permanently starved by priority-1 search: {dispatched}")
+            self.assertEqual(p9_turns[0][1], "profile")
+            self.assertEqual({k for k, _p in p9_turns[0][2]}, {"990001", "990002", "990003"})
+
+            # Cross-restart starvation guard: unread priority-9 club overdue > 24h gets 1 bounded turn on fresh Reader, then priority-1 resumes!
+            x("UPDATE ops.transfermarkt_reads SET next_due_at = now() - interval '30 hours', read_at = NULL WHERE kind = 'club' AND provider_key IN ('880001', '880002')")
+            fresh_reader = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            k1, u1 = fresh_reader.next_units()
+            self.assertEqual(k1, "club")
+            self.assertEqual({k for k, _p in u1}, {"880001", "880002"})
+            for k, _p in u1:
+                x("UPDATE ops.transfermarkt_reads SET next_due_at = now() + interval '1 day', read_at = now() WHERE kind = %s AND provider_key = %s", (k1, k))
+            k2, _u2 = fresh_reader.next_units()
+            self.assertEqual(k2, "search")
+
+            # Focus ALWAYS preempts both priority-1 and starved priority-9!
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, focus_until) VALUES ('injuries', '777777', 1, now() - interval '1 minute', now() + interval '1 day')")
+            x("UPDATE ops.transfermarkt_reads SET next_due_at = now() - interval '30 hours', read_at = NULL WHERE kind = 'club' AND provider_key = '880001'")
+            focus_reader = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            kf, uf = focus_reader.next_units()
+            self.assertEqual((kf, uf), ("injuries", [("777777", 1)]))
+
+    def test_p1_10_enqueue_q5_q6_quarantine_and_low_priority_fairness_ordering(self):
+        """Regression tests for verifier items #7 (enqueue Q5 & Q6 quarantine bypass) & #8 (unread club/profile starvation)."""
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            now = x("SELECT now()").fetchone()[0]
+            x("INSERT INTO core.seasons(id, label) VALUES (2026, '2026/2027') ON CONFLICT DO NOTHING")
+            x("INSERT INTO core.competitions(id, name) VALUES (96, 'P110 Q56 League') ON CONFLICT DO NOTHING")
+            x("INSERT INTO core.competition_seasons(id, competition_id, season_id) VALUES (96, 96, 2026) ON CONFLICT DO NOTHING")
+            x("INSERT INTO core.teams(id, name) VALUES (961, 'Q5 Key Club'), (962, 'Q5 Ent Club'), (963, 'Q5 Clean Club')")
+            x("INSERT INTO core.players(id, name) VALUES (9610, 'Q6 Ent Player'), (9611, 'Q6 Clean Player')")
+            x("INSERT INTO core.matches(id, competition_season_id, season_id, source, home_team_id, away_team_id, kickoff_at, match_date, status) VALUES (9600, 96, 2026, 'pitchapi', 961, 963, now() - interval '1 day', current_date - 1, 'finished')")
+            # Links: team 961 -> '9611' (key-quarantined), team 962 -> '9612' (entity-quarantined via '96120'), team 963 -> '9613' (clean)
+            # player 9610 -> '96101' (entity-quarantined via '96100'), player 9611 -> '96111' (clean)
+            x("""INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                 VALUES ('team', 'transfermarkt', '9611', 961, true),
+                        ('team', 'transfermarkt', '9612', 962, true),
+                        ('team', 'transfermarkt', '9613', 963, true),
+                        ('player', 'transfermarkt', '96101', 9610, true),
+                        ('player', 'transfermarkt', '96111', 9611, true)""")
+            x("""INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                 VALUES ('team', 'transfermarkt', '9611', 961, 'club_votes', now(), 'wrong_club'),
+                        ('team', 'transfermarkt', '96120', 962, 'club_votes', now(), 'wrong_club'),
+                        ('player', 'transfermarkt', '96100', 9610, 'squad', now(), 'birth_date_differs')""")
+            # Squads contain quarantined clubs (without core.provider_clubs rows -> Q5) AND entity-quarantined player '96101' (without core.provider_players -> Q6)!
+            x("""INSERT INTO core.provider_squads(provider, club_key, season_year, player_key, read_on)
+                 VALUES ('transfermarkt', '9611', 2026, '96101', current_date),
+                        ('transfermarkt', '9612', 2026, '96101', current_date),
+                        ('transfermarkt', '9613', 2026, '96111', current_date)""")
+            x("DELETE FROM ops.transfermarkt_reads")
+
+            reader = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            reader.enqueue(now)
+
+            # Item #7a (Query 5): quarantined clubs '9611' & '9612' must NOT be enqueued as 'club', while clean '9613' IS enqueued!
+            queued_clubs = {r[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE kind = 'club' AND provider_key IN ('9611', '9612', '9613')").fetchall()}
+            self.assertEqual(queued_clubs, {"9613"})
+
+            # Item #7b (Query 6): entity-quarantined player '96101' must NOT be enqueued as 'profile', while clean '96111' IS enqueued!
+            queued_profiles = {r[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE kind = 'profile' AND provider_key IN ('96101', '96111')").fetchall()}
+            self.assertEqual(queued_profiles, {"96111"})
+
+            # Item #8: 105 already-read prio-9 profiles overdue 48h + 1 unread profile overdue 30h ('999999') + 1 unread club overdue 72h ('888888')
+            x("DELETE FROM ops.transfermarkt_reads")
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at) VALUES ('search', '5999', 1, now() - interval '1 hour')")
+            for i in range(105):
+                x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, read_at) VALUES ('profile', %s, 9, now() - interval '48 hours', now() - interval '72 hours')", (f"700{i:03d}",))
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, read_at) VALUES ('profile', '999999', 9, now() - interval '30 hours', NULL)")
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, read_at) VALUES ('club', '888888', 9, now() - interval '72 hours', NULL)")
+
+            fresh_r = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            k1, u1 = fresh_r.next_units()
+            # Oldest unread 72h club '888888' MUST dispatch first (not starved behind profile!)
+            self.assertEqual(k1, "club")
+            self.assertEqual([k for k, _p in u1], ["888888"])
+            x("UPDATE ops.transfermarkt_reads SET read_at = now(), next_due_at = now() + interval '1 day' WHERE kind = 'club' AND provider_key = '888888'")
+
+            # Next fresh startup / fairness slice MUST include unread '999999' FIRST (never displaced by 105 already-read 48h profiles!)
+            fresh_r2 = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            k2, u2 = fresh_r2.next_units()
+            self.assertEqual(k2, "profile")
+            self.assertIn("999999", [k for k, _p in u2])
+            self.assertEqual(u2[0][0], "999999")
+
+            # Also verify non-starved fairness slice (starved_only=False) puts unread '999999' ahead of 105 already-read profiles!
+            fresh_r3 = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            fresh_r3._high_priority_streak = tm.LOW_PRIORITY_FAIRNESS_EVERY
+            k3, u3 = fresh_r3.next_units()
+            self.assertEqual(k3, "profile")
+            self.assertEqual(u3[0][0], "999999")
+
 
 
 # -- §45 (FAILURE_MODES.md): the search links no reserve to a first team (E03c, E03g) --
@@ -473,14 +682,9 @@ class ReserveSearchTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from vega.store import connect_local, migrate
-
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_sources_test":
-            raise RuntimeError("dedicated local sources DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_sources_test",), prefixes=("vega_v2_sources_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable sources test DB required")
+        cls.db = fresh(DSN)
         x = cls.db.execute
         x("INSERT INTO core.countries(code) VALUES ('ARG')")
         x("INSERT INTO core.seasons(id, label) VALUES (2026, '2026/2027') ON CONFLICT DO NOTHING")
@@ -518,7 +722,15 @@ class ReserveSearchTest(unittest.TestCase):
 
     def reader(self, api):
         self.db.execute("SET ROLE vega_collect")
-        return tm.Reader(self.db, api, interval=0, jitter=0, sleep=lambda s: None, log=lambda *a, **k: None)
+        return tm.Reader(
+            self.db,
+            api,
+            interval=0,
+            jitter=0,
+            sleep=lambda s: None,
+            clock=lambda: self.db.execute("SELECT now()").fetchone()[0],
+            log=lambda *a, **k: None,
+        )
 
     def links(self):
         return self.db.execute("SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type = 'team' AND provider = 'transfermarkt'").fetchall()

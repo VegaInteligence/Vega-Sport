@@ -5,6 +5,8 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
 const React = require("react");
@@ -25,7 +27,7 @@ test("SportScore standings render without the update-timing message", async () =
     "../services/glossary.js": { explain: () => null },
     "react": React,
     "next/link": { __esModule: true, default: Link },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (url) => url }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (url) => url }) },
     "./UI.jsx": { Empty: ({ children }) => elem("div", null, children), Media: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./PhoneFold.jsx": { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null },
@@ -44,6 +46,8 @@ test("SportScore standings render without the update-timing message", async () =
     "../hooks/ResearchContext.jsx": { useResearch: () => null },
     "../services/standings-zones.js": await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js": standings,
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": i18nEngine,
   };
   const filename = path.join(root, "dashboard/frontend/src/components/CompetitionStandings.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;

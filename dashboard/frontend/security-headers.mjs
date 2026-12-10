@@ -12,6 +12,14 @@ const MAPLIBRE = "https://unpkg.com/maplibre-gl@5.6.2/";
 const MAP_TILES = "https://tiles.openfreemap.org";
 // Vercel's toolbar and comments, injected on preview deployments only.
 const VERCEL_LIVE = "https://vercel.live";
+// Official broadcaster highlights (components/MatchHighlights.jsx): privacy-enhanced
+// iframe mounted on click only and canonical thumbnails (YouTube + VK Video / Bilibili ready).
+const YOUTUBE_EMBED = "https://www.youtube-nocookie.com";
+const YOUTUBE_THUMB = "https://i.ytimg.com";
+const VK_VIDEO_EMBED = "https://vkvideo.ru";
+const VK_VIDEO_THUMBS = ["https://*.userapi.com", "https://i.mycdn.me"];
+const BILIBILI_EMBED = "https://player.bilibili.com";
+const BILIBILI_THUMB = "https://*.hdslb.com";
 
 const origins = (values) => [...new Set(values.filter(Boolean))];
 function apiOrigins(env) {
@@ -62,6 +70,9 @@ export function contentSecurityPolicy(env = process.env) {
       "data:",
       "blob:",
       ...api,
+      YOUTUBE_THUMB,
+      ...VK_VIDEO_THUMBS,
+      BILIBILI_THUMB,
       ...(preview ? [VERCEL_LIVE, "https://vercel.com"] : []),
     ],
     "font-src": [
@@ -78,7 +89,13 @@ export function contentSecurityPolicy(env = process.env) {
     ],
     // MapLibre runs its tile worker from a blob: URL.
     "worker-src": ["'self'", "blob:"],
-    "frame-src": [...framed, ...toolbar],
+    "frame-src": [
+      ...framed,
+      YOUTUBE_EMBED,
+      VK_VIDEO_EMBED,
+      BILIBILI_EMBED,
+      ...toolbar,
+    ],
     "manifest-src": ["'self'"],
     "object-src": ["'none'"],
     "base-uri": ["'self'"],
@@ -93,6 +110,7 @@ export function contentSecurityPolicy(env = process.env) {
 }
 
 export function securityHeaders(env = process.env) {
+  const enforceCsp = env?.CSP_ENFORCE === "1" || env?.CSP_ENFORCE === "true";
   return [
     {
       key: "Strict-Transport-Security",
@@ -113,7 +131,9 @@ export function securityHeaders(env = process.env) {
       ].join(", "),
     },
     {
-      key: "Content-Security-Policy-Report-Only",
+      key: enforceCsp
+        ? "Content-Security-Policy"
+        : "Content-Security-Policy-Report-Only",
       value: contentSecurityPolicy(env),
     },
     { key: "Reporting-Endpoints", value: `csp="${CSP_REPORT_PATH}"` },

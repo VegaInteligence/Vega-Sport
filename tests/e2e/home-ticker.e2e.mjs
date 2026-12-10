@@ -30,7 +30,7 @@
 //  F2 The bar's colours are its own → its home / draw / away parts have the computed colours of the matches lists'
 //     forecast bar (.list-forecast-bar, probed on the same page).
 //  F3 A score shows on a tick not finished → no team score, and the foot holds only the three « N % ».
-//  F4 The ticks differ in size → every tick the same height (and 182 px wide, H4), at 1440 and on the phone.
+//  F4 The ticks differ in size → every tick the same height (and 212 px wide at 1440, 172 px on phone).
 //  X1 No page error, no console error, no hydration warning (failed remote loads excluded).
 //
 // Run (same setup as tests/e2e/home-country.e2e.mjs: the test double in front of the replay, the clock fixed for
@@ -177,7 +177,11 @@ const readStrip = (page) =>
       if (el.classList.contains("home-ticker-day")) days.push({ label: el.textContent, ticks: [] });
       else if (el.classList.contains("home-tick")) {
         const a = el.querySelector("a.home-tick-top");
-        days.at(-1).ticks.push([a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation", el.querySelector(".home-tick-top span:last-child")?.textContent]);
+        const topEl = el.querySelector(".home-tick-top > span:last-child");
+        const liveTone = el.getAttribute("data-live-tone");
+        const rawTop = topEl?.textContent || "";
+        const normTop = liveTone && /^(En direct|Mi-temps|TAB|Terminé|Arrêté|\d+(?:\+\d+)?’)$/.test(rawTop) ? "En direct" : rawTop;
+        days.at(-1).ticks.push([a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation", normTop]);
       }
     }
     const holder = nav.nextElementSibling;
@@ -191,7 +195,7 @@ const view = (page) =>
     const anchor = nav.querySelector("[data-ticker-anchor]");
     const i = ticks.indexOf(anchor);
     const inView = (el) => { const r = el.getBoundingClientRect(); return r.left >= box.left - 1 && r.right <= box.right + 1; };
-    const firstOpen = ticks.findIndex((t) => t.querySelector(".home-tick-top span:last-child")?.textContent !== "Terminé");
+    const firstOpen = ticks.findIndex((t) => t.hasAttribute("data-live-tone") || t.querySelector(".home-tick-top > span:last-child")?.textContent !== "Terminé");
     return {
       scrollLeft: nav.scrollLeft, width: nav.clientWidth, anchorIndex: i, firstOpen,
       anchor: anchor?.querySelector("a.home-tick-top") ? new URL(anchor.querySelector("a.home-tick-top").getAttribute("href"), location.href).searchParams.get("id") : null,
@@ -201,58 +205,50 @@ const view = (page) =>
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
   });
-// F1–F4: each tick's foot, team scores and size; the colours of its bar and of the lists' bar (a probe, removed).
+// F1–F4: each tick's inline forecast shares, team scores and uniform size.
 const feet = (page) =>
   page.evaluate(() => {
     const nav = document.querySelector(".home-ticker");
-    const probe = document.createElement("span");
-    probe.className = "list-forecast-bar";
-    probe.innerHTML = '<i data-side="home"></i><i data-side="draw"></i><i data-side="away"></i>';
-    document.body.append(probe);
-    const paint = (el) => { const c = getComputedStyle(el); return `${c.backgroundColor} ${c.opacity}`; };
-    const listColours = [...probe.children].map(paint);
-    probe.remove();
     return {
-      listColours,
       ticks: [...nav.querySelectorAll(".home-tick")].map((t) => {
-        const a = t.querySelector("a.home-tick-top"), foot = t.querySelector(".home-tick-foot"), r = t.getBoundingClientRect();
+        const a = t.querySelector("a.home-tick-top"), r = t.getBoundingClientRect();
+        const homeProb = t.querySelector('.home-tick-prob[data-side="home"]')?.textContent ?? null;
+        const drawProb = t.querySelector(".home-tick-draw")?.textContent?.match(/\d+ %/)?.[0] ?? null;
+        const awayProb = t.querySelector('.home-tick-prob[data-side="away"]')?.textContent ?? null;
         return {
           id: a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation",
-          top: t.querySelector(".home-tick-top span:last-child")?.textContent,
+          liveTone: t.getAttribute("data-live-tone"),
+          top: t.querySelector(".home-tick-top > span:last-child")?.textContent,
           scores: [...t.querySelectorAll(".home-tick-team b")].map((b) => b.textContent),
-          foot: foot?.textContent ?? null,
-          caption: [...(foot?.querySelectorAll(".home-tick-cap > span") || [])].map((x) => x.textContent),
-          bar: [...(foot?.querySelectorAll(".home-tick-odds i") || [])].map((i) => [i.dataset.side, Math.round(i.getBoundingClientRect().width), paint(i)]),
-          label: foot?.getAttribute("aria-label") ?? null,
+          caption: [homeProb, drawProb, awayProb].filter(Boolean),
+          hasFoot: Boolean(t.querySelector(".home-tick-foot")),
+          label: a?.getAttribute("aria-label") ?? null,
           height: Math.round(r.height * 10) / 10,
           width: Math.round(r.width),
         };
       }),
     };
   });
-function checkFeet(tag, got) {
-  const open = got.ticks.filter((t) => t.top !== "Terminé");
+function checkFeet(tag, got, expectedWidth = 212) {
+  const open = got.ticks.filter((t) => t.liveTone || t.top !== "Terminé");
   const wrong = open.filter((t) => {
     const w = wantShares.get(t.id);
     if (w === undefined) return true; // a tick the billboard does not hold (no favourites, no country here)
-    if (!w) return t.foot !== "" || t.bar.length || !/^Voir /.test(t.label || "");
+    if (!w) return t.caption.length > 0 || t.hasFoot || !/^Voir /.test(t.label || "");
     const caption = w.map((v) => `${v} %`);
     return JSON.stringify(t.caption) !== JSON.stringify(caption) || t.caption.reduce((a, v) => a + parseInt(v, 10), 0) !== 100 ||
-      JSON.stringify(t.bar.map(([side]) => side)) !== '["home","draw","away"]' ||
-      !(t.label || "").startsWith("Pronostic d’avant-match : ") || !(t.label || "").includes(`nul ${w[1]} %`);
+      t.hasFoot ||
+      !(t.label || "").includes("Pronostic d’avant-match : ") || !(t.label || "").includes(`nul ${w[1]} %`);
   });
-  check(`F1 ${tag}: every tick not finished shows the API's forecast as three shares summing to 100 (or an empty foot without one)`,
+  check(`F1 ${tag}: every tick not finished shows the API's forecast inline as three shares summing to 100 (or none without one)`,
     { ticks: open.length, withForecast: open.filter((t) => wantShares.get(t.id)).length, wrong: [] },
     { ticks: open.length, withForecast: open.filter((t) => t.caption.length).length, wrong, sample: open.slice(0, 3) },
     open.length > 0 && open.some((t) => t.caption.length === 3) && wrong.length === 0);
-  const colours = open.filter((t) => t.bar.length).map((t) => t.bar.map(([, , c]) => c));
-  check(`F2 ${tag}: the bar has the lists' forecast colours`, got.listColours, [...new Set(colours.map((c) => JSON.stringify(c)))],
-    colours.length > 0 && colours.every((c) => JSON.stringify(c) === JSON.stringify(got.listColours)));
-  const scored = open.filter((t) => t.scores.length || (t.foot && !/^(\d+ %){3}$/.test(t.foot)));
-  check(`F3 ${tag}: no score on a tick not finished`, [], scored, scored.length === 0);
+  const scored = open.filter((t) => (!t.liveTone && t.scores.length) || (t.liveTone && t.scores.length && !(t.scores.length === 2 && t.scores.every((s) => /^\d+$/.test(s)))) || t.hasFoot);
+  check(`F3 ${tag}: no score on upcoming ticks, valid integer scores only on live ticks, and no bottom foot`, [], scored, scored.length === 0);
   const heights = [...new Set(got.ticks.map((t) => t.height))], widths = [...new Set(got.ticks.map((t) => t.width))];
-  check(`F4 ${tag}: every tick the same height and width`, { heights: 1, widths: [182] }, { heights, widths },
-    heights.length === 1 && JSON.stringify(widths) === "[182]");
+  check(`F4 ${tag}: every tick the same height and width`, { heights: 1, widths: [expectedWidth] }, { heights, widths },
+    heights.length === 1 && JSON.stringify(widths) === JSON.stringify([expectedWidth]));
 }
 const consoleOf = (page, tag) => {
   page.on("console", (m) => {
@@ -297,8 +293,8 @@ async function visit({ phone = false, country = "XX", tag }) {
   check("H3 the server's HTML: the same ticks, « Résultats et matchs à venir », the opening script after the nav",
     { ticks: wantTicks, label: /^Résultats et matchs à venir /, holder: true }, { ticks: ticksOf(server), label: server?.label, holder: server?.holder },
     JSON.stringify(ticksOf(server)) === JSON.stringify(wantTicks) && /^Résultats et matchs à venir /.test(server?.label || "") && server?.holder && /^Résultats et matchs à venir /.test(strip?.label || ""));
-  check("H4 opened on the first tick not finished, it and the two before it in view", { anchorIndex: v.firstOpen, anchorInView: true, beforeInView: [true, true], oneWidth: [182] }, v,
-    v.anchorIndex === v.firstOpen && v.anchorIndex >= 0 && v.anchorInView && v.beforeInView.length === Math.min(2, v.anchorIndex) && v.beforeInView.every(Boolean) && v.scrollLeft > 0 && JSON.stringify(v.widths) === "[182]");
+  check("H4 opened on the first tick not finished, it and the two before it in view", { anchorIndex: v.firstOpen, anchorInView: true, beforeInView: [true, true], oneWidth: [212] }, v,
+    v.anchorIndex === v.firstOpen && v.anchorIndex >= 0 && v.anchorInView && v.beforeInView.length === Math.min(2, v.anchorIndex) && v.beforeInView.every(Boolean) && v.scrollLeft > 0 && JSON.stringify(v.widths) === "[212]");
   const lefts = [...new Set(log.map((s) => s.left))];
   check("H5 no horizontal jump: one scrollLeft from the first visible frame to after hydration", { lefts: [v.scrollLeft], hydrated: true }, { lefts, samples: log.slice(0, 12) },
     lefts.length === 1 && lefts[0] === v.scrollLeft && log.some((s) => !s.hydrated) && log.some((s) => s.hydrated));
@@ -319,7 +315,7 @@ async function visit({ phone = false, country = "XX", tag }) {
 {
   const { context, page, view: v, log, feet: ft } = await visit({ phone: true, tag: "phone" });
   inputs.phone = { view: v, log, feet: ft };
-  checkFeet("phone 390", ft);
+  checkFeet("phone 390", ft, 172);
   const lefts = [...new Set(log.map((s) => s.left))];
   check("P1 phone 390: the anchored tick in view, no jump, no sideways page scroll", { anchorInView: true, lefts: 1, overflow: 0 }, { ...v, lefts },
     v.anchorIndex === v.firstOpen && v.anchorInView && lefts.length === 1 && v.overflow <= 0);

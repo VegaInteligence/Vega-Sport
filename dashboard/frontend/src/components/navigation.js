@@ -36,8 +36,18 @@ export const SECTIONS = [
     icon: "players",
     items: [
       link("players", "Tous les joueurs"),
-      { ...link("power-ranking"), icon: "ranking" },
       { ...link("player-ranking"), icon: "medal" },
+    ],
+  },
+  {
+    key: "power-ranking",
+    label: "Power Ranking",
+    icon: "ranking",
+    short: "Ranking",
+    items: [
+      { key: "power-clubs", path: page("power-ranking").path, query: { tab: "clubs" }, label: "Clubs", icon: "shield" },
+      { key: "power-players", path: page("power-ranking").path, query: { tab: "players" }, label: "Joueurs", icon: "players" },
+      { key: "power-nations", path: page("power-ranking").path, query: { tab: "nations" }, label: "Nations", icon: "flag" },
     ],
   },
   { ...link("matches"), key: "calendar", icon: "calendar" },
@@ -81,6 +91,18 @@ export function competitionHref(href, id) {
   return `${url.pathname}${url.search}`;
 }
 
+/** A menu item's destination, merging any item-specific query params (e.g. ?tab=nations). */
+export function itemHref(href, item) {
+  const base = href(item.path);
+  if (!item.query) return base;
+  const url = new URL(base, "https://vega.local");
+  for (const [key, value] of Object.entries(item.query)) {
+    if (value === "" || value == null) url.searchParams.delete(key);
+    else url.searchParams.set(key, value);
+  }
+  return `${url.pathname}${url.search}`;
+}
+
 const bare = (value = "") => value.replace(/\/+$/, "") || "/";
 const OWNER = {
   overview: "overview",
@@ -89,7 +111,7 @@ const OWNER = {
   clubs: "teams",
   nations: "teams",
   players: "players",
-  "power-ranking": "players",
+  "power-ranking": "power-ranking",
   "player-ranking": "players",
   matches: "calendar",
   calendar: "calendar",
@@ -110,6 +132,16 @@ export function currentPage(path) {
 }
 /** The section a path lights up. */
 export const currentSection = (path) => OWNER[currentPage(path)?.key];
-/** Whether a link points at the page shown. */
-export const isCurrent = (path, item) =>
-  bare(currentPage(path)?.path) === bare(item.path);
+/** Active Power Ranking tab from query params (default clubs; legacy ?role= -> players). */
+export function activePowerTab(searchParams) {
+  const raw = searchParams?.get?.("tab");
+  if (raw === "clubs" || raw === "players" || raw === "nations") return raw;
+  if (searchParams?.get?.("role")) return "players";
+  return "clubs";
+}
+/** Whether a link points at the page shown (matching ?tab= for Power Ranking tiles). */
+export function isCurrent(path, item, searchParams = null) {
+  if (bare(currentPage(path)?.path) !== bare(item.path)) return false;
+  if (item.query?.tab) return activePowerTab(searchParams) === item.query.tab;
+  return true;
+}

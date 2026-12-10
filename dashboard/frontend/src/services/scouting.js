@@ -237,6 +237,12 @@ export function rankMetric(profile, key, cohorts) {
   };
 }
 
+/** Display percentile oriented so higher is always better (inverts `lowerIsBetter` metrics). */
+export function displayMetricPercentile(key, rawPercentile) {
+  if (rawPercentile == null) return null;
+  return SCOUT_METRICS[key]?.lowerIsBetter ? 100 - rawPercentile : rawPercentile;
+}
+
 /** The cohort median exists independently of the selected player's coverage. */
 export function cohortMedianPercentiles(keys, profile, cohorts) {
   const cohort = cohorts.groups.get(profile.role?.group);

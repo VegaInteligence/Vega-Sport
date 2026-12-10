@@ -5,10 +5,14 @@ import { Card, Media, Skeleton } from "./UI.jsx";
 import { useResource } from "../services/resources.js";
 import { loadClubFacts } from "../services/club-facts.js";
 import { clubRoster, ROSTER_GROUPS } from "../services/club-roster.js";
-import { date, normalizeText, number } from "../services/format.js";
+import { normalizeText } from "../services/format.js";
 import StadiumDialog from "./StadiumDialog.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePositionBucket } from "../i18n/domain.js";
+import { formatShortDate } from "../i18n/formatters.js";
 
 export function ClubFacts({ club, matches, more = [] }) {
+  const { td, locale } = useI18n();
   const [stadiumOpen, setStadiumOpen] = useState(false);
   const finished = matches
     .filter((m) => m.status === "finished")
@@ -35,9 +39,9 @@ export function ClubFacts({ club, matches, more = [] }) {
     : null;
   const alias = wiki?.stadiumAlias;
   return (
-    <Card fold title="Le club en bref" className="club-facts-card">
+    <Card fold title={td("club.facts.title")} className="club-facts-card">
       {result.loading ? (
-        <Skeleton data-page-loading="" label="Chargement des informations du club…" />
+        <Skeleton data-page-loading="" label={td("club.facts.loading")} />
       ) : (
         <>
           <div className="club-facts-grid">
@@ -48,7 +52,9 @@ export function ClubFacts({ club, matches, more = [] }) {
                   href={photoCredit}
                   target="_blank"
                   rel="noreferrer"
-                  title={`Photo : ${[photo.author, photo.license].filter(Boolean).join(" · ")}`}
+                  title={td("club.facts.photoCredit", {
+                    credit: [photo.author, photo.license].filter(Boolean).join(" · "),
+                  })}
                 >
                   <Media
                     name={coach?.name || "?"}
@@ -64,19 +70,19 @@ export function ClubFacts({ club, matches, more = [] }) {
                 />
               )}
               <div className="club-fact-copy">
-                <span className="club-fact-label">Entraîneur</span>
-                <strong>{coach?.name || "Non renseigné"}</strong>
+                <span className="club-fact-label">{td("club.facts.coach")}</span>
+                <strong>{coach?.name || td("club.facts.notSpecifiedMasc")}</strong>
                 {!isWikiCoach && (
                   <small>
                     {coach
-                      ? `Observé le ${date(coach.date)}`
-                      : "Aucune donnée disponible"}
+                      ? td("club.facts.observedOn", { date: formatShortDate(coach.date, locale) })
+                      : td("club.facts.noData")}
                   </small>
                 )}
               </div>
             </div>
             <div className="club-fact">
-              <span className="club-fact-label">Stade</span>
+              <span className="club-fact-label">{td("club.facts.stadium")}</span>
               {stadium ? (
                 <button
                   type="button"
@@ -87,23 +93,25 @@ export function ClubFacts({ club, matches, more = [] }) {
                   <span aria-hidden="true"> ↗</span>
                 </button>
               ) : (
-                <strong>Non renseigné</strong>
+                <strong>{td("club.facts.notSpecifiedMasc")}</strong>
               )}
               {alias && normalizeText(alias) !== normalizeText(stadium) && (
-                <small>Également appelé {alias}</small>
+                <small>{td("club.facts.alsoCalled", { alias })}</small>
               )}
               {!wiki?.stadium && (
                 <small>
                   {stadium
-                    ? `Dernier match à domicile · ${date(value.observedStadium.date)}`
-                    : "Aucune donnée disponible"}
+                    ? td("club.facts.lastHomeMatch", {
+                        date: formatShortDate(value.observedStadium.date, locale),
+                      })
+                    : td("club.facts.noData")}
                 </small>
               )}
             </div>
             <div className="club-fact">
-              <span className="club-fact-label">Fondation</span>
-              <strong>{wiki?.founded || "Non renseignée"}</strong>
-              {!wiki?.founded && <small>Aucune donnée disponible</small>}
+              <span className="club-fact-label">{td("club.facts.founded")}</span>
+              <strong>{wiki?.founded || td("club.facts.notSpecifiedFem")}</strong>
+              {!wiki?.founded && <small>{td("club.facts.noData")}</small>}
             </div>
             {more.map((fact) => (
               <div key={fact.label} className="club-fact">
@@ -128,6 +136,7 @@ export function ClubFacts({ club, matches, more = [] }) {
 }
 
 export function ClubRoster({ clubId, appearances, href, season }) {
+  const { t, td, formatNumber } = useI18n();
   const groups = useMemo(
     () => clubRoster(appearances, clubId),
     [appearances, clubId],
@@ -138,27 +147,24 @@ export function ClubRoster({ clubId, appearances, href, season }) {
   );
   return (
     <Card
-      title="Joueurs"
+      title={td("club.roster.title")}
       action={
         <span className="club-roster-count">
-          {number(total)} joueurs · {season}
+          {td("club.roster.countSeason", { count: formatNumber(total), season })}
         </span>
       }
     >
-      <p className="club-roster-note">
-        Le poste indiqué est le dernier renseigné ; l’effectif affiché peut être
-        incomplet.
-      </p>
+      <p className="club-roster-note">{td("club.roster.note")}</p>
       {total ? (
         ROSTER_GROUPS.filter(([key]) => groups[key].length > 0).map(
-          ([key, label]) => (
+          ([key]) => (
             <section className="club-roster-section" key={key}>
               <h3>
-                {label} <span>{groups[key].length}</span>
+                {td(`club.roster.group.${key}`)} <span>{groups[key].length}</span>
               </h3>
               <div className="club-roster">
                 {groups[key].map(({ row, role }) => (
-                  <Link
+                  <Link prefetch={false}
                     className="roster-player"
                     key={row.playerId}
                     href={href("/joueurs/", { id: row.playerId })}
@@ -171,8 +177,12 @@ export function ClubRoster({ clubId, appearances, href, season }) {
                     <span>
                       <strong>{row.name}</strong>
                       <small>
-                        {role?.label || "Poste non renseigné"}
-                        {row.shirtNumber ? ` · n° ${row.shirtNumber}` : ""}
+                        {role?.label
+                          ? localizePositionBucket(role.label, t)
+                          : td("club.roleUnknown")}
+                        {row.shirtNumber
+                          ? ` · ${td("match.shirtNumber", { number: row.shirtNumber })}`
+                          : ""}
                       </small>
                     </span>
                   </Link>
@@ -182,7 +192,7 @@ export function ClubRoster({ clubId, appearances, href, season }) {
           ),
         )
       ) : (
-        <p>Aucun joueur disponible pour cette sélection.</p>
+        <p>{td("club.roster.empty")}</p>
       )}
     </Card>
   );

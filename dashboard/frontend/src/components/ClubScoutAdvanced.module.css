@@ -79,9 +79,10 @@
 }
 .nav {
   position: sticky;
-  top: calc(var(--header-h) + 16px);
+  top: calc(var(--nav-bottom, var(--header-h)) + 16px);
   display: grid;
   gap: 2px;
+  transition: top 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .nav a {
   display: flex;
@@ -123,7 +124,7 @@
 .section {
   display: grid;
   gap: 16px;
-  scroll-margin-top: calc(var(--header-h) + 16px);
+  scroll-margin-top: calc(var(--nav-bottom, var(--header-h)) + 16px);
 }
 .sectionHead {
   display: flex;

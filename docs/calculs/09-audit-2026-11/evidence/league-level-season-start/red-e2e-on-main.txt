@@ -1,0 +1,16 @@
+test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs (test_lot0_schema_and_league_v41.Lot0LivePgE2ETest.test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs)
+L0-8 through refresh_elo and the API views: four clubs play the league's 2021 season, two of them its only ... FAIL
+
+======================================================================
+FAIL: test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs (test_lot0_schema_and_league_v41.Lot0LivePgE2ETest.test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs)
+L0-8 through refresh_elo and the API views: four clubs play the league's 2021 season, two of them its only
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "backend/tests/test_lot0_schema_and_league_v41.py", line 452, in test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs
+    self.assertEqual(teams, 4)
+AssertionError: 2 != 4
+
+----------------------------------------------------------------------
+Ran 1 test in 0.270s
+
+FAILED (failures=1)

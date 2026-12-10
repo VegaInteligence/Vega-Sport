@@ -68,6 +68,7 @@ const render = (component, props) => renderToStaticMarkup(h(component, props));
 async function cupComponent(value = { matches: [] }) {
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => h("section", null, children), Media: () => null, Pager: () => null,
       Segments: ({ label, items }) => h("div", { "aria-label": label }, items.map(([id, text]) => h("button", { key: id, "data-view": id }, text))),
       AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => h("p", null, children) },
@@ -75,7 +76,7 @@ async function cupComponent(value = { matches: [] }) {
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./EditionHeader.jsx": editionHeaderStub(React),
     "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => React.createElement("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
     "../services/worldcup-matches.js": { useWorldCupIndex: () => ({}), withWorldCupKeys: (matches) => matches },
     "../services/national-flags.js": nationalFlags,
     "../services/trophy-art.js": trophies,
@@ -98,9 +99,12 @@ async function cupComponent(value = { matches: [] }) {
   const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
   const compiled = babel.transformSync(fs.readFileSync(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
+  const { resolveI18nStub } = await import("./support/render-component.mjs");
   vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => {
-    if (!(name in stubs)) throw Error("Unexpected import " + name);
-    return stubs[name];
+    if (name in stubs) return stubs[name];
+    const i18n = resolveI18nStub(name);
+    if (i18n) return i18n;
+    throw Error("Unexpected import " + name);
   }, mod, mod.exports);
   return mod.exports;
 }

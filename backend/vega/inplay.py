@@ -35,9 +35,13 @@ from math import log
 
 from .forecast import poisson, rates, tau
 
-MODEL_VERSION = "inplay-v2"
+MODEL_VERSION = "inplay-v3"
 QUARTERS = 6  # quarter-hours of the regular time
 ADDED = 8.0  # minutes of added time over which the goals scored after the 90th are spread
+STOPPAGE_MIX = ((2, 0.15), (4, 0.35), (6, 0.35), (8, 0.15))  # random stoppage-time distribution
+EXPECTED_STOPPAGE = sum(m * w for m, w in STOPPAGE_MIX)  # 5.0 min: preserves total stoppage goal mass profile[6]
+CTMC_MAX_DIFF = 8  # score-difference state truncation [-8, +8]
+CTMC_SUBSTEPS = 2  # substeps per 1-minute integration step (guarantees exact positivity & unit sum)
 MIN_FIT = 500  # matches with a full goal timeline, below which no model is fitted
 MAX_RED = 2  # dismissals a side's factor counts
 STATE_FROM = 60  # the minute from which the score changes the rates
@@ -47,6 +51,19 @@ STATE_MIN_CASES = 500  # match-minutes with a side ahead, below which the two fa
 STATE_TILTS = [step / 40 for step in range(17)]  # 0 to 0.4 by 0.025: the tilts tried
 STATE_REFIT = 1.1  # the base holds this many times the matches of the factors' last fit: fit them again
 EXTRA_SHARE = 1 / 3  # extra time's share of a match's goals: its 30 minutes at the mean rate (an assumption, not fitted)
+
+
+def normalize_clock(minute, added=0, period=None):
+    """Normalize provider event clock to (regulation minute, added minutes).
+    Opta stores first-half stoppage as (period='first_half', minute=47, added=0)
+    and second-half stoppage as (period='second_half', minute=94, added=0)."""
+    m = int(minute)
+    a = int(added or 0)
+    if period == "first_half" and m > 45:
+        return 45, a + (m - 45)
+    if period == "second_half" and m > 90:
+        return 90, a + (m - 90)
+    return m, a
 
 
 def band(minute, added=0):
@@ -64,7 +81,8 @@ def remaining(profile, minute, added=0):
     the 90th minute. Within a quarter-hour the goals are spread evenly."""
     tail = profile[QUARTERS]
     if minute >= 90:
-        return tail * max(0.0, 1.0 - min(float(added or 0), ADDED) / ADDED)
+        over = float(added or 0) + max(0.0, float(minute) - 90.0)
+        return tail * max(0.0, 1.0 - min(over, ADDED) / ADDED)
     clock = max(0.0, float(minute))
     index = min(QUARTERS - 1, int(clock // 15))
     inside = profile[index] * (1.0 - (clock - 15 * index) / 15)
@@ -123,14 +141,109 @@ def outcome(rate_home, rate_away, share, score_home, score_away, reds_home, reds
     return (home / total, draw / total, away / total) if total > 0 else (1 / 3, 1 / 3, 1 / 3)
 
 
+def _minute_share(profile, minute):
+    """Share of match goals scored during 1-minute interval [minute, minute + 1).
+    Dividing stoppage share by EXPECTED_STOPPAGE preserves exact expected stoppage goal mass."""
+    if minute < 90:
+        band_idx = min(QUARTERS - 1, max(0, minute // 15))
+        return profile[band_idx] / 15.0
+    return profile[QUARTERS] / EXPECTED_STOPPAGE
+
+
+def _ctmc_propagate(rate_home, rate_away, start_min, end_min, score_diff, reds_home, reds_away, model):
+    """Propagate exact score-difference distribution p[d + D] over d in [-D, +D] from start_min to end_min
+    with state-dependent scoring intensities (ahead/behind apply dynamically whenever d != 0 and m >= STATE_FROM)."""
+    d_max = CTMC_MAX_DIFF
+    size = 2 * d_max + 1
+    p = [0.0] * size
+    clamped = max(-d_max, min(d_max, int(score_diff)))
+    p[clamped + d_max] = 1.0
+    fh, fa = factors(reds_home, reds_away, model["down"], model["up"])
+    ahead = float(model.get("ahead", 1.0))
+    behind = float(model.get("behind", 1.0))
+    profile = model["profile"]
+    for m in range(int(start_min), int(end_min)):
+        ds = _minute_share(profile, m)
+        if ds <= 0.0:
+            continue
+        dt_share = ds / CTMC_SUBSTEPS
+        late = m >= STATE_FROM
+        for _ in range(CTMC_SUBSTEPS):
+            nxt = [0.0] * size
+            for idx, mass in enumerate(p):
+                if mass == 0.0:
+                    continue
+                d = idx - d_max
+                if not late or d == 0:
+                    sh, sa = 1.0, 1.0
+                elif d > 0:
+                    sh, sa = ahead, behind
+                else:
+                    sh, sa = behind, ahead
+                ph = min(0.45, max(0.0, rate_home * fh * sh * dt_share))
+                pa = min(0.45, max(0.0, rate_away * fa * sa * dt_share))
+                stay = max(0.0, 1.0 - ph - pa)
+                nxt[idx] += mass * stay
+                nxt[min(size - 1, idx + 1)] += mass * ph
+                nxt[max(0, idx - 1)] += mass * pa
+            p = nxt
+    win = sum(p[idx] for idx in range(d_max + 1, size))
+    draw = p[d_max]
+    loss = sum(p[idx] for idx in range(0, d_max))
+    total = win + draw + loss
+    return (win / total, draw / total, loss / total) if total > 0.0 else (1 / 3, 1 / 3, 1 / 3)
+
+
+def ctmc_outcome(rate_home, rate_away, minute, score_home, score_away, reds_home, reds_away, model, added=0):
+    """1-minute CTMC win/draw/loss probabilities over (score_diff, red_diff) with state-dependent
+    rates and stochastic stoppage-time mixture STOPPAGE_MIX."""
+    diff = int(score_home) - int(score_away)
+    m_now = max(0, int(minute))
+    add_now = max(0, int(added or 0))
+    if m_now >= 90:
+        # Remaining stoppage time conditioned on match still live at 90 + add_now
+        remaining_mix = [(stop, w) for stop, w in STOPPAGE_MIX if stop > add_now]
+        if not remaining_mix:
+            return (1.0, 0.0, 0.0) if diff > 0 else (0.0, 1.0, 0.0) if diff == 0 else (0.0, 0.0, 1.0)
+        w_tot = sum(w for _, w in remaining_mix)
+        hw = dw = aw = 0.0
+        for stop, w in remaining_mix:
+            h, d, a = _ctmc_propagate(rate_home, rate_away, 90 + add_now, 90 + stop, diff, reds_home, reds_away, model)
+            hw += (w / w_tot) * h
+            dw += (w / w_tot) * d
+            aw += (w / w_tot) * a
+        return hw, dw, aw
+    hw = dw = aw = 0.0
+    for stop, w in STOPPAGE_MIX:
+        h, d, a = _ctmc_propagate(rate_home, rate_away, m_now, 90 + stop, diff, reds_home, reds_away, model)
+        hw += w * h
+        dw += w * d
+        aw += w * a
+    return hw, dw, aw
+
+
+def ctmc_timeline(rate_home, rate_away, events, model, last=90):
+    """Minute-by-minute CTMC win/draw/loss timeline from minute 0 to `last`."""
+    points, state, index = [], [0, 0, 0, 0], 0
+    ordered = sorted(events, key=lambda e: (min(int(e[0]), last), e[1] or 0))
+    for minute in range(0, last + 1):
+        while index < len(ordered) and min(int(ordered[index][0]), last) <= minute:
+            _, _, kind, side = ordered[index]
+            state[(0 if kind == "goal" else 2) + (0 if side == "home" else 1)] += 1
+            index += 1
+        h, d, a = ctmc_outcome(rate_home, rate_away, minute, state[0], state[1], state[2], state[3], model, added=0 if minute < 90 else int(ADDED))
+        points.append((minute, h, d, a, state[0], state[1]))
+    return points
+
+
 def timeline(rate_home, rate_away, events, model, rho=0.0, last=90, extra=False):
     """The three probabilities at each minute from 0 to `last`. `events`: goals and reds in
     order, each (minute, added, kind, side) with kind "goal" or "red" and side "home" or
-    "away". An event of minute m counts from minute m on (an event past `last` at `last`).
-    `extra`: the match went to extra time, `last` then up to 120 (see the module's note).
-    Returns [(minute, home, draw, away, score_home, score_away)]."""
+    "away". Routes regulation time through CTMC (`ctmc_outcome`) when `model["version"] == MODEL_VERSION`,
+    preserving legacy Poisson `outcome()` for v2 and extra-time segments."""
     points, state, index = [], [0, 0, 0, 0], 0  # score home, score away, reds home, reds away
     ordered = sorted(events, key=lambda e: (min(int(e[0]), last), e[1] or 0))
+    use_ctmc = isinstance(model, dict) and model.get("version") == MODEL_VERSION
     for minute in range(0, last + 1):
         while index < len(ordered) and min(int(ordered[index][0]), last) <= minute:
             _, _, kind, side = ordered[index]
@@ -138,17 +251,22 @@ def timeline(rate_home, rate_away, events, model, rho=0.0, last=90, extra=False)
             index += 1
         if extra and minute > 90:
             share = late = extra_remaining(minute)
-            correction = 0.0
+            probs = outcome(rate_home, rate_away, share, state[0], state[1], state[2], state[3], model, 0.0, late)
+        elif use_ctmc:
+            probs = ctmc_outcome(rate_home, rate_away, minute, state[0], state[1], state[2], state[3], model, added=0 if minute < 90 else int(ADDED))
         else:
-            share, late, correction = remaining(model["profile"], minute, 0), late_share(model["profile"], minute, 0), rho
-        points.append((minute, *outcome(rate_home, rate_away, share, state[0], state[1], state[2], state[3], model, correction, late), state[0], state[1]))
+            share, late = remaining(model["profile"], minute, 0), late_share(model["profile"], minute, 0)
+            probs = outcome(rate_home, rate_away, share, state[0], state[1], state[2], state[3], model, rho, late)
+        points.append((minute, *probs, state[0], state[1]))
     return points
 
 
 def fit_state(matches, model, rho=0.0):
     """(AHEAD, BEHIND) = (1 − t, 1 + t) for the tilt t of STATE_TILTS that makes the results
     of `matches` the most likely, read at STATE_MINUTES with the score and the dismissals
-    of that minute; (1, 1) when fewer than STATE_MIN_CASES match-minutes have a side ahead."""
+    of that minute; (1, 1) when fewer than STATE_MIN_CASES match-minutes have a side ahead.
+    Uses `ctmc_outcome` when `model["version"] == MODEL_VERSION` (with state memoization)."""
+    use_ctmc = isinstance(model, dict) and model.get("version") == MODEL_VERSION
     cases = []
     for rate_home, rate_away, events in matches[::max(1, len(matches) // STATE_SAMPLE)]:
         final = [sum(1 for _, _, kind, side in events if kind == "goal" and side == name) for name in ("home", "away")]
@@ -159,13 +277,24 @@ def fit_state(matches, model, rho=0.0):
                 if min(int(at), 90) <= minute:
                     state[(0 if kind == "goal" else 2) + (0 if side == "home" else 1)] += 1
             if state[0] != state[1]:
-                cases.append((rate_home, rate_away, remaining(model["profile"], minute, 0), *state, result))
+                cases.append((rate_home, rate_away, minute, remaining(model["profile"], minute, 0), *state, result))
     if len(cases) < STATE_MIN_CASES:
         return 1.0, 1.0
 
     def loss(ahead, behind):
-        trial = {"down": model["down"], "up": model["up"], "ahead": ahead, "behind": behind}
-        return -sum(log(max(outcome(rh, ra, share, a, b, c, d, trial, rho)[result], 1e-9)) for rh, ra, share, a, b, c, d, result in cases)
+        trial = {"profile": model["profile"], "down": model["down"], "up": model["up"], "ahead": ahead, "behind": behind}
+        if use_ctmc:
+            cache = {}
+            total = 0.0
+            for rh, ra, minute, _, a, b, c, d, result in cases:
+                key = (round(rh, 2), round(ra, 2), minute, a - b, c, d)
+                probs = cache.get(key)
+                if probs is None:
+                    probs = ctmc_outcome(key[0], key[1], minute, a, b, c, d, trial)
+                    cache[key] = probs
+                total -= log(max(probs[result], 1e-9))
+            return total
+        return -sum(log(max(outcome(rh, ra, share, a, b, c, d, trial, rho)[result], 1e-9)) for rh, ra, _, share, a, b, c, d, result in cases)
 
     tilt = min(STATE_TILTS, key=lambda t: (loss(1 - t, 1 + t), t))
     return round(1 - tilt, 4), round(1 + tilt, 4)
@@ -200,7 +329,7 @@ def fit(matches, rho=0.0, state=None):
         reds = [0, 0]
         clock = (0, 0)
         for minute, added, kind, side in ordered + [(90, ADDED, "end", "home")]:
-            spent = remaining(profile, *clock) - remaining(profile, minute, added)
+            spent = max(0.0, remaining(profile, *clock) - remaining(profile, minute, added))
             gap = reds[0] - reds[1]
             if abs(gap) <= 1 and max(reds) <= 1:
                 keys = ("level", "level") if gap == 0 else ("down", "up") if gap == 1 else ("up", "down")
@@ -218,7 +347,7 @@ def fit(matches, rho=0.0, state=None):
         # Too few goals after a red card to measure anything: no effect assumed.
         return (scored / expected) / base if expected > 0 and scored >= 30 and base > 0 else 1.0
 
-    model = {"profile": profile, "down": ratio("down"), "up": ratio("up"), "matches": len(matches), "goals": goals, "red_matches": red_matches}
+    model = {"version": MODEL_VERSION, "profile": profile, "down": ratio("down"), "up": ratio("up"), "matches": len(matches), "goals": goals, "red_matches": red_matches}
     if state is None:
         model["ahead"], model["behind"] = fit_state(matches, model, rho)
         model["state_matches"] = len(matches)
@@ -228,27 +357,55 @@ def fit(matches, rho=0.0, state=None):
 
 
 # The finished club matches the forecast is fitted on (forecast.FITTED), with the home club.
+# Uses 90-minute regulation score when available and deterministic ORDER BY m.id for fit_state sampling.
 MATCHES = """
-SELECT m.id, eh.elo_before, ea.elo_before, coalesce(m.is_neutral, false), m.home_score, m.away_score, m.home_team_id
+SELECT m.id, eh.elo_before, ea.elo_before, coalesce(m.is_neutral, false),
+  coalesce(m.home_score_90, m.home_score), coalesce(m.away_score_90, m.away_score), m.home_team_id
 FROM core.matches m
 JOIN agg.team_elo eh ON eh.match_id = m.id AND eh.team_id = m.home_team_id
 JOIN agg.team_elo ea ON ea.match_id = m.id AND ea.team_id = m.away_team_id
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
 JOIN core.teams th ON th.id = m.home_team_id AND th.is_national IS NOT TRUE
-WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL"""
+WHERE m.status = 'finished' AND coalesce(m.home_score_90, m.home_score) IS NOT NULL AND coalesce(m.away_score_90, m.away_score) IS NOT NULL
+ORDER BY m.id"""
 EVENTS = """
-SELECT e.match_id, e.minute, coalesce(e.minute_added, 0), e.event_type::text, e.team_id
+SELECT e.match_id, e.minute, coalesce(e.minute_added, 0), e.event_type::text, e.team_id, e.player_id, e.period::text
 FROM core.match_events e
-WHERE e.event_type IN ('goal', 'red_card') AND e.minute IS NOT NULL
+WHERE e.event_type IN ('goal', 'red_card', 'second_yellow') AND e.minute IS NOT NULL
+  AND e.period IS DISTINCT FROM 'penalties' AND e.period IS DISTINCT FROM 'extra_time'
 ORDER BY e.match_id, e.seq"""
 
 
 def match_events(rows, home, home_score, away_score):
     """A match's goals and reds as `timeline` reads them, or None when the goal events do
-    not give its score. `rows`: [(minute, added, type, team)]; a goal counts for the team
-    its event is credited to (the running score the source writes on a goal is the score
-    before it in some matches and after it in others, so it is not read)."""
-    out = [(minute, added, "goal" if kind == "goal" else "red", "home" if team == home else "away") for minute, added, kind, team in rows]
+    not give its score. `rows`: [(minute, added, type, team)] or [(minute, added, type, team, player_id, period)];
+    a goal counts for the team its event is credited to; companion second_yellow + red_card dismissals for
+    the same player (or same team+clock when player is NULL) are deduplicated to one dismissal."""
+    out = []
+    dismissed_players = set()
+    dismissed_slots = set()
+    for row in rows:
+        if len(row) >= 6:
+            minute, added, kind, team, player_id, period = row[:6]
+        else:
+            minute, added, kind, team = row[:4]
+            player_id, period = None, None
+        m, a = normalize_clock(minute, added, period)
+        side = "home" if team == home else "away"
+        if kind == "goal":
+            out.append((m, a, "goal", side))
+        elif kind in ("red_card", "second_yellow", "red"):
+            if player_id is not None:
+                key = (team, player_id)
+                if key in dismissed_players:
+                    continue
+                dismissed_players.add(key)
+            else:
+                slot = (team, m, a)
+                if slot in dismissed_slots:
+                    continue
+                dismissed_slots.add(slot)
+            out.append((m, a, "red", side))
     scored = sum(1 for _, _, kind, side in out if kind == "goal" and side == "home")
     conceded = sum(1 for _, _, kind, side in out if kind == "goal" and side == "away")
     return out if (scored, conceded) == (home_score, away_score) else None
@@ -268,8 +425,8 @@ def refresh(conn):
         return 0
     forecast_model = {"home": (coefficients[0], coefficients[1]), "away": (coefficients[2], coefficients[3])}
     by_match = defaultdict(list)
-    for match, minute, added, kind, team in conn.execute(EVENTS).fetchall():
-        by_match[match].append((minute, added, kind, team))
+    for match, minute, added, kind, team, player_id, period in conn.execute(EVENTS).fetchall():
+        by_match[match].append((minute, added, kind, team, player_id, period))
     matches = []
     for match, elo_home, elo_away, neutral, home_score, away_score, home in conn.execute(MATCHES).fetchall():
         events = match_events(by_match.get(match, []), home, home_score, away_score)

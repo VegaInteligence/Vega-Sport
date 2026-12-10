@@ -20,9 +20,16 @@ class EloTest(unittest.TestCase):
         rows = list(power.elo_updates([(1, 2025, None, "A", "B", 2, 0, False)]))
         (_, a, _, _, before_a, after_a, ea, ra), (_, b, _, _, before_b, after_b, eb, rb) = rows
         self.assertEqual((a, b, ra, rb, before_a, before_b), ("A", "B", 1.0, 0.0, 1500, 1500))
-        self.assertAlmostEqual(after_a, 1500 + 20 * (1 - ea))
+        from vega import elo_v2
+
+        wm = elo_v2.normalized_margin_multiplier(
+            2, power.ELO_HOME, lam=elo_v2.CLUB_MARGIN_LAM, a=elo_v2.CLUB_MARGIN_A, b=elo_v2.CLUB_MARGIN_B
+        )
+        self.assertAlmostEqual(after_a, 1500 + 20 * wm * (1 - ea))
         self.assertAlmostEqual(after_a + after_b, 3000)  # what one side wins, the other loses
         self.assertAlmostEqual(ea + eb, 1)
+        legacy = list(power.elo_updates([(1, 2025, None, "A", "B", 2, 0, False)], margin=False, pooled_home=False))
+        self.assertAlmostEqual(legacy[0][5], 1500 + 20 * (1 - ea))
 
     def test_strength_before_the_match_is_the_context(self):
         rows = list(power.elo_updates([(1, 2025, None, "A", "B", 1, 0, True), (2, 2025, None, "B", "A", 1, 1, True)]))
@@ -72,11 +79,17 @@ class StakesTest(unittest.TestCase):
         self.assertEqual(s(None, "open-matchday:ENG_1_premier-league:2026/2027", "regular", "7"), 1.0)
 
     def test_a_match_moves_the_strengths_by_its_stakes(self):
+        from vega import elo_v2
+
         matches = [(1, 2025, None, "A", "B", 1, 0, True), (2, 2025, None, "C", "D", 1, 0, True)]
         rows = list(power.elo_updates(matches, weights={2: 1.3225}))
         plain, staked = rows[0][5] - rows[0][4], rows[2][5] - rows[2][4]
-        self.assertAlmostEqual(plain, 10.0)  # K 20, level teams on neutral ground
-        self.assertAlmostEqual(staked, 13.225)
+        wm1 = elo_v2.normalized_margin_multiplier(
+            1, 0.0, lam=elo_v2.CLUB_MARGIN_LAM, a=elo_v2.CLUB_MARGIN_A, b=elo_v2.CLUB_MARGIN_B
+        )
+        self.assertAlmostEqual(plain, 10.0 * wm1)  # K 20 × normalized 1-goal multiplier, level teams on neutral ground
+        self.assertAlmostEqual(staked, 13.225 * wm1)
+        self.assertAlmostEqual(staked / plain, 1.3225, places=9)
         self.assertAlmostEqual(rows[2][5] + rows[3][5], 3000)  # still zero-sum
         # The leagues' levels read the same weighted Elo: with no match between the two leagues, each holds its prior.
         levels = power.league_model(matches, {"A": 1, "B": 1, "C": 2, "D": 2}, weights={2: 1.3225})[0]

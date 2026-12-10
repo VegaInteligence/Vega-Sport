@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from vega import models
 from vega.models import half_up
+from template_base import fresh
 
 try:
     import psycopg
@@ -53,11 +54,9 @@ class ModelsTest(unittest.TestCase):
         if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_models_test":
             raise RuntimeError("dedicated local models DB required")
         from vega.calculator import refresh_competition_season
-        from vega.store import Store, connect_local, migrate
+        from vega.store import Store
 
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        cls.db = fresh(DSN)
         with cls.db.transaction():
             Store(cls.db).season("2025/2026")
         cls.facts = cls.build()
@@ -256,11 +255,11 @@ class ModelsTest(unittest.TestCase):
 
         x = self.db.execute
         run, version, reference, players, settings, measured = self.level_run()
-        self.assertEqual((version, players), ("score-vega-v9.1", 88))
+        self.assertEqual((version, players), ("score-vega-v11", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
-        self.assertEqual({k: settings[k] for k in ("psi", "e", "e_starts", "goal", "keeper_lambda", "defence_bound", "scale", "previous_weight", "acquired_minutes")},
-                         {"psi": 10.0, "e": level.E, "e_starts": level.E_STARTS, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0, "scale": 36.0,
-                          "previous_weight": 0.5, "acquired_minutes": 450})
+        self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
+                         {"psi": 5.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 4.0,
+                          "block_bound": 4.0, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
         self.assertEqual((settings["keeper_measured_share"], settings["position_offsets"]), (0.5, {"men": {"full_back": -1.05}}))
         self.assertEqual(settings, level.SETTINGS)
         self.assertEqual(set(measured["lam"]), set(level.OUTFIELD))
@@ -287,23 +286,18 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*), bool_and(measured) FROM agg.player_level WHERE season_id = 2025"), (88, True))
         self.assertEqual(self.one("SELECT count(*), bool_and(measured) FROM api.player_levels WHERE season_id = 2025"), (88, True))
         self.assertTrue({r[1] for r in rows} <= set(level.POSITIONS))
-        # The parts add up; everybody started every match, so starting separates nobody.
+        # The parts add up; everybody started every match, so position-centered starts is 0.0.
+        extra = {p: (lg, dom) for p, lg, dom in x("SELECT player_id, league_level, dominance FROM agg.player_level WHERE season_id = 2025").fetchall()}
         for r in rows:
+            lg_c, dom_c = extra[r[0]]
             self.assertAlmostEqual(r[8], r[9] + r[10], places=3)
             self.assertAlmostEqual(r[7], r[8] + r[11], places=3)
-            self.assertEqual((r[12], round(r[10], 4)), (1.0, 0.0))
-        # The club: ψ × the club's Elo before its matches, above the mean of the year, in units of 400.
-        elo = defaultdict(list)
-        for team, before in x("SELECT team_id, elo_before FROM agg.team_elo WHERE season_id = 2025").fetchall():
-            elo[team].append(before)
-        centre = sum(sum(v) for v in elo.values()) / sum(len(v) for v in elo.values())
+            self.assertEqual(r[12], 1.0)
+            self.assertAlmostEqual(r[10], level.start_share_prior(1.0, lg_c, pos_mean_z=level._start_z(1.0)), places=3)
+            self.assertAlmostEqual(r[11], level.club_prior(r[1], lg_c, dom_c), places=3)
+        # The score: one curve around fixed inter-season anchor SCORE_ANCHOR = 0.0; the rank is the level's, the position's rank too.
         for r in rows:
-            self.assertAlmostEqual(r[11], level.PSI * (sum(elo[r[2]]) / len(elo[r[2]]) - centre) / 400, places=3)
-        # The score: one curve around the median level; the rank is the level's, the position's rank too.
-        ordered = sorted(r[7] for r in rows)
-        median = ordered[len(ordered) // 2]
-        for r in rows:
-            self.assertAlmostEqual(r[13], 100 / (1 + 10 ** (-(r[7] - median) / 36)), places=2)
+            self.assertAlmostEqual(r[13], 100 / (1 + 10 ** (-(r[7] - level.SCORE_ANCHOR) / 36)), places=2)
             self.assertTrue(0 <= r[13] <= 100)
         self.assertEqual([r[14] for r in rows], list(range(1, 89)))
         self.assertEqual([r[7] for r in rows], sorted((r[7] for r in rows), reverse=True))
@@ -313,10 +307,10 @@ class ModelsTest(unittest.TestCase):
         # mean by the minutes, its value their sum at the position's prices; the blocks are the value above
         # the position's mean.
         blocks = level.BLOCKS
-        cells = {(p, position): (minutes, block_minutes, sums, keeper_minutes, prevented) for p, position, minutes, *rest in x(
+        cells = {(p, position): (minutes, block_minutes, sums, keeper_minutes, prevented, comp) for p, position, minutes, *rest in x(
             f"""SELECT player_id, position, minutes, {', '.join(b + '_minutes' for b in blocks)}, {', '.join(b + '_sum' for b in blocks)},
-                       keeper_minutes, goals_prevented FROM agg.player_level_cells WHERE season_id = 2025""").fetchall()
-            for block_minutes, sums, keeper_minutes, prevented in [(rest[:5], rest[5:10], rest[10], rest[11])]}
+                       keeper_minutes, goals_prevented, components FROM agg.player_level_cells WHERE season_id = 2025""").fetchall()
+            for block_minutes, sums, keeper_minutes, prevented, comp in [(rest[:5], rest[5:10], rest[10], rest[11], rest[12])]}
         self.assertEqual(len(cells), 88)
         positions = x(f"""SELECT player_id, position, acquired, minutes, minutes_two_seasons, share, value, level, {', '.join(blocks)}
                           FROM agg.player_level_positions WHERE season_id = 2025""").fetchall()
@@ -328,34 +322,50 @@ class ModelsTest(unittest.TestCase):
             cell = cells[(player, position)]
             self.assertEqual(cell[0], 1260)
             if position == "goalkeeper":
-                prevented = float(self.one("SELECT sum(goals_prevented) FROM core.player_match_stats WHERE season_id = 2025 AND player_id = %s", player)[0])
-                self.assertAlmostEqual(cell[4], prevented, places=3)
-                self.assertAlmostEqual(value, level.GOAL * 90 * prevented / (1260 + level.KEEPER_LAMBDA), places=3)
+                kexp = (cell[5] or {}).get("keeper_exposure")
+                self.assertIsNotNone(kexp)
+                r_gp_sum, q_sum, q_ref_sum, k_mins = kexp
+                self.assertAlmostEqual(cell[4], r_gp_sum, places=3)
+                q0 = q_ref_sum / (k_mins / 90.0)
+                prior_q = q0 * (level.KEEPER_LAMBDA / 90.0)
+                self.assertAlmostEqual(value, level.GOAL * q0 * r_gp_sum / (q_sum + prior_q), places=3)
                 self.assertEqual(talents, [None] * 5)
                 continue
-            expected = 0.0
             for b, name in enumerate(blocks):
                 self.assertTrue(0 <= cell[1][b] <= 1260)  # the minutes of the matches that measure the block
                 if not cell[1][b]:
                     self.assertAlmostEqual(talents[b], 0.0, places=5)  # nothing seen: the position's mean
                     continue
-                talent = 90 * cell[2][b] / measured["sd"][position][b] / (cell[1][b] + measured["lam"][position][b])
-                if name == "defence":
-                    talent = max(-2.0, min(2.0, talent))
-                self.assertAlmostEqual(talents[b], talent, places=3)
-                expected += measured["prices"][position][b] * talent
+                bound = level.DEFENCE_BOUND if name == "defence" else level.BLOCK_BOUND
+                self.assertTrue(-bound - 1e-6 <= talents[b] <= bound + 1e-6)
+            corr_r = (measured.get("block_corr") or {}).get("men", {}).get(position)
+            expected = level._apply_block_covariance(talents, measured["prices"][position], corr_r)
             self.assertAlmostEqual(value, expected, places=2)
         mean = {position: sum(values) / len(values) for position, values in by_position.items()}
         of = {r[0]: r for r in rows}
         # 54h: the men's full-backs are centred 1.05 under their mean, the other positions on theirs.
         offset = {"full_back": -1.05}
         self.assertEqual(sum(position == "full_back" for _, position, *_ in positions), 8)  # one per club (slot 32)
+        ks = measured.get("keeper_scale")
+        k_scale = float(ks.get("men", 1.0)) if isinstance(ks, dict) else float(ks if ks is not None else 1.0)
+        from vega import unified_engine as ue
+
+        lg_levels = dict(x("SELECT competition_id, level FROM agg.league_levels WHERE level IS NOT NULL").fetchall())
+        # Synthetic base holds one domestic league at ~1500 Elo -> asymmetric tau(league_elo) discounts positive excess only.
+        synth_tau = ue.league_translation(float(next(iter(lg_levels.values())))) if lg_levels else 1.0
         for player, position, _, _, _, _, value, own_level, *_ in positions:
-            self.assertAlmostEqual(of[player][9], value - mean[position] + offset.get(position, 0.0), places=3)
+            scale = k_scale if position == "goalkeeper" else 1.0
+            raw = (value - mean[position]) * scale
+            expected_blk = synth_tau * max(raw, 0.0) + min(raw, 0.0) + offset.get(position, 0.0)
+            self.assertAlmostEqual(of[player][9], expected_blk, places=3)
             self.assertAlmostEqual(own_level, of[player][7], places=3)  # one position: its level is the player's
         for position in by_position:
             held = [of[player][9] for player, at, *_ in positions if at == position]
-            self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0), places=3)
+            # Asymmetric tau <= 1 discounts positive excess while keeping negative excess at 1.0 -> mean <= positional offset.
+            if synth_tau >= 0.9999:
+                self.assertAlmostEqual(sum(held) / len(held), offset.get(position, 0.0), places=3)
+            else:
+                self.assertLessEqual(sum(held) / len(held), offset.get(position, 0.0) + 1e-3)
         # An attacking position's blocks are centred on the year: their sums over its players are nil.
         for position in set(level.ATTACK) & set(by_position):
             for b in range(5):
@@ -490,8 +500,8 @@ class ModelsTest(unittest.TestCase):
                  VALUES (2024, %s, %s, 1, 900, 900, 900, 900, 900, 900, 0, 0, 0, 10, 0, 0, 0, %s)""", (player, position, previous))
             self.assertEqual(power.refresh_players(self.db, 2025), 88)
             self.assertEqual(power.stale_rankings(self.db), [])  # 2024 has no published ranking: nothing asks for its level
-            self.assertEqual(self.level_run()[1], "score-vega-v9.1")
-            self.assertEqual(level.LEVEL_VERSION, "score-vega-v9.1")
+            self.assertEqual(self.level_run()[1], "score-vega-v11")
+            self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
             self.assertEqual(self.one("SELECT minutes_two_seasons FROM agg.player_level_positions WHERE season_id = 2025 AND player_id = %s", player)[0], 1260)
             self.assertEqual(x(levels).fetchall(), kept)
         finally:
@@ -796,11 +806,181 @@ class ModelsTest(unittest.TestCase):
             # The reads.
             self.assertEqual(self.one("SELECT count(*) FROM api.match_forecasts WHERE match_key = 9100")[0], 1)
             self.assertEqual(self.one("SELECT count(*) FROM api.season_projections WHERE competition_season_id = 1")[0], 8)
+            # PR #248: the replays the site prints beside the projection are the replays run, 10 000; each share it
+            # publishes is a whole number of them, not all of them a whole number of 1 000.
+            self.assertEqual(x("SELECT DISTINCT simulations FROM api.season_projections WHERE competition_season_id = 1").fetchall(), [(10_000,)])
+            shares = [p for (p,) in x("SELECT probability FROM api.season_projection_places WHERE competition_season_id = 1").fetchall()]
+            self.assertTrue(all(abs(p * 10_000 - round(p * 10_000)) < 1e-6 for p in shares))
+            self.assertTrue(any(abs(p * 1_000 - round(p * 1_000)) > 1e-6 for p in shares))
         finally:
             forecast.MIN_FIT = minimum
         # Too few matches to fit a model: nothing is forecast, and what was is gone.
         self.assertEqual(forecast.refresh(self.db, 2025), (0, 0))
         self.assertEqual(self.one("SELECT (SELECT count(*) FROM agg.match_forecasts), (SELECT count(*) FROM agg.season_projections)"), (0, 0))
+
+    def test_zzzz_probable_lineup_shift_is_applied_without_double_counting_form(self):
+        # Regression: forecast.refresh() used to call non-existent lineup.own_rate() whenever
+        # agg.match_probable_lineups had rows for the season, crashing 2026/2027 projections.
+        from vega import forecast, lineup, power
+
+        x = self.db.execute
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,kickoff_at)
+             VALUES (9109,1,2025,'pitchapi','not_started',1,2, now() + interval '2 days')""")
+        team1_players = [
+            pid for (pid,) in x("SELECT player_id FROM agg.player_power WHERE season_id = 2025 AND team_id = 1 AND own_total IS NOT NULL ORDER BY player_id LIMIT 11").fetchall()
+        ]
+        self.assertEqual(len(team1_players), 11)
+        x("INSERT INTO agg.lineup_models(version, matches, rated, elo_per_unit, elo_per_unit_error) VALUES (%s, 3000, 3000, 45.0, 3.0)", (lineup.MODEL_VERSION,))
+        x("INSERT INTO agg.lineup_usuals(season_id, team_id, lineups, total) VALUES (2025, 1, 8, -80.0)")
+        x("""INSERT INTO agg.match_probable_lineups(match_id, season_id, team_id, side, method, computed_at, basis_lineups, basis_from, basis_to, formation)
+             VALUES (9109, 2025, 1, 'home', 'probable-v1', now(), 8, '2025-09-01', '2025-11-01', '4-3-3')""")
+        for ord_i, pid in enumerate(team1_players, 1):
+            x("""INSERT INTO agg.match_probable_lineup_players(match_id, team_id, player_id, role, ord, share)
+                 VALUES (9109, 1, %s, 'starter', %s, 1.0)""", (pid, ord_i))
+        minimum, forecast.MIN_FIT = forecast.MIN_FIT, 20
+        p_minimum, power.MIN_FIT = power.MIN_FIT, 20
+        try:
+            self.assertGreaterEqual(forecast.refresh(self.db, 2025)[0], 1)
+            with_prob = self.one("SELECT home_win, home_goals, home_form, away_form FROM agg.match_forecasts WHERE match_id = 9109")
+            home_slope = self.one("SELECT home_slope FROM agg.forecast_models ORDER BY id DESC LIMIT 1")[0]
+            x("DELETE FROM agg.match_probable_lineups WHERE match_id = 9109")
+            forecast.refresh(self.db, 2025)
+            without_prob = self.one("SELECT home_win, home_goals, home_form, away_form FROM agg.match_forecasts WHERE match_id = 9109")
+            self.assertNotAlmostEqual(with_prob[0], without_prob[0], places=3)
+            if home_slope > 0:
+                self.assertGreater(with_prob[1], without_prob[1])
+            elif home_slope < 0:
+                self.assertLess(with_prob[1], without_prob[1])
+            # Stored form shift must stay identical (probable-lineup shift is not folded into home_form).
+            self.assertAlmostEqual(with_prob[2], without_prob[2], places=6)
+            self.assertAlmostEqual(with_prob[3], without_prob[3], places=6)
+        finally:
+            forecast.MIN_FIT = minimum
+            power.MIN_FIT = p_minimum
+            x("DELETE FROM agg.match_probable_lineups WHERE match_id = 9109")
+            x("DELETE FROM agg.lineup_usuals WHERE season_id = 2025 AND team_id = 1")
+            x("DELETE FROM agg.lineup_models")
+            x("DELETE FROM core.matches WHERE id = 9109")
+            x("DELETE FROM agg.match_forecast_log WHERE match_id = 9109")
+            forecast.refresh(self.db, 2025)
+
+    def test_zzzz_the_forecasts_published_are_kept(self):
+        # 194 (FAILURE_MODES.md §89.1): the last forecast written before a match's kick-off stays once it is played.
+        from datetime import datetime, timezone
+
+        from vega import forecast
+
+        sys.path.insert(0, str(ROOT / "tools"))
+        import evaluate_forecast
+
+        x = self.db.execute
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,kickoff_at)
+             VALUES (9110,1,2025,'pitchapi','not_started',1,2, now() + interval '2 days'),
+                    (9111,1,2025,'pitchapi','not_started',3,4, now() - interval '10 minutes'),
+                    (9112,1,2025,'pitchapi','not_started',5,6, now() + interval '60 days')""")
+        # A day without an hour: three days ahead, and today's (its kick-off is read as 00:00 UTC, already past).
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,match_date)
+             VALUES (9113,1,2025,'pitchapi','not_started',7,8, (now() AT TIME ZONE 'UTC')::date + 3),
+                    (9114,1,2025,'pitchapi','not_started',2,1, (now() AT TIME ZONE 'UTC')::date)""")
+        self.addCleanup(x, "DELETE FROM core.matches WHERE id BETWEEN 9110 AND 9114")
+        log = lambda: x("SELECT match_id FROM agg.match_forecast_log ORDER BY 1").fetchall()  # noqa: E731
+        row = lambda: self.one("SELECT first_computed_at, computed_at, home_win, draw, away_win FROM agg.match_forecast_log WHERE match_id = 9110")  # noqa: E731
+        minimum, forecast.MIN_FIT = forecast.MIN_FIT, 20
+        try:
+            forecast.refresh(self.db, 2025)
+            # The five are forecast as before; two are kept: 9111 is under way though the base still calls it « to
+            # play » and 9114's day has begun (89.1-a), 9112 is further ahead than the form's horizon (89.1-b).
+            self.assertTrue({9110, 9111, 9112, 9113, 9114} <= {m for (m,) in x("SELECT match_id FROM agg.match_forecasts").fetchall()})
+            self.assertEqual(log(), [(9110,), (9113,)])
+            self.assertEqual(self.one("""SELECT l.kickoff_at = m.match_date::timestamp AT TIME ZONE 'UTC'
+                                         FROM agg.match_forecast_log l JOIN core.matches m ON m.id = l.match_id WHERE l.match_id = 9113""")[0], True)
+            # 92d (231, §92.1): each forecast written has its terms beside it, and no terms stand without a forecast.
+            terms = lambda: {m for (m,) in x("SELECT match_id FROM agg.match_forecast_terms").fetchall()}  # noqa: E731
+            self.assertEqual(terms(), {m for (m,) in x("SELECT match_id FROM agg.match_forecasts").fetchall()})
+            self.assertTrue({9110, 9111, 9112, 9113, 9114} <= terms())
+            self.assertEqual(self.one("""SELECT bool_and(t.season_id = f.season_id AND t.model_id = f.model_id AND t.home_scale > 0 AND t.away_scale > 0
+                                                        AND t.rho BETWEEN -0.3 AND 0.3)
+                                         FROM agg.match_forecast_terms t JOIN agg.match_forecasts f USING (match_id)""")[0], True)
+            # 92g: it names a match without a foreign key, so it carries the archive removals' guard (141).
+            self.assertEqual(self.one("""SELECT count(*) FROM pg_trigger WHERE tgrelid = 'agg.match_forecast_terms'::regclass
+                                         AND tgname = 'archive_removed_match_id' AND NOT tgisinternal""")[0], 1)
+            self.assertEqual(self.one("""SELECT t.rho::numeric::float8 = v.rho FROM agg.match_forecast_terms t
+                                         JOIN api.match_forecast_terms v ON v.match_key = t.match_id WHERE t.match_id = 9110""")[0], True)
+            # The forecast is the one its terms give: the Elo's at each strength and form, times the scales, its grid
+            # drawn with the terms' rho (forecast.forecast_with).
+            f, home, away = self.one("""SELECT (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals), (o.home_base, o.home_slope), (o.away_base, o.away_slope)
+                                        FROM agg.match_forecasts f JOIN agg.forecast_models o ON o.id = f.model_id WHERE f.match_id = 9110""")
+            start = self.one("""SELECT t.rho, t.home_scale, t.away_scale, f.home_elo + f.home_form, f.away_elo + f.away_form
+                                FROM agg.match_forecast_terms t JOIN agg.match_forecasts f USING (match_id) WHERE t.match_id = 9110""")
+            again_ = forecast.forecast_with({"home": tuple(map(float, home)), "away": tuple(map(float, away))}, start[:3], start[3], start[4])
+            for got, key in zip(map(float, f), ("home", "draw", "away", "home_goals", "away_goals")):
+                self.assertAlmostEqual(got, again_[key], places=4)
+            # 92e: the kept forecast's rho is its terms'.
+            kept = self.one("""SELECT (l.home_win, l.draw, l.away_win, l.home_goals, l.away_goals, l.home_elo, l.away_elo, l.home_form, l.away_form)
+                                    = (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals, f.home_elo, f.away_elo, f.home_form, f.away_form),
+                                 l.model_version, l.rho = t.rho, l.kickoff_at = m.kickoff_at, l.first_computed_at = l.computed_at
+                               FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                               JOIN agg.match_forecast_terms t USING (match_id)
+                               JOIN agg.forecast_models o ON o.id = f.model_id JOIN core.matches m ON m.id = l.match_id
+                               WHERE l.match_id = 9110""")
+            self.assertEqual(kept, (True, forecast.MODEL_VERSION, True, True, True))
+            # 92e: a forecast written without terms (by the code before 231, while it applies) is kept with its model's rho.
+            x("UPDATE agg.match_forecast_terms SET rho = 0.25 WHERE match_id = 9110")
+            x("DELETE FROM agg.match_forecast_terms WHERE match_id = 9113")
+            x(forecast.LOG, (2025, datetime.now(timezone.utc) + forecast.FORM_HORIZON))
+            self.assertEqual(x("""SELECT l.match_id, l.rho = 0.25, l.rho = o.rho FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                                  JOIN agg.forecast_models o ON o.id = f.model_id WHERE l.match_id IN (9110, 9113) ORDER BY 1""").fetchall(),
+                             [(9110, True, False), (9113, False, True)])
+            # 92e′: terms of another model than the forecast's are read by nobody (the read, the kept forecast).
+            x("UPDATE agg.match_forecast_terms SET model_id = model_id + 1000000 WHERE match_id = 9110")
+            self.assertEqual(self.one("SELECT count(*) FROM api.match_forecast_terms WHERE match_key = 9110")[0], 0)
+            x(forecast.LOG, (2025, datetime.now(timezone.utc) + forecast.FORM_HORIZON))
+            self.assertEqual(self.one("""SELECT l.rho = o.rho FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                                         JOIN agg.forecast_models o ON o.id = f.model_id WHERE l.match_id = 9110""")[0], True)
+            # 89.1-c: a second pass keeps one row and its first writing's time, and replaces the rest.
+            first = row()
+            x("UPDATE agg.match_forecast_log SET home_win = 0.123 WHERE match_id = 9110")  # what the next pass must replace
+            forecast.refresh(self.db, 2025)
+            again = row()
+            self.assertEqual(log(), [(9110,), (9113,)])
+            self.assertEqual(again[0], first[0])
+            self.assertGreater(again[1], first[1])
+            self.assertEqual(again[2:], first[2:])
+            # 89.1-h: the read, under the match's public id.
+            self.assertEqual(self.one("SELECT count(*), min(home_win + draw + away_win) > 0.999 FROM api.match_forecast_log WHERE match_key = 9110"), (1, True))
+            # 89.1-a: once the match has kicked off, a pass forecasts it again and its row does not move.
+            x("UPDATE core.matches SET kickoff_at = clock_timestamp() WHERE id = 9110")
+            forecast.refresh(self.db, 2025)
+            self.assertEqual(row(), again)
+            # 89.1-e: played, it is no longer forecast and its row stays; the evaluator's export reads it with its result.
+            x("UPDATE core.matches SET status = 'finished', home_score = 2, away_score = 1 WHERE id = 9110")
+            forecast.refresh(self.db, 2025)
+            self.assertEqual(row(), again)
+            self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecasts WHERE match_id = 9110")[0], 0)
+            # 92d: its terms went with its forecast; those of the matches still to play are written again.
+            self.assertNotIn(9110, terms())
+            self.assertTrue({9111, 9112, 9113, 9114} <= terms())
+            self.assertEqual(terms(), {m for (m,) in x("SELECT match_id FROM agg.match_forecasts").fetchall()})
+            exported = evaluate_forecast.log_rows(self.db)
+            self.assertEqual([(r["home_goals"], r["away_goals"]) for r in exported], [(2, 1)])
+            self.assertAlmostEqual(exported[0]["home_win"], again[2], places=6)
+            self.assertEqual(len(evaluate_forecast.from_log(exported)["matches"]), 1)
+            # The backtest's export: the matches the model is fitted on, each with its day and its two strengths before it.
+            observed = evaluate_forecast.observed_rows(self.db)
+            self.assertGreaterEqual(len(observed), 56)
+            self.assertTrue({"match", "date", "competition", "elo_home", "elo_away", "neutral", "home_goals", "away_goals", "home", "away",
+                             "home_xg", "away_xg"} <= set(observed[0]))
+        finally:
+            forecast.MIN_FIT = minimum
+        # 89.1-d: a pass without a model empties the forecasts as before and leaves the log as it is.
+        self.assertEqual(forecast.refresh(self.db, 2025), (0, 0))
+        self.assertEqual(log(), [(9110,), (9113,)])
+        # 92d: and their terms with them.
+        self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecast_terms t WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts f WHERE f.match_id = t.match_id)")[0], 0)
+        self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecast_terms WHERE match_id BETWEEN 9110 AND 9114")[0], 0)
+        # 89.1-g: a match deleted takes its row with it.
+        x("DELETE FROM core.matches WHERE id BETWEEN 9110 AND 9114")
+        self.assertEqual(log(), [])
 
     def test_zzzzz_every_competition_s_matches_are_forecast(self):
         # Every competition has its predictions (the user, 17 Nov 2026): a complementary source's league (open-matchday's
@@ -842,6 +1022,56 @@ class ModelsTest(unittest.TestCase):
             forecast.MIN_FIT = minimum
             x("DELETE FROM agg.match_forecasts WHERE match_id BETWEEN 9200 AND 9216")
             x("DELETE FROM core.matches WHERE id BETWEEN 9200 AND 9215")
+
+    def test_zzzzz_every_league_match_counts_once_and_no_strength_gives_no_projection(self):
+        # FAILURE_MODES §91 (91r, 91s; #217), written before the code. A league's awarded match counts with its score, a
+        # postponed match alone is still to play, the source's old copy of a played match and a canceled match are not;
+        # a league one of whose clubs still to play has no Elo is not projected.
+        from datetime import date, timedelta
+
+        from vega import forecast
+
+        x = self.db.execute
+        day = lambda n: (date.today() + timedelta(days=n)).isoformat()
+        unrated = 62020  # a club the Elo has never read; its id is given, as the seed's are (the identity does not follow them)
+        rows = [(62000 + k, 62000, 'finished', h, h + 1, 1, 0, day(-40)) for k, h in enumerate((1, 3, 5, 7))]
+        rows += [(62004, 62000, 'awarded', 2, 1, 3, 0, day(-30)), (62005, 62000, 'postponed', 4, 3, None, None, day(-20)),
+                 (62006, 62000, 'postponed', 1, 2, None, None, day(-45)),  # the source's old copy of 62000
+                 (62007, 62000, 'canceled', 6, 5, None, None, day(-20)), (62008, 62000, 'not_started', 8, 7, None, None, day(10))]
+        rows += [(62010 + k, 62001, 'finished', h, h + 1, 1, 0, day(-40)) for k, h in enumerate((1, 3, 5))]
+        rows += [(62013, 62001, 'not_started', 7, unrated, None, None, day(10))]
+        minimum, forecast.MIN_FIT = forecast.MIN_FIT, 20
+        try:
+            x("INSERT INTO core.competitions(id, name) VALUES (62000, 'national-league-north'), (62001, 'national-league-south')")
+            x("""INSERT INTO core.competition_seasons(id, competition_id, season_id, native_label, cup_key) VALUES
+                 (62000, 62000, 2025, '2025/2026', 'open-matchday:ENG_6_national-league-north:2025/2026'),
+                 (62001, 62001, 2025, '2025/2026', 'open-matchday:ENG_6_national-league-south:2025/2026')""")
+            x("INSERT INTO core.teams(id, name) VALUES (%s, 'Unrated FC')", (unrated,))
+            for row in rows:
+                x("""INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, home_score, away_score, match_date)
+                     VALUES (%s, %s, 2025, 'openfootball', %s, %s, %s, %s, %s, %s)""", row)
+            forecast.refresh(self.db, 2025)
+            projected = {team: (played, points, float(mean)) for team, played, points, mean in x(
+                "SELECT team_id, played, points, projected_points FROM agg.season_projections WHERE competition_season_id = 62000").fetchall()}
+            self.assertEqual({team: row[:2] for team, row in projected.items()},
+                             {1: (2, 3), 2: (2, 3), 3: (1, 3), 4: (1, 0), 5: (1, 3), 6: (1, 0), 7: (1, 3), 8: (1, 0)})
+            for team in (3, 4, 7, 8):  # a match left: the postponed one, the one to play
+                self.assertGreater(projected[team][2], projected[team][1])
+            for team in (1, 2, 5, 6):  # none left: the old copy and the canceled match are not replayed
+                self.assertEqual(projected[team][2], projected[team][1])
+            # 91s: no Elo for a club still to play, no projection of its league.
+            self.assertEqual(self.one("SELECT count(*) FROM agg.season_projections WHERE competition_season_id = 62001")[0], 0)
+            self.assertEqual(self.one("SELECT count(*) FROM agg.season_projection_places WHERE competition_season_id = 62001")[0], 0)
+        finally:
+            forecast.MIN_FIT = minimum
+            # The base as it was found, for the cases that follow, whatever was written before a failure.
+            for statement in ("DELETE FROM agg.match_forecasts WHERE match_id BETWEEN 62000 AND 62013",
+                              "DELETE FROM agg.season_projections WHERE competition_season_id IN (62000, 62001)",
+                              "DELETE FROM core.matches WHERE id BETWEEN 62000 AND 62013",
+                              "DELETE FROM core.competition_seasons WHERE id IN (62000, 62001)",
+                              "DELETE FROM core.competitions WHERE id IN (62000, 62001)"):
+                x(statement)
+            x("DELETE FROM core.teams WHERE id = %s", (unrated,))
 
     # §60 (issue #105): the Ballon d'Or race on the Score Vega v9.1 with the three criteria, stage 1, computed by the
     # ranking's run beside the v8 race. The cases are named test_60*: they run before the cases that add a World Cup
@@ -935,12 +1165,10 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(level_run, self.level_run()[0])
         self.assertEqual(set(spreads), {"individual", "collective", "fair_play", "collective_scale", "national_cups"})
         self.assertTrue(set(spreads["fair_play"]) <= set(level.POSITIONS))
-        # §60.3: the year is its own reference: its own k, on its 30 best (88 ranked); no national cup in the base.
+        # Award v2: fixed concave collective scale across seasons; no national cup in the base.
         scale = spreads["collective_scale"]
-        self.assertEqual((scale["source"], scale["top"]), ("own", 30))
-        self.assertGreater(scale["k"], 0)
-        self.assertAlmostEqual(scale["k"], scale["mean_top_individual"] / scale["mean_top_collective"], places=9)
-        self.assertEqual(spreads["national_cups"], {"counted": False, "held": []})
+        self.assertEqual(scale, {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"})
+        self.assertEqual(spreads["national_cups"], {"counted": False, "held": [], "mode": "auto_league_factor"})
         rows = self.award_rows()
         self.assertEqual(set(rows), {p for p, *_ in self.facts["players"]})
         self.assertEqual(sorted(r["rank"] for r in rows.values()), list(range(1, 89)))
@@ -954,14 +1182,16 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*) FROM api.award_race WHERE season_id = 2025")[0], 88)
 
     def test_60b_the_individual_part_is_the_year_s_level_without_the_year_before(self):
-        # The base holds no year before and no stakes other than 1, no national match: I is the stored v9.1 level.
+        # Award v3 (stationary_v3): individual is zero-minutes-subsidy stationary index J_p on the award year alone,
+        # centered at 0.0 (both positive & negative values across the league) and decoupled from predictive shrinkage.
         from vega import award  # noqa: F401
 
         level = dict(self.db.execute("SELECT player_id, level FROM agg.player_level WHERE season_id = 2025").fetchall())
         rows = self.award_rows()
         self.assertEqual(set(rows), set(level))
-        for p, r in rows.items():
-            self.assertAlmostEqual(r["individual"], level[p], places=4)
+        self.assertTrue(any(r["individual"] > 0 for r in rows.values()))
+        self.assertTrue(any(r["individual"] < 0 for r in rows.values()))
+        self.assertTrue(any(abs(r["individual"] - level[p]) > 1.0 for p, r in rows.items()))
 
     def test_60d_league_honours_by_the_final_table(self):
         from vega import award
@@ -1032,7 +1262,7 @@ class ModelsTest(unittest.TestCase):
         cup = self.honours(70)
         self.assertEqual(len(cup), 22)
         self.assertTrue(all(abs(h["share"] - 1.0) < 1e-9 for h in cup))
-        self.assertTrue(all(abs(h["value"] - (0.15 if h["team"] == 1 else 0.09)) < 1e-6 for h in cup))
+        self.assertTrue(all(abs(h["value"] - (award.CUP_VALUE if h["team"] == 1 else award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["final"])) < 1e-6 for h in cup))
 
     def test_60g_quarter_finalists_eliminated_or_still_to_play(self):
         from vega import award
@@ -1054,9 +1284,11 @@ class ModelsTest(unittest.TestCase):
             award.reread(self.db, 2025)
             league = self.honours(1)
             self.assertEqual(len(league), 88)
-            self.assertTrue(all(abs(h["progress"] - 56 / 57) < 1e-9 for h in league))
-            champion = [h for h in league if h["league_rank"] == 1]
-            self.assertTrue(all(abs(h["value"] - 0.5 * 56 / 57) < 1e-6 for h in champion))
+            # Ballon d'Or v3 (02 §3.B): unfinished league uses worst-case rank_secured (no fictitious title while rivals can catch up).
+            # Teams 6 & 8 lead on 21 pts while team 2 (20 pts, 1 game left -> 23) and team 1 (18 pts, 1 game left -> 21) can catch/tie -> secured rank = 4!
+            top_secured = [h for h in league if h["team"] in (6, 8)]
+            self.assertTrue(all(h["league_rank"] == 4 and abs(h["value"] - 0.5 * 0.1) < 1e-6 for h in top_secured))
+            self.assertTrue(all(h["league_rank"] > 4 and h["value"] == 0.0 for h in league if h["team"] not in (6, 8)))
             self.assertEqual(sorted(r["rank"] for r in self.award_rows().values()), list(range(1, 89)))  # the race exists
         finally:
             x("DELETE FROM core.matches WHERE id = 9057")
@@ -1144,7 +1376,7 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual({(h["team"], h["reached"]) for h in self.honours(73)}, {(1, "winner"), (3, "final")})
         rows = self.award_rows()
         for p, r in rows.items():
-            gained = {1: 0.15, 3: 0.09}.get(p // 100, 0.0)
+            gained = {1: award.CUP_VALUE, 3: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["final"]}.get(p // 100, 0.0)
             self.assertAlmostEqual(r["collective"], collective[p] + gained, places=6)
         self.assertEqual(self.snapshot(self.LEVEL_TABLES), before)
         self.assertNotEqual(self.award_run()[0], run)  # a new run of the race, published
@@ -1566,9 +1798,14 @@ class ModelsTest(unittest.TestCase):
                                    (8, "national_cup", "semi_final", None), (3, "national_cup", "quarter_final", None),
                                    (4, "national_cup", "quarter_final", None), (5, "national_cup", "quarter_final", None),
                                    (7, "national_cup", "quarter_final", None)})
-        values = {1: 0.15, 2: 0.09, 6: 0.06, 8: 0.06}
-        self.assertTrue(all(abs(h["value"] - values.get(h["team"], 0.15 * 0.25)) < 1e-6 for h in self.honours(84)))
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"]})
+        values = {
+            1: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["winner"],
+            2: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["final"],
+            6: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["semi_final"],
+            8: award.CUP_VALUE * award.ROUND_VALUE_NATIONAL_CUP["semi_final"],
+        }
+        self.assertTrue(all(abs(h["value"] - values.get(h["team"], 0.0)) < 1e-6 for h in self.honours(84)))
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
 
     def test_60al_the_fa_cup_archive_written_as_openfootball_writes_it(self):
         from vega import award
@@ -1616,30 +1853,27 @@ class ModelsTest(unittest.TestCase):
             x("UPDATE agg.award_runs SET reference_season = 2026 WHERE season_id = 2025 AND status = 'published'")
             award.refresh(self.db, 2025)
             spreads = self.award_run()[7]
-            self.assertEqual((spreads["collective_scale"]["k"], spreads["collective_scale"]["source"]), (0.0, "none"))
-            self.assertTrue(all(r["z_collective"] == 0 for r in self.award_rows().values()))
-            # Its own spreads otherwise, as before: refresh measures them on the stored individual parts (agg.player_award.individual,
-            # a `real`), the run built from the ranking on its float values, so they agree to the `real`'s precision whatever ran before.
+            self.assertEqual(spreads["collective_scale"], {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"})
             self.assertEqual(len(spreads["individual"]), len(own["individual"]))
             for got, kept in zip(spreads["individual"], own["individual"]):
                 self.assertAlmostEqual(got, kept, places=6)
-            self.assertEqual(award.stale(self.db), [])  # no reference run to take: not listed (no loop)
-            reference = {**own, "collective_scale": {**own["collective_scale"], "k": 3.0}}
+            self.assertEqual(award.stale(self.db), [])  # no loop
+            reference = {**own, "individual": [own["individual"][0] + 10.0, own["individual"][1]],
+                         "collective_scale": {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"}}
             x("""INSERT INTO agg.award_runs(season_id, version, status, started_at, finished_at, reference_season, players, settings, spreads)
                  VALUES (2026, %s, 'published', clock_timestamp(), clock_timestamp(), 2026, 5, %s, %s)""",
               (award.AWARD_VERSION, Jsonb(award.settings()), Jsonb(reference)))
-            self.assertEqual(award.stale(self.db), [2025])
             award.refresh(self.db, 2025)
             spreads = self.award_run()[7]
-            self.assertEqual(spreads["collective_scale"], {**reference["collective_scale"], "source": "reference"})
+            self.assertEqual(spreads["collective_scale"], {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"})
             for r in self.award_rows().values():
-                self.assertAlmostEqual(r["z_collective"], 3.0 * r["collective"], places=5)
+                self.assertAlmostEqual(r["z_collective"], award.collective_score(r["collective"]), places=5)
             self.assertEqual(award.stale(self.db), [])
         finally:
             x("DELETE FROM agg.award_runs WHERE season_id = 2026")
             x("UPDATE agg.award_runs SET reference_season = 2025 WHERE season_id = 2025 AND status = 'published'")
             award.refresh(self.db, 2025)
-        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "own")
+        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "fixed")
         self.assertEqual(award.stale(self.db), [])
 
     def test_60as_the_national_cups_wait_for_the_five_countries(self):
@@ -1647,16 +1881,16 @@ class ModelsTest(unittest.TestCase):
 
         self.award_cup(90, "openligadb:germany-cup:2025/2026", [(9901, "Finale", 1, 2, "finished", (3, 0), None, None)])
         award.reread(self.db, 2025)
-        self.assertEqual(self.honours(90), [])
-        self.assertEqual([h for h in self.honours() if h["kind"] == "national_cup"], [])
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": False, "held": ["GER"]})
+        # Award v2 counts domestic cups automatically weighted by league_factor (no 5-country freeze).
+        self.assertEqual({(h["team"], h["kind"], h["reached"]) for h in self.honours(90)}, {(1, "national_cup", "winner"), (2, "national_cup", "final")})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["GER"], "mode": "auto_league_factor"})
         self.held_cups("ENG", "ESP", "ITA", "FRA")
         award.reread(self.db, 2025)
         self.assertEqual({(h["team"], h["kind"], h["reached"]) for h in self.honours(90)}, {(1, "national_cup", "winner"), (2, "national_cup", "final")})
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"]})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
         # award.refresh reads no match: it keeps the fact.
         award.refresh(self.db, 2025)
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"]})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
 
     def test_60au_refresh_leaves_a_run_of_another_version_to_the_ranking(self):
         from vega import award
@@ -1696,7 +1930,7 @@ class ModelsTest(unittest.TestCase):
                  WHERE season_id = 2025 AND status = 'published'""")
             award.refresh(self.db, 2025)
             spreads = self.award_run()[7]
-            self.assertEqual(spreads["collective_scale"]["source"], "reference")  # placed on 2026
+            self.assertEqual(spreads["collective_scale"]["source"], "fixed")  # concave fixed scale
             self.assertNotIn("national_cups", spreads)  # its own run had none: 2026's is not its fact
             x("UPDATE agg.award_runs SET spreads = spreads || %s WHERE season_id = 2025 AND status = 'published'",
               (Jsonb({"national_cups": fact}),))
@@ -1706,7 +1940,7 @@ class ModelsTest(unittest.TestCase):
             x("DELETE FROM agg.award_runs WHERE season_id = 2026")
             x("UPDATE agg.award_runs SET reference_season = 2025 WHERE season_id = 2025 AND status = 'published'")
             award.reread(self.db, 2025)
-        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "own")
+        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "fixed")
         self.assertEqual(award.stale(self.db), [])
 
     @classmethod
@@ -2798,13 +3032,25 @@ class ModelsTest(unittest.TestCase):
                 """SELECT competition_id, role, minutes, vaep, vaep_offensive, vaep_defensive, pv, xt, peers, vaep_rank, vaep_percentile,
                           pv_rank, pv_percentile, xt_rank, xt_percentile FROM agg.player_action_values WHERE season_id=2025 AND player_id=%s""", player)
             near = lambda found, expected: [self.assertAlmostEqual(a, b, places=4) if isinstance(b, float) else self.assertEqual(a, b) for a, b in zip(found, expected, strict=True)]
+            # actions-v3 applies Empirical Bayes shrinkage (EB_PRIOR_MINUTES=900) toward the (league, role) prior mean.
+            mu9500_vaep, mu9500_pv, mu9500_xt = 1.05, 1.05, 0.2
             # The best VAEP of the twenty: rank 1, and 19 below him plus half of himself; the worst PV.
-            near(read(7820), (9500, "test_role", 900, 2.0, 3.0, -1.0, 0.1, 0.2, 20, 1, 97.5, 20, 2.5, 1, 50.0))
+            near(read(7820), (9500, "test_role", 900, actions.eb_shrink(20, 900, mu9500_vaep),
+                              actions.eb_shrink(30, 900, 1.5 * mu9500_vaep), actions.eb_shrink(-10, 900, -0.5 * mu9500_vaep),
+                              actions.eb_shrink(1, 900, mu9500_pv), actions.eb_shrink(2, 900, mu9500_xt),
+                              20, 1, 97.5, 20, 2.5, 1, 50.0))
             # Two clubs, one league: 1 over 900 minutes; the lowest VAEP, the highest PV.
-            near(read(7801), (9500, "test_role", 900, 0.1, 0.15, -0.05, 2.0, 0.2, 20, 20, 2.5, 1, 97.5, 1, 50.0))
-            # Too few players of his role in his league: his values, no place among them.
-            near(read(7834), (9502, "test_role", 900, 0.3, 0.45, -0.15, 0.3, 0.2, 2, None, None, None, None, None, None))
-            near(read(7835)[:4], (9502, "test_role", 1000, 0.45))
+            near(read(7801), (9500, "test_role", 900, actions.eb_shrink(1, 900, mu9500_vaep),
+                              actions.eb_shrink(1.5, 900, 1.5 * mu9500_vaep), actions.eb_shrink(-0.5, 900, -0.5 * mu9500_vaep),
+                              actions.eb_shrink(20, 900, mu9500_pv), actions.eb_shrink(2, 900, mu9500_xt),
+                              20, 20, 2.5, 1, 97.5, 1, 50.0))
+            # Too few players of his role in his league: shrunk values, no place among them.
+            mu9502_vaep, mu9502_xt = 90.0 * 8.0 / 1900.0, 90.0 * 4.0 / 1900.0
+            near(read(7834), (9502, "test_role", 900, actions.eb_shrink(3, 900, mu9502_vaep),
+                              actions.eb_shrink(4.5, 900, 1.5 * mu9502_vaep), actions.eb_shrink(-1.5, 900, -0.5 * mu9502_vaep),
+                              actions.eb_shrink(3, 900, mu9502_vaep), actions.eb_shrink(2, 900, mu9502_xt),
+                              2, None, None, None, None, None, None))
+            near(read(7835)[:4], (9502, "test_role", 1000, actions.eb_shrink(5, 1000, mu9502_vaep)))
             # No goalkeeper, nobody under the minutes, in a cup only, without a role or without a measure.
             self.assertEqual(x("SELECT player_id FROM agg.player_action_values WHERE player_id IN (7831, 7832, 7833, 7836, 7837)").fetchall(), [])
             self.assertEqual(self.one("SELECT version, players, placed FROM agg.action_value_runs WHERE season_id=2025"), (actions.MODEL_VERSION, 22, 20))
@@ -2970,6 +3216,27 @@ class ModelsTest(unittest.TestCase):
             self.assertEqual(lineup.forecast_matches(self.db, now), 1)
             again = self.one("SELECT first_computed_at, computed_at FROM agg.match_lineup_forecasts WHERE match_id = 9641")
             self.assertEqual(again[0], row[8])
+            # 92h–92j (231, FAILURE_MODES §92.2): the forecast had no terms, the line-up forecast is the Elo's (above). With
+            # the terms it was published with, the line-up forecast keeps them: the Elo's expected goals at the strengths
+            # the elevens give, times the scales, and the grid drawn with the terms' rho.
+            # 92e′: terms of another model than the forecast's are not read; the forecast's own are.
+            x("INSERT INTO agg.match_forecast_terms(match_id, season_id, model_id, rho, home_scale, away_scale) VALUES (9641, %s, %s, -0.08, 1.2, 0.9)",
+              (year, forecast_model + 1000000))
+            x("UPDATE core.lineups SET updated_at = clock_timestamp() + interval '2 minutes' WHERE match_id = 9641 AND team_id = 9602")
+            self.assertEqual(lineup.forecast_matches(self.db, now), 1)
+            self.assertAlmostEqual(self.one("SELECT home_win FROM agg.match_lineup_forecasts WHERE match_id = 9641")[0], expected["home"], places=5)
+            x("UPDATE agg.match_forecast_terms SET model_id = %s WHERE match_id = 9641", (forecast_model,))
+            x("UPDATE core.lineups SET updated_at = clock_timestamp() + interval '3 minutes' WHERE match_id = 9641 AND team_id = 9602")
+            self.assertEqual(lineup.forecast_matches(self.db, now), 1)
+            terms = tuple(self.one("SELECT rho, home_scale, away_scale FROM agg.match_forecast_terms WHERE match_id = 9641"))
+            read = self.one("SELECT home_win, draw, away_win, home_goals, away_goals FROM agg.match_lineup_forecasts WHERE match_id = 9641")
+            with_terms = forecast.forecast_with(model, terms, 1500 + worth * row[0], 1500 + worth * row[1])
+            for got, key in zip(read, ("home", "draw", "away", "home_goals", "away_goals")):
+                self.assertAlmostEqual(got, with_terms[key], places=5)
+            self.assertAlmostEqual(read[3], expected["home_goals"] * terms[1], places=5)
+            self.assertAlmostEqual(read[4], expected["away_goals"] * terms[2], places=5)
+            self.assertGreater(abs(read[0] - expected["home"]), 0.01)  # not the Elo's alone
+            x("DELETE FROM agg.match_forecast_terms WHERE match_id = 9641")
             # A club without enough earlier line-ups: nothing is written, and the match is not looked at
             # again as long as its line-ups stay as they are.
             x("DELETE FROM agg.match_lineup_forecasts WHERE match_id = 9641")
@@ -2986,6 +3253,7 @@ class ModelsTest(unittest.TestCase):
         finally:
             lineup.MIN_FIT, lineup.fit = minimum, original
             x("DELETE FROM agg.match_lineup_forecasts WHERE match_id = 9641")
+            x("DELETE FROM agg.match_forecast_terms WHERE match_id = 9641")
             x("DELETE FROM agg.match_forecasts WHERE match_id = 9641")
             x("DELETE FROM agg.lineup_usuals WHERE season_id=%s", (year,))
             x("DELETE FROM agg.lineup_usual_runs WHERE season_id=%s", (year,))

@@ -1,4 +1,6 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height) => <span className="skeleton-line" aria-hidden="true" style={{ width, height }} />;
 const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
@@ -9,11 +11,13 @@ const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
  * the third stacked) or the views' track and the first three's cards, then the ranking on a 22 px card of the veil.
  * Light on purpose: the site shell shows it before the page's code and data arrive.
  */
-export default function RankingSkeleton({ kind = "ballon", label = "Chargement du classement…" }) {
+export default function RankingSkeleton({ kind = "ballon", label }) {
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.ranking");
   const ballon = kind === "ballon";
   return (
     <div className={`ranking-skeleton ranking-skeleton--${kind}`} role="status" aria-busy="true" data-page-loading="">
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       <div className="ranking-skeleton-heading" aria-hidden="true">
         <div className="ranking-skeleton-title" data-skeleton-part="title">
           {ballon && <span className="skeleton-line ranking-skeleton-trophy" />}

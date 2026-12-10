@@ -6,7 +6,8 @@ import { europeFocusIds, EUROPE_FOCUS } from "../../../shared/competition-scope.
 import { readFixtureBody } from "./match-pages.js";
 import { notifyPublicationChanged } from "./publication-change.js";
 import { fixtureWeek, parisDay, shiftDay, validDay } from "./fixtures.js";
-import { LIVE_SPAN_MS } from "./live-client.js";
+import { LIVE_SPAN_MS, PROVISIONAL_SPAN_MS } from "./live-client.js";
+export { PROVISIONAL_SPAN_MS };
 
 /** Pages of a week read before it is taken as cut (8 × 50 = 400 matches). */
 export const WEEK_PAGES = 8;
@@ -114,7 +115,7 @@ export function fixtureMoment(fixture) {
   return { kickoff, day: kickoff === null ? fixture.date : parisDay(kickoff) };
 }
 
-const OVER = new Set(["finished", "postponed", "canceled", "abandoned"]);
+const OVER = new Set(["finished", "postponed", "canceled", "abandoned", "awarded"]);
 /**
  * A row's state at `now`: "over" with a score (finished), "off" for a match postponed, canceled or abandoned, "live"
  * while the feed plays it or, still not started by the feed, during the site's live window (tickState), else "upcoming".
@@ -122,6 +123,7 @@ const OVER = new Set(["finished", "postponed", "canceled", "abandoned"]);
 export function fixtureState(fixture, kickoff, now) {
   if (fixture.status === "finished") return "over";
   if (OVER.has(fixture.status)) return "off";
+  if (fixture.status === "suspended") return "suspended";
   if (fixture.status === "in_play") return "live";
   if (kickoff !== null && kickoff < now && now <= kickoff + LIVE_SPAN_MS) return "live";
   if (kickoff !== null && kickoff + LIVE_SPAN_MS < now) return "stale";
@@ -158,10 +160,14 @@ const ORDER = [
   ...EUROPE_FOCUS.filter((c) => c.country !== "UEFA").map((c) => c.id),
 ];
 /**
- * A day's matches by competition: [{ id, entries }], followed competitions (`followed`, a Set) first; within one, a
- * favourite club's match first (`favourite(fixture)`), then by kick-off.
+ * A day's matches by competition: [{ id, entries }], live competitions first when `hasLive` is supplied (PL-74),
+ * then followed competitions (`followed`, a Set), UEFA/Top-7 order, and alphabetical; within one, a favourite club's
+ * match first (`favourite(fixture)`), then by kick-off.
  */
-export function groupByCompetition(entries, { followed = new Set(), favourite = () => false, name = (id) => id } = {}) {
+export function groupByCompetition(
+  entries,
+  { followed = new Set(), favourite = () => false, hasLive = () => false, name = (id) => id } = {},
+) {
   const groups = new Map();
   for (const entry of entries) {
     const id = entry.fixture.league?.id || entry.fixture.leagueId || "";
@@ -173,13 +179,15 @@ export function groupByCompetition(entries, { followed = new Set(), favourite = 
     return i < 0 ? ORDER.length : i;
   };
   return [...groups]
+    .map(([id, list]) => ({ id, list, live: list.some((entry) => Boolean(hasLive(entry))) }))
     .sort(
-      ([a], [b]) =>
-        Number(followed.has(b)) - Number(followed.has(a)) ||
-        rank(a) - rank(b) ||
-        String(name(a)).localeCompare(String(name(b)), "fr"),
+      (a, b) =>
+        Number(b.live) - Number(a.live) ||
+        Number(followed.has(b.id)) - Number(followed.has(a.id)) ||
+        rank(a.id) - rank(b.id) ||
+        String(name(a.id)).localeCompare(String(name(b.id)), "fr"),
     )
-    .map(([id, list]) => ({
+    .map(({ id, list }) => ({
       id,
       entries: list
         .map((entry, i) => ({ entry, i, lead: favourite(entry.fixture) }))
@@ -227,25 +235,83 @@ const SHORT_MONTHS = [
 ];
 const noon = (day) => new Date(`${day}T12:00:00Z`);
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const normalizeSpace = (text) => String(text).replace(/[\u00a0\u2009\u202f]/g, " ");
+
+const CAL_LOCALES = {
+  fr: "fr-FR",
+  en: "en-GB",
+  es: "es-ES",
+  de: "de-DE",
+  it: "it-IT",
+  nl: "nl-NL",
+  pt: "pt-BR",
+  ru: "ru-RU",
+};
+const TODAY_LABELS = {
+  fr: "Aujourd’hui",
+  en: "Today",
+  es: "Hoy",
+  de: "Heute",
+  it: "Oggi",
+  nl: "Vandaag",
+  pt: "Hoje",
+  ru: "Сегодня",
+};
+const calFmtCache = new Map();
+function calFmt(lang, key, options) {
+  const locale = CAL_LOCALES[lang] || "fr-FR";
+  const cacheKey = `${locale}:${key}`;
+  let fmt = calFmtCache.get(cacheKey);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
+    calFmtCache.set(cacheKey, fmt);
+  }
+  return fmt;
+}
 
 /** « Vendredi 27 novembre », « Aujourd’hui 27 novembre ». */
-export function dayTitle(day, today) {
+export function dayTitle(day, today, lang = "fr", todayLabel) {
   const d = noon(day);
-  return `${day === today ? "Aujourd’hui" : capital(WEEKDAYS[d.getUTCDay()])} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  if (lang === "fr") {
+    return `${day === today ? todayLabel || "Aujourd’hui" : capital(WEEKDAYS[d.getUTCDay()])} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  }
+  if (day === today) {
+    const dm = normalizeSpace(calFmt(lang, "dm", { day: "numeric", month: "long" }).format(d));
+    return `${todayLabel || TODAY_LABELS[lang] || "Today"} ${dm}`;
+  }
+  return capital(
+    normalizeSpace(
+      calFmt(lang, "wdm", { weekday: "long", day: "numeric", month: "long" }).format(d),
+    ),
+  );
 }
 /** « mercredi 2 décembre » (in a sentence). */
-export function dayInSentence(day) {
+export function dayInSentence(day, lang = "fr") {
   const d = noon(day);
-  return `${WEEKDAYS[d.getUTCDay()]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  if (lang === "fr") {
+    return `${WEEKDAYS[d.getUTCDay()]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  }
+  return normalizeSpace(
+    calFmt(lang, "wdm", { weekday: "long", day: "numeric", month: "long" }).format(d),
+  );
 }
-export const shortWeekday = (day) => SHORT[noon(day).getUTCDay()];
+export function shortWeekday(day, lang = "fr") {
+  const d = noon(day);
+  if (lang === "fr") return SHORT[d.getUTCDay()];
+  return normalizeSpace(calFmt(lang, "swd", { weekday: "short" }).format(d));
+}
 export const dayNumber = (day) => String(noon(day).getUTCDate());
 /** « 23 – 29 nov. 2026 », « 30 nov. – 6 déc. 2026 ». */
-export function weekTitle(week) {
+export function weekTitle(week, lang = "fr") {
   const a = noon(week.start),
     b = noon(week.end);
-  const first =
-    a.getUTCMonth() !== b.getUTCMonth() ? `${a.getUTCDate()} ${SHORT_MONTHS[a.getUTCMonth()]}` : `${a.getUTCDate()}`;
-  return `${first} – ${b.getUTCDate()} ${SHORT_MONTHS[b.getUTCMonth()]} ${b.getUTCFullYear()}`;
+  if (lang === "fr") {
+    const first =
+      a.getUTCMonth() !== b.getUTCMonth() ? `${a.getUTCDate()} ${SHORT_MONTHS[a.getUTCMonth()]}` : `${a.getUTCDate()}`;
+    return `${first} – ${b.getUTCDate()} ${SHORT_MONTHS[b.getUTCMonth()]} ${b.getUTCFullYear()}`;
+  }
+  return normalizeSpace(
+    calFmt(lang, "range", { day: "numeric", month: "short", year: "numeric" }).formatRange(a, b),
+  );
 }
 export const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;

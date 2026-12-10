@@ -7,6 +7,8 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub, resolveI18nStub } from "./support/render-component.mjs";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -29,8 +31,10 @@ async function load(file, stubs) {
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import " + name);
     },
     mod,
     mod.exports,
@@ -57,7 +61,7 @@ async function standings(table, reads, source = "SportScore") {
     "../services/glossary.js": { explain: () => null },
     react: React,
     "next/link": { __esModule: true, default: ({ href, children, ...props }) => e("a", { href, ...props }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: football },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: football },
     "./UI.jsx": { Empty: ({ children }) => e("div", { "data-empty": "" }, children), Media: () => null, Skeleton: ({ label }) => e("div", { role: "status" }, label) },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./PhoneFold.jsx": { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null },
@@ -85,6 +89,8 @@ async function standings(table, reads, source = "SportScore") {
     "../hooks/ResearchContext.jsx": { useResearch: () => null },
     "../services/standings-zones.js": await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js": await import("../dashboard/frontend/src/services/competition-standings.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": i18nEngine,
   };
   return (await load("dashboard/frontend/src/components/CompetitionStandings.jsx", stubs)).default;
 }
@@ -162,7 +168,7 @@ test("a match page asks for the served table and does not load the season's fixt
   const MatchStandings = (
     await load("dashboard/frontend/src/components/MatchStandings.jsx", {
       react: React,
-      "../hooks/FootballContext.jsx": { useFootball: football },
+      "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: football },
       "../services/resources.js": {
         useResource: (key, loader, enabled = true) => {
           resources.push({ key, enabled });

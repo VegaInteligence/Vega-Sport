@@ -2,6 +2,8 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { SHOTS, goals, takePenalty } from "../services/penalty-shootout.js";
 import styles from "./NotFoundGame.module.css";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
 
 // The scene in SVG units. Goal positions run 0–1 across and 0–1 upwards.
 const VIEW = { width: 400, height: 250 },
@@ -20,30 +22,16 @@ const NET = [
   ),
   ...Array.from({ length: 6 }, (_, i) => `M${GOAL.left} ${52 + i * 18}H340`),
 ].join("");
-const CALLS = {
-  goal: "But !",
-  saved: "Arrêté !",
-  post: "Poteau !",
-  bar: "Barre !",
-  wide: "À côté !",
-  over: "Au-dessus !",
-};
 const STEPS = {
   ArrowLeft: [-0.1, 0],
   ArrowRight: [0.1, 0],
   ArrowUp: [0, 0.1],
   ArrowDown: [0, -0.1],
 };
-const plural = (count, word) => `${count} ${word}${count > 1 ? "s" : ""}`;
-const verdict = (scored) =>
-  scored === SHOTS
-    ? `Sans-faute : ${scored} sur ${SHOTS}.`
-    : scored > SHOTS / 2
-      ? `Séance gagnée : ${scored} sur ${SHOTS}.`
-      : `Le gardien l’emporte : ${scored} sur ${SHOTS}.`;
 
 /** The 404 page's penalty shoot-out: five shots against the keeper. */
 export default function NotFoundGame() {
+  const { t } = useI18n();
   const id = useId();
   const scene = useRef(null);
   // Starts beside the keeper, where the cross-hair is easy to see.
@@ -127,14 +115,24 @@ export default function NotFoundGame() {
         turn: (shot.keeper.x - 0.5) * 160,
       }
     : { x: 0, y: 0, turn: 0 };
-  const tally = `${plural(scored, "but")} en ${plural(results.length, "tir")}`;
+  const tally = t("notFound.tally", {
+    goals: t(pluralKey("notFound.goalCount", scored), { count: scored }),
+    shots: t(pluralKey("notFound.shotCount", results.length), { count: results.length }),
+  });
+  const callText = (outcome) => t(`notFound.call.${outcome}`);
+  const verdictText =
+    scored === SHOTS
+      ? t("notFound.verdictPerfect", { scored, shots: SHOTS })
+      : scored > SHOTS / 2
+        ? t("notFound.verdictWon", { scored, shots: SHOTS })
+        : t("notFound.verdictKeeper", { scored, shots: SHOTS });
   const message = landed
-    ? `${CALLS[shot.outcome]} ${tally}.`
+    ? `${callText(shot.outcome)} ${tally}.`
     : over
-      ? verdict(scored)
+      ? verdictText
       : results.length
-        ? `Tir ${results.length + 1} sur ${SHOTS}`
-        : "À vous de tirer.";
+        ? t("notFound.shotProgress", { current: results.length + 1, shots: SHOTS })
+        : t("notFound.yourTurn");
   const tone = landed ? (shot.outcome === "goal" ? "goal" : "miss") : undefined;
 
   return (
@@ -142,11 +140,10 @@ export default function NotFoundGame() {
       <header className={styles.header}>
         <div>
           <h2 id={`${id}-title`} className={styles.title}>
-            Tirs au but
+            {t("notFound.title")}
           </h2>
           <p className={styles.lead}>
-            Cette page est hors-jeu. Vous avez {SHOTS} tirs pour battre le
-            gardien.
+            {t("notFound.lead", { shots: SHOTS })}
           </p>
         </div>
         <div className={styles.series} role="img" aria-label={tally}>
@@ -165,7 +162,7 @@ export default function NotFoundGame() {
         className={styles.pitch}
         role="application"
         tabIndex={0}
-        aria-label="Cage des tirs au but"
+        aria-label={t("notFound.goalAria")}
         aria-describedby={`${id}-help`}
         data-ready={ready || undefined}
         onKeyDown={onKeyDown}
@@ -240,7 +237,7 @@ export default function NotFoundGame() {
         </svg>
         {landed && (
           <span className={styles.call} data-tone={tone} aria-hidden="true">
-            {CALLS[shot.outcome]}
+            {callText(shot.outcome)}
           </span>
         )}
       </div>
@@ -254,13 +251,12 @@ export default function NotFoundGame() {
             className="button button-secondary"
             onClick={restart}
           >
-            Rejouer
+            {t("notFound.replay")}
           </button>
         )}
       </div>
       <p id={`${id}-help`} className={styles.help}>
-        Cliquez ou touchez la cage pour tirer. Au clavier&nbsp;: flèches pour
-        viser, Entrée pour tirer.
+        {t("notFound.help")}
       </p>
     </section>
   );

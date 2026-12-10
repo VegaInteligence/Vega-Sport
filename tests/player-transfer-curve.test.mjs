@@ -40,7 +40,7 @@
 // 12. A badge's foot is on the line, and past the line's last point at the last point's height.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { careerMoves } from "../dashboard/frontend/src/services/career-moves.js";
+import { careerMoves, clubChanges } from "../dashboard/frontend/src/services/career-moves.js";
 import {
   loadPlayerTransfers,
   moveNote,
@@ -282,4 +282,33 @@ test("past the line's end a badge's foot is at the last height", () => {
   assert.deepEqual(ends, [{ x: 160, y: 44, footY: 60 }]);
   // One point only (a single valuation).
   assert.deepEqual(placeBadges([{ x: 80, y: 90 }], [{ x: 80 }], { radius: 10, gap: 6 }), [{ x: 80, y: 74, footY: 90 }]);
+});
+
+test("clubChanges keeps only actual club switches along the curve and deduplicates consecutive stays", () => {
+  const BARCA = club("Barcelona", "t_bar"), MONACO = club("Monaco", "t_asm"), PSG = club("Paris Saint-Germain", "t_psg"), REAL = club("Real Madrid", "t_rma");
+  // One-club player (Yamal): no club change badge on the curve.
+  const yamalValues = [value("2023-08-21", 2e7, BARCA), value("2026-07-22", 2.2e8, BARCA)];
+  const yamal = careerMoves(yamalValues, [move("2023-07-01", "internal", club("FC Barcelona U19"), BARCA)]);
+  assert.deepEqual(clubChanges(yamal.curve, yamalValues[0].date), []);
+
+  // Multi-club player (Mbappé): loan + permanent transfer to PSG collapse to 1 PSG badge, then Real Madrid.
+  const mbappeValues = [value("2015-12-02", 5e4, club("AS Monaco U19")), value("2026-07-22", 1.8e8, REAL)];
+  const mbappe = careerMoves(mbappeValues, [
+    move("2016-01-01", "internal", club("AS Monaco U19"), MONACO),
+    move("2017-08-31", "loan", MONACO, PSG),
+    move("2018-06-30", "loan_return", PSG, MONACO),
+    move("2018-07-01", "transfer", MONACO, PSG, 180000000),
+    move("2024-07-01", "free", PSG, REAL),
+  ]);
+  assert.deepEqual(
+    clubChanges(mbappe.curve, mbappeValues[0].date).map((m) => `${m.at} ${m.club.name}`),
+    ["2017-08-31 Paris Saint-Germain", "2024-07-01 Real Madrid"],
+  );
+
+  // First valuation without a club followed by a real transfer: keeps the transfer badge.
+  const late = careerMoves([value("2008-08-18", 5e4), value("2026-06-01", 9e5, LILLE)], [move("2012-06-26", "transfer", MONTPELLIER, ARSENAL)]);
+  assert.deepEqual(
+    clubChanges(late.curve, "2008-08-18").map((m) => `${m.at} ${m.club.name}`),
+    ["2012-06-26 Arsenal"],
+  );
 });

@@ -21,6 +21,11 @@ The batch of 26 Nov 2026 (branch `codex/audit-suite-2611`, base `e4014803`) adds
 - **GH137M** (VI-77, with GH145, VI-85): `/api/matchdays`, the route production's counts of revalidations name first,
   read from the editions asked instead of `api.fixtures`; the same answers and validators, no longer edge time.
 
+The change of 28 Nov 2026 (branch `codex/vega-sport-138-club-read-20261128`, base `3149041d`) adds, written before its
+tests:
+
+- **GH138** (VI-78): the club dossier's history, its shots and its appearances in one read per page.
+
 A first version of these sections was numbered 62 to 64 in the shared register; the review of 25 Nov 2026 (19:29 Paris)
 asked for these names and for the corrections marked « review » below, each written here before its test changed.
 
@@ -1502,3 +1507,324 @@ club's passing network and the photos on match line-ups. The read API keeps its 
 Here “cold” means a GET straight to the handler with no validator or cached HTTP body. PostgreSQL buffers can already
 be populated. The plan reports distinguish shared blocks hit and read. The API's summed SQL time has a 3 s budget;
 a statement still has its existing 8 s limit.
+
+## GH138. The club dossier's history: its shots and its appearances in one read per page (GH #138, VI-78; 28 Nov 2026, base `3149041d`)
+
+Read in production by the coordinator on 28 Nov 2026 (Chromium on the public site, read only): the page of Paris
+Saint-Germain 2026/2027 (`t_41iFW3`) read the club's history four times, `/api/read/club?include=shots` and
+`?include=appearances`, two pages of 25 each, both with the same 42 fixtures (26 to come, then 16 finished, every one
+with its details) and the second with the 333 appearances; each family's first page held the 25 furthest matches to come,
+with no match record and no appearance. Read in the code (`3149041d`): the dossier (`loadDossier`, `club-scout.js`) reads
+the two families side by side, and each of their pages works out the same fixtures, match records, context teams (each
+one's leagues and counts) and competitions (`actorQuery`, `actors.mjs`); only the shot lists and the appearances differ.
+The route takes both families in one request (`include` is a comma-separated set): asked `include=shots,appearances`
+with 50 a page that day, it answered the 42 fixtures in one page of 910,804 bytes, with the same fixture ids and statuses,
+the same 16 match ids and the 333 appearances.
+
+### GH138.1 Rules
+
+- **One read per page, both families.** The dossier asks `/api/read/club` once per page with `include=appearances,shots`,
+  always in that order (one address for the edge and the browsers), in the scope it read before: the season, the club,
+  `leagues=all`, the publication or the club's version. Its pages keep 25 matches, the first read alone and the others
+  two at a time (`readCompactPages`, `parallelPages`). A season of N fixtures takes ⌈N/25⌉ requests instead of
+  2 × ⌈N/25⌉: two for PSG's 42 instead of four, three for a calendar of 60 instead of six.
+- **The same dossier.** A match record is the shots read's (shot list, statistics, coverage) with the club's appearance
+  ids in `players`, which nothing in the dossier reads; a fixture is there once (twice before, once per family, which
+  `clubMatchIndex` merged by id); the appearances, teams and competitions are those of the separate reads. Every figure
+  is unchanged: record and rows, ranks, centiles and indices, squad, formations, shot profile, game states,
+  competitions, coverage, the next matches.
+- **Every fixture, every page.** No `played` filter (the API takes it on `/api/read/league` only; a club read naming it
+  is a 400): the matches to come stay in the read, and with them the next six matches (by kick-off), each competition's
+  matches and the season's coverage. A club with matches to come only, a finished match without its details (its fixture
+  and score, no record), a match without team statistics or shots show what they showed; a match to come has no
+  statistic. Every page of the total is read and checked as before (the count of pages, the total, each id once, the
+  first page's version `v` or the publication fencing the others): no cap on the history.
+- **25 a page, not 50.** The route refuses an answer over 2 MiB (413 `PAGE_TOO_LARGE`, `maxBytes` in `actors.mjs`), and
+  a refused page fails the whole dossier. PSG's page of 50 weighed 910,804 bytes with 16 detailed matches: at most about
+  57 KB for each with its shots and appearances (the 42 fixture rows counted in). Fifty detailed matches would be about
+  2.8 MB: a season read once it is over (about 60 matches for PSG in 2025/2026), and the current one from about 37
+  detailed matches in a page, would be refused. At 25, a page of detailed matches is about 1.4 MB. Limit: these sizes
+  are one club's on one day; a combined page is heavier than the appearances page it replaces by its shot lists, so a
+  club whose pages were near the cap could pass it where the appearances page did not.
+- **Others unchanged.** The page's own read of the club (`detail=summary`, 100 a page), the season before's
+  (`usePreviousSeasonRows`), the cohort's reads, the match preview's `include=appearances` (`MatchContext.jsx`) and the
+  API. The report (`server/report-data.js`) keeps its one read of 100 with the appearances: it uses no shot list, so the
+  shots would add an unused payload and save no request.
+- **Kept.** The dossier's cache per publication, season and club, shared by the provider's early start and the profile;
+  one more attempt after a failure, then the error and « Réessayer »; a 409 between two pages read again from the first;
+  the versioned read (no publication in the address, `v` on the next pages); a link's publication (`?v=`);
+  cancellation; the page's layout and states.
+
+### GH138.2 Failure modes and expected outcomes
+
+| # | Situation | Expected |
+|---|---|---|
+| GH138-a | A club's season of 42 fixtures in two competitions (26 to come, then 16 finished: one without its details, one without team statistics or shots), read by the club's version | two requests, `include=appearances,shots`, `limit=25`, pages 1 and 2 once each, the same season, club and `leagues=all`, page 2 fenced by page 1's version; no `include=shots` or `include=appearances` alone (four requests before) |
+| GH138-b | The same club | the dossier the two separate reads gave, figure for figure (the records' appearance ids aside): the next six matches in order, the competitions with their matches and finished counts, coverage 16 played and 15 analysed, rows, squad, formations, shot profile, game states; each fixture once; the finished match without details counted played, with no row, statistic, shot or appearance; no statistic for a match to come |
+| GH138-c | 60 fixtures, the first two pages to come only | three requests (six before), pages 1 to 3, every fixture once, the next six matches the earliest to come |
+| GH138-d | A club with matches to come only (30) in two competitions, read pinned to the publication | two requests, each naming the publication; coverage 0 played, empty; the next six in order; both competitions, none finished; no record, row or appearance |
+| GH138-e | Browser, PSG 2026/2027 on the public read API (desktop) | the history in ⌈total/25⌉ requests of `include=appearances,shots` (two that day; four before), every page once and answered 200, the club, season and `leagues=all` of the page; « Prochains matchs » and « Derniers matchs » both listed; the squad's table filled; no page error |
+
+GH138-a–d: `tests/club-dossier-reads.test.mjs` (`club-scout.js` and `compact-reads.js` with their real code, the
+network answered as `actors.mjs` answers); e: `tests/e2e/club-page.e2e.mjs` (D1–D3, `ONLY=D`). Not verifiable here:
+production's times and bytes after the change.
+
+### GH138-e — Une réponse combinée de 25 rencontres dépasse le plafond
+
+La première page combinée peut passer et la deuxième renvoyer 413 PAGE_TOO_LARGE. La fiche reprend la lecture initiale des tirs et des apparitions séparément. Les pages suivantes gardent la version de leur première réponse. Le dossier présente les mêmes résultats, les prochains matchs et les apparitions. Les autres erreurs suivent le traitement habituel.
+
+## GH139. The club dossier's next matches: their forecasts in the club read (GH #139, VI-79; 28 Nov 2026, base `55321f39`)
+
+Read in the code (`55321f39`): « Prochains matchs » (`Upcoming`, `ClubScoutTabs.jsx`) shows up to six matches to come,
+each with the club's chances (`UpcomingChances`, drawn twice a row: under the name on a narrow card, beside the
+difficulty on a wide one), and each asks `/api/forecasts/match` on its own: six requests for six matches. The club
+report (`server/report-data.js`) asks it for its three next matches. Both read the base forecast's three shares only,
+which `api.match_forecasts` holds and `/api/fixtures` already gives each match to come (`fixture()`, `matches.mjs`); the
+club read (`actors.mjs`) does not. `forecast.refresh` (`vega/forecast.py`) rewrites a season's forecasts without an
+edition's version or a publication: the club's version (`actorVersion`) and a pinned read's tag (`readEtag`) would call
+an answer unchanged after its forecasts changed.
+
+### GH139.1 Rules
+
+- **In the club read.** Each fixture of `/api/read/club` whose status is `not_started` carries `forecast`: the three
+  shares of `api.match_forecasts` for the fixture's own sides, rounded to four decimals as `/api/forecasts/match` gives
+  its `forecast`; `null` when the match has none. Every page, detail and `include`. Another status has no such field,
+  as before; the league and player reads are unchanged. No other forecast (line-ups, grid, form) and no new route.
+- **The field is the marker.** A match to come whose fixture has the field (shares or `null`) is shown from it and its
+  own read is not asked. A fixture without it comes from an API before GH139 or from a kept answer: that match is read
+  on its own, as before. Decided per fixture, whichever of the site and the API is deployed first.
+- **Shown as before.** « Prochains matchs »: the same six matches in the same order, V the club's own share (home share
+  at home, away share away), N the draw, D the opponent's, the same `share()` text and bars in both copies of the row,
+  nothing without a forecast. The report: the same three matches, whole percentages, null without a forecast. The
+  Match page keeps its own read (`MatchPreview.jsx`: line-ups, grid, form).
+- **Versioned reads.** The club's version is read in its one statement with the club's matches to come in the scope
+  and their shares: a forecast written, changed or deleted changes it, so a held answer gets a 200 and a page fenced by
+  the previous `v` a 409 (the dossier reads again from the first page). Unchanged data: the same version, a 304 in the
+  same two statements. The club's form becomes `club-3`. Another club's forecast changes nothing. The league, player
+  and pool-match versions are computed as before.
+- **Pinned reads.** A read named by its publication (`generation`) takes the same projection, read in its answer's
+  statement, into its tag (`periodKey`, as `/api/read/presence` and `/api/read/discipline`): a forecast changed under
+  the same publication gives another tag, never a 304. The publication's checks are unchanged (409 for another one).
+  Trade-off: a conditional or HEAD pinned club read runs its two statements (the club's ids, the answer) where a held
+  tag took the publication's one; a changed one took three. The site's `media=1` reads already ran the answer.
+- **No request added.** The versioned read keeps its statements (two for a 304, three for a 200), the pinned GET its
+  two; no request per fixture. GH138 holds: one read per page with `include=appearances,shots`, 25 a page, its fences,
+  the 413 fallback (its two reads carry the field too).
+
+### GH139.2 Failure modes and expected outcomes
+
+| # | Situation | Expected |
+|---|---|---|
+| GH139-a | A club read with a match to come that has a forecast (seed: `m_aaaaa6`, `t_aaaaa2` at home to `t_aaaaa3`), full, summary, `include=appearances,shots` | the fixture's `forecast` is `/api/forecasts/match`'s home, draw, away (0.5123, 0.2501, 0.2376) for both clubs; their finished fixtures and the league read's fixtures have no `forecast` |
+| GH139-b | The same match without a forecast | `forecast: null` on its fixture |
+| GH139-c | Versioned read; only that forecast changed, then deleted (no edition version, no publication) | each time both clubs' versions change: the held tag gets a 200 with the new value, the previous `v` a 409; `t_aaaaa1` (no match to come), the league and the player keep theirs; restored, every version is back |
+| GH139-d | Versioned read, nothing changed | the same version, a 304 in two statements |
+| GH139-e | Pinned read (`generation=7`); only the forecast changed, then deleted | each time the held tag gets a 200 with the new value; unchanged, a 304; `generation=6` a 409 |
+| GH139-f | « Prochains matchs »: six matches whose fixtures carry the field, home and away, one `null` | each row's V/N/D from the field, oriented to the club, the text `/api/forecasts/match` gave; no match's own read; nothing for the `null` one |
+| GH139-g | The same matches without the field, or some with it | the own read for the fixtures without it only, shown as before |
+| GH139-h | Report, a read whose fixtures carry the field (one `null`) | the three next matches' shares from it; no `/api/forecasts/match`; null shares for the `null` one |
+| GH139-i | Report, a read without the field, or mixed | `/api/forecasts/match` for the fixtures without it only, as before |
+| GH139-j | The dossier's pages carry the field | the next six matches keep it, in the 413 fallback too |
+| GH139-k | Browser, PSG 2026/2027 (coordinator) | before: six `/api/forecasts/match` for the dossier; after: none, the same V/N/D labels |
+
+GH139-a: `backend/api/test/actors.test.mjs`; b–e: `backend/api/test/versioned-reads.test.mjs` (a disposable
+database); f–g: `tests/club-missing-render.test.mjs`; h–i: `tests/report-data.test.mjs`; j:
+`tests/club-dossier-reads.test.mjs` (holds before the change: it pins what the rows rely on); k: the coordinator's
+Chromium run.
+
+### GH139-l — Refresh the chances from the current club summary
+
+On focus after the cache lifetime, the existing summary revalidates even when the publication is unchanged. The upcoming card takes a forecast field from that summary for the same club and season. An explicit null or a refreshed status other than not_started clears the chances. An upcoming fixture with a missing field keeps the dossier or its legacy fallback. Match order and the club's side still come from the dossier. The existing summary refresh supplies the new values in one read.
+
+## Audit of closed Optimisation issues (GH #297, VI-180; 29 Nov 2026)
+
+Written on 29 Nov 2026 before the tests and before the fixes, covering the five remaining gaps found in the audit of the 14 closed `Optimisation` issues on `e6ef23aa`.
+
+### VI-135 (GH #195) — Component deployment (`api`, `alerts`, `auto` beside `worker` and `all`)
+
+| # | Situation | Expected |
+|---|---|---|
+| VI135-i | `DEPLOY_COMPONENTS=api` after a full Deploy, on an API change (including `DeployGrants=2` and optional `WAF_MODE`) | packages and uploads the read API zip, deploys only `vega-v2-waf`, `vega-v2-api` and `vega-v2-edge-logs`, runs `verify-deploy.mjs` (release only, no `--services`), `smoke-public-reads.mjs` and `smoke-favourites.mjs`, updates `state.json` `deployed.api`, prints `done`; never touches database, secrets.sh, Docker/ECR, worker/backfill, live, alerts or account; refuses `IMPORT_ARCHIVES=true`, `WORKER_DESIRED_COUNT=0\|1`, `BACKFILL_DESIRED_COUNT`, missing `vega-v2-api`, inherited unfinished full-deploy state, or changed SQL migration files vs `state.json` `deployed.sql_sha` |
+| VI135-j | `DEPLOY_COMPONENTS=alerts` after a full Deploy | deploys only `vega-v2-alerts` and `vega-v2-alerts-edge`, preserving deployed `DesiredCount`, `BackfillDesiredCount`, `Account`, `Panna`, `WatchLive`, `ApiOrigin` and `DistributionId` from existing stacks; updates `state.json` `deployed.alerts`, prints `done`; never touches database, secrets.sh, Docker/ECR, worker/backfill, live, API/WAF/edge-logs, account or HTTP smokes; refuses `IMPORT_ARCHIVES=true`, `WAF_MODE`, `WORKER_DESIRED_COUNT=0\|1`, `BACKFILL_DESIRED_COUNT`, missing stacks, or inherited unfinished full-deploy state |
+| VI135-k | `DEPLOY_COMPONENTS=auto` after a full Deploy | classifies committed git diffs from per-component deployed commits in `state.json`: docs/tests-only -> no-op (`done`, no stack touched); API-only -> `api`; alerts-only -> `alerts`; worker-only -> `worker`; SQL migrations, shared Dockerfile+API files, templates, multi-component edits, missing history/state, or inherited unfinished state -> safe fallback to `all` |
+| GH202-g | `verify-deploy.mjs <origin> --release <sha>` without `--services` | checks `/api/health` release only, makes zero AWS calls; omitting both `--release` and `--services` exits 2 |
+
+### GH137 (VI-77) — `GET /api/matches/{id}/absences` validated by `api.data_version`
+
+| # | Situation | Expected |
+|---|---|---|
+| GH137A-ma | `GET /api/matches/{id}/absences` on a started match, then revalidated with `If-None-Match` on a fresh handler; on a match before kickoff; after an injury or match update | started check runs in JS against `kickoff_at` epoch ms (`now()` removed from SQL); 404 before kickoff emits no ETag; 200 emits `W/"profile-v2-<check>-<content>"`; revalidation returns `304` in 1 `api.data_version` statement (never running the 3 view queries); a committed change to `core.player_injuries` or `core.matches` invalidates the tag |
+
+### GH173 (VI-113) — Season partition pruning in `scope.purge` and `snapshot._guard_dependents`
+
+| # | Situation | Expected |
+|---|---|---|
+| GH173-b | `scope.purge` on a multi-season DB; `snapshot._guard_dependents` on a multi-season DB | `core.player_match_stats`, `core.lineup_players`, `core.team_match_stats` and `core.match_events` queries filter by `season_id = ANY(%s)` alongside `match_id = ANY(%s)`; `EXPLAIN (FORMAT JSON)` scans only the target match seasons' partitions |
+
+### GH138 (VI-78) — Club dossier 413 fallback fixture deduplication
+
+| # | Situation | Expected |
+|---|---|---|
+| GH138-e2 | Combined `include=appearances,shots` returns 413 `PAGE_TOO_LARGE` and falls back to separate `shots` and `appearances` reads | `dossier.data.fixtures` holds each fixture once (`length === unique ids`, not doubled) while preserving forecasts from both reads |
+
+### GH204 (VI-144) — Conditional alarms in the CloudWatch Dashboard
+
+| # | Situation | Expected |
+|---|---|---|
+| GH204-f | `infra/aws/alerts.yaml` rendered with any combination of `WatchWorker`, `WatchBackfill` and `WatchLive` | Dashboard `Alarms` widget includes `WorkerDownAlarm`+`WorkerRestartsAlarm` when `Worker` is true, `BackfillDownAlarm`+`BackfillRestartsAlarm` when `Backfill` is true, and `LiveReadErrorsAlarm` when `Live` is true, always producing valid JSON |
+
+## CI-OPT. Fast, focused, dead-code-free CI pipeline (GH #200, #205, #207, #208, #209; 29 Nov 2026)
+
+### CI-OPT.1 Failure modes and expected outcomes
+
+| # | Situation | Expected |
+|---|---|---|
+| CI-a | A render test passes a custom `react` stub to `compile()` (`tests/preference-render-matches.test.mjs`, R3 on dates after 2026-11-28) | `tests/support/render-component.mjs` returns `stubs.react` when provided instead of hardcoding real `React`, so pinned `useState` clocks work deterministically on any date |
+| CI-b | `backend/api/test/seed.py` runs across ~58 sequential API test files | First call builds a `vega_v2_template_apiseed_<key>` database (keyed on migrations, seed sources, fixtures, and UTC date because of `current_date`); subsequent calls clone it in ~0.1 s with relation-by-relation parity to fresh seeding and rebuild when any input or date changes |
+| CI-c | `backend/tests/deploy_fakes.py` is invoked ~180 times per `deploy.sh` run | `install()` starts a multi-threaded Unix-socket daemon (`ThreadingUnixStreamServer`) with a compiled C client shim (falling back to bytecode `import deploy_fakes` if `cc` is unavailable), handling concurrent `deploy.sh` runs (`pause_point`), stdin draining for `docker login`, `FAKE_STATE` file locking, and `execv` handoffs identically |
+| CI-d | `backend/ci/durations.py` splits Deploy suites | `UNIT_BY_METHOD` includes `test_deploy_flow`, `test_account_deploy`, and `test_panna_deploy` so large deploy test modules balance evenly across shards |
+| CI-e | `backend/ci/test_databases.py --suite api|deploy|python|all` | `api` creates only the 2 Node API DBs, `deploy` creates only `vega_v2_deploy_flow_test`, `python` creates the Python DBs, and default (`all`) keeps full backward compatibility |
+| CI-f | `backend/ci/changed_suites.py` classifies pure-UI files in `dashboard/frontend/src/services/` and pure-worker files in `backend/vega/` | Pure-UI services not copied by `backend/Dockerfile`, not imported (directly or transitively) by `backend/`/`infra/aws/`, and not named by any backend test trigger only `site`; backend-shared services (e.g., `format.js`, `wikidata-club.js`) still trigger all backend zones; pure-worker files (e.g., `backend/vega/worker.py`) do not trigger `site` unless named by a site test |
+| CI-g | `.github/workflows/ci.yml` triggers, setup steps, and guards | Dead `claude/v2-*` push trigger removed (#205); `pyarrow` (`backend/panna/requirements.txt`) installed only on `python-*`; `pg_stat_statements` preload/restart runs only on the `python-*` part containing `test_statement_statistics`; `npm ci --prefix backend/api` skipped on `deploy-*`; `shellcheck` runs in `infra` (#209); Lambda ZIP size budgets checked in `api-package` (#209); Docker Buildx GHA layer cache enabled in `image` (#200) |
+
+## PERF-API-BDD. Consolidated Backend/API & PostgreSQL Optimisations (GH #142, #143, #144, #146, #150, #151, #156, #174, #175, #176, #177, #178, #180, #183, #184; 29 Nov 2026)
+
+### Failure modes and expected outcomes
+
+| # | Issue | Situation | Expected |
+|---|---|---|---|
+| GH142-a | #142 (A6) | Repeated calls to `resolveEditions` / `resolveActor` on the same `read` handler within 60 s | Second call returns identical resolved ids with 0 additional SQL queries |
+| GH142-b | #142 (A6) | Missing season or unknown actor (`seasonId: null` or `actorId: null`) | Never cached: a subsequent call re-queries the DB so newly-ingested entities appear immediately |
+| GH142-c | #142 (A6) | Two different handlers (`read` functions) or TTL > 60 s elapsed | Cache is scoped per `read` via `WeakMap` (zero cross-handler/test leakage) and entries expire after 60 s |
+| GH143-a | #143 (A7) | `/api/read/club?include=appearances` and `/api/read/player` appearance rows with null metrics | Sparse null metric keys omitted from actor appearances (trimming ~25–31 % of JSON bytes) while structural keys (`id`, `playerId`, `teamId`, `matchId`, `leagueId`, `date`, `statsReliable`, `name`, `imageUrl`, `positionId`) remain present and `/api/read/performance` preserves its explicit single-row contract |
+| GH144-a | #144 (A8) | Large base64-encoded Lambda response near or over the 6 MiB transport limit in `infra/aws/transport.mjs` | Byte length is computed without re-stringifying `out.body`, matching `Buffer.byteLength(JSON.stringify(out))` exactly and returning 502 above `limit - 1024` |
+| GH144-b | #144 (A9) | `infra/aws/package_api.py` builds the 4 Lambda bundles | Passes `--minify-syntax --minify-whitespace`, keeps readable stack identifiers, passes all 4 offline checks, and reduces bundle size |
+| GH146-a | #146 (K2) | Public non-immutable cached API response (`ttl >= 15`, no custom `stale` object) | `Cache-Control` includes `stale-while-revalidate=<min(ttl*5, 300)>` (preserved through `edgeCacheControl` and within CloudFront `MaxTTL`); `/live/*` (`ttl=2`) stays within `MaxTTL: 2`; `HOME_STALE` unchanged |
+| GH150-a | #150 (K6) | Client sends `Accept-Encoding: gzip, deflate, br` for textual payload ≥ 1024 B | Transport selects `br` (Brotli quality 5, `BROTLI_MODE_TEXT`), sets `Content-Encoding: br`, `Vary: Accept-Encoding`, weak ETag, valid Brotli stream smaller than gzip-4 |
+| GH150-b | #150 (K6) | Client sends `Accept-Encoding: gzip` or `br;q=0, gzip;q=1` or `identity` | Negotiates per RFC 9110 q-values: falls back to `gzip` level 4 or uncompressed identity |
+| GH151-a | #151 (K7) | Deterministic `404 RESOURCE_NOT_FOUND` vs transient/client errors (`400`, `401`, `405`, `409`, `413`, `503`) | Deterministic `404` carries `public, max-age=0, s-maxage=60` (respecting `CustomErrorResponses` `ErrorCachingMinTTL: 0` so CloudFront honors origin TTL without caching 5xx/400/405/409, which remain `no-store`) |
+| GH156-a | #156 (K-direct) | `GET /live/matches/{id}` when no live state exists | Returns `404` with `public, max-age=0, s-maxage=30` (bounded at edge by `LiveCache` ceiling) while `/live/config` keeps `s-maxage=60` |
+| GH174-a | #174 (B4) | Bulk inserts into non-partitioned guarded tables (`agg.team_elo`, `agg.standings`, etc.) | Statement-level `AFTER INSERT` / `AFTER UPDATE` triggers (`REFERENCING NEW TABLE AS new_rows`) reject tombstoned archive refs with `foreign_key_violation` while running 1 set check per statement; `ops.archive_lock_references()` still locks every guarded table; partitioned tables short-circuit before `to_jsonb(NEW)` when `ops.archive_removals` is empty |
+| GH175-a | #175 (B5) | Inserts, updates, deletes, and truncates on `ops.resource_versions`, plus concurrent writers and `ops.family_state.last_success_at` watermarks | Lock-free append-only `ops.version_deltas` + `ops.version_total()` matches `coalesce(sum(version), 0)` at all times with zero deadlock across concurrent collectors; `ops.compact_version_totals()` folds deltas on `publish()`; `ops.refresh_editions(only_editions)` drains `ops.dirty_editions` before reading and refreshes only named editions while `ops.refresh_editions()` refreshes all; `ops.family_state` `last_success_at` triggers keep `agg.editions.retrieved_at` fresh |
+| GH176-a | #176 (B6) | Re-running `calculator` (`PLAYER_SQL`, `TEAM_SQL`, `STANDINGS_SQL`) on unchanged match stats | `IS DISTINCT FROM` `WHERE` guard skips no-op updates (`xmin` and `updated_at` unchanged); hot tables have `fillfactor=80` / tuned autovacuum `reloptions`; superseded `ops.fetch_jobs_pending` index is dropped |
+| GH177-a | #177 (B7) | Search on `core.players(search_name)` and `core.teams(search_name, search_initials)` | Trigram GIN indexes `players_search_name_trgm`, `teams_search_name_trgm` and btree `teams_search_initials` exist; unused `players_name_trgm` and `entity_names_trgm` are dropped; `search.mjs` breaks the `OR` via `UNION` so `EXPLAIN` uses `Bitmap Index Scan` on `players_search_name_trgm` |
+| GH178-a | #178 (B8) | Monthly `ops.fetch_log_YYYYMM` partitions older than 3 months + repeated `Store.log_fetch` calls | `ops.purge_old_fetch_log(3)` drops partitions older than 3 months and preserves recent ones; `Store.log_fetch` memoizes `ensure_fetch_log_partition` per UTC month per connection |
+| GH180-a | #180 (B10) | `api.competitions`, `api.team_countries`, `api.editions` view definitions and lookup plans | Views resolve public ids via `LEFT JOIN core.provider_ids` instead of per-row `SECURITY DEFINER` `api.public_id()`, returning identical rows and grants while allowing index lookup on `provider_key` |
+| GH183-a | #183 (B13) | Migration in `store.migrate()` encountering an active table lock | `store.migrate()` sets `SET LOCAL lock_timeout = '3s'` per file transaction so blocked migrations fail fast with `LockNotAvailable` rather than queueing API reads indefinitely |
+| GH184-a | #184 (B-mineurs) | `/api/read/presence`, `/api/read/discipline`, and `agg.refresh_archive_seasons()` | `presence.mjs` and `discipline.mjs` use `resolveEditions()` + `idScopeWhere()` (binding `season_id::smallint` for plan-time partition pruning); `agg.refresh_archive_seasons()` dynamically prunes `core.match_events` via `e.season_id = ANY(archive_seasons)` and `m.season_id = e.season_id` (preserving post-2020 archive goal counts) |
+
+## GH305. Page Joueurs : identifiants natifs Vega (`l_v`/`p_v`/`t_v`/`m_v`) et timeout Remplaçant (`/api/players/{id}/similar`) (GH #305, VI-182; 29 Nov 2026)
+
+Production (29 nov. 2026) :
+1. `/api/read/players` (et `/api/player-form`, `/api/read/performance`, `/api/read/home`, `/api/read/clubs`) renvoient **HTTP 400 `Périmètre invalide.`** dès que le périmètre « Top 7 Europe + UEFA » inclut la FA Cup 2026/2027 (`l_v0000292`) ou toute coupe/compétition portant un identifiant natif Vega `l_v\d{7}` : `parseReadScope()` (`publication.mjs`) et 3 validations résiduelles (`clubs.mjs`, `players.mjs`, `support.mjs`) ainsi que ~16 gardes frontend n'acceptent encore que `[lptm]_[A-Za-z0-9]{6}`.
+2. `/api/players/{id}/similar?season=2026/2027&limit=40` expire en **HTTP 503 `DATA_UNAVAILABLE`** (`ERROR: canceling statement due to statement timeout` à 8 s dans RDS, reproduit sur `p_2e0FPo` en 8,6 s et `p_1Y56LM` en 9,3 s) : `gate` (`profiles.mjs`) joint `api.player_replacement_facts` sur toute la saison même quand `maxAge` et `maxValue` sont `null` (`62 458` tampons sur banc local à 9 000 joueurs), ses `LEFT JOIN LATERAL` par ligne sont évalués inutilement lors des filtres partiels (`28 081`–`69 437` tampons), et `agg.player_grade_editions` n'a aucun index sur `(season_id, player_id)`.
+
+### GH305.1 Failure modes and expected outcomes
+
+| # | Situation | Expected |
+|---|---|---|
+| GH305-a | Compact reads (`players`, `player-form`, `clubs`, `home`, `performance`, `actors`, `discipline`, `presence`) with Vega-native `l_v\d{7}` in `leagues=` (mixed with PitchAPI 6-char IDs or alone) or `league=l_v\d{7}` | HTTP 200 (never 400 `Périmètre invalide.` / `Compétition invalide.`); rows belonging to the `l_v\d{7}` edition are included; malformed IDs (`l_v123`, `l_v12345678`, `l_bad`, `p_v0000001`, >200 IDs) still return 400 |
+| GH305-b | Residual 6-char validators in `clubs.mjs` (`competition=l_v…`), `players.mjs` (`match=m_v…`) and `support.mjs` (`/api/player-honours?id=p_v…`) | Valid `v\d{7}` IDs pass validation (200 or 404 when absent, never 400); malformed IDs (`l_v12`, `m_v12`, `p_v12`) still return 400 |
+| GH305-c | Frontend ID guards (`home-bootstrap-preferences.js`, `compact-reads.js`, `player-honours.js`, `player-discipline.js`, `scouting-history.js`, `player-competition-fixtures.js`, `player-prefetch.js`, `PlayersPage.jsx`, `ClubsPage.jsx`, `FootballContext.jsx`, `PlayerMatchesPage.jsx`, `PlayerPresenceCard.jsx`, `PlayerScoutRail.jsx`, `PlayerSeasonProfile.jsx`, `PlayerSeasonStats.jsx`, `PlayerHonours.jsx`) | Accept both `[lptm]_[A-Za-z0-9]{6}` and `[lptm]_v\d{7}` while still rejecting malformed IDs (`l_v123`, `l_v12345678`, `bad`) |
+| GH305-d | `GET /api/players/{id}/similar?season=...&limit=40` (unfiltered: neither `maxAge` nor `maxValue`) | `gate` executes without touching `api.player_replacement_facts`, `api.player_replacement_ages`, or `api.player_replacement_values`; returns exact same `reference`, `compared`, `matched`, `similar`, `similarity`, `fit`, `context`, and order; passes strict `data-versions` (304 in 1 query) |
+| GH305-e | `GET /api/players/{id}/similar?season=...&limit=40` with `maxAge`, `maxValue`, or both | `gate` binds `season_id` from `reference` and joins only `api.player_replacement_ages` (when `maxAge` set) and/or `api.player_replacement_values` (when `maxValue` set), preserving exact parity with `api.player_replacement_facts` (linked TM birth dates, quarantined links, `absent_since` valuations, post-season cutoffs, missing age/value excluded); on 9 000 embedded players + 170 seasons, `EXPLAIN (ANALYZE, BUFFERS)` stays bounded (< 5 000 buffers, 1 season scanned) |
+| GH305-f | Migration `190_player_replacement_performance.sql` (`-- vega:online`, registered in `test_deploy_migrations.py` and `open_matchday_restore.REVIEWED_SCHEMAS`) | Creates `player_grade_editions_season_player`, `provider_links_quarantined_key`, `provider_links_quarantined_entity`, `player_market_values_tm_active`, and base-table views `api.player_replacement_ages` + `api.player_replacement_values` (`GRANT SELECT` to `vega_read` only); `people` uses `Index Scan` on `player_grade_editions_season_player`; idempotent online migration from production schema; tracked by `ops.track_data_changes()` |
+
+## SITE-SPEED-MAX. Global Perceived Site Speed — Lots 1A & 1B (GH #304 / VI-181, #127, #131, #132, #133, #134, #135, #136, #153, #154, #179; 29 Nov 2026)
+
+### SITE-SPEED-MAX.1 Failure modes and expected outcomes
+
+| # | Issue | Situation | Expected |
+|---|---|---|---|
+| SITE-SPEED-1 | #179 / #304 | `/api/read/home-favourites` executed on a full season with 1–5 followed teams/players | Uses lightweight `api.season_finished_matches` (backed by partial index `matches_finished_season_edition_kickoff`) instead of `weekSql` full `api.fixtures` scan, and `UNION ALL` over `matches_upcoming_home` / `matches_upcoming_away`; preserves 100% response parity; 5-min `periodKey` |
+| SITE-SPEED-2 | #179 / #304 | `/api/read/home` & `/api/read/clubs` on clean vs dirty editions | Precomputed `agg.edition_table_form` and `agg.club_season_directory` (with archive removal guard triggers and incremental refresh in `ops.refresh_editions(only_editions)`) serve clean editions directly via `api.edition_table_form` / `api.club_season_directory`; editions marked in `ops.dirty_editions` (via `core.matches` statement triggers) fall back transparently to live CTEs with 100% parity |
+| SITE-SPEED-3 | #153 / #127 | `/api/read/home` & `/api/read/home-local` caching across 5-minute publications + SSR bootstrap | `HOME_STALE.revalidate = 3600`, 5-min `periodKey`, dynamic `next_change`-bounded `ttl` (60–300 s); `CAPABILITIES.versionedReads` advertises `home`, `home-local`, `clubs`; `home-bootstrap.js` uses Next Data Cache (`next: { revalidate }`, shared `<= 2000ms` timeout) and omits `generation=` unless `?v=` is explicit |
+| SITE-SPEED-4 | #179 / #154 | `/api/read/archive` and `/api/search` TTL + search canonicalization | `/api/read/archive` returns `s-maxage=3600`; `/api/search` returns `s-maxage=240`; `global-search-client.js` canonicalizes `q` (NFD strip diacritics + lowercase + collapsed whitespace) and serves repeat normalized queries from a bounded in-memory cache while preserving 150 ms debounce |
+| SITE-SPEED-5 | #134 / #136 | Static asset caching, image preconnect, `StadiumDialog`, `/api/visitor-country` & legacy `public/` cleanup | `next.config.mjs` sets long `Cache-Control` on `/fonts/:path*`, `/trophies/:path*`, `/branding/vega/:path*` without dropping any of the 7 security headers (and NO wildcard `/api/:path*` redirect); `app/layout.jsx` adds `<link rel="preconnect" href={apiOrigin} />` without `crossOrigin`; `StadiumDialog.jsx` uses `apiUrl()`; `visitor-country.js` caches 7 days in `localStorage` across `/` and `/competitions`; `SiteFooter` logo has `loading="lazy"`; unused legacy `public/branding/*` removed (preserving licenses & root favicons) |
+| SITE-SPEED-6 | #131 | Prefetching `/` and `/calendrier` dynamic route | `/calendrier` redirects to `/matchs` in `next.config.mjs` (`app/calendrier/page.jsx` deleted); `HomeSeason.jsx` links to `/matchs/` with `prefetch={false}`; all `<Link>` to `/` in `SiteNavigation`, `TabBar`, `SiteFooter`, `SignInPage`, `not-found`, `OverviewPage` carry `prefetch={false}` |
+| SITE-SPEED-7 | #132 | Heavy JS loaded eagerly on `/matchs`, `/joueurs`, `/clubs` and all pages | `MatchesPage` lazy-loads `MatchDetail`, `WorldCupArchiveMatch`, `UpcomingMatches`; `PlayersPage` lazy-loads `PlayerMatchesPage`; `ClubsPage` defers `club-scout` (`useClubStart`) until `?id=` is active; `national-flags.js` uses compact `country-codes.js` (~5 KiB vs 51.5 KiB); `navigation-acceptance.js` loads dynamically only on `?acceptance=1` via `acceptance-bridge.js`; `glossary.js` stays synchronous (`Hint.jsx`) |
+| SITE-SPEED-8 | #133 | 24 global CSS sheets (485.7 KiB raw / 103.3 KiB gz) blocking every route in `app/layout.jsx` | Route-only sheets (`home.css`, `competitions-pills.css`, `players-pills.css`, `calendar.css`, `team-pages.css`, `legal.css`, `player-profile-redesign.css`, `onboarding.css`, `match-pills.css`, `openfootball-history.css`) and split route portions of `account.css`, `home-pills.css`, `season-profile.css` moved out of `app/layout.jsx` into their owning views/components while preserving shared bases (`fonts.css`, `navigation.css`, `filter-bar.css`, `styles.css`), reducing global CSS by >= 35 KiB gzip with zero visual regressions |
+| SITE-SPEED-9 | #135 | Client-rendered content readiness RUM telemetry (`vega:content`) | `PageWorkspace.jsx` calls `performance.mark("vega:content")` on `ready` and emits `track("content_ready", ...)` only when analytics consent is granted and NOT in `?acceptance=1` mode; `navigation-acceptance.js` allows `/_vercel/insights/event` in `acceptanceTelemetryURLs()` |
+| SITE-SPEED-10 | #135 (Codex P2) | `PageWorkspace` remounts on a client-side SPA navigation 5 minutes into a session (`performance.now() = 300 000`) | Initial document load reports full `performance.now()`; subsequent SPA `PageWorkspace` mounts subtract their mount timestamp (`mountedAtRef`) so `content_ready.ms` measures the current navigation, never cumulative session age |
+| SITE-SPEED-11 | #136 (Codex P2) | `fetchVisitorCountry` called by caller A (then aborted via `signal`, e.g. unmount / React Strict Mode) while caller B subscribes or immediately re-calls | Shared inflight fetch is decoupled from individual caller `AbortSignal`s (only bound by `timeoutMs`); aborting caller A resolves caller A to `null` immediately without aborting the network request, so caller B receives the resolved ISO-2 country |
+| SITE-SPEED-12 | #179 (Codex P2) | Two tied clubs in a clean precomputed `agg.edition_table_form` edition have one team's `core.teams.name` updated without marking `ops.dirty_editions` | `homeReadQuery` computes `rank` via `row_number() OVER (...)` after joining current `core.teams.name` / `team_id` in `clean_ranked` (~200 precomputed rows), so renamed tied clubs immediately receive their live alphabetical rank even without a match update |
+
+## LOT1C. SSR Entity Fiches (#128) & SEO / Open Graph 1200×630 (#130) (GH #128 / VI-68, GH #130 / VI-70; 29 Nov 2026)
+
+Approved visual mockup: `lot1c-ssr-seo-mockup.html` (explicit user validation « je valide continue le taff »).
+
+### LOT1C.1 Failure modes and expected outcomes
+
+| # | Issue | Situation | Expected |
+|---|---|---|---|
+| LOT1C-1 | #128 | `prepareEntityBootstrap(kind, searchParams)` on `/joueurs?id=…`, `/clubs?id=…`, `/matchs?id=…` (both PitchAPI 6-char IDs and Vega-native `[ptm]_v\d{7}` IDs) vs directory URL without `id`, `?v=`, malformed ID, 404, or >2 s timeout | Missing/invalid `id` or `?v=` returns `null` with 0 fetches; valid `id` fetches manifest + primary entity read via Next Data Cache (`revalidate: 15`/`60`, 2 s budget), omits `generation=` when `versionedReads` is advertised, seeds exact client cache keys (`manifest`, `actorReadKey` with `mergeActorPages` + `meta.actorScope = "all"`, `matchResourceKey`), sets `entityReady` + `state: { page, season }`; 404/error/timeout falls back gracefully to `null` (client skeleton/retry) |
+| LOT1C-2 | #130 | `entityMetadata`, `entityJsonLd`, `websiteJsonLd`, and `safeJsonLd` for entity fiches vs directory pages | Entity URLs emit dynamic `<title>`, rich description, `alternates.canonical` stripped of `?season=&tab=&playerView=`, `openGraph.images` pointing to `1200×630` `/api/og?kind=...`, `twitter.card = "summary_large_image"`, and Schema.org JSON-LD (`Person`, `SportsTeam`, `SportsEvent`); directory URLs emit section canonical without `?id=`; `safeJsonLd` escapes `<` as `\u003c` |
+| LOT1C-3 | #130 | `app/robots.js` & `app/sitemap.js` (`revalidate: 3600`) | `robots()` allows `/` and disallows `/api/`, `/compte`, `/connexion`, `/rapport`, `/data/` with sitemap URL; `sitemap()` includes all public directory + legal routes, excludes `/calendrier/` and `/rapport/`, appends `/joueurs?id=…` and `/clubs?id=…` from API rankings, and degrades cleanly to static entries if API is unreachable during build |
+| LOT1C-4 | #130 | Dedicated landscape `1200×630` `/api/og` route (`og-cards.jsx` + `app/api/og/route.jsx`) | `WIDTH = 1200`, `HEIGHT = 630` (1.91:1 landscape, replacing portrait `1080×1350` `/api/rapport/image`), Satori-safe Flexbox JSX for `player`, `club`, and `match` with initials fallback when images are missing, `s-maxage=3600, stale-while-revalidate=86400`, `400` on invalid params, `404` on absent entity, and `next.config.mjs` traces `./src/server/fonts/**` for `/api/og` |
+| LOT1C-5 | #128 | Server-rendered entity first paint (`Providers`, `FootballContext`, `PageWorkspace`, `styles.css`) | Root `Providers` defers wrapping `/joueurs`, `/clubs`, `/matchs` to their own `page.jsx` (`scoped`); `FootballContext` seeds `serverPageSeasons` for `initialState.page`; `PageWorkspace` sets `data-server-entity="true"` and omits blocking skeleton overlay / `aria-hidden` / `inert` when `bootstrap.entityReady` matches `?id=`; `styles.css` keeps `[data-server-entity]` visible at byte 0 (`CLS = 0`) |
+| LOT1C-6 | #128 (Codex P1) | Actor API returns multi-page response (`pagination: { page: 1, pages: N, total }`) | When `2 <= pages <= 4`, fetches remaining pages in parallel and merges all pages into `actorReadKey` and SEO/OG aggregates; when `pages > 4` or any page fails, leaves `actorReadKey` unseeded (`complete` never faked from page 1) and nulls partial season totals in SEO/OG |
+| LOT1C-7 | #130 (Codex P1) | OG card portrait/crest initials & sizing (`og-cards.jsx`) vs `dashboard/frontend/AGENTS.md` | Uses shared `mediaInitials` from `src/services/format.js` (`"Kevin De Bruyne"` → `"KD"`, neutral empty shell when no letter/digit — never `"?"` or `"—"`), official scale sizes (`96`/`64`), round cover for `player` and square contain for `club` |
+| LOT1C-8 | #130 (Codex P2) | Match `timeUtc` is already an ISO-8601 datetime (`2026-11-28T19:45:00Z`) | `entityJsonLd("match", ...).startDate` uses `seo.time` directly without double-prefixing `seo.date + "T"` |
+| LOT1C-9 | #128 (Codex P2) | Live API advertises `capabilities.resolvedMedia: false` | `optimisticQuery` omits `media=1`, so `exactQuery === optimisticQuery` succeeds in 1 RTT (1 `/api/read/{kind}` call, never discarding the optimistic read) |
+| LOT1C-10 | #128/#130 (Codex P2) | Player has both computed season z-score `grade` (`gradeZ: 0` → `50`) and `power.score` (`90`) | `entityReady.seo.grade` stays strictly `50` (minutes-weighted season note), while `entityReady.seo.powerScore` carries `90` separately |
+| LOT1C-11 | #128/#130 (Codex P2) | Unfinished (`in_play`) scored match or unknown-status appearance in player summary; finished fixture without detailed `matches` record or `in_play` match in club summary | `summarizePlayer` uses `finishedAppearances(payload, apps)` so only explicitly `finished` matches count toward season totals/grade; `summarizeClub` merges `payload.fixtures` and `payload.matches` by `id` and filters strictly to `status === "finished"` |
+| LOT1C-12 | #128/#130 (Codex P2) | Player finished appearances lack one or more statistics (`goals`, `assists`, `xg`, `xa`, `minutes` all `null`/`undefined`) vs explicitly observed `0` values | `summarizePlayer` uses `observedSum` (matching `seasonMetric()` in `season-player.js`) so unobserved stats stay `null` while observed `0` values stay `0`; `playerDescription` omits null stats instead of formatting `0`, and `ogCard("player", ...)` renders `"—"` for null goals/assists and omits `xG` when `xg == null` |
+
+## VAGUE2. Worker & BDD Optimisations (GH #159–#165, #168–#170 / VI-99–VI-105, VI-108–VI-110; 29 Nov 2026)
+
+### VAGUE2.1 Failure modes and expected outcomes
+
+| # | Issue | Situation | Expected |
+|---|---|---|---|
+| VAGUE2-1 | #168 | Worker executes daily steps, `calculate`, `planner`, `publish`, `mirror`, or claims a delayed job | `jobs.claim()` returns `run_after`; worker logs `step=<name> ms=<int> outcome=<ok\|error>` and emits low-cardinality CloudWatch EMF JSON (`Vega/Worker`, dimensions `Step` or `Lane` only, never dynamic IDs) when `VEGA_EMF_METRICS=1`; `infra/aws/alerts.yaml` declares `ScoreLagAlarm` (`vega-v2-worker-score-lag`, `p95 > 300s`) |
+| VAGUE2-2 | #159 | Collection + calculation + backfill running concurrently, and detail family arriving without score/status change | `--calc-work {inline,process,only,off}` spawns a dedicated 4th process `calc` (NOT `oom_score_adj=1000`, NOT inside `SideProcess`); `BackfillTask` runs `--calc-work off`; `calculator.process_dirty()` uses non-blocking `pg_try_advisory_xact_lock(92002, cs)` so locked editions are skipped without blocking `Store._dirty()`; `Store.save_family()` passes `edition_wide=False` (marking only `team_season`/`player_season`) and incremental `refresh_competition_season()` skips `STANDINGS_SQL` (and skips `refresh_match_zeros`/`refresh_performance_distribution`/`refresh_player_list` when `players` is empty) while updating `PLAYER_SQL`, `TEAM_SQL`, and `refresh_game_states(teams)` |
+| VAGUE2-3 | #160 | `models.refresh_daily(S)` when `previous_year_changed(S)` is true; or `S-1` recomputed with identical vs modified `agg.player_level_cells` | `models.refresh_daily()` runs `power.refresh_elo()` (if `elo=True`), then `S-1` BEFORE `S` (no double calculation of `S`); `agg.level_runs.prev_digest` + `agg.level_cells_digest(smallint, text)` keeps `S` fresh in `level.stale()` when `S-1` recomputes identical cells, while marking `S` stale when `S-1`'s cells change or `prev_digest IS NULL` |
+| VAGUE2-4 | #161 | Repeated entities/countries/assets/Opta checks and multi-row `save_family` writes (including nested savepoint rollbacks) | `Store` uses savepoint-safe transaction cache frames (`_tx_cache`) for `resolve`, `countries`, `assets`, and `_is_opta_entity`; `core.assets` uses `ON CONFLICT(source_url) DO NOTHING` CTE (zero `n_tup_upd` / zero dead tuples on conflict); existing Opta entity executes at most 1 `SELECT` and `queue_first_seen` runs only on newly created/linked entities; `save_family` batches inserts via `executemany` grouped by column tuple; savepoint rollback discards rolled-back cache entries cleanly |
+| VAGUE2-5 | #162 | Two processes (worker + backfill) sharing PitchAPI key and hitting HTTP 429; exponential backoff retries | `ops.rate_bucket` + `ops.acquire_rate_slot` + `ops.slow_rate_bucket` serialize pacing across processes and share 429 cooldowns; `PitchClient` applies `[0%, +50%]` jitter to exponential backoff while preserving exact `Retry-After` (capped at `max_retry_after=30.0`) |
+| VAGUE2-6 | #163 | Repeated HTTPS requests in `PitchClient`, `sources/http.py` (`json_getter`), and `media.py` (`downloader`) | `urllib3` pinned in `backend/requirements.txt`; all three reuse persistent `urllib3.PoolManager` pools with TLS, strict redirect handling (`redirect=False` / same-host HTTPS + `allowed()`), and bounded response reads (`MAX_RESPONSE_BYTES` / `MAX_BYTES`) |
+| VAGUE2-7 | #164 | Worker or side process restarts / OOM-kills on the same UTC day after completing daily steps or after a step failure | `ops.daily_steps` persists `last_success_on`, `last_success_at`, and `retry_at` across restarts; `scope` and `archive twins` are tracked independently; a fresh `Worker` on the same UTC day skips already-completed steps (`analyze`, `archives`, `scope`, `archive twins`, `fetch log purge`, `lineups`, `award due`, `probable lineups`) and respects persisted `retry_at` |
+| VAGUE2-8 | #165 | Idle `side_loop` ticks and multi-season `worker.daily()` passes | `SIDE_DAILY_EVERY = 300` (with idle version fast-path up to `600 s` when `ops.version_total()` and UTC date are unchanged); `models.refresh_daily(..., global_models=False)` lets `worker.daily()` run global `inplay.refresh()` and `returns.refresh()` ONCE per pass instead of N times for N due seasons |
+| VAGUE2-9 | #169 (M7/M9) | SIGTERM during `worker.run()` / `daily()` / `PitchClient` retry sleep / multi-child shutdown; Backfill `StopTimeout`; 3 000-player ranking & percentile passes | On `stop()`, `worker.run()` skips final `calculate()`, `daily()` exits between seasons/rankings, `main()` terminates all children in parallel under a shared deadline, `PitchClient` caps `Retry-After` at 30 s and aborts sleep on `stop()`, `BackfillTask` sets `StopTimeout: 60`; O(n log n) `bisect` + bulk `COPY` in `models._roles`, `models._team_index`, `models.refresh_levels`, O(n log n) `bisect` in `power` and `team_fit.cohort_centiles` with exact numerical parity |
+| VAGUE2-10 | #169 (B1/B2/B4/B5) | Repeated `rounds.refresh` on unchanged open round; `ensure_fetch_log_partition` lock class; existing S3 media key; post-match `after_finished` / `after_summary` with pre-existing `h2h` | `rounds.refresh` performs 0 writes on unchanged open rounds; `ops.ensure_fetch_log_partition` uses lock class `92006`; `media.s3_writer` uploads `ChecksumAlgorithm="SHA256"` and skips `get_object` when `head_object(ChecksumMode="ENABLED")` matches `ChecksumSHA256` + `ContentLength`; `jobs.after_finished` & `planner.after_summary` skip re-enqueueing `h2h` when `ops.family_state` already has `h2h` in `('ok','unavailable')` while preserving `DETAIL_FAMILIES` for matches without pre-match `h2h` |
+| VAGUE2-11 | #169 (B6) | `sources.run_due` running Wikidata scopes (`clubs`, `stadiums`, `portraits`, `players`) | `backend/sources/bridge.mjs` supports batched `clubs` and `stadiums` commands; `wikidata.prepare()` executes all Node/HTTP I/O OUTSIDE any DB transaction (batched when `bridge is node_bridge`), while `run(..., prepared=...)` performs only short DB writes |
+| VAGUE2-12 | #170 | Live match finishes with `team_stats='unavailable'` or becomes `abandoned`; repeated 3 s `Ingestor.step()` polls | `handoff.families(view)` keeps ONLY `ok` families while `handoff.is_settled(view, state_status)` returns `True` on `ok`/`unavailable` or `abandoned`/`postponed`/`cancelled`; `Ingestor.hand_over()` sets `core_complete_at` when settled (and caps orphaned handoff at 6 h), `Ingestor.step()` scans `store.states()` ONCE per round, and `Ingestor.follow()` caches `player()` lookups per process |
+| VAGUE2-13 | #162/#169 (Codex P1) | SIGTERM arrives during `PitchClient` pacing or retry backoff on a claimed job (including `summary` with active `ops.match_watch`) | `PitchError("STOPPED")` in `Worker.step()` releases the lease back to `pending` (decrementing `attempts`, leaving `last_error_code` NULL, recording 0 rows in `ops.parse_failures`, never calling `planner.stop_watch()`), returns `False` so the replacement worker picks it up cleanly |
+| VAGUE2-14 | #161 (Codex P2) | Two concurrent transactions (`worker` + `backfill`) insert the same previously unseen `core.assets.source_url` simultaneously | `Store.entity()` keeps the bloat-free `ON CONFLICT(source_url) DO NOTHING` CTE (`0` dead tuples) and falls back to a fresh-statement `SELECT id FROM core.assets WHERE source_url=%s` when the CTE snapshot returns 0 rows after waiting on the concurrent insert |
+| VAGUE2-15 | #164 (Codex P2) | Process restarts after `award.due()` returns due years but before all years finish rereading (or after a reread failure sets 1 h retry) | `Worker.daily()` defers persisting the `"award due"` daily watermark to `ops.daily_steps` until `self._award_due` is drained cleanly; on restart, `award.due()` re-runs to reconstruct pending years while honoring persisted `retry_at`, and persists `"award due"` once all years succeed |
+| VAGUE2-16 | #159 (Codex P2) | Detail `player_stats` saved via `save_family()` (`edition_wide=False`) introduces an edition's first observation of a rare zero-flagged metric (e.g. `big_chances_created`) | `calculator._refresh_competition_season_locked()` detects when `agg.refresh_match_zeros(cs)` mutates any previously existing `agg.match_zeros` row in that edition and automatically expands `PLAYER_SQL` to all players of `cs` (while still skipping `STANDINGS_SQL`) |
+| VAGUE2-17 | #169 (Codex P2) | Wikidata `clubs`/`stadiums` pass runs with `bridge is node_bridge` and a later chunk exceeds the 120 s subprocess timeout | `_prepare_clubs()` and `_prepare_stadiums()` chunk batches into `BRIDGE_CHUNK = 5` items per Node invocation and isolate per-chunk `SourceError` timeouts so completed chunks are persisted and progress never starves |
+| VAGUE2-18 | #163 (Codex P2) | Keep-alive `urllib3.PoolManager` encounters a same-host 302 redirect with a nonempty body, a 500 error with a nonempty body before retry, or an oversized body (`TOO_LARGE`) | `media.downloader`, `sources.http.json_getter`, and `PitchClient._request` close unread responses (and their underlying socket) before `release_conn()` whenever EOF was not reached, preventing `ProtocolError`/`ResponseNotReady` on subsequent pooled requests |
+| VAGUE2-19 | #175 / Prod (`DATABASE_42501`) | `worker.publish(conn, now, force=False)` runs as role `vega_collect` (`vega_v2_collect`), which has no `SELECT` privilege on `agg.*` (including `agg.editions`), both before the first publication (`ops.publication.generation = 0`) and on subsequent incremental publishes with a dirty edition in `ops.dirty_editions` | `publish()` checks `ops.publication WHERE generation > 0` instead of reading `agg.editions` directly; succeeds as `vega_collect` on both initial (`generation = 0` → full `ops.refresh_editions()`) and incremental (`generation > 0` → drains `ops.dirty_editions` + `ops.refresh_editions(dirty)`) publishes, advances `ops.publication.generation`, updates `agg.editions` and `agg.edition_table_form` via `SECURITY DEFINER`, and preserves `InsufficientPrivilege` denial on `SELECT 1 FROM agg.editions` for `vega_collect` |
+
+## VAGUE3. Infra, FinOps, Edge Cache, BDD Tuning & CI Budgets (GH #148, #152, #172, #181, #182, #186–#188, #190, #192, #193, #198, #209, #210; 30 Nov 2026)
+
+### VAGUE3.1 Failure modes and expected outcomes
+
+| # | Issue | Situation | Expected |
+|---|---|---|---|
+| VAGUE3-1 | #172, #186 | Fresh disaster-recovery stack creation from `database.yaml` without overrides, or scaling up to a larger non-burstable class for launch | `InstanceClass` defaults to `db.t4g.medium` (enabling `HasInsights` by default, preventing micro OOM); `AllowedValues` includes `db.t4g.large`, `db.m7g.large`, and `db.r7g.large`; `AllocatedStorage` allows up to `500` GB and `MaxAllocatedStorage` up to `2000` GB |
+| VAGUE3-2 | #182 | AWS schedules RDS automated backups or minor-version maintenance reboots | `database.yaml` pins `PreferredBackupWindow: '04:00-04:30'` and `PreferredMaintenanceWindow: 'tue:05:00-tue:05:30'` (UTC, off-peak match hours) |
+| VAGUE3-3 | #181 | PostgreSQL 18 on gp3 SSD planning index scans and running sort/hash queries (`vega_v2_calc` 25–37 MB and `vega_v2_collect` 10.8 MB temp spills measured in prod) | `database.yaml` sets dynamic `random_page_cost: '1.1'` and `effective_io_concurrency: '200'`; `backend/vega/migrate.py` sets login-level `ALTER ROLE vega_v2_<role> SET work_mem` (`read: 8MB`, `collect: 16MB`, `calc: 32MB`, `account: 8MB`, `panna: 32MB`) — never on group roles — verified by live `SHOW work_mem` as `vega_v2_read` |
+| VAGUE3-4 | #188 | Sustained CPU on burstable `db.t4g.medium` draining `CPUCreditBalance` (measured 249 → 26.4 in prod) and risking `CPUSurplusCreditsCharged` (\$0.075/vCPU-h) | `alerts.yaml` declares `DatabaseCpuCreditBalanceAlarm` (`vega-v2-db-cpu-credits`, `CPUCreditBalance < 40`, `Minimum`, 3×5 min, `notBreaching`) and `DatabaseCpuSurplusCreditsAlarm` (`vega-v2-db-cpu-surplus`, `CPUSurplusCreditsCharged > 0`, `Sum`, 1×5 min, `notBreaching`), wired to `Topic`, included in Dashboard `Alarms` widget (`14` base alarms) and Base metrics widget |
+| VAGUE3-5 | #152 | Browser with cached ETag sends `If-None-Match` on a CloudFront cache Miss (`dashboard.manifest` 20 empty-cache 304s, `matches.id.summary` 11, `standings` 4 measured in prod); private `/api/read/home-favourites` still needs 304 revalidation | `api.yaml` isolates `PathPattern: api/read/home-favourites` in a dedicated `CacheBehavior` retaining `OriginRequestPolicyId: !Ref Validators`, `CachePolicyId: !Ref Cache`, `ViewerHeaders`, and `EdgeFamily`; `DefaultCacheBehavior` and `api/league-history` omit `OriginRequestPolicyId: !Ref Validators` so misses populate the edge cache |
+| VAGUE3-6 | #148 | Requests arrive with differently ordered query parameters (`?v=1&season=2026/2027` vs `?season=2026/2027&v=1`) or tracking parameters (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid`, `_ga`, `_gl`) | `api.yaml` `EdgeFamily` (under 10,240 bytes) sorts `event.request.querystring` keys lexicographically and strips tracking parameters on public `/api/` routes (leaving `/api/ops/*`, values, `multiValue`, `uri`, `headers`, `cookies`, `method` intact) |
+| VAGUE3-7 | #192 | Lambda functions emit noisy `START`/`END`/`REPORT` text lines (~60–75% of `/aws/lambda/vega-v2-api` 47.7 MB volume) while GH204 Contributor Insights (`RouteErrorsRule`) and metric filters (`Responses5xxFilter`, `DatabaseRefusedFilter`) must stay 100% functional | `api.yaml` (`Backend`), `live.yaml` (`Read`), and `account.yaml` (`Front`, `Store`) configure `LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}`; `api-index.mjs` keeps raw `process.stdout.write(line + "\n")` and `DatabaseRefusedFilter` still matches JSON-wrapped `read failed 53300 /api/...` |
+| VAGUE3-8 | #190 | Cost Explorer breakdown by project across API, CloudFront, WAF, Live, Worker, and Account stacks | Billable resources in `api.yaml`, `waf.yaml`, `live.yaml`, `worker.yaml`, and `account.yaml` carry `Tags: [{Key: project, Value: vega-v2}]` (using existing `TagRole`/`TagResource` permissions); `deploy-roles.yaml` adds `iam:UntagRole` and `ecs:UntagResource` for tag-removal hygiene |
+| VAGUE3-9 | #198 | Routine `Deploy` runs while `LIVE_PROVIDER` is empty and the AppSync browser key still has ≥ 300 days remaining | `infra/aws/deploy.sh` Step 6 reads existing `ApiKeyExpires` and `ImageTag` from `vega-v2-live` via `describe-stacks`; reuses `ApiKeyExpires` while `>= now + 300d` (renews to `360d` otherwise) and reuses `ImageTag` when `LIVE_PROVIDER` is empty and already set, avoiding unnecessary 30–60 s updates |
+| VAGUE3-10 | #187, #193 | Operators review `infra/aws/README.md` cost table, worker memory, budget updates, Fargate Spot ARM64, or RDS RI eligibility | `infra/aws/README.md` documents realistic `\$90–105`/mo table, 4 GB / 0.5 vCPU worker, no-Revision-bump for `MonthlyBudget`, ARM64 Fargate Spot support, RDS AZ (`us-east-2a`), and RDS 1-year RI vs Database Savings Plans; `budget.yaml` `MonthlyBudget` defaults to `150` matching `test_cost_caps.py` `CURRENT_MONTHLY_CEILING = 105` |
+| VAGUE3-11 | #209, #210 | A frontend PR inadvertently re-adds route-specific CSS or heavy JS chunks into the Next.js build | `.github/workflows/ci.yml` `site` job enforces gzipped Next.js CSS and JS chunk size budgets immediately after `bun run build` |
+
+## GH374. Home All-Leagues Deploy 503 Timeout & `urllib3` Security Remediation (GH #374 / VI-197; 4 Dec 2026)
+
+### GH374.1 Failure modes and expected outcomes
+
+| # | Issue | Situation | Expected |
+|---|---|---|---|
+| GH374-1 | #374 | `GET /api/read/home?season=2026/2027&leagues=all` (called by `infra/aws/smoke-favourites.mjs` in Deploy Step 12 and by the frontend « Toutes les compétitions » focus) on a 115+ edition / 22,000+ match season under `db.t4g.medium` cold cache and 8,000 ms `statement_timeout`; also PR #375 Codex P2 (`4801731147`): `199_home_read_performance.sql` runs `CREATE INDEX IF NOT EXISTS matches_season_utc_day ON core.matches` (SHARE lock on active table) | `homeReadQuery` eliminates full-season `fixture_source`/`fixtures`/`matches` materialization (zero temp-file spills): `last_finished` reads `api.season_finished_matches`, date-windowed blocks (`weekly`, `upcoming_candidates`, `billboard_window`, `next_change`) fetch only the narrow `[period ± 2d] ∪ [today − 3d .. today + max(upcoming+2, billboard+2, 11)d]` match IDs via `matches_season_utc_day` (`199_home_read_performance.sql`, deliberately **without** `-- vega:online` so `infra/aws/deploy.sh` stops collection services before building the blocking `core.matches` index), `league_sides` reads `api.fixtures` only for editions present in `api.dirty_editions`, `week_apps` reads lean `api.home_graded_appearances` (`minutes >= 60 AND grade_z IS NOT NULL`) and resolves player names via `api.home_player_names` only for the `potw_rank = 1 OR other_rank <= 10` shortlist, `leader_apps` & `recent_performances` share one `api.home_player_matches` read joined to lean `api.home_match_meta`, `api.player_grade_editions` binds `season_id` (PK index scan instead of cross-season Seq Scan), `featured` probes `api.match_shots` only for `base_showcase_weight >= max − 1` with plan-time `season_id`, and `records` passes `season` to `matchRecordColumns`; `EXPLAIN (ANALYZE, BUFFERS)` uses `matches_season_utc_day` & `player_grade_editions_pkey` with zero temp disk blocks and stays well under buffer/time budgets |
+| GH374-2 | #374 | `/api/read/home` response parity across `leagues=all`, single league, `archive=1`, clean vs dirty `ops.dirty_editions`, UCL `raceOpen` (`champions_stages`), `featured` shot tie-breaker (`+1`), `potw`/`potwRecent`/`others`/`leaders` ties, `next_change` TTL, empty scope (`leagues=none`), and mismatched `generation` fence | Every field in `homeReadRecord` / `presentHome` matches the previous full-season `api.fixtures` semantics identically, including `clean_ranked` live alphabetical ranking (`SITE-SPEED-12`) and `generation` fence returning empty blocks on mismatch |
+| GH374-3 | #374 | Dependabot alerts #1 (`CVE-2026-97687`, High), #2 (`CVE-2026-97689`, High CVSS 8.9), and #3 (`CVE-2026-97688`, Medium) on `urllib3==2.7.0` in `backend/requirements.txt` | `backend/requirements.txt` pins `urllib3==2.8.0` (compatible with `boto3`/`botocore`), preserving pooled HTTPS behavior in `PitchClient`, `sources.http.json_getter`, and `media.downloader` |
+| GH374-4 | #374 / PR #361 Codex P1 (`4769791956`) | Destructive backend test suite DSN (`VEGA_V2_SOURCES_TEST_DSN`, `VEGA_V2_TM_HISTORY_TEST_DSN`, `VEGA_V2_PANNADATA_E2E_DSN`, or `template_base.clone()`) accidentally pointed at documented local dev DB `vega_v2_local` (`backend/README.md:233`) or non-test `vega_v2_*` DBs (`vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`) | `template_base.is_disposable_test_db_name()` and `template_base.clone()` reject `vega_v2_local`, `vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`, and arbitrary non-test `vega_v2_*` names before `DROP DATABASE ... WITH (FORCE)`, and `test_transfermarkt.py`, `test_tm_history.py`, `test_transfermarkt_history.py`, `test_reep_bridge_e2e.py`, plus sibling Panna E2E suites allow only their dedicated disposable test DB names/prefixes |
+| GH374-5 | #374 | Post-deploy observation (AWS Deploy `47369538005`): even with zero temp disk spills, cold-cache `/api/read/home?season=2026/2027&leagues=all` still crossed 8 s on `db.t4g.medium` (`3.4 s` warm on `2026/2027`, `6.6 s` warm on `2025/2026`) because (a) unpartitioned 400-column `agg.player_season_stats` lacked a covering `(season_id, competition_season_id, player_id)` index (forcing 10k–25k random heap page fetches on full-season `leagues=all`), (b) `agg.player_grade_editions`, `agg.player_match_grades`, and `core.player_match_stats` lacked narrow covering indexes for season grade leaders and weekly `minutes_played >= 60` eligibility, (c) `window_fixtures` (22,133 buffers via 15-join `api.fixtures`), `week_apps` (19,875 buffers via wide `core.player_match_stats` heap), `best_featured` (unpinned `home_graded_appearances` looping over all `week_apps`), per-match/per-team `core.provider_ids` lookups across ~1,400+ window teams, `importance` across all ~805 `upcoming_candidates`, and dirty `league_sides` scanning `api.fixtures` across all dirty editions inflated total shared buffers to 55k–85k; also PR #378 Codex P2 (`4803225610`): when collected `core.player_match_stats.minutes_played` is corrected across the 60-minute threshold before grades are recomputed, stale `agg.player_match_grades.minutes` can diverge from `minutes_played` and must not exclude newly eligible (`59→60`) or retain newly ineligible (`60→59`) appearances prior to deduplication and shortlist ranking | Migration `201_home_read_ultra.sql` (deliberately **without** `-- vega:online` because it creates covering indexes, so `deploy.sh` stops collection services before running it) adds 4 narrow covering indexes (`player_season_stats_home_leaders`, `player_grade_editions_home_leaders`, `player_match_grades_home_week` `WHERE z IS NOT NULL`, `player_match_stats_home_weekly` `WHERE minutes_played >= 60`) and 5 lean views (`api.home_match_dates`, `api.home_window_matches`, `api.home_team_names`, `api.home_team_profiles`, `api.home_weekly_grades` joining `core.player_match_stats.minutes_played >= 60` with `agg.player_match_grades.z IS NOT NULL` via covering Index-Only Scans); `homeReadQuery` uses `scope_editions` + pure `api.home_match_dates` in 2 non-overlapping range scans for `window_raw`, joins `ranks`/`streak` on `team_internal_id` and resolves `featured_club_keys` ONLY for `lists.clubs` (~20 clubs) + `window_team_names` ONLY via `api.home_team_names` (zero `core.provider_ids` scans across window teams), pins `best_featured` to `ga.match_id = (SELECT match_id FROM featured)`, restricts `api.fixtures` to ONLY the ~25–35 final displayed matches, reads `api.home_weekly_grades` (enforcing live `minutes_played >= 60` before deduplication/ranking with zero wide-heap fetches) with `api.home_graded_appearances` + `api.home_player_names` deferred to `weekly_shortlist`, reads `api.home_season_players` via `Index Only Scan` on `player_season_stats_home_leaders` without upfront `player_grade_editions` join, runs `importance` only on `billboard_window ∪ upcoming_picked`, and filters `dirty` to `simpleLeagues ∪ uefa` via `api.home_window_matches`; massive shared-buffer & cold-I/O reduction on both clean and dirty runs with bit-for-bit JSON parity |
+
+
+

@@ -108,8 +108,11 @@ try {
   api = await startAccountApiStandIn({ port: 4200, authUrl: "https://auth.stand-in.test/neondb/auth", jwksUrl: auth.jwksUrl, deleteUser: (id) => auth.deleteUser(id) });
   const A = await device("A");
 
-  // F1: signed in, three competitions chosen in the home's bar.
+  // F1: signed in, dismiss onboarding popup then choose three competitions in the home's bar.
   await signIn(A.page, { create: true });
+  await A.page.locator(".onb-skip").waitFor({ timeout: 20000 });
+  await A.page.locator(".onb-skip").click();
+  await A.page.locator(".onb-card").waitFor({ state: "detached", timeout: 15000 });
   await segment(A.page).click();
   await A.page.locator(".home-settings-presets button", { hasText: "Toutes" }).click();
   for (const [name, country] of CHOSEN)

@@ -1,0 +1,12 @@
+ℹ fail 7
+ℹ pass 0
+ℹ skipped 0
+ℹ tests 7
+✖ 92k: a match with its forecast starts from the published expected goals and their rho (46.662711ms)
+✖ 92k–92p on the base: a match's minute-by-minute read starts from the forecast its fixture shows, its grid from the terms' rho (176.972242ms)
+✖ 92l: a match whose line-ups were read starts from the line-up forecast's own expected goals (4.466001ms)
+✖ 92m: a match played, its forecast emptied, starts from the kept forecast (13.842303ms)
+✖ 92n–92o: without a published forecast, or with expected goals that are no rates, the coefficients as before (15.683404ms)
+✖ 92p: a match's grid is drawn with the rho its forecast was published with (4.858601ms)
+✖ 92q: the live read is one statement that names what it reads (2.698001ms)
+✖ failing tests:

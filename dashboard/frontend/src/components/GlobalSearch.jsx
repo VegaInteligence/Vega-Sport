@@ -29,6 +29,9 @@ import {
   hasBoundedSearch,
   searchIdentities,
 } from "../services/global-search-client.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal } from "../i18n/engine.js";
+import { localizeCountry } from "../i18n/countries.js";
 
 const PAGES = {
   players: "/joueurs/",
@@ -39,25 +42,30 @@ const PAGES = {
 const NATION_LIMIT = 4;
 
 /** The national teams whose French or English name holds the typed text, a name that starts with it first. */
-function matchNations(list, text) {
+function matchNations(list, text, lang, t) {
   const needle = normalizeText(String(text || "").trim());
   if (needle.length < 2 || !list?.length) return [];
   return list
     .map((n) => {
       const french = nationName(n.name);
-      const names = [normalizeText(french), normalizeText(n.name)];
+      const display = lang === "fr" ? french : localizeCountry(french, lang);
+      const names = [normalizeText(display), normalizeText(french), normalizeText(n.name)];
       const at = Math.min(...names.map((name) => (name.includes(needle) ? (name.startsWith(needle) ? 0 : 1) : 9)));
-      return { n, french, at };
+      return { n, display, at };
     })
     .filter((x) => x.at < 9)
-    .sort((a, b) => a.at - b.at || (a.n.ranking?.rank ?? 999) - (b.n.ranking?.rank ?? 999) || a.french.localeCompare(b.french))
+    .sort((a, b) => a.at - b.at || (a.n.ranking?.rank ?? 999) - (b.n.ranking?.rank ?? 999) || a.display.localeCompare(b.display))
     .slice(0, NATION_LIMIT)
-    .map(({ n, french }) => ({
+    .map(({ n, display }) => ({
       kind: "nations",
       id: n.id,
-      name: french,
+      name: display,
       imageUrl: n.imageUrl,
-      meta: n.ranking ? `${n.ranking.rank === 1 ? "1re" : `${n.ranking.rank}e`} au classement Vega` : "Sélection nationale",
+      meta: n.ranking
+        ? t("search.nationRankMeta", {
+            ordinal: lang === "fr" && n.ranking.rank === 1 ? "1re" : formatOrdinal(n.ranking.rank, lang),
+          })
+        : t("search.nationalTeam"),
     }));
 }
 const EMPTY_DATA = { appearances: [], matches: [] };
@@ -79,8 +87,16 @@ const EMPTY_COMPETITIONS = [];
  * followed result). Where the header has no room for a field (styles.css, 641
  * to 919px) the search is its icon and opens as a field only while engaged.
  */
-export default function GlobalSearch({ sheet = false, onClose }) {
+export default function GlobalSearch({
+  sheet = false,
+  onClose,
+  placeholder,
+  ariaLabel,
+}) {
   const f = useContext(FootballContext),
+    { lang, t } = useI18n(),
+    resolvedPlaceholder = placeholder ?? t("search.placeholder"),
+    resolvedAriaLabel = ariaLabel ?? t("search.aria"),
     id = useId(),
     inputRef = useRef(null),
     rootRef = useRef(null),
@@ -175,11 +191,12 @@ export default function GlobalSearch({ sheet = false, onClose }) {
     needle.length >= 2 &&
     (legacyCups.loading || (remote ? !ready || remoteResult.loading : legacySearch.loading));
   const searchError = remote ? currentRemote?.error : legacySearch.error;
-  // The national teams, read once the search is in use.
-  const nationList = useNations(armed ? f?.season : null);
+  // Defer /api/nations until the visitor actually types >= 2 chars so focusing the search bar
+  // does not fire an uncached nations request.
+  const nationList = useNations(armed && needle.length >= 2 ? f?.season : null);
   const nationResults = useMemo(
-    () => matchNations(nationList.value?.nations, deferred),
-    [nationList.value, deferred],
+    () => matchNations(nationList.value?.nations, deferred, lang, t),
+    [nationList.value, deferred, lang, t],
   );
   const results = useMemo(() => {
     const withNations = (r) => ({
@@ -331,7 +348,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           ref={inputRef}
           type="search"
           role="combobox"
-          aria-label="Rechercher un joueur, un club ou une compétition"
+          aria-label={resolvedAriaLabel}
           aria-expanded={show}
           aria-controls={listId}
           aria-autocomplete="list"
@@ -343,7 +360,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           enterKeyHint="search"
           maxLength={100}
           spellCheck="false"
-          placeholder="Rechercher un joueur, un club…"
+          placeholder={resolvedPlaceholder}
           value={query}
           onFocus={() => {
             setArmed(true);
@@ -360,7 +377,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           <button
             type="button"
             className="global-search-clear"
-            aria-label="Effacer la recherche"
+            aria-label={t("calendar.clearSearch")}
             onClick={() => {
               setQuery("");
               inputRef.current?.focus();
@@ -372,7 +389,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           <button
             type="button"
             className="global-search-clear"
-            aria-label="Fermer la recherche"
+            aria-label={t("search.closeAria")}
             // A click without a pointer (detail 0) comes from the keyboard.
             onClick={(event) =>
               onClose?.(event.detail ? undefined : "keyboard")
@@ -392,10 +409,10 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           className={`global-search-panel${stale ? " is-stale" : ""}`}
           id={listId}
           role="listbox"
-          aria-label="Résultats de recherche"
+          aria-label={t("search.resultsAria")}
         >
           {loading && !results.total ? (
-            <Skeleton label="Chargement des données…" lines={2} />
+            <Skeleton label={t("search.loadingData")} lines={2} />
           ) : (
             <>
               {results.order.map((kind) =>
@@ -403,11 +420,11 @@ export default function GlobalSearch({ sheet = false, onClose }) {
                   <div
                     className="global-search-group"
                     role="group"
-                    aria-label={SEARCH_LABELS[kind]}
+                    aria-label={t(`search.group.${kind}`) || SEARCH_LABELS[kind]}
                     key={kind}
                   >
                     <p className="global-search-heading" aria-hidden="true">
-                      {SEARCH_LABELS[kind]}
+                      {t(`search.group.${kind}`) || SEARCH_LABELS[kind]}
                       {results[`${kind}Count`] > results[kind].length && (
                         <span>{number(results[`${kind}Count`])}</span>
                       )}
@@ -415,6 +432,10 @@ export default function GlobalSearch({ sheet = false, onClose }) {
                     {results[kind].map((item) => {
                       position++;
                       const index = position;
+                      const meta =
+                        kind === "competitions" && item.meta
+                          ? localizeCountry(item.meta, lang)
+                          : item.meta;
                       return (
                         <Link
                           key={item.id}
@@ -438,7 +459,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
                           />
                           <span className="global-search-copy">
                             <strong>{item.name}</strong>
-                            {item.meta && <span>{item.meta}</span>}
+                            {meta && <span>{meta}</span>}
                           </span>
                           <Icon name="arrow" />
                         </Link>
@@ -449,7 +470,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
               )}
               {loading && results.total > 0 && (
                 <p className="global-search-note" role="status">
-                  Recherche des joueurs et clubs…
+                  {t("search.searchingEntities")}
                 </p>
               )}
               {searchError && (
@@ -460,8 +481,8 @@ export default function GlobalSearch({ sheet = false, onClose }) {
               {!results.total && !searchError && !loading && (
                 <p className="global-search-note" role="status">
                   {stale || !index
-                    ? "Recherche…"
-                    : `Aucun joueur, club ou compétition pour « ${query.trim()} ».`}
+                    ? t("ui.searching")
+                    : t("search.noResults", { query: query.trim() })}
                 </p>
               )}
               {(results.playersHasMore ||
@@ -474,8 +495,8 @@ export default function GlobalSearch({ sheet = false, onClose }) {
                   onClick={close}
                 >
                   {remote
-                    ? "Voir tous les joueurs"
-                    : `Voir les ${number(results.playersCount)} joueurs`}
+                    ? t("search.viewAllPlayers")
+                    : t("search.viewCountPlayers", { count: number(results.playersCount) })}
                   <Icon name="arrow" />
                 </Link>
               )}

@@ -77,7 +77,103 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH137R (#137): scoped markers and content receipts prepared by the worker.
          "183_read_receipts.sql",
          # GH137R.3 (#137, #158): the receipts retired (183's triggers, tables and functions removed; 182 kept).
-         "184_retire_read_receipts.sql"]
+         "184_retire_read_receipts.sql",
+         # GH278 S1 (#278): the provider value opta, alone in its file.
+         "185_core_provider_opta.sql",
+         # GH278 S1: score observations, their batches and the selected pair; three functions, no column of core.matches.
+         "186_match_score_observations.sql",
+         # GH278 native: fbref and understat providers for frozen historical PannaData sources.
+         "187_core_providers_fbref_understat.sql",
+         # GH278 native: strictly typed PannaData A+B+C+D tables, sync state, identity review, family provenance.
+         "188_pannadata_native_tables.sql",
+         # PERF-API-BDD (#174, #175, #176, #177, #178, #180, #184): search indexes, view joins, stmt archive guards,
+         # O(1) version_totals counter, incremental refresh_editions, hot-table reloptions, fetch_log retention, archive pruning.
+         "189_bdd_optimisations.sql",
+         # GH #305 / VI-182: targeted replacement indexes and set-based age/value filter views (additive, -- vega:online).
+         "190_player_replacement_performance.sql",
+         # GH #304 / #179 / #153: partial match indexes, dirty-edition match triggers, precomputed edition_table_form
+         # and club_season_directory tables/views, and lean season_finished_matches view.
+         "191_site_speed_optimisations.sql",
+         # VAGUE2 (#160, #162, #164, #169): ops.daily_steps, ops.rate_bucket + slot functions, lock class 92006
+         # on ensure_fetch_log_partition, and agg.level_runs.prev_digest + agg.level_cells_digest.
+         "192_worker_optimisations.sql",
+         # GH #309 (PN-37/PN-40): core.players.merged_into pointer (mirroring 094/096 for core.teams) and player views.
+         "193_player_merges.sql",
+         # §89: the forecasts kept once published (agg.match_forecast_log and its read; no other table changes).
+         "194_match_forecast_log.sql",
+         # GH #330 / VI-185 (PN-47/PN-48): core.match_redirects, historical PitchAPI match keys in api.internal_id,
+         # and merged_into filtering on api.search's core.entity_names branch.
+         "195_zero_duplicate_redirects.sql",
+         # GH #340 / VI-187 (PERF-BDD/WRK): tx-local GUC cache on archive removal guard, agg autovacuum/fillfactor,
+         # provider_ids joins in hot views & nation_summary, composite ranking/Elo indexes, single-pass player_appearances, worker helpers.
+         "196_perf_bdd_worker_api.sql",
+         # GH #341 / VI-188 (PN-51/PN-52): opta_player_key ownership column on core.opta_lineup_details,
+         # core.player_native_aliases, and historical PitchAPI player/team key resolution in api.internal_id.
+         "197_phase2_player_ownership_and_redirects.sql",
+         # GH #347 / VI-190 (PN-57..PN-62): online Reep v1 Stage 0 audit ledger ops.reep_links (zero locks on core.*).
+         "198_reep_link_ledger.sql",
+         # GH #374 / VI-197: UTC-day index on core.matches and lean home read views (home_match_meta,
+         # home_graded_appearances, home_player_names) eliminating /api/read/home?leagues=all 503 timeouts.
+         "199_home_read_performance.sql",
+         # GH #376 / VI-198: online additive match_detail_fixtures view, cup_matches/cup_table_rows detail_collected
+         # columns, and nation_matches collected flag for cup/tournament matches with core.match_coverage = 'ok'.
+         "200_cup_match_details.sql",
+         # GH #374 / VI-197 (GH374-5): covering indexes on agg.* + lean cold-cache home read views
+         # (home_match_dates, home_window_matches, home_team_names, home_team_profiles, home_weekly_grades).
+         "201_home_read_ultra.sql",
+         # GH #394 / VI-207 (SP-1): matches_revision_idx on core.matches(revision DESC) and vega_calc grant on ops.daily_steps.
+         "202_speed_and_worker_fixes.sql",
+         # GH #401 / VI-209 (P0-1): core.opta_position_id() helper and agg.performance_values agg.match_zeros alignment.
+         "203_p0_provider_contract.sql",
+         # GH #402 / VI-210 (P0-2): Opta clock/second_yellow inplay events, non-negative home_weight_v2, historical club_squad, finished/penalties view guards.
+         "204_p0_match_engine_and_sql.sql",
+         # GH #125 / VI-66: Score Vega v10 and Award v2 additive columns, core.competition_prestige, updated api views.
+         "205_score_v10_and_award_v2.sql",
+         # GH #410 / VI-214 (Phase 1.2): consumer v10 columns, returns-v3 absence_source/role_group, non-causal substitutions framing.
+         "206_phase1_consumers_v10_and_substitutions.sql",
+         # GH #411 / VI-215 (Phase 2): xG v3 log_distance, xPts v3, zonal PPDA, Opta xMetrics, embedding subspace, keeper Opta backfill, red_pm.
+         "207_phase2_rds_models.sql",
+         # Codex review fixes (Lot B): Opta CAF_CL prestige, api.club_squad quarantine filter, agg.performance_distribution rebuild.
+         "208_codex_p0_phase1_fixes.sql",
+         # Codex review fixes (Lot C, PR #415): keeper_shot_totals saves+goals_conceded, match_xpts_v3 shot-by-shot, pushdown-safe zonal PPDA & enriched team stats.
+         "209_codex_phase2_wiring.sql",
+         # GH #429 / VI-221: audit secondary refinements (agg.player_block_cov, Opta home_importance_v2 prestige, exact 33.3/66.7 thirds + Opta profile fallbacks).
+         "210_audit_secondary_refinements.sql",
+         # GH #432 / VI-223: keep grouped/conference and completed regular-season SportScore tables authoritative during playoffs.
+         "211_standings_playoff_authority.sql",
+         # GH #431 / VI-222: normalize compact formations, repair legacy Opta position_id=32 centre-backs via ops.position_repair_212.
+         "212_ranking_calibration_and_opta_positions.sql",
+         # GH #440 / VI-226: multi-phase & split league official standings stages in api.standings & rank-conflict checks.
+         "213_standings_phases.sql",
+         # GH #449 / VI-231: Ballon d'Or award v2.2 canonical trophy families on agg.player_award_honours & api.award_honours.
+         "214_award_v22_trophy_families.sql",
+         # Read API hotpath covering indexes, lean key/metadata views, and single-pass manifest/nation views.
+         "215_perf_read_api_hotpaths.sql",
+         # Home read timeout & freshness: matches_finished_season_kickoff, lean api.home_forecast_log, and partition-pruned api.home_internationals.
+         "216_home_read_timeout_and_freshness.sql",
+         # Players & clubs hotpath covering indexes, inline shot public IDs, and lean match_player_summary / club_directory_sides views.
+         "217_perf_players_and_clubs.sql",
+         # Home, home-favourites & substitutions hotpath indexes, single-pass team_change_matches, and lean home views.
+         "218_perf_home_and_substitutions.sql",
+         # Official broadcaster/competition YouTube highlights for finished matches (core.highlight_channels, core.match_highlights, api.match_highlights).
+         "219_match_highlights.sql",
+         # Expose walking_m on api.player_physical_matches and api.competition_physical_peers (-- vega:online).
+         "220_physical_walking_read.sql",
+         # Pre-game tactical insights: agg.team_attacking_zones, agg.team_conceded_by_position, core.tactical_slot, api.match_preview_bundle (-- vega:online).
+         "221_match_preview_insights.sql",
+         # RDS perf & role fixes: SECURITY DEFINER agg.match_xpts_v3, partition-pruned api.keeper_shot_totals, guarded api.home_importance_v2 (-- vega:online).
+         "222_perf_and_role_fixes.sql",
+         # Partition-pruned PL/pgSQL rewrite of api.match_preview_bundle (-- vega:online).
+         "223_match_preview_bundle_perf.sql",
+         # League detection fallback when core.competitions.kind IS NULL (-- vega:online).
+         "224_match_preview_league_detection.sql",
+         # Lot 0 additive schema prerequisites for the 6 unified Vega v11/v3/v2 models (offline ALTER TABLE).
+         "225_vega_models_v11_schema.sql",
+         # Track Club Elo version & parameters per Elo run for atomic worker invalidation (-- vega:online).
+         "226_club_elo_runs.sql",
+         # §92: what a match's forecast was published with (agg.match_forecast_terms, its archive guard and its read;
+         # no other table changes; -- vega:online).
+         "231_match_forecast_terms.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
@@ -218,18 +314,21 @@ class DeploymentMigrationsTest(unittest.TestCase):
         # The reads of 154 and of the candidate, under the read role.
         for sql in ("SELECT count(*) FROM api.home_internationals('2026-10-05', '2026-10-11')", "SELECT count(*) FROM api.standings",
                     f"SELECT count(*) FROM api.nation_matches({NATIONS[0]})", "SELECT count(*) FROM api.player_grade_status",
-                    "SELECT count(*) FROM api.player_replacement_facts", "SELECT count(*) FROM api.player_profile_axes",
+                    "SELECT count(*) FROM api.player_replacement_facts", "SELECT count(*) FROM api.player_replacement_ages",
+                    "SELECT count(*) FROM api.player_replacement_values", "SELECT count(*) FROM api.player_profile_axes",
                     "SELECT count(*) FROM api.player_form_grades", "SELECT count(*) FROM api.team_finished_matches",
                     "SELECT count(*) FROM api.player_team_fit", "SELECT count(home_penalty_score) FROM api.match_strengths",
                     "SELECT count(*) FROM api.award_race", "SELECT count(*) FROM api.award_honours",
                     "SELECT count(*) FROM api.home_rules_v2",
+                    "SELECT count(*) FROM api.home_forecast_log",
                     "SELECT count(*) FROM api.home_importance_v2(2026::smallint, ARRAY[]::integer[])",
                     "SELECT count(*) FROM api.player_suspensions", "SELECT count(*) FROM api.player_suspension_reads",
                     "SELECT count(*) FROM api.team_absence_players", "SELECT count(*) FROM api.team_absences",
                     "SELECT count(*) FROM api.match_probable_lineups", "SELECT count(*) FROM api.match_probable_lineup_players",
                     "SELECT count(*) FROM api.match_absence_players", "SELECT count(*) FROM api.match_absences",
                     "SELECT count(*) FROM api.matchday_editions('l_v0009601', '2026')",
-                    "SELECT count(*) FROM api.matchday_rounds('l_v0009601', '2026')"):
+                    "SELECT count(*) FROM api.matchday_rounds('l_v0009601', '2026')",
+                    f"SELECT count(*) FROM api.nation_summary(2026::smallint, {NATIONS[0]})"):
             self.assertIsNotNone(self.read.execute(sql).fetchone()[0], sql)
         # GH137R-x: the receipts' read is gone with 184, the versions' read stays.
         self.assertEqual(self.read.execute("""SELECT to_regprocedure('api.read_receipt(text,text,text)') IS NULL,
@@ -247,7 +346,7 @@ class DeploymentMigrationsTest(unittest.TestCase):
                                      WHERE table_schema = 'api' AND table_name = 'player_levels' ORDER BY ordinal_position""").fetchall()]
         self.assertEqual(served, ["season", "season_id", "player_key", "player_id", "name", "image_url", "team_id", "team", "team_image_url", "position",
                                   "universe", "eligible", "linked", "minutes", "level", "own", "blocks", "starts", "club", "start_share", "club_level",
-                                  "score", "rank", "position_rank", "version", "computed_at", "reference_season", "measured"])
+                                  "score", "rank", "position_rank", "version", "computed_at", "reference_season", "measured", "league_level", "dominance"])
         # A row written as the worker in service writes it during the deployment (no flag): it reads measured.
         player = 9701
         with self.db.transaction(force_rollback=True):

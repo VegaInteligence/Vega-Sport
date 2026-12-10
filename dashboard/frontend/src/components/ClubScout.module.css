@@ -118,7 +118,7 @@
   padding: 18px 16px;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   --mq-gap: var(--bg);
 }
@@ -218,7 +218,7 @@
   border: 0;
   /* Its top line only: the block after it brings the next one. */
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--border);
 }
 /* Without a line of its own at its foot, the strip sits closer to the card after it. */
@@ -1341,14 +1341,15 @@
   align-items: center;
   gap: 8px;
   height: 36px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
   color: var(--muted);
 }
 .menuSearch:focus-within {
-  border-color: var(--accent);
+  background: var(--pill-quiet-hover);
+  color: var(--ink);
 }
 .menuSearch svg {
   width: 15px;
@@ -1522,11 +1523,19 @@
   margin-bottom: 12px;
 }
 /* « Le club en bref » and « Compétitions et rang européen » (UI.jsx cards) at the same inset as the others. */
-:global(.team-page) .shell :global(.club-overview-info) > :global(.card) > :is(:global(.card-header), :global(.card-body)) {
+:global(.team-page)
+  .shell
+  :global(.club-overview-info)
+  > :global(.card)
+  > :is(:global(.card-header), :global(.card-body)) {
   padding-inline: 22px;
 }
 @media (max-width: 640px) {
-  :global(.team-page) .shell :global(.club-overview-info) > :global(.card) > :is(:global(.card-header), :global(.card-body)) {
+  :global(.team-page)
+    .shell
+    :global(.club-overview-info)
+    > :global(.card)
+    > :is(:global(.card-header), :global(.card-body)) {
     padding-inline: 14px;
   }
 }
@@ -1596,6 +1605,17 @@
 :global(.team-page) .facts > div {
   border-radius: 16px;
   background: var(--veil-2);
+}
+@media (max-width: 640px) {
+  :global(.team-page) .form {
+    gap: 2px;
+  }
+  :global(.team-page) .form span {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    font-size: 10px;
+  }
 }
 @media (max-width: 640px) {
   :global(.team-page) .card {

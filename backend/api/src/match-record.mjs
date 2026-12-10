@@ -5,9 +5,10 @@
  */
 import { teamStats } from "./team-stats.mjs";
 
-const SHOT_FIELDS = `'id',x.id,'playerId',api.public_id('player',x.player_id),'playerName',x.player_name,
- 'teamId',api.public_id('team',x.team_id),'type',x.type,'shotType',x.shot_type,'situation',x.situation,
- 'keeperId',api.public_id('player',x.keeper_id),'keeperName',x.keeper_name,'period',x.period,'x',x.x,'y',x.y,'xg',x.xg,
+const SHOT_FIELDS = `'id',x.id,'playerId',x.player_public_id,'playerName',x.player_name,
+ 'teamId',CASE WHEN x.team_id=f.home_internal_id THEN f.home_team_id WHEN x.team_id=f.away_internal_id THEN f.away_team_id ELSE x.team_public_id END,
+ 'type',x.type,'shotType',x.shot_type,'situation',x.situation,
+ 'keeperId',x.keeper_public_id,'keeperName',x.keeper_name,'period',x.period,'x',x.x,'y',x.y,'xg',x.xg,
  'xgot',x.xgot,'minute',x.minute,'goalCrossedY',x.goal_crossed_y,'goalCrossedZ',x.goal_crossed_z,'blockedX',x.blocked_x,
  'blockedY',x.blocked_y,'minuteAdded',x.minute_added,'isGoal',x.is_goal,'isOwnGoal',x.is_own_goal,'isOnTarget',x.is_on_target,
  'isBlocked',x.is_blocked,'insideBox',x.inside_box`;
@@ -30,8 +31,8 @@ export const matchRecordColumns = ({ shots = true, players = true, teamStats = t
  ${players ? `(SELECT json_build_object('listed',count(*),'played',count(*) FILTER(WHERE a.minutes>0),
    'graded',count(*) FILTER(WHERE a.minutes>0 AND a.grade IS NOT NULL),'xg',count(*) FILTER(WHERE a.minutes>0 AND a.xg IS NOT NULL),
    'xa',count(*) FILTER(WHERE a.minutes>0 AND a.xa IS NOT NULL),
-   'ids',coalesce(json_agg(f.id||':'||api.public_id('player',a.player_id) ORDER BY api.public_id('player',a.player_id)),'[]'::json))
-   FROM api.player_appearances a WHERE a.season_id=${season} AND a.match_id=f.match_id)` : "NULL::json"} players,
+   'ids',coalesce(json_agg(f.id||':'||a.player_public_id ORDER BY a.player_public_id),'[]'::json))
+   FROM api.match_player_summary a WHERE a.season_id=${season} AND a.match_id=f.match_id)` : "NULL::json"} players,
  f.referee AS referee,
  f.stadium AS stadium`;
 

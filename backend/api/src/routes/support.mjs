@@ -23,7 +23,7 @@ const SPEC = {
   "club-facts": { club: TEAM },
   "coach-portrait": { name: /^[^\u0000-\u001f\u007f]{1,200}$/ },
   stadium: { club: TEAM },
-  "player-honours": { id: /^p_[A-Za-z0-9]{6}$/ },
+  "player-honours": { id: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/ },
 };
 
 function validate(p, spec) {
@@ -36,7 +36,7 @@ const missing = () => reject(404, "Donnée indisponible.");
 // Each path's statements' relations (FAILURE_MODES_OPTIMISATIONS.md GH137A); the bodies and former tags are unchanged.
 // /api/assets is a redirection without a tag, not one of them.
 const SUPPORT_READS = {
-  "/api/player-honours": ["api.player_honours"],
+  "/api/player-honours": ["api.player_honours", "api.internal_id"],
   "/api/club-facts": ["api.club_facts", "api.internal_id"],
   "/api/coach-portrait": ["api.coach_portraits"],
   "/api/stadium": ["api.club_facts", "api.stadiums", "api.stadium_plans", "api.internal_id"],
@@ -88,7 +88,7 @@ function supportRoute(mediaBase) {
     if (path === "/api/player-honours") {
       const p = validate(params, SPEC["player-honours"]);
       if (!p.id) reject(400, "Paramètre manquant.");
-      const [r] = await read("SELECT * FROM api.player_honours WHERE public_id=$1", [p.id]);
+      const [r] = await read("SELECT * FROM api.player_honours WHERE player_id=api.internal_id('player',$1)", [p.id]);
       if (!r) missing();
       return honoursBody(r);
     }

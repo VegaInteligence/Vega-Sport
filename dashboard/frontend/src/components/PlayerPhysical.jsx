@@ -22,44 +22,70 @@ import {
   LOAD_WINDOW_DAYS,
   matchLoad,
   PHYSICAL_ROWS,
-  physicalValue,
   SHORT_REST_DAYS,
   speedZones,
   usePlayerPhysical,
 } from "../services/profile-blocks.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import {
+  formatDayMonthIso,
+  formatLocalizedNumber,
+  localizePeerGroup,
+  localizePhysicalRow,
+  localizeSpeedZoneLabel,
+} from "../i18n/details-client.js";
 import { Term } from "./Hint.jsx";
 import s from "./PlayerScout.module.css";
 
-const dayMonth = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}` : "");
+function formatPhysical(key, value, locale) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const row = PHYSICAL_ROWS[key];
+  if (!row) return formatLocalizedNumber(value, 0, locale);
+  const num = formatLocalizedNumber(value * row.scale, row.digits, locale);
+  if (key === "distance") return `${num} km`;
+  if (key === "running" || key === "sprinting" || key === "walking") return `${num} m`;
+  if (key === "topSpeed") return `${num} km/h`;
+  return num;
+}
 
 function Metrics({ block }) {
+  const { td, locale } = useI18n();
   const heading = useId();
   return (
     <section className={s.panel} aria-labelledby={heading}>
       <div className={s.panelTitle}>
         <h3 id={heading}>
-          <Term>Indicateurs physiques</Term>
+          <Term label="Indicateurs physiques">{td("player.phys.metricsTitle")}</Term>
         </h3>
         <p>
           {block.cohort
-            ? `Comparé aux ${block.cohort.label} suivis 450 min ou plus (${number(block.cohort.players)} joueurs) · bande P25–P75, trait : médiane`
-            : `Moins de 450 minutes suivies ou trop peu de joueurs à son poste : valeurs sans comparaison`}
+            ? td("player.phys.metricsCohort", {
+                label: localizePeerGroup(block.cohort.label, td),
+                players: formatLocalizedNumber(block.cohort.players, 0, locale),
+              })
+            : td("player.phys.metricsNoCohort")}
         </p>
       </div>
       <div className={s.distRows}>
-        {block.metrics.map((metric) => {
+        {block.metrics
+          .filter((metric) => PHYSICAL_ROWS[metric.key] && (metric.key !== "walking" || metric.value != null))
+          .map((metric) => {
           const row = PHYSICAL_ROWS[metric.key];
+          const loc = localizePhysicalRow(metric.key, td, row);
           const scaled = (v) => (v == null ? null : v * row.scale);
           const strip = metric.percentile != null && [metric.p10, metric.p25, metric.median, metric.p75, metric.p90].every((v) => v != null);
           return (
             <div className={s.distRow} key={metric.key}>
               <div className={s.distLabel}>
                 <strong>
-                  <Term>{row.label}</Term>
+                  <Term label={row.label}>{loc.label}</Term>
                 </strong>
                 <small>
-                  {row.unit}
-                  {metric.median != null && block.cohort ? ` · médiane ${physicalValue(metric.key, metric.median)}` : ""}
+                  {loc.unit}
+                  {metric.median != null && block.cohort
+                    ? td("player.phys.medianSuffix", { value: formatPhysical(metric.key, metric.median, locale) })
+                    : ""}
                 </small>
               </div>
               <div>
@@ -67,7 +93,7 @@ function Metrics({ block }) {
                   <DistributionStrip
                     showLabels={false}
                     metric={{
-                      label: row.label,
+                      label: loc.label,
                       value: scaled(metric.value),
                       percentile: metric.percentile,
                       decimals: row.digits,
@@ -76,7 +102,7 @@ function Metrics({ block }) {
                   />
                 )}
               </div>
-              <span className={s.distValue}>{physicalValue(metric.key, metric.value)}</span>
+              <span className={s.distValue}>{formatPhysical(metric.key, metric.value, locale)}</span>
               {metric.percentile != null ? <PercentileBadge value={metric.percentile} /> : <span />}
             </div>
           );
@@ -87,8 +113,11 @@ function Metrics({ block }) {
 }
 
 function TopSpeed({ block }) {
+  const { t, td, locale } = useI18n();
   const heading = useId();
-  const points = block.games.filter((g) => g.topSpeed != null).map((g) => ({ x: dayMonth(g.date), y: g.topSpeed, game: g }));
+  const points = block.games
+    .filter((g) => g.topSpeed != null)
+    .map((g) => ({ x: formatDayMonthIso(g.date, locale), y: g.topSpeed, game: g }));
   const median = block.metrics.find((m) => m.key === "topSpeed")?.median;
   const left = block.games.length - points.length;
   if (points.length < 2) return null;
@@ -98,12 +127,21 @@ function TopSpeed({ block }) {
     <section className={s.panel} aria-labelledby={heading}>
       <div className={s.panelTitle}>
         <h3 id={heading}>
-          <Term>Vitesse de pointe par match</Term>
+          <Term label="Vitesse de pointe par match">{td("player.phys.topSpeedTitle")}</Term>
         </h3>
         <p>
-          km/h · pointe de la saison {fmt(block.maxSpeed, 1)}
-          {median != null && block.cohort ? ` · pointillés : médiane du poste ${fmt(median, 1)}` : ""}
-          {left ? ` · ${left} match${left > 1 ? "s" : ""} sans vitesse retenue` : ""}
+          {td("player.phys.topSpeedSub", {
+            max: formatLocalizedNumber(block.maxSpeed, 1, locale),
+            median:
+              median != null && block.cohort
+                ? td("player.phys.topSpeedMedian", { value: formatLocalizedNumber(median, 1, locale) })
+                : "",
+            left: left
+              ? td(pluralKey("player.phys.topSpeedLeft", left), {
+                  count: formatLocalizedNumber(left, 0, locale),
+                })
+              : "",
+          })}
         </p>
       </div>
       <div className={s.panelBody}>
@@ -113,16 +151,16 @@ function TopSpeed({ block }) {
           domain={[low, high]}
           ticks={Array.from({ length: high - low + 1 }, (_, i) => low + i).filter((v, i, all) => all.length <= 8 || i % 2 === 0)}
           labelEvery={Math.max(1, Math.ceil(points.length / 8))}
-          reference={median != null && block.cohort ? { y: median, label: "Médiane" } : undefined}
-          format={(v) => fmt(v, 1)}
-          ariaLabel="Vitesse de pointe par match"
+          reference={median != null && block.cohort ? { y: median, label: td("player.chart.median") } : undefined}
+          format={(v) => formatLocalizedNumber(v, 1, locale)}
+          ariaLabel={td("player.phys.topSpeedTitle")}
           tip={(point) => (
             <TipBody
-              title={`${point.game.opponent || "Match"} · ${dayMonth(point.game.date)}`}
+              title={`${point.game.opponent || t("metrics.periodShort.All")} · ${formatDayMonthIso(point.game.date, locale)}`}
               rows={[
-                ["Vitesse max.", `${fmt(point.y, 1)} km/h`],
-                ["Minutes", number(point.game.minutes)],
-                ["Distance", `${fmt(point.game.distance / 1000, 1)} km`],
+                [td("player.phys.maxSpeedTip"), `${formatLocalizedNumber(point.y, 1, locale)} km/h`],
+                [t("report.minutes"), formatLocalizedNumber(point.game.minutes, 0, locale)],
+                [td("player.chart.distance"), `${formatLocalizedNumber(point.game.distance / 1000, 1, locale)} km`],
               ]}
             />
           )}
@@ -133,6 +171,7 @@ function TopSpeed({ block }) {
 }
 
 function Zones({ block }) {
+  const { td, locale } = useI18n();
   const heading = useId();
   const zones = speedZones(block.metrics);
   if (!zones) return null;
@@ -140,38 +179,88 @@ function Zones({ block }) {
     <section className={s.panel} aria-labelledby={heading}>
       <div className={s.panelTitle}>
         <h3 id={heading}>
-          <Term>Distance par allure</Term>
+          <Term label="Distance par allure">{td("player.phys.zonesTitle")}</Term>
         </h3>
-        <p>m / 90 min</p>
+        <p>{td("player.phys.unit.m90")}</p>
       </div>
       <div className={s.panelBody}>
-        <SegmentBar items={zones.map((z) => ({ ...z, range: "par 90 min" }))} format={(v) => `${number(v, 0)} m`} />
+        <SegmentBar
+          items={zones.map((z) => ({
+            ...z,
+            label: localizeSpeedZoneLabel(z.label, td),
+            range: td("player.mode.per90"),
+          }))}
+          format={(v) => `${formatLocalizedNumber(v, 0, locale)} m`}
+        />
       </div>
     </section>
   );
 }
 
-const days = (n) => `${number(n, n % 1 ? 1 : 0)} jour${n >= 2 ? "s" : ""}`;
-
 function MatchLoad({ load }) {
+  const { t, td, locale } = useI18n();
   const heading = useId();
-  if (!load)
-    return <p className={s.note}>Aucun match joué sur cette sélection.</p>;
+  if (!load) return <p className={s.note}>{td("player.phys.noLoad")}</p>;
+  const formatDays = (n) =>
+    td(Math.abs(n) < 2 ? "player.return.days_one" : "player.return.days_other", {
+      count: formatLocalizedNumber(n, n % 1 ? 1 : 0, locale),
+    });
   const kpis = [
-    ["Matchs joués", number(load.matches), load.starts == null ? "" : `${number(load.starts)} titulaire${load.starts > 1 ? "s" : ""}`],
-    ["Minutes", number(load.minutes), `${number(load.perMatch, 0)} par match`],
-    ["Matchs complets", number(load.full), "90 minutes ou plus"],
-    ["Repos médian", load.restMedian == null ? "—" : days(load.restMedian), "entre deux matchs joués"],
-    ["Enchaînements courts", number(load.shortRest), `${SHORT_REST_DAYS} jours ou moins après le précédent`],
-    [`${LOAD_WINDOW_DAYS} derniers jours`, `${number(load.recent.minutes)} min`, `${number(load.recent.matches)} match${load.recent.matches > 1 ? "s" : ""} jusqu’au ${dayMonth(load.recent.until)}`],
+    [
+      "Matchs joués",
+      td("player.phys.kpiPlayed"),
+      formatLocalizedNumber(load.matches, 0, locale),
+      load.starts == null
+        ? ""
+        : td(pluralKey("player.phys.kpiStarts", load.starts), {
+            count: formatLocalizedNumber(load.starts, 0, locale),
+          }),
+    ],
+    [
+      "Minutes",
+      t("report.minutes"),
+      formatLocalizedNumber(load.minutes, 0, locale),
+      td("player.overview.minPerMatch", {
+        minutes: formatLocalizedNumber(load.perMatch, 0, locale),
+      }),
+    ],
+    [
+      "Matchs complets",
+      td("player.phys.kpiFull"),
+      formatLocalizedNumber(load.full, 0, locale),
+      td("player.phys.kpiFullSub"),
+    ],
+    [
+      "Repos médian",
+      td("player.phys.kpiRest"),
+      load.restMedian == null ? "—" : formatDays(load.restMedian),
+      td("player.phys.kpiRestSub"),
+    ],
+    [
+      "Enchaînements courts",
+      td("player.phys.kpiShortRest"),
+      formatLocalizedNumber(load.shortRest, 0, locale),
+      td("player.phys.kpiShortRestSub", { days: SHORT_REST_DAYS }),
+    ],
+    [
+      `${LOAD_WINDOW_DAYS} derniers jours`,
+      td("player.phys.kpiWindow", { days: LOAD_WINDOW_DAYS }),
+      `${formatLocalizedNumber(load.recent.minutes, 0, locale)} min`,
+      td("player.phys.kpiWindowSub", {
+        matches: t(pluralKey("common.match", load.recent.matches), {
+          count: formatLocalizedNumber(load.recent.matches, 0, locale),
+        }),
+        date: formatDayMonthIso(load.recent.until, locale),
+      }),
+    ],
   ];
   return (
     <>
       <div className={`${s.kpiStrip} ${s.loadStrip}`}>
-        {kpis.map(([label, value, note]) => (
-          <div key={label}>
+        {kpis.map(([termLabel, label, value, note]) => (
+          <div key={termLabel}>
             <span>
-              <Term>{label}</Term>
+              <Term label={termLabel}>{label}</Term>
             </span>
             <strong>{value}</strong>
             {note && <small>{note}</small>}
@@ -182,13 +271,13 @@ function MatchLoad({ load }) {
         <section className={s.panel} aria-labelledby={heading}>
           <div className={s.panelTitle}>
             <h3 id={heading}>
-              <Term>Minutes par match</Term>
+              <Term label="Minutes par match">{td("player.phys.minutesByMatch")}</Term>
             </h3>
             <Legend
               items={[
-                ["swatchColumn", "Titulaire"],
-                ["swatchColumnOff", "Remplaçant"],
-                ["swatchRest", `≤ ${SHORT_REST_DAYS} j de repos`],
+                ["swatchColumn", td("player.phys.starter")],
+                ["swatchColumnOff", td("player.phys.sub")],
+                ["swatchRest", td("player.phys.shortRestLegend", { days: SHORT_REST_DAYS })],
               ]}
             />
           </div>
@@ -198,14 +287,24 @@ function MatchLoad({ load }) {
               tickLabel={(v) => (v ? `${v}′` : "0")}
               shortRest={SHORT_REST_DAYS}
               windowDays={LOAD_WINDOW_DAYS}
-              ariaLabel="Minutes jouées par match, à leur date"
+              ariaLabel={td("player.phys.calAria")}
               tip={(game) => (
                 <TipBody
-                  title={`${game.league || "Match"} · ${dayMonth(game.date)}`}
+                  title={`${game.league || t("metrics.periodShort.All")} · ${formatDayMonthIso(game.date, locale)}`}
                   rows={[
-                    ["Minutes", number(game.minutes)],
-                    ["Titulaire", game.starter == null ? "—" : game.starter ? "oui" : "non"],
-                    ["Repos avant", game.rest == null ? "—" : days(game.rest)],
+                    [t("report.minutes"), formatLocalizedNumber(game.minutes, 0, locale)],
+                    [
+                      td("player.phys.starter"),
+                      game.starter == null
+                        ? "—"
+                        : game.starter
+                          ? td("player.phys.yes")
+                          : td("player.phys.no"),
+                    ],
+                    [
+                      td("player.phys.restBefore"),
+                      game.rest == null ? "—" : formatDays(game.rest),
+                    ],
                   ]}
                 />
               )}
@@ -218,6 +317,7 @@ function MatchLoad({ load }) {
 }
 
 export default function PlayerPhysical({ id, season, rows }) {
+  const { td, locale } = useI18n();
   const physical = usePlayerPhysical(id, season);
   const load = useMemo(() => matchLoad(rows), [rows]);
   const [chosen, setChosen] = useState(null);
@@ -230,10 +330,23 @@ export default function PlayerPhysical({ id, season, rows }) {
           <div className={s.sectionHead}>
             <div>
               <h2>
-                <Term>Suivi physique</Term>
+                <Term label="Suivi physique">{td("player.phys.title")}</Term>
               </h2>
               <p>
-                {`${block.name} · ${number(block.matches)} match${block.matches > 1 ? "s" : ""} suivi${block.matches > 1 ? "s" : ""}, ${number(block.minutes)} min${block.tracked != null && block.finished && block.tracked < block.finished ? ` · suivi sur ${number(block.tracked)} des ${number(block.finished)} matchs de la compétition` : ""}`}
+                {td("player.phys.sub", {
+                  name: block.name,
+                  matches: td(pluralKey("player.phys.tracked", block.matches), {
+                    count: formatLocalizedNumber(block.matches, 0, locale),
+                  }),
+                  minutes: formatLocalizedNumber(block.minutes, 0, locale),
+                  partial:
+                    block.tracked != null && block.finished && block.tracked < block.finished
+                      ? td("player.phys.trackedPartial", {
+                          tracked: formatLocalizedNumber(block.tracked, 0, locale),
+                          finished: formatLocalizedNumber(block.finished, 0, locale),
+                        })
+                      : "",
+                })}
               </p>
             </div>
             {blocks.length > 1 && (
@@ -253,17 +366,18 @@ export default function PlayerPhysical({ id, season, rows }) {
         <div className={s.sectionHead}>
           <div>
             <h2>
-            <Term>Charge de matchs</Term>
-          </h2>
+              <Term label="Charge de matchs">{td("player.phys.loadTitle")}</Term>
+            </h2>
             <p>
-              Temps de jeu et récupération sur les matchs de la sélection
-              {physical.loading
-                ? ""
-                : physical.error
-                  ? " · suivi des distances et de la vitesse indisponible"
-                  : !block
-                    ? " · aucun de ses matchs de la saison n’a de suivi des distances et de la vitesse, qui ne couvre que certaines compétitions"
-                    : ""}
+              {td("player.phys.loadSub", {
+                extra: physical.loading
+                  ? ""
+                  : physical.error
+                    ? td("player.phys.trackingError")
+                    : !block
+                      ? td("player.phys.noTracking")
+                      : "",
+              })}
             </p>
           </div>
         </div>

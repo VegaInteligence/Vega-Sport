@@ -1,6 +1,7 @@
 "use client";
 import React, { useState } from "react";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /**
  * A part of a page that a phone shows on demand, so a long page opens on what
@@ -43,6 +44,7 @@ export function PhoneFoldToggle({ open, onToggle, label }) {
  * untouched: a card that never folds renders as it did.
  */
 export function useCardFold(enabled, title) {
+  const { t } = useI18n();
   const { fold, toggle } = usePhoneFold();
   if (!enabled)
     return {
@@ -52,6 +54,7 @@ export function useCardFold(enabled, title) {
       button: null,
       wrap: (children) => children,
     };
+  const section = title || t("shared.theSection");
   return {
     section: fold,
     head: {
@@ -73,7 +76,7 @@ export function useCardFold(enabled, title) {
         type="button"
         className="phone-fold-toggle is-icon"
         aria-expanded={toggle.open}
-        aria-label={`${toggle.open ? "Replier" : "Déplier"} ${title || "la section"}`}
+        aria-label={t(toggle.open ? "shared.foldCollapse" : "shared.foldExpand", { section })}
       >
         <Icon name="chevron" />
       </button>

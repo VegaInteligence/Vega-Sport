@@ -6,6 +6,7 @@ export const DEFAULT_HOME_STATE = Object.freeze({
     favoriteLeagueIds: Object.freeze([]),
     onboardingComplete: false,
     homeCountry: "",
+    homePriority: "",
   }),
   season: "",
   personalTeams: Object.freeze([]),
@@ -21,6 +22,7 @@ export function normalizeHomeState(input) {
       favoriteLeagueIds: [],
       onboardingComplete: false,
       homeCountry: "",
+      homePriority: "",
     },
     season: "",
     personalTeams: [],
@@ -43,18 +45,18 @@ export function normalizeHomeState(input) {
   };
   const favoriteLeagueIds = collect(
     p.favoriteLeagueIds,
-    /^l_[A-Za-z0-9]{6}$/,
+    /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
     200,
   );
   const personalTeams = collect(
     input.personalTeams,
-    /^t_[A-Za-z0-9]{6}$/,
+    /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
     100,
     true,
   );
   const personalPlayers = collect(
     input.personalPlayers,
-    /^p_[A-Za-z0-9]{6}$/,
+    /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/,
     100,
     true,
   );
@@ -77,6 +79,10 @@ export function normalizeHomeState(input) {
         typeof p.homeCountry === "string" &&
         /^(?:[A-Z]{3}|none)$/.test(p.homeCountry)
           ? p.homeCountry
+          : "",
+      homePriority:
+        p.homePriority === "location" || p.homePriority === "importance"
+          ? p.homePriority
           : "",
     },
     season: season(input.season),
@@ -176,12 +182,17 @@ export function browserHomeBootstrapMatches(
   if (actual.clientOnly || expected.clientOnly || !manifest) return false;
   const explicit = new URLSearchParams(search).get("season");
   const selected = explicit || actual.season || manifest.defaultSeason || "";
+  const effective = (s, season) => ({
+    ...s,
+    preferences: {
+      ...s.preferences,
+      onboardingComplete: s.preferences.focus === "all" && s.preferences.onboardingComplete === true,
+    },
+    season,
+  });
   return (
-    JSON.stringify({ ...actual, season: selected }) ===
-    JSON.stringify({
-      ...expected,
-      season: bootstrapState?.season || manifest.defaultSeason || "",
-    })
+    JSON.stringify(effective(actual, selected)) ===
+    JSON.stringify(effective(expected, bootstrapState?.season || manifest.defaultSeason || ""))
   );
 }
 function guardHomeBootstrap(normalize, read) {
@@ -210,6 +221,12 @@ function guardHomeBootstrap(normalize, read) {
     if (new URLSearchParams(location.search).has("season")) {
       current.season = "";
       expected.season = "";
+    }
+    if (!current.clientOnly) {
+      current.preferences.onboardingComplete =
+        current.preferences.focus === "all" && current.preferences.onboardingComplete === true;
+      expected.preferences.onboardingComplete =
+        expected.preferences.focus === "all" && expected.preferences.onboardingComplete === true;
     }
     if (
       current.clientOnly ||

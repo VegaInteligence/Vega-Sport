@@ -249,25 +249,68 @@ def match_stakes(conn, seasons=None):
 # Clubs: Elo (§ 3) ----------------------------------------------------------
 
 
+CLUB_ELO_VERSION = "club-elo-v2"
+
+
 def expected_score(own, opponent, home_advantage):
     return 1 / (1 + 10 ** ((opponent - own - home_advantage) / 400))
 
 
-def elo_updates(matches, *, initial=ELO_INITIAL, k=ELO_K, home=ELO_HOME, seeds=None, leagues=None, weights=None):
+def elo_updates(
+    matches,
+    *,
+    initial=ELO_INITIAL,
+    k=ELO_K,
+    home=ELO_HOME,
+    seeds=None,
+    leagues=None,
+    weights=None,
+    margin=True,
+    pooled_home=True,
+):
     """`matches`: (match, season, kickoff, home team, away team, home score, away score,
-    neutral, …) in match order. Yields one row per side: (match, team, season, kickoff,
-    before, after, expected, result). A club's first strength is its league's level
-    (`seeds`, by `leagues[team]`), `initial` without one. A match moves the strengths by
-    `k` × its stakes (`weights`: {match: I_m}, 1 without one)."""
+    neutral, …) in match order (optional index 9: competition_id for causal per-league
+    pooled home advantage). Yields one row per side: (match, team, season, kickoff,
+    before, after, expected, result).
+
+    Club Elo v2 (E8, RDS OOS calibrated on 79,974 club matches 2023-2026: -0.001690 RPS,
+    -0.004646 1X2 LL, cal_75=1.0099): combines zero-bias normalized goal-margin multiplier
+    `W_m` (`margin=True`, draws always 1.0) with strictly causal per-league shrunk home
+    advantage (`pooled_home=True`, falling back to global `home` when competition_id is absent).
+    Exact zero-sum conservation and neutral-ground symmetry hold identically.
+    Pass `margin=False, pooled_home=False` for legacy club-elo-v1 updates."""
     rating = {}
     seeds, leagues, weights = seeds or {}, leagues or {}, weights or {}
-    for mid, season, kickoff, h, a, hs, as_, neutral, *_ in matches:
+    if margin or pooled_home:
+        from . import elo_v2
+
+        _norm_margin = elo_v2.normalized_margin_multiplier
+        _lam, _ma, _mb = elo_v2.CLUB_MARGIN_LAM, elo_v2.CLUB_MARGIN_A, elo_v2.CLUB_MARGIN_B
+        _online_home = elo_v2.online_league_home_advantage
+    lg_home = defaultdict(lambda: [0.0, 0.0]) if pooled_home else None
+    for row in matches:
+        mid, season, kickoff, h, a, hs, as_, neutral = row[:8]
+        comp_id = row[9] if len(row) > 9 else None
         rh = rating[h] if h in rating else seeds.get(leagues.get(h), initial)
         ra = rating[a] if a in rating else seeds.get(leagues.get(a), initial)
-        advantage = 0.0 if neutral else home
+        if neutral:
+            advantage = 0.0
+        elif pooled_home and comp_id is not None:
+            s_edge, n_lg = lg_home[comp_id]
+            advantage = _online_home(s_edge, n_lg, global_mean=home)
+        else:
+            advantage = home
         eh = expected_score(rh, ra, advantage)
         result = 1.0 if hs > as_ else 0.0 if hs < as_ else 0.5
-        step = k * weights.get(mid, 1.0)
+        if pooled_home and not neutral and comp_id is not None:
+            eh_0 = expected_score(rh, ra, 0.0)
+            lg_home[comp_id][0] += result - eh_0
+            lg_home[comp_id][1] += 1.0
+        w_m = 1.0
+        if margin and hs != as_:
+            x_winner = (rh + advantage - ra) if hs > as_ else (ra - rh - advantage)
+            w_m = _norm_margin(abs(hs - as_), x_winner, lam=_lam, a=_ma, b=_mb)
+        step = k * weights.get(mid, 1.0) * w_m
         rating[h] = rh + step * (result - eh)
         rating[a] = ra + step * ((1 - result) - (1 - eh))
         yield (mid, h, season, kickoff, rh, rating[h], eh, result)
@@ -461,8 +504,10 @@ def world_ranking(rows, now, seasons=None):
                 "result_sum": sum(r[7] for r in own), "expected_sum": sum(r[6] for r in own),
                 "provisional": sum(r[3] > older for r in upto) < PROVISIONAL_MATCHES,
             })
+        elos = sorted(o["elo"] for o in listed)
+        n = len(elos)
         for r in listed:
-            r["rank"] = 1 + sum(o["elo"] > r["elo"] for o in listed)
+            r["rank"] = 1 + n - bisect_right(elos, r["elo"])
         out += sorted(listed, key=lambda r: (r["rank"], str(r["team"])))
     return out
 
@@ -505,7 +550,10 @@ WITH nations AS (
 SELECT m.id, m.season_id, coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS kickoff,
   m.home_team_id, m.away_team_id, m.home_score, m.away_score, coalesce(m.is_neutral, false),
   m.match_date, cs.competition_id, cs.cup_key IS NOT NULL,
-  coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false), cs.cup_key
+  coalesce(c.is_international, false) OR coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false),
+  cs.cup_key,
+  coalesce(c.kind::text IN ('cup', 'international'), false) OR coalesce(c.is_international, false),
+  CASE WHEN c.kind IS NULL THEN c.name ELSE NULL END
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN core.competitions c ON c.id = cs.competition_id
@@ -564,14 +612,61 @@ def elo_matches(rows):
     return kept
 
 
+# Dedicated domestic-cup / international-tournament name guard used when core.competitions.kind IS NULL
+# (League Levels v4.1, 06-elo-championnats.md §1). Carefully excludes cups, league cups, supercups,
+# continental/world tournaments, qualifiers, and friendlies while never matching domestic leagues.
+_NON_LEAGUE_NAME_RE = re.compile(
+    r"(?:^|[^a-zA-ZÀ-ÿ0-9])("
+    r"fa\s+cup|efl\s+cup|carabao\s+cup|league\s+cup|checkatrade|efl\s+trophy|"
+    r"dfb[- ]?pokal|pokal|coupe|coppa|copa|ta[cç]a|beker|kupa|kupas[iı]|"
+    r"poh[aá]r|puchar|cupa|cupen|nm\s+cup|scottish\s+cup|"
+    r"super\s*cup|supercup|supercopa|supercoppa|superta[cç]a|supercoupe|"
+    r"community\s+shield|troph[eé]e\s+des\s+champions|johan\s+cru(?:ij|y)ff|finalissima|"
+    r"champions\s+league|europa\s+league|conference\s+league|nations\s+league|"
+    r"champions\s+cup|world\s+cup|club\s+world\s+cup|intercontinental\s+cup|"
+    r"libertadores|sudamericana|recopa|gold\s+cup|asian\s+cup|africa\s+cup|afcon|"
+    r"uefa\s+euro|european\s+championship|qualif\w*|friendl\w*"
+    r")(?:$|[^a-zA-ZÀ-ÿ0-9])",
+    re.I,
+)
+
+
+def is_non_league_competition(name, *, kind=None, cup_key=None, is_international=False, country_code=None):
+    """Whether a competition is a cup, supercup, or international tournament (never a domestic league).
+
+    Respects explicit `kind` when set (unless `is_international` is True), and guards against
+    `core.competitions.kind IS NULL` in production so domestic cups (FA Cup, Coupe de France,
+    Coppa Italia, Taça da Liga, DFB-Pokal, etc.) never leak into `agg.league_levels`."""
+    if is_international or str(country_code or "").upper().startswith("INT"):
+        return True
+    if kind in ("cup", "international"):
+        return True
+    if kind == "league":
+        return False
+    if cup_key:
+        folder = _folder(cup_key)
+        if folder is None or "_CUP_" in folder:
+            return True
+    return bool(name and _NON_LEAGUE_NAME_RE.search(str(name)))
+
+
+def _is_non_league(m):
+    """Whether an ELO_MATCHES row belongs to a cup or international competition (PC-1, GH #401, v4.1)."""
+    if len(m) > 13 and bool(m[13]):
+        return True
+    if len(m) > 14 and m[14]:
+        return is_non_league_competition(m[14], is_international=bool(m[11]))
+    return False
+
+
 def home_leagues(matches, countries=None):
-    """A club's league: the domestic PitchAPI competition it played most in its first season.
+    """A club's league: the domestic PitchAPI/Opta league competition it played most in its first season.
     A club without one (its league is not in the base: it plays a European competition, and
     its country's league only through a cup source) has its country's (COUNTRY_LEAGUE, code),
     from `countries` ({club: country}, national teams left out)."""
     first = {}
     for m in matches:
-        if m[10] or m[11]:
+        if m[10] or m[11] or _is_non_league(m):
             continue
         for team in (m[3], m[4]):
             season, counts = first.setdefault(team, (m[1], defaultdict(int)))
@@ -702,24 +797,118 @@ def league_means(strengths, leagues):
     return {league: (total / n, n) for league, (total, n) in sums.items()}
 
 
+# A league's latest season stands for the league once the clubs seen in it number this share of the previous
+# season's, or have played this many league matches each on average (a league cut down by more than a quarter never
+# reaches the share). Below both the season has barely begun: its first matches are no sample of the league, and a
+# 20-club league read on its opening match moved by 135 Elo for a round
+# (docs/FAILURE_MODES_LOT0_SCHEMA_AND_LEAGUE_V41.md L0-8).
+SEASON_OPEN_SHARE = 0.75
+SEASON_OPEN_MATCHES = 4
+
+
+def league_cohorts(matches):
+    """{league: (clubs of its latest season, clubs of the season before it in the base or None, latest season,
+    league matches of the latest season)} from the league matches (neither complementary nor international)."""
+    members, played = defaultdict(set), defaultdict(int)
+    for m in matches:
+        if not m[10] and not m[11] and not _is_non_league(m):
+            members[(m[9], m[1])].update((m[3], m[4]))
+            played[(m[9], m[1])] += 1
+    seasons = defaultdict(list)
+    for league, season in members:
+        seasons[league].append(season)
+    out = {}
+    for league, held in seasons.items():
+        held.sort()
+        out[league] = (members[(league, held[-1])], members[(league, held[-2])] if len(held) > 1 else None, held[-1],
+                       played[(league, held[-1])])
+    return out
+
+
+def season_is_open(clubs, previous, played):
+    """Whether a league's latest season stands for the league: `clubs` seen in it against the `previous` season's
+    (falsy for a league's first season in the base), or `played` league matches enough for the clubs seen."""
+    return not previous or clubs >= SEASON_OPEN_SHARE * previous or 2 * played >= SEASON_OPEN_MATCHES * clubs
+
+
+def current_league_means(strengths, matches, *, fallback_leagues=None):
+    """League Levels v4.1 current league level L_j(u): mean current Elo of each domestic
+    league's actual latest-season participants M_j(u) (fixes the ~-35 Elo home_leagues drag
+    from clubs relegated in earlier seasons). A latest season barely begun (season_is_open) does
+    not stand for the league yet: until it does, the previous season's clubs, at their strengths
+    as they stand (L0-8). Falls back to `fallback_leagues` only for native leagues that have no
+    latest-season member present in `strengths`."""
+    out = {}
+    for league, (latest, previous, _, played) in league_cohorts(matches).items():
+        values = [strengths[team] for team in latest if team in strengths]
+        before = [strengths[team] for team in previous if team in strengths] if previous else []
+        if not season_is_open(len(values), len(before), played):
+            values = before
+        if values:
+            out[league] = (sum(values) / len(values), len(values))
+    if fallback_leagues is not None:
+        for league, entry in league_means(strengths, fallback_leagues).items():
+            if not isinstance(league, tuple) and league not in out:
+                out[league] = entry
+    return out
+
+
+def _season_levels(rows, matches, opening):
+    """{(league, season): (mean, clubs)} over the clubs that played the league that season, each at its strength
+    before its first match of the season (`opening`) or after its last. A league's latest season barely begun
+    (season_is_open) has no opening level, and its level is the league's as it stands: the previous season's clubs
+    at their strengths now, what current_league_means reads."""
+    marks, current = {}, {}
+    for _, team, season, _, before, after, _, _ in rows:
+        if opening:
+            marks.setdefault((season, team), before)
+        else:
+            marks[(season, team)] = after
+        current[team] = after
+    members = defaultdict(set)
+    for m in matches:
+        if not m[10] and not m[11] and not _is_non_league(m):
+            members[(m[9], m[1])].update((m[3], m[4]))
+    cohorts = league_cohorts(matches)
+    out = {}
+    for (league, season), teams in members.items():
+        values = [marks[(season, team)] for team in teams if (season, team) in marks]
+        _, previous, latest_season, played = cohorts[league]
+        if season == latest_season and previous:
+            standing = [current[team] for team in previous if team in current]
+            if not season_is_open(len(values), len(standing), played):
+                values = [] if opening else standing
+        if values:
+            out[(league, season)] = (sum(values) / len(values), len(values))
+    return out
+
+
 def league_seasons(rows, matches):
     """Each league's level at the end of each season: {(league, season): (mean, clubs)},
     the mean strength, after their last match of the season, of the clubs that played the
     league that season (a relegated club leaves it, a promoted one joins). `rows` are
     elo_updates', in match order; a league match is neither complementary nor
-    international."""
-    last, members = {}, defaultdict(set)
-    for _, team, season, _, _, after, _, _ in rows:
-        last[(season, team)] = after
-    for m in matches:
-        if not m[10] and not m[11]:
-            members[(m[9], m[1])].update((m[3], m[4]))
-    out = {}
-    for (league, season), teams in members.items():
-        values = [last[(season, team)] for team in teams if (season, team) in last]
-        if values:
-            out[(league, season)] = (sum(values) / len(values), len(values))
-    return out
+    international. A league's latest season barely begun is written at the league's level
+    as it stands (L0-8d); earlier seasons are written whatever their size."""
+    return _season_levels(rows, matches, opening=False)
+
+
+def league_seasons_opening(rows, matches):
+    """Anti-leakage opening level L_{j,s}^open of each domestic league-season: mean `elo_before`
+    at each club's first match of season `s` across the actual domestic participants of `(league, s)`.
+    None for a league's latest season barely begun (L0-8g): two clubs' first match is no opening level."""
+    return _season_levels(rows, matches, opening=True)
+
+
+def is_measured_league(se, *, links, movers, was_measured=False, is_anchor=False):
+    """Hysteresis measured/provisional gate (06 §3.A.5): a league is measured iff it has data
+    evidence (inter-league matches or transfer movers, or is the exact gauge anchor with se == 0)
+    AND its SE meets the 45/52 Elo bound."""
+    if se is None:
+        return False
+    if not is_anchor and links <= 0 and movers <= 0:
+        return False
+    return se <= MEASURED_SE or (was_measured and se <= MEASURED_SE_KEEP)
 
 
 # League levels (version 4) --------------------------------------------------
@@ -1127,15 +1316,16 @@ def elo_groups(conn, matches):
     ).fetchall():
         clubs[team], names[team] = country, name
     leagues = complementary_leagues(matches, home_leagues(matches, clubs), names)
-    facts = {league: (country, key) for league, country, key in conn.execute(
+    facts = {league: (country, key, bool(is_w) or gender == "women") for league, country, key, is_w, gender in conn.execute(
         """SELECT c.id, c.country_code, (SELECT p.provider_key FROM core.provider_ids p WHERE p.entity_type = 'competition'
-             AND p.entity_id = c.id AND p.provider = 'pitchapi' AND p.is_current LIMIT 1)
+             AND p.entity_id = c.id AND p.provider = 'pitchapi' AND p.is_current LIMIT 1),
+             coalesce(c.is_women, false), c.gender
            FROM core.competitions c WHERE c.id = ANY(%s)""", (sorted(l for l in set(leagues.values()) if not isinstance(l, tuple)),)
     ).fetchall()}
-    facts.update({l: (l[1], None) for l in set(leagues.values()) if isinstance(l, tuple)})
-    women = {league for league, (_, key) in facts.items() if key in WOMEN}
-    tiers = {league: TIERS.get(key, 1) for league, (_, key) in facts.items()}
-    countries = {league: country for league, (country, _) in facts.items()}
+    facts.update({l: (l[1], None, False) for l in set(leagues.values()) if isinstance(l, tuple)})
+    women = {league for league, (_, key, is_w) in facts.items() if key in WOMEN or is_w}
+    tiers = {league: TIERS.get(key, 1) for league, (_, key, _) in facts.items()}
+    countries = {league: country for league, (country, _, _) in facts.items()}
     for group in [l for l in facts if isinstance(l, tuple) and l[0] == COMPLEMENTARY_LEAGUE]:
         countries[group], tiers[group] = group_facts(group)
     tiers.update(cup_tiers([l for l in facts if isinstance(l, tuple) and l[0] == CUP_CLUBS], tiers, countries))
@@ -1272,22 +1462,33 @@ def refresh_elo(conn):
         links = links_of(league_links(matches, leagues))
         conn.execute("DELETE FROM agg.league_levels")
         # A country's league the base does not hold has no row: its clubs only enter at its level.
-        for league, (mean, teams) in sorted((k, v) for k, v in league_means(strengths, leagues).items() if not isinstance(k, tuple)):
+        # League Levels v4.1: agg.league_levels.level reflects current domestic members M_j(u), never stale 2021 home_leagues.
+        for league, (mean, teams) in sorted(current_league_means(strengths, matches, fallback_leagues=leagues).items()):
             se = errors.get(league)
+            league_link_count = links.get(league, 0)
+            league_mover_count = movers.get(league, 0)
             conn.execute(
                 """INSERT INTO agg.league_levels(competition_id, entry_level, level, teams, links, linked, run_id, level_se, tier,
                      confederation, movers, universe) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (league, seeds.get(league, ELO_INITIAL), mean, teams, links.get(league, 0),
-                 se is not None and (se <= MEASURED_SE or (league in was_measured and se <= MEASURED_SE_KEEP)), run, se,
-                 tiers.get(league, 1), CONFEDERATIONS.get(countries.get(league)), movers.get(league, 0),
+                (league, seeds.get(league, ELO_INITIAL), mean, teams, league_link_count,
+                 is_measured_league(
+                     se,
+                     links=league_link_count,
+                     movers=league_mover_count,
+                     was_measured=league in was_measured,
+                     is_anchor=(se == 0.0),
+                 ),
+                 run, se, tiers.get(league, 1), CONFEDERATIONS.get(countries.get(league)), league_mover_count,
                  "women" if league in women else "men"),
             )
-        # The same level season by season (the site's league strength index and its trend).
+        # The same level season by season (end-of-season level + anti-leakage opening_level).
+        opening_seasons = league_seasons_opening(rows, matches)
         conn.execute("DELETE FROM agg.league_level_seasons")
         for (league, season), (mean, teams) in sorted(league_seasons(rows, matches).items()):
+            opening_entry = opening_seasons.get((league, season))
             conn.execute(
-                "INSERT INTO agg.league_level_seasons(competition_id, season_id, level, teams, run_id) VALUES (%s,%s,%s,%s,%s)",
-                (league, season, mean, teams, run),
+                "INSERT INTO agg.league_level_seasons(competition_id, season_id, level, teams, run_id, opening_level) VALUES (%s,%s,%s,%s,%s,%s)",
+                (league, season, mean, teams, run, opening_entry[0] if opening_entry else None),
             )
         conn.execute(
             """UPDATE agg.power_runs SET seed_rounds=%s, level_exchange=%s, tier_gap=%s, tier_gap_sd=%s, top_sd=%s, pair_sd=%s,
@@ -1300,6 +1501,23 @@ def refresh_elo(conn):
         conn.execute("""INSERT INTO agg.nation_elo_runs(run_id, version, k, start_date, seed_edition, national_teams, national_teams_md5)
                         VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                      (run, NATION_ELO_VERSION, NATION_K, NATION_START, seed_edition, *national_set))
+        # Track Club Elo version & calibrated parameters atomically per run (226_club_elo_runs.sql, 05 §2.B).
+        from . import elo_v2
+
+        conn.execute("""INSERT INTO agg.club_elo_runs(run_id, version, margin_lam, margin_a, margin_b, pooled_home_prior)
+                        VALUES (%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT (run_id) DO UPDATE SET
+                          version = EXCLUDED.version,
+                          margin_lam = EXCLUDED.margin_lam,
+                          margin_a = EXCLUDED.margin_a,
+                          margin_b = EXCLUDED.margin_b,
+                          pooled_home_prior = EXCLUDED.pooled_home_prior
+                        WHERE (agg.club_elo_runs.version, agg.club_elo_runs.margin_lam, agg.club_elo_runs.margin_a,
+                               agg.club_elo_runs.margin_b, agg.club_elo_runs.pooled_home_prior)
+                           IS DISTINCT FROM
+                              (EXCLUDED.version, EXCLUDED.margin_lam, EXCLUDED.margin_a,
+                               EXCLUDED.margin_b, EXCLUDED.pooled_home_prior)""",
+                     (run, CLUB_ELO_VERSION, elo_v2.CLUB_MARGIN_LAM, elo_v2.CLUB_MARGIN_A, elo_v2.CLUB_MARGIN_B, elo_v2.POOLED_HOME_PRIOR))
         _publish(conn, run, "elo", None, len(rows) // 2)
     return len(rows) // 2
 
@@ -1311,24 +1529,39 @@ def refresh_elo(conn):
 # false) joins no opponent: it would join both sides, two rows for one player-match, and the
 # publication stopped on 23505 (FAILURE_MODES §38); refresh_players records it ungraded.
 PLAYER_MATCHES = """
-SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_played, coalesce(lp.position_id, s.position_id) AS position_id, lp.is_starter,
+SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_played,
+  CASE WHEN (lp.pitch_x IS NULL OR (lp.pitch_x = 0 AND lp.pitch_y = 0)) AND od.position IS NOT NULL
+       THEN coalesce(core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation), lp.position_id, s.position_id)
+       ELSE coalesce(lp.position_id, s.position_id) END AS position_id,
+  lp.is_starter,
   l.formation, cs.competition_id, m.competition_season_id, s.touches IS NOT NULL AS measured, t.is_national IS TRUE AS national,
   s.team_id IN (m.home_team_id, m.away_team_id) AS in_match,
   own.elo_before AS own_elo, opp.elo_before AS opponent_elo,
   CASE WHEN mc.events = 'ok' THEN s.goals - (SELECT count(*) FROM core.match_events e
     WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
-      AND e.event_type = 'goal' AND e.is_penalty AND e.is_own_goal IS NOT TRUE) END AS np_goals,
+      AND e.event_type = 'goal' AND e.is_penalty AND e.is_own_goal IS NOT TRUE
+      AND e.period IS DISTINCT FROM 'penalties') END AS np_goals,
   s.npxg, s.shots_on_target, s.big_chances_missed, s.assists, s.xa, s.chances_created, s.big_chances_created,
-  s.passes_into_final_third, a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
+  coalesce(s.passes_into_final_third, ox.successful_final_third_entries) AS passes_into_final_third,
+  a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
   s.tackles, s.interceptions, s.recoveries, s.clearances, s.shot_blocks, s.duels_won, s.duels_lost,
   s.aerials_won, s.aerials_total, s.dribbled_past, s.errors_led_to_goal, s.accurate_passes, s.accurate_passes_total,
-  s.dispossessed, s.touches, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total
+  s.dispossessed, s.touches, s.saves, s.goals_conceded, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total,
+  s.own_goals, s.penalties_conceded,
+  coalesce(ox.red_card, CASE WHEN mc.events = 'ok' THEN (SELECT count(*) FROM core.match_events e
+    WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
+      AND e.event_type = 'red_card' AND e.period IS DISTINCT FROM 'penalties')::smallint END) AS red_card,
+  coalesce(ox.second_yellow, CASE WHEN mc.events = 'ok' THEN (SELECT count(*) FROM core.match_events e
+    WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
+      AND e.event_type = 'second_yellow' AND e.period IS DISTINCT FROM 'penalties')::smallint END) AS second_yellow
 FROM core.player_match_stats s
 JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
 JOIN core.teams t ON t.id = s.team_id
 LEFT JOIN core.match_coverage mc ON mc.season_id = s.season_id AND mc.match_id = s.match_id
 LEFT JOIN core.lineup_players lp ON lp.season_id = s.season_id AND lp.match_id = s.match_id AND lp.player_id = s.player_id
+LEFT JOIN core.opta_lineup_details od ON od.season_id = s.season_id AND od.match_id = s.match_id AND od.player_id = s.player_id
+LEFT JOIN core.opta_player_match_extra ox ON ox.season_id = s.season_id AND ox.match_id = s.match_id AND ox.player_id = s.player_id
 LEFT JOIN core.lineups l ON l.season_id = s.season_id AND l.match_id = s.match_id AND l.team_id = s.team_id
 LEFT JOIN core.player_match_advanced a ON a.season_id = s.season_id AND a.match_id = s.match_id AND a.player_id = s.player_id
 LEFT JOIN agg.team_elo own ON own.match_id = s.match_id AND own.team_id = s.team_id
@@ -1338,8 +1571,11 @@ _KEPT = ("match_id", "player_id", "edition", "team_id", "position_id", "is_start
          "in_match")
 # The statistics the source leaves blank at zero. A match of a few dozen players shows the
 # common ones whenever the source publishes them; the rare ones need the edition.
-ZERO_IN_MATCH = ("npxg", "shots_on_target", "xa", "chances_created", "passes_into_final_third", "dribbles_succeeded", "dribbles_total",
-                 "shot_blocks", "duels_won", "duels_lost", "aerials_won", "aerials_total", "dribbled_past", "dispossessed")
+# PC-3 (GH #401): include progressive_carries and progressive_passes so Opta matches that omit 0 carries
+# restore 0.0 when another player in the same match recorded >0, while leaving unsupported matches NULL.
+ZERO_IN_MATCH = ("npxg", "shots_on_target", "xa", "chances_created", "passes_into_final_third", "progressive_passes", "progressive_carries",
+                 "dribbles_succeeded", "dribbles_total", "shot_blocks", "duels_won", "duels_lost", "aerials_won", "aerials_total",
+                 "dribbled_past", "dispossessed")
 ZERO_IN_EDITION = ("np_goals", "assists", "big_chances_missed", "big_chances_created", "errors_led_to_goal")
 # The totals the source does not publish, each the sum of its parts. They are added once the
 # parts have their zeros, never in the query: a sum with a blank part is a blank, and a blank
@@ -1394,6 +1630,23 @@ def _num(v):
     return None if v is None else float(v)
 
 
+def parse_formation(formation):
+    """Parse dashed ('4-2-3-1') or compact ('4231', '41212', '343') formations into positive line counts summing to 10."""
+    raw = (formation or "").strip()
+    if not raw:
+        return []
+    if "-" in raw:
+        parts = raw.split("-")
+        if 3 <= len(parts) <= 5 and all(len(p) == 1 and "1" <= p <= "9" for p in parts):
+            lines = [int(p) for p in parts]
+            return lines if sum(lines) == 10 else []
+        return []
+    if 3 <= len(raw) <= 5 and all("1" <= ch <= "9" for ch in raw):
+        lines = [int(ch) for ch in raw]
+        return lines if sum(lines) == 10 else []
+    return []
+
+
 def role_of(formation, pos, top):
     """The role of a starter's slot, read with his team's formation and its highest slot.
 
@@ -1407,10 +1660,7 @@ def role_of(formation, pos, top):
         return None
     if pos == 11:
         return "goalkeeper"
-    try:
-        lines = [int(x) for x in (formation or "").split("-")]
-    except ValueError:
-        lines = []
+    lines = parse_formation(formation)
     back_three = bool(lines) and lines[0] == 3
     row, place = pos // 10, pos % 10
     wide = place in (1, 2, 8, 9)
@@ -1463,6 +1713,18 @@ def slot_minutes(rows, top=None):
     return minutes, slot_role
 
 
+def has_keeper_evidence(row):
+    """True when a player-match carries genuine goalkeeper metrics (never a 0.0 sentinel)."""
+    gp = row.get("goals_prevented")
+    return (
+        (gp is not None and gp != 0.0)
+        or (row.get("saves") or 0) > 0
+        or (row.get("high_claims") or 0) > 0
+        or (row.get("punches") or 0) > 0
+        or (row.get("sweeper_actions") or 0) > 0
+    )
+
+
 def assign_roles(rows, year_minutes=None):
     """The role of each player-match: its slot's, else the player's most played role. `year_minutes`: each player's
     slot minutes over the award year (slot_minutes), for rows that are not the whole year (one match, §69)."""
@@ -1480,7 +1742,7 @@ def assign_roles(rows, year_minutes=None):
                 role = max(sorted(played), key=lambda x: played[x])
             else:
                 role = LINE_DEFAULT.get(pos)
-            if role is None and r.get("goals_prevented") is not None:
+            if role is None and has_keeper_evidence(r):
                 role = "goalkeeper"
         r["role"] = role
     return [r for r in rows if r["role"]]
@@ -1601,8 +1863,18 @@ def read_contribution_refs(conn, season, run):
                    WHERE award_season = %s AND run_id = %s""", (season, run)).fetchall()}
 
 
-def match_contribution(r, refs):
-    """Block scores and C of one player-match; None when no block can be measured."""
+# Calibrated discipline & major-error penalties in match contribution SD units (§4.3 audit).
+MATCH_PENALTIES = {
+    "red_card": -0.75,
+    "second_yellow": -0.55,
+    "own_goals": -0.60,
+    "penalties_conceded": -0.45,
+}
+
+
+def _block_scores(r, refs):
+    """Per-block standardized indicator means for one player-match (including neutral 0.0 shot_stopping
+    for a goalkeeper who faced 0 shots on target: saves == 0 and goals_conceded == 0)."""
     role = r["role"]
     scores = {}
     for block, indicators in blocks_of(role).items():
@@ -1610,16 +1882,117 @@ def match_contribution(r, refs):
         for spec in indicators:
             name, direction = spec[0], spec[2]
             ref = refs.get((role, name))
-            if ref is None or r[name] is None or (spec[1] == "conditional" and r[spec[3]] is None):
+            if ref is None or r.get(name) is None or (spec[1] == "conditional" and r.get(spec[3]) is None):
                 continue
             expect, s = ref
             cs.append(direction * (r[name] - expect(r)) / s)
         if cs:
             scores[block] = sum(cs) / len(cs)
-    weights = {b: w for b, w in WEIGHTS[role].items() if b in scores}
+    if role == "goalkeeper" and "shot_stopping" not in scores:
+        sot_faced = r.get("shots_on_target_faced")
+        if sot_faced == 0 or (sot_faced is None and r.get("saves") == 0 and r.get("goals_conceded") == 0):
+            scores["shot_stopping"] = 0.0
+    return scores
+
+
+def block_covariances(rows, refs, *, min_minutes=60, min_pairs=MIN_REFERENCE):
+    """Empirical within-role block covariance matrices Σ_r from full matches (>= min_minutes)
+    for correlation-aware variance normalization (w^T Σ w) on partial-block rows."""
+    by_role = defaultdict(list)
+    for r in rows:
+        if r is None or (r.get("minutes_played") or 0) < min_minutes:
+            continue
+        role = r.get("role")
+        if role not in WEIGHTS:
+            continue
+        scores = _block_scores(r, refs)
+        if scores:
+            by_role[role].append(scores)
+    out = {}
+    for role, samples in by_role.items():
+        blocks = list(WEIGHTS[role].keys())
+        means = {}
+        for b in blocks:
+            vals = [s[b] for s in samples if b in s]
+            if len(vals) >= min_pairs:
+                means[b] = sum(vals) / len(vals)
+        cov = {}
+        for a in blocks:
+            for b in blocks:
+                if a not in means or b not in means:
+                    continue
+                pairs = [(s[a] - means[a]) * (s[b] - means[b]) for s in samples if a in s and b in s]
+                if len(pairs) >= min_pairs:
+                    cov[(a, b)] = sum(pairs) / len(pairs)
+        if cov:
+            out[role] = cov
+    return out
+
+
+def write_block_covariances(conn, season, block_cov, run):
+    """Persist per-role block covariance entries for arrival_grades parity."""
+    conn.execute("DELETE FROM agg.player_block_cov WHERE award_season = %s", (season,))
+    if not block_cov:
+        return
+    with conn.cursor().copy(
+            "COPY agg.player_block_cov(award_season, role, block_a, block_b, cov, run_id) FROM STDIN") as copy:
+        for role, entries in sorted(block_cov.items()):
+            for (a, b), val in sorted(entries.items()):
+                copy.write_row((season, role, a, b, float(val), run))
+
+
+def read_block_covariances(conn, season, run):
+    """Read persisted per-role block covariances for an award year & run."""
+    out = defaultdict(dict)
+    for role, a, b, val in conn.execute(
+        "SELECT role, block_a, block_b, cov FROM agg.player_block_cov WHERE award_season = %s AND run_id = %s",
+        (season, run),
+    ).fetchall():
+        out[role][(a, b)] = float(val)
+    return dict(out)
+
+
+def _discipline_penalty(r):
+    """Explicit match-grade penalty for straight red, second yellow, own goals, and penalties conceded."""
+    penalty = 0.0
+    red = r.get("red_card") or 0
+    sy = r.get("second_yellow") or 0
+    # Do not double-count a second yellow that also incremented red_card.
+    if sy > 0:
+        penalty += MATCH_PENALTIES["second_yellow"]
+    elif red > 0:
+        penalty += MATCH_PENALTIES["red_card"]
+    og = r.get("own_goals") or 0
+    if og > 0:
+        penalty += MATCH_PENALTIES["own_goals"] * og
+    pen = r.get("penalties_conceded") or 0
+    if pen > 0:
+        penalty += MATCH_PENALTIES["penalties_conceded"] * pen
+    return penalty
+
+
+def match_contribution(r, refs, *, block_cov=None):
+    """Block scores and C of one player-match; None when no block can be measured.
+    When `block_cov` supplies role covariance Σ_r and only a subset M of blocks is observed,
+    normalizes variance by sqrt((w^T Σ w) / (w_M^T Σ_MM w_M)) instead of naive 1 / sum(w_M)."""
+    role = r["role"]
+    scores = _block_scores(r, refs)
+    full_w = WEIGHTS[role]
+    weights = {b: w for b, w in full_w.items() if b in scores}
     if not weights:
         return scores, None
-    return scores, sum(w * scores[b] for b, w in weights.items()) / sum(weights.values())
+    raw = sum(w * scores[b] for b, w in weights.items())
+    scale = None
+    cov = block_cov.get(role) if block_cov else None
+    if cov and len(weights) < len(full_w):
+        if all((a, b) in cov for a in full_w for b in full_w):
+            v_full = sum(wa * wb * cov[(a, b)] for a, wa in full_w.items() for b, wb in full_w.items())
+            v_obs = sum(wa * wb * cov[(a, b)] for a, wa in weights.items() for b, wb in weights.items())
+            if v_full > 1e-12 and v_obs > 1e-12:
+                scale = sqrt(v_full / v_obs)
+    if scale is None:
+        scale = 1.0 / sum(weights.values())
+    return scores, raw * scale + _discipline_penalty(r)
 
 
 def block_shares(role, scores):
@@ -1648,16 +2021,20 @@ def season_details(contributions, scored, *, lam=LAMBDA):
     for role in {r["role"] for r in scored.values()}:
         group = [p for p, r in scored.items() if r["role"] == role and r["eligible"]]
         for b in blocks_of(role):
-            values = [blocks[p]["totals"].get(b, 0.0) for p in group]
+            values = sorted(blocks[p]["totals"].get(b, 0.0) for p in group)
             for p in group:
-                blocks[p]["percentiles"][b] = percentile(values, blocks[p]["totals"].get(b, 0.0))
+                blocks[p]["percentiles"][b] = _percentile_sorted(values, blocks[p]["totals"].get(b, 0.0))
     return blocks, roles
 
 
+def _percentile_sorted(sorted_values, mine):
+    below = bisect_left(sorted_values, mine)
+    equal = bisect_right(sorted_values, mine) - below
+    return 100.0 * (below + 0.5 * equal) / len(sorted_values)
+
+
 def percentile(values, mine):
-    below = sum(1 for v in values if v < mine)
-    equal = sum(1 for v in values if v == mine)
-    return 100.0 * (below + 0.5 * equal) / len(values)
+    return _percentile_sorted(sorted(values), mine)
 
 
 def _spread(values):
@@ -1751,10 +2128,10 @@ def season_scores(contributions, *, eligibility=ELIGIBILITY, lam=LAMBDA, linked=
         scale = [r for r in pool if r["linked"]] or pool
         (mt, st), (mr, sr) = _spread([r["total"] for r in scale]), _spread([r["rate"] for r in scale])
         own_index = lambda r: TOTAL_WEIGHT * ((r["total"] - mt) / st if st > 1e-9 else 0.0) + RATE_WEIGHT * ((r["rate"] - mr) / sr if sr > 1e-9 else 0.0)
-        totals, rates = [r["total"] for r in group], [r["rate"] for r in group]
+        totals, rates = sorted(r["total"] for r in group), sorted(r["rate"] for r in group)
         for r in group:
-            r["total_percentile"] = percentile(totals, r["total"])
-            r["rate_percentile"] = percentile(rates, r["rate"])
+            r["total_percentile"] = _percentile_sorted(totals, r["total"])
+            r["rate_percentile"] = _percentile_sorted(rates, r["rate"])
             r["index"] = own_index(r)
             r["score"] = score_of(r["index"])
         # Below the bar: from the role's floor to the player's own index as his minutes reach the bar.
@@ -1872,11 +2249,25 @@ def partial_year(conn, season):
 
 
 def partial_years(conn):
-    """The partial award years of the base (partial_year), most recent first."""
-    candidates = [s for (s,) in conn.execute(
-        """SELECT y.id - 1 FROM core.seasons y
-           WHERE EXISTS (SELECT 1 FROM core.player_match_stats s WHERE s.season_id = y.id) ORDER BY 1 DESC""").fetchall()]
-    return [s for s in candidates if partial_year(conn, s)]
+    """The partial award years of the base (partial_year), most recent first (SP-3).
+
+    Uses a LATERAL LIMIT 1 probe per season against core.player_match_stats (partition-pruned PK seek)
+    instead of scanning the entire table via SELECT DISTINCT season_id, and only evaluates boundary
+    candidates whose own season lacks stats (`(s - 1) not in present_set`, at most 0-1 season).
+    Always live against PostgreSQL — zero stale-cache drift on stats backfills.
+    """
+    present = [
+        s for (s,) in conn.execute(
+            """SELECT y.id
+               FROM core.seasons y
+               CROSS JOIN LATERAL (
+                 SELECT 1 FROM core.player_match_stats s WHERE s.season_id = y.id LIMIT 1
+               ) has_stats
+               ORDER BY y.id DESC"""
+        ).fetchall()
+    ]
+    present_set = set(present)
+    return [s - 1 for s in present if (s - 1) not in present_set and partial_year(conn, s - 1)]
 
 
 def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
@@ -1957,22 +2348,25 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     excluded += [(r["edition"], r["match_id"], r["player_id"], "role_undetermined") for r in read if not r["role"]]
     del read
     refs = references(rows)  # kept with the ranking (step 3) for the grades of the matches that arrive after it (§69)
+    block_cov = block_covariances(rows, refs)
     count = len(rows)
     linked, top, women, clubs = team_leagues(rows, leagues)
     centre = level_centres(rows)
     # The level reads the year's rows before the loop below lets them go.
     reading = None if partial else levels.read(rows, centre=centre[False], faced=level_inputs["faced"], team_passes=level_inputs["team_passes"],
-                                               samples=level_inputs["kept"] is None, stakes=weights)
+                                               samples=level_inputs["kept"] is None, stakes=weights, league_elos=level_inputs.get("league_elos"))
     matches = []
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades
     editions = []  # the edition's season of each player-match: where its grade is kept
+    own_elos = []  # frozen pre-match own team Elo for Match Grade v2 metadata
     detailed = defaultdict(list)
     for i, r in enumerate(rows):
-        scores, c = match_contribution(r, refs)
+        scores, c = match_contribution(r, refs, block_cov=block_cov)
         level = None if r["own_elo"] is None else r["minutes_played"] / 90 * (r["own_elo"] - centre[bool(r.get("national"))]) / 400
         weight = weights.get(r["match_id"], 1.0)
         graded.append((r["role"], r.get("competition_id"), r["minutes_played"], c))
         editions.append(r["edition"])
+        own_elos.append(r["own_elo"])
         matches.append((r["match_id"], r["player_id"], r["team_id"], r["role"], int(r["minutes_played"]), r["opponent_elo"],
                         *[scores.get(b) for b in BLOCK_COLUMNS], c, level, weight))
         if c is not None:
@@ -2005,15 +2399,27 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     scored, (blocks, roles) = ({}, ({}, {})) if partial else (scored, season_details(detailed, scored))
     # The level: its references are a finished year's, kept by that year's run (the year itself once
     # it is over); a year in progress with no finished year before it measures its own, kept nowhere.
-    level_rows, level_refs = ({}, None) if partial else levels.season(reading, level_inputs["before"], level_inputs["kept"], scored)
+    level_rows, level_refs = ({}, None) if partial else levels.season(
+        reading, level_inputs["before"], level_inputs["kept"], scored,
+        before_components=level_inputs.get("before_components"),
+        before_league_elo=level_inputs.get("before_league_elo"),
+    )
     level_reference = reference_season if not partial and (finished or level_inputs["kept"] is not None) else None
     level_cells = reading["cells"] if reading else {}
-    # The race: the individual part is the level of the year's award cells alone (their stakes, the national matches).
+    level_components = reading.get("components") if reading else {}
+    # The race: the individual part is cumulative VOR of the year's measured award matches alone (no predictive shrinkage).
     award_people, award_race_rows = {}, ({}, [], {})
     if award_failed is None:
         try:
             award_people = {} if partial or not level_rows else award.people_of(
-                award.individual(reading["award_cells"], level_refs, levels.people_of(reading, scored)), level_rows, scored)
+                award.individual(
+                    reading["award_cells"],
+                    level_refs,
+                    levels.people_of(reading, scored),
+                    award_matches=reading.get("award_matches"),
+                    mode="stationary_v3",
+                ),
+                level_rows, scored)
             award_race_rows = award.compute(award_people, award_inputs, award_spreads)
         except MemoryError:
             raise
@@ -2057,16 +2463,23 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         if write_refs:
             write_grade_references(conn, *write_refs)
         write_contribution_refs(conn, season, refs, run)
+        write_block_covariances(conn, season, block_cov, run)
         if partial:
             # No year is graded against a partial year's own references (an earlier rule's run kept them).
             for table in ("agg.match_grade_roles", "agg.match_grade_spreads", "agg.match_grade_quantiles"):
                 conn.execute(f"DELETE FROM {table} WHERE ref_season = %s", (season,))
-        write_match_grades(conn, season, [(edition, match[0], match[1], match[2], match[3], match[4], match[-1])
-                                          for edition, match in zip(editions, matches) if match[-1] is not None], graded_against, run)
+        write_match_grades(
+            conn,
+            season,
+            [(edition, match[0], match[1], match[2], match[3], match[4], match[-1], own_elo, match[5])
+             for edition, own_elo, match in zip(editions, own_elos, matches) if match[-1] is not None],
+            graded_against,
+            run,
+        )
         write_grade_exclusions(conn, season, excluded, run)
         _publish(conn, run, "players", season, count, len(scored))
         write_award(conn, season, scored)
-        level_run = levels.write(conn, season, started, level_rows, level_cells, level_refs, level_reference)
+        level_run = levels.write(conn, season, started, level_rows, level_cells, level_refs, level_reference, components=level_components)
         if award_failed is None:
             try:
                 with conn.transaction():
@@ -2198,31 +2611,44 @@ def grade_reference_year(season, today):
 
 # A grade written again (write_match_grades, arrival_grades): only one that moved, or whose minutes, role, team,
 # reference year or award year changed, is rewritten; first_z keeps the first grade of the player-match.
+# Honest match-grade version tag: write_match_grades and arrival_grades still run the v1
+# contribution/quantile engine (`match_contribution` / `match_index`); reserve `match-grade-v2`
+# strictly for when the Anscombe/BLP v2 engine is wired live.
+MATCH_GRADE_ENGINE_VERSION = "match-grade-v1"
 GRADE_UPSERT = """ON CONFLICT (season_id, match_id, player_id) DO UPDATE SET award_season = EXCLUDED.award_season, team_id = EXCLUDED.team_id,
              role = EXCLUDED.role, minutes = EXCLUDED.minutes, z = EXCLUDED.z, ref_season = EXCLUDED.ref_season, run_id = EXCLUDED.run_id,
+             elo_own_pre = coalesce(EXCLUDED.elo_own_pre, g.elo_own_pre),
+             elo_opp_pre = coalesce(EXCLUDED.elo_opp_pre, g.elo_opp_pre),
+             engine_version = coalesce(EXCLUDED.engine_version, g.engine_version),
              changed_at = now()
            WHERE abs(g.z - EXCLUDED.z) > 1e-4 OR g.minutes <> EXCLUDED.minutes OR g.role <> EXCLUDED.role
              OR g.team_id IS DISTINCT FROM EXCLUDED.team_id OR g.ref_season IS DISTINCT FROM EXCLUDED.ref_season
-             OR g.award_season <> EXCLUDED.award_season"""
+             OR g.award_season <> EXCLUDED.award_season
+             OR g.engine_version IS DISTINCT FROM EXCLUDED.engine_version"""
 
 
 def write_match_grades(conn, season, grades, ref_season, run):
     """The award year's grades where the statistics are (agg.player_match_grades), then the
     season sums of the editions it reads (agg.player_grade_editions). grades: [(edition,
-    match, player, team, role, minutes, z)]. Only a grade that moved (or whose match changed)
-    is rewritten, so changed_at and first_z show the drift between runs; a player-match no
-    longer graded this year is removed, unless its grade changed after the run started: the grade
-    arrival_grades gave a match whose rows came after the run's read (§69)."""
+    match, player, team, role, minutes, z)] or 9-tuples with optional (elo_own_pre, elo_opp_pre).
+    Only a grade that moved (or whose match changed) is rewritten, so changed_at and first_z show
+    the drift between runs; a player-match no longer graded this year is removed, unless its grade
+    changed after the run started: the grade arrival_grades gave a match whose rows came after the run's read (§69)."""
     conn.execute("""CREATE TEMP TABLE grades_now (season_id smallint, match_id integer, player_id integer, team_id integer,
-                      role text, minutes smallint, z real) ON COMMIT DROP""")
-    with conn.cursor().copy("COPY grades_now(season_id, match_id, player_id, team_id, role, minutes, z) FROM STDIN") as copy:
+                      role text, minutes smallint, z real, elo_own_pre real, elo_opp_pre real) ON COMMIT DROP""")
+    with conn.cursor().copy("COPY grades_now(season_id, match_id, player_id, team_id, role, minutes, z, elo_own_pre, elo_opp_pre) FROM STDIN") as copy:
         for row in grades:
-            copy.write_row(row)
+            if len(row) >= 9:
+                copy.write_row(row[:9])
+            else:
+                copy.write_row((*row[:7], None, None))
     conn.execute(
-        """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, ref_season, run_id)
-           SELECT n.season_id, n.match_id, n.player_id, %(season)s, n.team_id, n.role, n.minutes, n.z, n.z, %(ref)s, %(run)s FROM grades_now n
+        """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z,
+             ref_season, run_id, elo_own_pre, elo_opp_pre, engine_version)
+           SELECT n.season_id, n.match_id, n.player_id, %(season)s, n.team_id, n.role, n.minutes, n.z, n.z,
+             %(ref)s, %(run)s, n.elo_own_pre, n.elo_opp_pre, %(engine)s FROM grades_now n
            """ + GRADE_UPSERT,
-        {"season": season, "ref": ref_season, "run": run},
+        {"season": season, "ref": ref_season, "run": run, "engine": MATCH_GRADE_ENGINE_VERSION},
     )
     conn.execute(
         """DELETE FROM agg.player_match_grades g WHERE g.award_season = %s
@@ -2334,23 +2760,33 @@ def write_award(conn, season, scored):
 # national teams it read. No row, or no national set, is a value of its own (a run from before 168, from before 170).
 # Without a published Elo run there is nothing to compare.
 NATION_STALE = """
-WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5
-                FROM agg.power_runs e LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+WITH served AS (SELECT n.version, n.national_teams, n.national_teams_md5,
+                       c.version AS club_version, c.margin_lam AS club_lam, c.margin_a AS club_a,
+                       c.margin_b AS club_b, c.pooled_home_prior AS club_home_prior
+                FROM agg.power_runs e
+                LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+                LEFT JOIN agg.club_elo_runs c ON c.run_id = e.id
                 WHERE e.kind = 'elo' AND e.status = 'published' ORDER BY e.id DESC LIMIT 1)
 SELECT p.season_id
 FROM agg.power_runs p
 CROSS JOIN served s
-LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5
-                   FROM agg.power_runs e LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+LEFT JOIN LATERAL (SELECT n.version, n.national_teams, n.national_teams_md5,
+                          c.version AS club_version, c.margin_lam AS club_lam, c.margin_a AS club_a,
+                          c.margin_b AS club_b, c.pooled_home_prior AS club_home_prior
+                   FROM agg.power_runs e
+                   LEFT JOIN agg.nation_elo_runs n ON n.run_id = e.id
+                   LEFT JOIN agg.club_elo_runs c ON c.run_id = e.id
                    WHERE e.kind = 'elo' AND e.status IN ('published', 'superseded') AND e.finished_at <= p.started_at
                    ORDER BY e.finished_at DESC, e.id DESC LIMIT 1) r ON true
 WHERE p.kind = 'players' AND p.status = 'published' AND p.players > 0
   AND (r.version IS DISTINCT FROM s.version OR r.national_teams IS DISTINCT FROM s.national_teams
-       OR r.national_teams_md5 IS DISTINCT FROM s.national_teams_md5)
+       OR r.national_teams_md5 IS DISTINCT FROM s.national_teams_md5
+       OR ROW(r.club_version, r.club_lam, r.club_a, r.club_b, r.club_home_prior)
+          IS DISTINCT FROM ROW(s.club_version, s.club_lam, s.club_a, s.club_b, s.club_home_prior))
 ORDER BY 1"""
 
 
-def stale_rankings(conn):
+def stale_rankings(conn, *, include_award=True):
     """The seasons whose published player ranking is of another method than METHOD_VERSION,
     and the partial award years (partial_year) without a published run of the present
     method, whose run started before the next year's last (its references may have
@@ -2360,9 +2796,10 @@ def stale_rankings(conn):
     deletes those references itself, so it is listed once. After them, oldest first, the
     years whose level (Score Vega v9.1) is missing, of another version or other settings, or
     older than the year before's (§49, §54), the years whose Ballon d'Or race on the level is
-    missing or out of date (award.stale, §60), and the years whose ranking read another national
-    Elo than the published run's: other national teams, or another national method
-    (NATION_STALE, §56). Ranked again, a year started after that run: it is listed once."""
+    missing or out of date (award.stale, §60, when include_award is true), and the years whose
+    ranking read another national Elo than the published run's: other national teams, or
+    another national method (NATION_STALE, §56). Ranked again, a year started after that run:
+    it is listed once."""
     stale = {s for (s,) in conn.execute(
         "SELECT season_id FROM agg.power_runs WHERE kind = 'players' AND status = 'published' AND method_version <> %s", (METHOD_VERSION,)
     ).fetchall()}
@@ -2384,7 +2821,7 @@ def stale_rankings(conn):
 
     from . import award
 
-    later = set(level.stale(conn)) | set(award.stale(conn)) | {s for (s,) in conn.execute(NATION_STALE).fetchall()}
+    later = set(level.stale(conn)) | (set(award.stale(conn)) if include_award else set()) | {s for (s,) in conn.execute(NATION_STALE).fetchall()}
     return sorted(stale, reverse=True) + sorted(later - stale)
 
 

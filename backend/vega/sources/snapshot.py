@@ -121,7 +121,13 @@ def _claim(conn, provider, expected):
 # An ordinary forecast: the forecast pass writes a season's forecasts again for the matches still to play
 # (forecast.py), so it never holds a withdrawal, and the collection never writes agg (FAILURE_MODES.md §35).
 # The scorers International Results gives its own matches (172, §57) go with the match: they are that source's too.
-LAPSING = ("agg.match_forecasts.match_id", "core.international_goals.match_id")
+# The forecast kept before a kick-off (194, §89.1-j) is that ordinary forecast, kept: it holds no withdrawal either and
+# goes with its match (ON DELETE CASCADE). Every competition is forecast, so without this every match once forecast
+# would be held.
+# What a forecast was published with (231, §92.1-g) stands beside that ordinary forecast and holds nothing either: it
+# has no foreign key, and the forecast pass removes the rows of the forecasts gone.
+LAPSING = ("agg.match_forecasts.match_id", "core.international_goals.match_id", "agg.match_forecast_log.match_id",
+           "agg.match_forecast_terms.match_id")
 # A match's own fields that no snapshot writes (COLUMNS): another authority's facts on the parent.
 PARENT_FIELDS = ("kickoff_at", "venue_id", "referee_id", "attendance")
 
@@ -131,6 +137,15 @@ def _guard_dependents(conn, provider, ids, stat_columns):
     statistics, a parent field no snapshot writes, or anything else naming the match but an ordinary forecast."""
     held = {}
     owned = ["core.provider_ids.entity_id", *LAPSING]
+    season_by_match = {}
+    for match, season_id, *values in conn.execute(
+            f"SELECT id, season_id, {', '.join(PARENT_FIELDS)} FROM core.matches WHERE id = ANY(%s) ORDER BY id", (ids,)).fetchall():
+        if season_id is not None:
+            season_by_match[match] = season_id
+        fields = [name for name, value in zip(PARENT_FIELDS, values) if value is not None]
+        if fields:
+            held.setdefault(match, ", ".join(f"core.matches.{name}" for name in fields))
+    seasons = sorted(set(season_by_match.values()))
     if stat_columns:
         # The match lock excludes late FK inserts. Existing statistic rows can be
         # enriched without taking that lock, so lock them before checking their fields.
@@ -139,26 +154,23 @@ def _guard_dependents(conn, provider, ids, stat_columns):
                 """SELECT s.match_id,jsonb_strip_nulls(to_jsonb(s)) -
                           (ARRAY['season_id','match_id','team_id','period','updated_at']::text[] ||
                            CASE WHEN s.period='all' THEN %s::text[] ELSE ARRAY['corners']::text[] END)
-                   FROM core.team_match_stats s WHERE s.match_id=ANY(%s)
-                   ORDER BY season_id,match_id,team_id,period FOR UPDATE NOWAIT""", (stat_columns, ids)).fetchall()
+                   FROM core.team_match_stats s WHERE s.season_id=ANY(%s) AND s.match_id=ANY(%s)
+                   ORDER BY season_id,match_id,team_id,period FOR UPDATE NOWAIT""", (stat_columns, seasons, ids)).fetchall()
         except LockNotAvailable as error:
             raise SourceError("SNAPSHOT_CHANGED", f"{provider}: match statistics are being enriched") from error
         for match, fields in stats:
             if fields:
                 held.setdefault(match, "other team statistics: " + ", ".join(sorted(fields)))
         owned.append("core.team_match_stats.match_id")
-    for match, *values in conn.execute(
-            f"SELECT id, {', '.join(PARENT_FIELDS)} FROM core.matches WHERE id = ANY(%s) ORDER BY id", (ids,)).fetchall():
-        fields = [name for name, value in zip(PARENT_FIELDS, values) if value is not None]
-        if fields:
-            held.setdefault(match, ", ".join(f"core.matches.{name}" for name in fields))
     for start in range(0, len(ids), 5000):
         batch = ids[start:start + 5000]
+        batch_seasons = sorted({season_by_match[m] for m in batch if m in season_by_match})
         for match, dependency in conn.execute(
             """SELECT d.match_id,d.dependency FROM ops.archive_match_dependents(%s::integer[]) d
                  WHERE d.dependency <> ALL(%s)
-               UNION ALL SELECT e.match_id,'core.match_events' FROM core.match_events e WHERE e.match_id=ANY(%s)
-               ORDER BY 1, 2""", (batch, owned, batch)).fetchall():
+               UNION ALL SELECT e.match_id,'core.match_events' FROM core.match_events e
+                 WHERE e.season_id=ANY(%s) AND e.match_id=ANY(%s)
+               ORDER BY 1, 2""", (batch, owned, batch_seasons, batch)).fetchall():
             held.setdefault(match, dependency)
     return held
 
@@ -225,6 +237,10 @@ def remove(conn, provider, before, keep, stat_columns=None, held=None):
             held[gone[match][1]] = ("MATCH_HAS_DEPENDENTS", f"{provider}: {gone[match][1]} (match {match}) is held by {what}")
             del gone[match]
     if gone:
+        from ..panna.reep import supersede_reep_links_on_delete
+
+        for mid in sorted(gone):
+            supersede_reep_links_on_delete(conn, "match", int(mid), reason="snapshot_match_deleted")
         conn.execute("DELETE FROM core.provider_ids WHERE entity_type='match' AND provider=%s AND entity_id = ANY(%s)",
                      (provider, list(gone)))
         conn.execute("DELETE FROM core.matches WHERE id=ANY(%s)", (list(gone),))

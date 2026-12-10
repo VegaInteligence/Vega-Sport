@@ -42,7 +42,7 @@ export function gradesOf(body) {
   for (const g of body?.grades || []) {
     if (g.grade == null) continue;
     out.set(g.playerId, {
-      grade: g.grade, rank: g.rank, name: g.name ?? null, imageUrl: g.imageUrl ?? null, team: g.team ?? null,
+      grade: g.grade, gradeExact: g.gradeExact, rank: g.rank, name: g.name ?? null, imageUrl: g.imageUrl ?? null, team: g.team ?? null,
       teamId: g.teamId ?? null, minutes: g.minutes, goals: g.goals ?? null, assists: g.assists ?? null,
     });
   }
@@ -65,8 +65,8 @@ export function useMatchGrades(matchId, shouldRead = true) {
   return (enabled && !resource.error && resource.value) || NONE;
 }
 
-/** The grade's label for its tooltip: « Note Vega du match sur 100 · 3e du match ». */
+/** The grade's label for its tooltip: « Note du match sur 10 · 3e du match ». */
 export function gradeTitle(entry) {
   if (!entry) return "";
-  return `Note Vega du match sur 100 · ${entry.rank === 1 ? "1er" : `${entry.rank}e`} du match`;
+  return `Note du match sur 10 · ${entry.rank === 1 ? "1er" : `${entry.rank}e`} du match`;
 }

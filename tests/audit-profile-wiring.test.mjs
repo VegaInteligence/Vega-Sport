@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { defaultI18nStub, resolveI18nStub } from "./support/render-component.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -59,7 +60,7 @@ function load(file, stubs) {
     .code.replace(/\bimport\((["'][^"']+["'])\)/g, "Promise.resolve(require($1))");
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => (name in stubs ? stubs[name] : name in real ? real[name] : name.endsWith(".css") ? css : anyModule()),
+    (name) => (name in stubs ? stubs[name] : name in real ? real[name] : resolveI18nStub(name) || (name.endsWith(".css") ? css : anyModule())),
     mod, mod.exports, process,
   );
   return mod.exports;
@@ -113,7 +114,7 @@ const profileModule = load("components/PlayerSeasonProfile.jsx", {
   react: React,
   "next/link": { __esModule: true, default: ({ href, children }) => e("a", { href }, children) },
   "next/navigation": { useSearchParams: () => currentParams },
-  "../hooks/FootballContext.jsx": { useFootball: () => currentFootball },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => currentFootball },
   "../hooks/useActorRead.js": { __esModule: true, default: () => ({ value: null, error: null }) },
   "../hooks/useVisibleIntent.js": { __esModule: true, default: () => [null, false] },
   "../hooks/ResearchContext.jsx": { useResearch: () => ({}) },
@@ -211,14 +212,17 @@ const pageModule = load("views/PlayersPage.jsx", {
   react: React,
   "next/link": { __esModule: true, default: ({ href, children }) => e("a", { href }, children) },
   "next/navigation": { useSearchParams: () => currentParams },
-  "../hooks/FootballContext.jsx": { FootballContext: React.createContext(null), useFootball: () => currentFootball },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, FootballContext: React.createContext(null), FootballDataContext: React.createContext(null), FootballFilterContext: React.createContext(null), useFootball: () => currentFootball },
   "../hooks/useCompactRead.js": { __esModule: true, default: () => ({ value: null, loading: false, error: null, retry() {} }) },
+  "../hooks/useFantasySquads.js": { __esModule: true, default: () => ({ hasFantasyPlayers: false, playerIds: new Set(), teamIds: [], leagueIds: [], hasSingleLeagueLive: false }) },
   "../services/compact-reads.js": { cohortGroupParams: () => ({}), compactGeneration: () => "g", compactQuery: (p) => JSON.stringify(p),
     playerReadParams: () => ({}) },
   "../components/Layout.jsx": { __esModule: true, default: ({ children }) => e("main", null, children) },
   "../components/UI.jsx": { Skeleton: record("Skeleton", Noop) },
   "../components/PlayerSeasonProfile.jsx": { __esModule: true, default: record("PlayerSeasonProfile", Noop) },
+  "../components/PageFeedback.jsx": { __esModule: true, default: Noop },
   "./PlayerMatchesPage.jsx": { __esModule: true, default: record("PlayerMatchesPage", Noop) },
+  "../i18n/I18nProvider.jsx": defaultI18nStub,
 });
 async function renderPage(statuses, view) {
   seen.length = 0;

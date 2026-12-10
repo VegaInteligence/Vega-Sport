@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prerequisites import required  # noqa: E402
 from vega import sources  # noqa: E402
 from vega.sources import SourceError, sportscore  # noqa: E402
+from template_base import fresh  # noqa: E402
 
 try:
     import psycopg
@@ -131,14 +132,10 @@ class ReplayedRules(unittest.TestCase):
 class VeikkausliigaPhases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from vega.store import connect_local, migrate
-
         target = urlparse(DSN)
         if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_classements_test":
             raise RuntimeError("dedicated local test DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        cls.db = fresh(DSN)
         build(cls.db)
 
     @classmethod
@@ -154,7 +151,12 @@ class VeikkausliigaPhases(unittest.TestCase):
 
         def get(url):
             calls.append(url)
-            return json.loads(json.dumps(WIDGET))
+            # Strip promo_name to test an unnamed multi-table answer with no provable phase metadata (GH #440 / §43.1).
+            body = json.loads(json.dumps(WIDGET))
+            for table in body["tables"]:
+                for row in table["rows"]:
+                    row.pop("promo_name", None)
+            return body
 
         with connect_local(DSN) as collect:
             collect.execute("SET ROLE vega_collect")

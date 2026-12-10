@@ -1,13 +1,16 @@
 "use client";
+import "../competitions-pills.css";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import BackLink from "../components/BackLink.jsx";
 import Link from "next/link";
 import React, { useState, useEffect, useMemo } from "react";
 import Icon from "../components/Icon.jsx";
 import Layout from "../components/Layout.jsx";
-import CompetitionOptions from "../components/CompetitionOptions.jsx";
+import { useCompetitionOptionGroups } from "../components/CompetitionOptions.jsx";
+import SelectPill from "../components/SelectPill.jsx";
 import CompetitionSkeleton from "../components/CompetitionSkeleton.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, Segments, Empty } from "../components/UI.jsx";
 import { useResource } from "../services/resources.js";
 import {
@@ -16,6 +19,7 @@ import {
 } from "../services/catalog-client.js";
 import CupCompetition from "../components/CupCompetition.jsx";
 import NationsCompetition from "../components/NationsCompetition.jsx";
+import PageFeedback from "../components/PageFeedback.jsx";
 import { inEuropeFocus } from "../../../shared/competition-scope.js";
 import {
   WORLD_CUP_ID,
@@ -35,9 +39,12 @@ import {
 } from "../services/competition-selector.js";
 import {
   PREFERRED_COMPETITION_KEY,
-  VISITOR_COUNTRY_KEY,
   localeCountry,
 } from "../services/competition-standings.js";
+import {
+  fetchVisitorCountry,
+  readCachedVisitorCountry,
+} from "../services/visitor-country.js";
 import { writePreferredCompetition } from "../services/local-preferences.js";
 import { openingCompetition } from "../services/preference-effects.js";
 import useFavourites from "../hooks/useFavourites.js";
@@ -46,6 +53,7 @@ import { preferencesChanged } from "../services/user-preferences.js";
 import CompetitionEdition from "../components/CompetitionEdition.jsx";
 import { CompetitionSwitcher } from "../components/CompetitionPicker.jsx";
 import { EditionPageProvider } from "../components/EditionHeader.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 export function SupplementalPanel({
   data: value,
   id = "",
@@ -53,31 +61,36 @@ export function SupplementalPanel({
   onId = () => {},
   onKind = () => {},
 }) {
+  const { t } = useI18n();
+  const groups = useCompetitionOptionGroups(value.competitions, {
+    valueKey: "folder",
+  });
   const selected = value.competitions.find((c) => c.folder === id),
     rows = selected?.[kind] || [];
   return (
-    <Card title="Autres ligues et coupes">
-      <p>Saison 2026/2027 ou année 2026.</p>
-      <label>
-        Compétition
-        <select value={id} onChange={(e) => onId(e.target.value)}>
-          <option value="">Choisir</option>
-          <CompetitionOptions
-            competitions={value.competitions}
-            valueKey="folder"
-          />
-        </select>
-      </label>
+    <Card title={t("competitions.otherLeaguesCups")}>
+      <p>{t("competitions.supplementalNote")}</p>
+      <div className="select-field">
+        <span>{t("ui.competition")}</span>
+        <SelectPill
+          label={t("ui.competition")}
+          value={id}
+          options={[{ value: "", label: t("ui.choose") }]}
+          groups={groups}
+          searchable
+          onChange={onId}
+        />
+      </div>
       {selected && (
         <>
           <Segments
             value={kind}
             onChange={onKind}
-            label="Données complémentaires"
+            label={t("competitions.supplementalAria")}
             items={[
-              ["results", "Résultats"],
-              ["fixtures", "Calendrier"],
-              ["goals", "Buts"],
+              ["results", t("calendar.results")],
+              ["fixtures", t("nav.calendar")],
+              ["goals", t("home.goals")],
             ]}
           />
           <div className="table-scroll">
@@ -109,7 +122,7 @@ export function SupplementalPanel({
                 </tbody>
               </table>
             ) : (
-              <Empty>Aucune donnée.</Empty>
+              <Empty>{t("competitions.noData")}</Empty>
             )}
           </div>
         </>
@@ -147,10 +160,12 @@ function availableView(id, edition, view) {
 }
 
 export default function CompetitionsPage() {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t } = useI18n();
   const research = useResearch(),
     favourites = useFavourites();
-  const params = useSearchParams();
+  // No address while the static page hydrates, as its HTML was made without it (GH #443); then the address's competition.
+  const params = useStaticQuery(useSearchParams());
   const id = params.get("id");
   const requestedEdition = params.get("edition") || "";
   // A cup edition's view and the team followed through it (a nation's tile leads here) are in the address.
@@ -164,35 +179,27 @@ export default function CompetitionsPage() {
     country: null,
   });
   useEffect(() => {
-    let saved = null,
-      kept = null;
+    let saved = null;
     try {
       saved = window.localStorage.getItem(PREFERRED_COMPETITION_KEY);
-      kept = window.localStorage.getItem(VISITOR_COUNTRY_KEY);
     } catch {}
     if (saved) {
       setChoice({ ready: true, saved, country: null });
       return;
     }
+    const cached = readCachedVisitorCountry();
     // Shown at once: the country kept from an earlier visit, else the browser language's.
     setChoice({
       ready: true,
       saved: null,
       country:
-        kept || localeCountry(navigator.languages || [navigator.language]),
+        cached.country ||
+        localeCountry(navigator.languages || [navigator.language]),
     });
+    if (cached.country && cached.fresh) return undefined;
     // The hosting's country is kept for the next visit: what is shown now never changes.
     const controller = new AbortController();
-    fetch("/api/visitor-country", {
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body) => {
-        if (/^[A-Z]{2}$/.test(body?.country || ""))
-          window.localStorage.setItem(VISITOR_COUNTRY_KEY, body.country);
-      })
-      .catch(() => {});
+    fetchVisitorCountry({ signal: controller.signal });
     return () => controller.abort();
   }, []);
   // The archived catalogue corrects a few provider country codes even while
@@ -224,65 +231,77 @@ export default function CompetitionsPage() {
   const cupIndex = workerCupIndex.value?.competitions?.length
     ? workerCupIndex
     : legacyCupIndex;
-  const nativeCatalog = (f.allCatalog || f.catalog).map((c) => ({
-    ...c,
-    country: referenceCountries.get(c.id) || c.country,
-    seasons: mergeCompetitionSeasons(
-      c.seasons || [],
-      f.manifest.seasons.flatMap((s) =>
-        s.chunks
-          .filter((chunk) => chunk.leagueId === c.id)
-          .flatMap(
-            (chunk) =>
-              chunk.competitions?.find((item) => item.id === c.id)?.seasons ||
-              chunk.meta?.catalogSeasons ||
-              chunk.meta?.seasons ||
-              [],
+  const catalogSource = f.allCatalog || f.catalog;
+  const nativeCatalog = useMemo(
+    () =>
+      catalogSource.map((c) => ({
+        ...c,
+        country: referenceCountries.get(c.id) || c.country,
+        seasons: mergeCompetitionSeasons(
+          c.seasons || [],
+          f.manifest.seasons.flatMap((s) =>
+            s.chunks
+              .filter((chunk) => chunk.leagueId === c.id)
+              .flatMap(
+                (chunk) =>
+                  chunk.competitions?.find((item) => item.id === c.id)?.seasons ||
+                  chunk.meta?.catalogSeasons ||
+                  chunk.meta?.seasons ||
+                  [],
+              ),
           ),
+        ),
+      })),
+    [catalogSource, referenceCountries, f.manifest.seasons],
+  );
+  const expandedCatalog = useMemo(
+    () =>
+      mergeCupCatalog(
+        nativeCatalog,
+        cupIndex.value,
+        workerCupIndex.value?.native,
       ),
-    ),
-  }));
-  const expandedCatalog = mergeCupCatalog(
-    nativeCatalog,
-    cupIndex.value,
-    workerCupIndex.value?.native,
+    [nativeCatalog, cupIndex.value, workerCupIndex.value?.native],
   );
   // § 78: the competitions chosen in the home's bar are this page's row and where it opens, as on the home (the Top 7
   // focus keeps only its own). Nothing chosen, or exactly the Top 7 Europe + UEFA, and the page is as before.
-  const chosenLeagues = [];
-  for (const wanted of f.preferences?.favoriteLeagueIds || []) {
-    const competition = findCompetition(expandedCatalog, wanted);
-    if (
-      competition &&
-      !chosenLeagues.includes(competition) &&
-      (f.focus !== "europe" || inEuropeFocus(competition))
-    )
-      chosenLeagues.push(competition);
-  }
-  const featuredIds = [...FEATURED_LEAGUE_IDS, ...FEATURED_EUROPE_IDS];
-  const followsHome =
-    chosenLeagues.length > 0 &&
-    !(
-      chosenLeagues.length === featuredIds.length &&
-      chosenLeagues.every((c) => featuredIds.includes(c.id))
-    );
-  const catalog = followsHome
-    ? chosenLeagues
-    : f.focus === "europe"
-      ? expandedCatalog.filter(inEuropeFocus)
-      : expandedCatalog;
-  const spotlight = followsHome
-    ? [
-        ...orderedCompetitions(
-          chosenLeagues.filter((c) => !FEATURED_EUROPE_IDS.includes(c.id)),
-        ),
-        ...orderedFeatured(chosenLeagues, FEATURED_EUROPE_IDS),
-      ]
-    : [
-        ...orderedCompetitions(orderedFeatured(catalog, FEATURED_LEAGUE_IDS)),
-        // The three UEFA cups after the seven leagues, in their own order.
-        ...orderedFeatured(catalog, FEATURED_EUROPE_IDS),
-      ];
+  const { followsHome, catalog, spotlight } = useMemo(() => {
+    const chosenLeagues = [];
+    for (const wanted of f.preferences?.favoriteLeagueIds || []) {
+      const competition = findCompetition(expandedCatalog, wanted);
+      if (
+        competition &&
+        !chosenLeagues.includes(competition) &&
+        (f.focus !== "europe" || inEuropeFocus(competition))
+      )
+        chosenLeagues.push(competition);
+    }
+    const featuredIds = [...FEATURED_LEAGUE_IDS, ...FEATURED_EUROPE_IDS];
+    const nextFollowsHome =
+      chosenLeagues.length > 0 &&
+      !(
+        chosenLeagues.length === featuredIds.length &&
+        chosenLeagues.every((c) => featuredIds.includes(c.id))
+      );
+    const nextCatalog = nextFollowsHome
+      ? chosenLeagues
+      : f.focus === "europe"
+        ? expandedCatalog.filter(inEuropeFocus)
+        : expandedCatalog;
+    const nextSpotlight = nextFollowsHome
+      ? [
+          ...orderedCompetitions(
+            chosenLeagues.filter((c) => !FEATURED_EUROPE_IDS.includes(c.id)),
+          ),
+          ...orderedFeatured(chosenLeagues, FEATURED_EUROPE_IDS),
+        ]
+      : [
+          ...orderedCompetitions(orderedFeatured(nextCatalog, FEATURED_LEAGUE_IDS)),
+          // The three UEFA cups after the seven leagues, in their own order.
+          ...orderedFeatured(nextCatalog, FEATURED_EUROPE_IDS),
+        ];
+    return { followsHome: nextFollowsHome, catalog: nextCatalog, spotlight: nextSpotlight };
+  }, [expandedCatalog, f.preferences?.favoriteLeagueIds, f.focus]);
   // Effects 4 and 11: the saved competition, else the first favourite club's league, else the visitor's country's
   // (homeCountry, not « Aucun pays »), else the detected country / browser language, as before.
   const chosenId =
@@ -303,12 +322,12 @@ export default function CompetitionsPage() {
   const lists = [
     {
       key: "spotlight",
-      label: followsHome ? "Mes compétitions" : "À la une",
+      label: followsHome ? t("competitions.myCompetitions") : t("competitions.featured"),
       competitions: spotlight,
     },
     {
       key: "all",
-      label: "Toutes",
+      label: t("ui.all"),
       competitions: orderedCompetitions(expandedCatalog),
       grouped: true,
     },
@@ -420,12 +439,12 @@ export default function CompetitionsPage() {
         current={selected}
         onPick={chooseCompetition}
       />
-      <Link
+      <Link prefetch={false}
         className="home-settings-segment edition-bar-link"
         href={f.href("/archives/")}
       >
         <Icon name="archive" />
-        <span>Archives</span>
+        <span>{t("nav.archives")}</span>
       </Link>
     </>
   );
@@ -435,7 +454,7 @@ export default function CompetitionsPage() {
       hideHeading={Boolean(selected)}
       className="competitions-page"
       loader={<CompetitionSkeleton />}
-      title={followsHome ? "Mes compétitions" : "Compétitions"}
+      title={followsHome ? t("competitions.myCompetitions") : t("nav.competitions")}
     >
       <EditionPageProvider bar={bar} league={selected?.id}>
         {/* Only a cup with a page of its own: a featured cup is one of the bar's « À la une ». */}
@@ -443,38 +462,46 @@ export default function CompetitionsPage() {
           <BackLink
             className="inline-link cup-return"
             href={f.href("/competitions/")}
-            label="Compétitions"
+            label={t("nav.competitions")}
           />
         )}
         {selected ? (
-          selected.sourceKey === "nations-league" ? (
-            <NationsCompetition key={selected.id} competition={selected} />
-          ) : selected.source ? (
-            <CupCompetition
-              key={`${selected.id}:${requestedEdition}`}
-              competition={selected}
-              name={
-                selected.id === WORLD_CUP_ARCHIVE_ID
-                  ? "Coupe du monde"
-                  : selected.name
-              }
-              initialSeason={requestedEdition || openSeason}
-              {...edition}
+          <>
+            {selected.sourceKey === "nations-league" ? (
+              <NationsCompetition key={selected.id} competition={selected} />
+            ) : selected.source ? (
+              <CupCompetition
+                key={`${selected.id}:${requestedEdition}`}
+                competition={selected}
+                name={
+                  selected.id === WORLD_CUP_ARCHIVE_ID
+                    ? t("competitions.worldCup")
+                    : selected.name
+                }
+                initialSeason={requestedEdition || openSeason}
+                {...edition}
+              />
+            ) : (
+              <CompetitionEdition
+                key={`${selected.id}:${requestedEdition}`}
+                competition={selected}
+                initialSeason={requestedEdition || openSeason}
+                {...(isCup(selected)
+                  ? edition
+                  : {
+                      initialView: edition.initialView,
+                      onView: edition.onView,
+                      onSeason: edition.onSeason,
+                    })}
+              />
+            )}
+            <PageFeedback
+              entityType="competition"
+              entityName={selected.name || ""}
+              entityId={selected.id || ""}
+              fallbackPath="/competitions"
             />
-          ) : (
-            <CompetitionEdition
-              key={`${selected.id}:${requestedEdition}`}
-              competition={selected}
-              initialSeason={requestedEdition || openSeason}
-              {...(isCup(selected)
-                ? edition
-                : {
-                    initialView: edition.initialView,
-                    onView: edition.onView,
-                    onSeason: edition.onSeason,
-                  })}
-            />
-          )
+          </>
         ) : (!id && !choice.ready) ||
           (awaitsCupIndex(id) && cupIndex.loading) ? (
           <CompetitionSkeleton detail />
@@ -484,12 +511,12 @@ export default function CompetitionsPage() {
               {bar}
             </div>
             <div className="notice" role="alert">
-              Les coupes nationales sont indisponibles.{" "}
+              {t("competitions.domesticCupsUnavailable")}{" "}
               <button
                 className="button button-secondary"
                 onClick={cupIndex.retry}
               >
-                Réessayer
+                {t("errors.retry")}
               </button>
             </div>
           </>
@@ -498,7 +525,7 @@ export default function CompetitionsPage() {
             <div className="home-settings edition-bar competition-fallback-bar">
               {bar}
             </div>
-            <Empty>Compétition inconnue ou indisponible.</Empty>
+            <Empty>{t("competitions.unknownOrUnavailable")}</Empty>
           </>
         )}
       </EditionPageProvider>

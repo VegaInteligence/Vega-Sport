@@ -155,7 +155,7 @@ def claim(conn, lane, *, now=None, lease_seconds=120, family=None):
       SELECT id FROM ops.fetch_jobs WHERE lane=%s AND (%s::text IS NULL OR family::text=%s) AND ((state='pending' AND run_after<=%s) OR (state='leased' AND lease_until<=%s))
       ORDER BY priority DESC,run_after,id FOR UPDATE SKIP LOCKED LIMIT 1)
       UPDATE ops.fetch_jobs j SET state='leased',lease_token=%s,lease_until=%s,attempts=j.attempts+1,updated_at=%s
-      FROM candidate c WHERE j.id=c.id RETURNING j.id,j.lane,j.family,j.entity_type,j.entity_id,j.target_date,j.competition_season_id,j.global_key,j.attempts,j.lease_until,j.lease_token""",
+      FROM candidate c WHERE j.id=c.id RETURNING j.id,j.lane,j.family,j.entity_type,j.entity_id,j.target_date,j.competition_season_id,j.global_key,j.attempts,j.lease_until,j.lease_token,j.run_after""",
         (
             lane,
             family,
@@ -179,6 +179,36 @@ def ack(conn, job_id, token, *, now=None):
     ).fetchone()
     if not row:
         raise LeaseLost("lease lost")
+
+
+def release(conn, job_id, token, *, now=None, run_after=None, code=None):
+    """Return a leased job to pending without recording a failure (clean shutdown or quota/billing deferral).
+
+    Returns True iff the leased row matching (job_id, token) was updated.
+    """
+    if code is not None and (not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code)):
+        raise ValueError("invalid error code")
+    instant = _aware(now) if now is not None else datetime.now(timezone.utc)
+    if run_after is not None:
+        row = conn.execute(
+            """UPDATE ops.fetch_jobs
+               SET state='pending', lease_token=NULL, lease_until=NULL,
+                   attempts=GREATEST(attempts-1,0), run_after=%s,
+                   last_error_code=COALESCE(%s, last_error_code), updated_at=%s
+               WHERE id=%s AND state='leased' AND lease_token=%s
+               RETURNING id""",
+            (_aware(run_after), code, instant, job_id, token),
+        ).fetchone()
+        return row is not None
+    row = conn.execute(
+        """UPDATE ops.fetch_jobs
+           SET state='pending', lease_token=NULL, lease_until=NULL,
+               attempts=GREATEST(attempts-1,0), updated_at=%s
+           WHERE id=%s AND state='leased' AND lease_token=%s
+           RETURNING id""",
+        (instant, job_id, token),
+    ).fetchone()
+    return row is not None
 
 
 def fail(
@@ -272,6 +302,41 @@ def enqueue_or_revive(conn, lane, family, **target):
     return row[0] if row else None
 
 
+def enqueue_or_accelerate(conn, lane, family, **target):
+    """enqueue_or_revive(), and if a pending job already exists for this target, pull its
+    run_after forward and raise its priority so webhook wakeups run immediately."""
+    job = enqueue_or_revive(conn, lane, family, **target)
+    if job is not None:
+        return job
+    instant = (
+        _aware(target["run_after"])
+        if target.get("run_after") is not None
+        else datetime.now(timezone.utc)
+    )
+    clause, values = target_clause(target)
+    row = conn.execute(
+        f"""UPDATE ops.fetch_jobs
+            SET lane=%s,
+                run_after=LEAST(run_after, %s),
+                priority=GREATEST(priority, %s),
+                updated_at=%s
+            WHERE family=%s AND {clause} AND state='pending'
+            RETURNING id""",
+        (lane, instant, target.get("priority", 0), instant, family, *values),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def h2h_already_collected(conn, match_id):
+    """Whether pre-match h2h is already settled (ok or unavailable) for match_id (#169 B5)."""
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM ops.family_state WHERE match_id=%s AND family='h2h' AND status IN ('ok','unavailable')",
+            (match_id,),
+        ).fetchone()
+    )
+
+
 def after_finished(conn, match_id, finished_at, *, detail_priority=0, correction_priority=0):
     """Enqueue match detail families immediately and a correction check at +24h.
 
@@ -279,6 +344,7 @@ def after_finished(conn, match_id, finished_at, *, detail_priority=0, correction
     so its active-target uniqueness does not suppress the correction job.
     """
     instant = _aware(finished_at)
+    skip_h2h = h2h_already_collected(conn, match_id)
     detail = [
         enqueue_or_revive(
             conn,
@@ -290,6 +356,7 @@ def after_finished(conn, match_id, finished_at, *, detail_priority=0, correction
             priority=detail_priority,
         )
         for family in DETAIL_FAMILIES
+        if not (skip_h2h and family == "h2h")
     ]
     correction = enqueue(
         conn,

@@ -293,7 +293,7 @@ test("home-local: a country's competitions, its window to today + 7, its matches
   assert.equal(d.table.leagueId, "l_3FJFUl");
   assert.deepEqual(d.table.rows.map((r) => [r.id, r.position, r.points]), [["t_aaaaa1", 1, 4], ["t_aaaaa3", 2, 4], ["t_aaaaa2", 3, 3], ["t_aaaaa4", 4, 2]]);
   // Nothing personal, and the home's public cache.
-  assert.equal(response.headers.get("cache-control"), "public, max-age=0, s-maxage=60, stale-while-revalidate=300, stale-if-error=86400");
+  assert.equal(response.headers.get("cache-control"), "public, max-age=30, s-maxage=120, stale-while-revalidate=300, stale-if-error=1800");
 });
 
 test("home-local: Brazil, a league without level, and an unknown country", { skip }, async () => {
@@ -360,7 +360,7 @@ test("home-local: refuses a bad country and any personal or scope parameter, bef
   const { seen, handle } = stubbed();
   assert.equal((await call(handle, "/api/read/home-local?country=FRA")).response.status, 400); // no season
   assert.equal((await call(handle, "/api/read/home-local?season=2025&country=FRA", {})).response.status, 200);
-  assert.equal(seen.length, 3);
+  assert.equal(seen.length, 4);
 });
 
 test("home-local: the answer's form and its public cache", async () => {
@@ -373,7 +373,7 @@ test("home-local: the answer's form and its public cache", async () => {
   assert.deepEqual([m.fixture.id, m.time, m.day, m.weight, m.forecast], ["m_aaaaa6", 1757185200000, "2025-09-06", 2.73, { home: 0.5123, draw: 0.2501, away: 0.2376 }]);
   assert.equal(m.fixture.forecast.home, 0.5123);
   assert.equal(body.meta.generation, "7");
-  assert.equal(response.headers.get("cache-control"), "public, max-age=0, s-maxage=60, stale-while-revalidate=300, stale-if-error=86400");
+  assert.equal(response.headers.get("cache-control"), "public, max-age=30, s-maxage=120, stale-while-revalidate=300, stale-if-error=1800");
   // A conditional request is answered from the publication alone.
   const again = stubbed();
   const held = await call(again.handle, local("country=FRA"), { "if-none-match": response.headers.get("etag") });

@@ -13,7 +13,7 @@ import {
 import {
   acceptMediaPayload,
   resolveRegisteredMedia,
-  subscribe,
+  subscribeMediaUrl,
 } from "../services/media-registry.js";
 const MediaContext = createContext(null);
 export function MediaProvider({ media, children }) {
@@ -34,10 +34,14 @@ export function useResolvedMedia(source) {
     source && media && Object.hasOwn(media, source)
       ? safeResolvedMedia(media[source])
       : directMediaCopy(source);
+  const sub = useCallback(
+    (listener) => subscribeMediaUrl(source, listener),
+    [source],
+  );
   const get = useCallback(
     () => resolveRegisteredMedia(source, initial),
     [source, initial],
   );
   const getServer = useCallback(() => initial, [initial]);
-  return useSyncExternalStore(subscribe, get, getServer);
+  return useSyncExternalStore(sub, get, getServer);
 }

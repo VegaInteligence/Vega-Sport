@@ -1,34 +1,18 @@
 """One adapter per live provider (doc: "l'ingestor a un adaptateur par fournisseur live ;
 le reste du circuit ne change pas si on en change").
 
-No live provider is chosen yet (doc, open question; PitchAPI does no live), so the only
-adapter is the replay one: it plays a recorded feed, for the tests and for a dry run of
-the whole circuit (DynamoDB, AppSync, the read route, the site). A real provider adds a
-class here with the same three members and its name in ADAPTERS.
+Adapters:
+- `replay`: plays a recorded feed, for tests and dry runs of the whole circuit;
+- `pitchapi`: PitchAPI's push stream `GET /v1/matches/{id}/live/stream` when the plan has it (GH #360 / VI-192),
+  polls of `GET /v1/matches/{id}/live` otherwise and as its fallback (GH #348 / VI-191).
 """
 
 from datetime import datetime
 import json
 from pathlib import Path
 
-from .model import Event, Fixture, Snapshot, TeamStats
-
-
-class LiveAdapter:
-    """name: the provider in ops.live_discrepancies. provider: the core.provider whose ids
-    its players and teams carry (core.provider_ids), or None when it has its own."""
-
-    name = "base"
-    provider = None
-
-    def fixtures(self, start, end):
-        """The provider's matches kicking off between start and end ([Fixture])."""
-        raise NotImplementedError
-
-    def poll(self, fixture):
-        """The match as the provider sees it now (Snapshot). A streaming provider keeps
-        the latest state of its stream and returns it here: one connection per match."""
-        raise NotImplementedError
+from .model import Event, Fixture, LiveAdapter, Snapshot, TeamStats
+from .pitchapi_adapter import PitchApiLiveAdapter
 
 
 def _when(value):
@@ -42,6 +26,10 @@ def snapshot(data):
         home_score=data.get("home_score"), away_score=data.get("away_score"),
         events=tuple(Event(**e) for e in data.get("events", [])),
         stats=tuple(TeamStats(side=s["side"], values=s.get("values", {})) for s in data.get("stats", [])),
+        is_live=data.get("is_live", True),
+        is_stale=data.get("is_stale", False),
+        fetched_at=_when(data["fetched_at"]) if data.get("fetched_at") else None,
+        age_seconds=data.get("age_seconds"),
     )
 
 
@@ -50,6 +38,7 @@ class ReplayAdapter(LiveAdapter):
     Each poll returns the next snapshot of the match, then keeps the last one."""
 
     name = "replay"
+    explicit_cancellations = True
 
     def __init__(self, script, provider=None):
         if isinstance(script, (str, Path)):
@@ -75,4 +64,4 @@ class ReplayAdapter(LiveAdapter):
         return frames[min(i, len(frames) - 1)]
 
 
-ADAPTERS = {"replay": ReplayAdapter}
+ADAPTERS = {"replay": ReplayAdapter, "pitchapi": PitchApiLiveAdapter}

@@ -7,6 +7,7 @@ import {
 } from "../model.js";
 import {
   advancedTest,
+  canonicalPositionLine,
   EMPTY_ADVANCED,
   CONDITION_METRICS,
 } from "./advanced-filters.js";
@@ -16,7 +17,7 @@ import { playerSearchAliases } from "./player-aliases.js";
 export const DIRECTORY_FIELDS = [
   ["matches", "Matchs"],
   ["minutes", "Min. moy."],
-  ["grade", "Note Vega"],
+  ["grade", "Note /10"],
   ["goals", "Buts"],
   ["assists", "PD"],
   ["xg", "xG"],
@@ -33,6 +34,7 @@ export function playerDirectoryScope(rows, season, filters, matches) {
     ...filters.advanced,
     positions: [],
     grade: null,
+    minScore: null,
     conditions: [],
   };
   const sample = filterAppearances(rows, {
@@ -50,12 +52,12 @@ export function playerDirectoryScope(rows, season, filters, matches) {
 
 export function playerAverage(profile, basis) {
   const position = {
-    Gardien: 11,
-    Défenseur: 31,
-    Milieu: 61,
-    "Milieu offensif": 81,
-    Attaquant: 91,
-  }[profile.role?.label];
+    G: 11,
+    D: 31,
+    M: 61,
+    AM: 81,
+    A: 91,
+  }[canonicalPositionLine(profile.role)];
   return {
     id: profile.id,
     playerId: profile.id,
@@ -103,6 +105,8 @@ export function filterPlayerAverages(rows, filters) {
         (isNumber(row.minutes) && row.minutes >= filters.minutes)) &&
       (!isNumber(filters.advanced.grade) ||
         (isNumber(row.grade) && row.grade >= filters.advanced.grade)) &&
+      (!isNumber(filters.advanced.minScore) ||
+        (isNumber(row.score) && row.score >= filters.advanced.minScore)) &&
       filters.advanced.conditions.every(
         ({ key, min }) => isNumber(row[key]) && row[key] >= min,
       ) &&

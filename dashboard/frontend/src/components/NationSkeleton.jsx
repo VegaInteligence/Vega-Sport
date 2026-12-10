@@ -1,6 +1,8 @@
+"use client";
 import React from "react";
 import { TeamHeroSkeleton, TeamSkeletonTabs } from "./ClubSkeleton.jsx";
 import s from "./Nations.module.css";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height) => (
   <span
@@ -15,7 +17,9 @@ const line = (width, height) => (
  * tabs' track, then the Elo chart beside the coming matches, in grey. The site shell shows it before the page's code
  * and data arrive, so it stays light.
  */
-export default function NationSkeleton({ label = "Chargement de la sélection…" }) {
+export default function NationSkeleton({ label }) {
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.nation");
   return (
     <div
       className="club-skeleton team-skeleton"
@@ -24,7 +28,7 @@ export default function NationSkeleton({ label = "Chargement de la sélection…
       data-page-loading=""
       data-nation-skeleton=""
     >
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       <div data-skeleton-part="head">
         <TeamHeroSkeleton />
       </div>

@@ -75,8 +75,8 @@ test("GH145-d: the longest freshness the read API's helpers can say fits the def
   assert.ok(longest <= max, `a year said, the default policy keeps ${max} s at most`);
   // The home's windows (stale-while-revalidate, stale-if-error) beyond its freshness fit as well.
   const home = said.at(-1);
-  assert.deepEqual([home["s-maxage"], home["stale-while-revalidate"], home["stale-if-error"]], [60, 300, 86400]);
-  assert.ok(home["s-maxage"] + home["stale-if-error"] <= max, "the home's day of stale-if-error within the ceiling");
+  assert.deepEqual([home["s-maxage"], home["stale-while-revalidate"], home["stale-if-error"]], [60, 300, 1800]);
+  assert.ok(home["s-maxage"] + home["stale-if-error"] <= max, "the home's stale-if-error window within the ceiling");
 });
 
 test("GH145-d: errors, answers without freshness and personal answers are kept by no one", async () => {
@@ -96,9 +96,9 @@ test("GH145-e: the answers the section names fit the ceiling of their behaviour"
     ["/api/players/p_aaaab1", "", 300],
     ["/api/archives/details", "", 3600],
     ["/api/assets", "url=" + encodeURIComponent("https://img.example/t1.png"), 86400],
-    ["/api/rankings/index", "", 60],
-    ["/api/read/home", "season=2025/2026&leagues=all", 60],
-    ["/api/matches/m_aaaaa1", "", 60],
+    ["/api/rankings/index", "", 120],
+    ["/api/read/home", "season=2025/2026&leagues=all", 300],
+    ["/api/matches/m_aaaaa1", "", 3600],
     ["/api/matches/m_aaaaa6", "", 15],
   ];
   for (const [path, query, says] of cases) {
@@ -118,7 +118,7 @@ test("GH145-f: /live/config keeps its minute; a live match state keeps the bound
   const state = { match: "m_live01", revision: 1, status: "in_play", minute: 10, home_score: 1, away_score: 0, kickoff_at: "2025-09-20T20:50:00Z", expires_at: NOW / 1000 + 3600 };
   const live = adapt(createLiveHandler(
     { state: async (id) => (id === "m_live01" ? state : null), events: async () => [], stats: async () => [] },
-    { clock: () => NOW, config: { provider: "replay", http: "https://live.test/", realtime: "wss://live.test/", key: "k" } },
+    { clock: () => NOW, config: { provider: "replay", exposure: "public", http: "https://live.test/", realtime: "wss://live.test/", key: "k" } },
   ));
   const config = await live(event("GET", "/live/config"));
   const match = await live(event("GET", "/live/matches/m_live01"));

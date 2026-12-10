@@ -193,3 +193,11 @@
 .period[data-active] {
   background: var(--pill-quiet);
 }
+@media (max-width: 640px) {
+  .onTitle {
+    margin-inline: 0;
+  }
+  .period > span {
+    display: none;
+  }
+}

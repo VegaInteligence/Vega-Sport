@@ -1,6 +1,9 @@
+"use client";
 import React, { useState } from "react";
 import { Crest, fmtNum, MatchRowLink, useBoxWidth } from "./ClubScoutUI.jsx";
 import s from "./PointsRace.module.css";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeResultLetter } from "../i18n/formatters.js";
 
 // The club's points against its expected points (mock-up B, validated by the user on 20 Nov 2026): the two running
 // totals with the gap between them, then each match's points against its xPts. Drawn at the size they are shown.
@@ -24,11 +27,12 @@ function cumulative(rows) {
   });
 }
 
-const matchLabel = (row) =>
-  `${row.side === "home" ? "vs" : "à"} ${row.opponent.name} ${row.gf}–${row.ga}`;
+const matchLabel = (row, td) =>
+  `${row.side === "home" ? "vs" : td("chart.form.at")} ${row.opponent.name} ${row.gf}–${row.ga}`;
 
 /** The two running totals, the room between them shaded, their values written at the end. */
 export function PointsRaceLines({ rows, height = 240 }) {
+  const { t, td } = useI18n();
   // Drawn at the width shown: its text stays 10–11 px on a phone too.
   const [ref, W] = useBoxWidth(640);
   const [active, setActive] = useState(null);
@@ -53,7 +57,11 @@ export function PointsRaceLines({ rows, height = 240 }) {
         viewBox={`0 0 ${W} ${height}`}
         className={s.svg}
         role="img"
-        aria-label={`Points ${last.points}, points attendus ${fmtNum(last.xpts, 1)}, écart ${fmtNum(last.gap, 1, true)}`}
+        aria-label={td("chart.points.aria", {
+          points: last.points,
+          xpts: fmtNum(last.xpts, 1),
+          gap: fmtNum(last.gap, 1, true),
+        })}
         onMouseLeave={() => setActive(null)}
         onMouseMove={(e) => {
           const box = e.currentTarget.getBoundingClientRect();
@@ -69,22 +77,22 @@ export function PointsRaceLines({ rows, height = 240 }) {
           );
         }}
       >
-        {ticks.map((t) => (
-          <g key={t}>
+        {ticks.map((tick) => (
+          <g key={tick}>
             <line
               x1={m.l}
               x2={W - m.r}
-              y1={y(t)}
-              y2={y(t)}
+              y1={y(tick)}
+              y2={y(tick)}
               className={s.grid}
             />
             <text
               x={m.l - 6}
-              y={y(t) + 3.5}
+              y={y(tick) + 3.5}
               textAnchor="end"
               className={s.axis}
             >
-              {t}
+              {tick}
             </text>
           </g>
         ))}
@@ -97,7 +105,7 @@ export function PointsRaceLines({ rows, height = 240 }) {
               textAnchor="middle"
               className={s.axis}
             >
-              J{i + 1}
+              {t("common.matchdayShort", { day: i + 1 })}
             </text>
           ) : null,
         )}
@@ -139,7 +147,7 @@ export function PointsRaceLines({ rows, height = 240 }) {
           y={y(last.points) + (ahead ? -2 : 10)}
           className={s.endPoints}
         >
-          {last.points} pts
+          {last.points} {t("common.pts")}
         </text>
         <text
           x={x(n - 1) + 8}
@@ -158,15 +166,18 @@ export function PointsRaceLines({ rows, height = 240 }) {
       </svg>
       <figcaption className={s.caption}>
         {a ? (
-          <>
-            <b>J{a.i + 1}</b> {matchLabel(a.row)} · {a.row.points} pt
-            {a.row.points > 1 ? "s" : ""} pour {fmtNum(a.row.xpts, 2)} xPts ·
-            cumul {a.points} pts / {fmtNum(a.xpts, 1)} xPts
-          </>
+          td("chart.points.tooltip", {
+            round: t("common.matchdayShort", { day: a.i + 1 }),
+            match: matchLabel(a.row, td),
+            pts: a.row.points,
+            xpts: fmtNum(a.row.xpts, 2),
+            cumPts: a.points,
+            cumXpts: fmtNum(a.xpts, 1),
+          })
         ) : (
           <>
-            <span className={s.keyPoints}>Points</span>
-            <span className={s.keyXpts}>Points attendus</span>
+            <span className={s.keyPoints}>{td("chart.points.points")}</span>
+            <span className={s.keyXpts}>{td("chart.points.expectedPoints")}</span>
           </>
         )}
       </figcaption>
@@ -179,23 +190,27 @@ export function PointsRaceLines({ rows, height = 240 }) {
  * away, the opponent's crest and name, the score, the result, a 0–3 gauge filled to the points taken with the
  * match's xPts as a tick, and the gap; the row opens the match. */
 export function PointsPerMatch({ rows }) {
+  const { t, td, lang } = useI18n();
   const data = rows.filter((r) => r.xpts != null);
   if (!data.length) return null;
+  const homeTag = td("match.homeShort").toLowerCase();
+  const awayTag = td("match.awayShort").toLowerCase();
   return (
     <figure className={s.figure}>
-      <figcaption className={s.title}>Match par match</figcaption>
+      <figcaption className={s.title}>{td("chart.points.matchByMatch")}</figcaption>
       <div className={s.rowsHead} aria-hidden="true">
-        <span>J</span>
-        <span>Adversaire</span>
-        <span>Score</span>
+        <span>{t("competitions.colPlayed")}</span>
+        <span>{t("report.opponentCol")}</span>
+        <span>{t("report.scoreCol")}</span>
         <span />
-        <span>Pts · xPts</span>
-        <span>Écart</span>
+        <span>{t("competitions.colPts")} · xPts</span>
+        <span>{td("chart.points.gap")}</span>
       </div>
       <ol className={s.rows}>
         {data.map((row) => {
           const round = rows.indexOf(row) + 1,
-            gap = row.points - row.xpts;
+            gap = row.points - row.xpts,
+            roundLabel = t("common.matchdayShort", { day: round });
           return (
             <li key={row.match?.id || round}>
               <MatchRowLink match={row.match} className={s.rowLink}>
@@ -204,11 +219,16 @@ export function PointsPerMatch({ rows }) {
                   data-match-row=""
                   data-points={row.points}
                   data-xpts={row.xpts}
-                  title={`J${round} · ${matchLabel(row)} · ${row.points} pts pour ${fmtNum(row.xpts, 2)} xPts`}
+                  title={td("chart.points.matchTooltip", {
+                    round: roundLabel,
+                    match: matchLabel(row, td),
+                    pts: row.points,
+                    xpts: fmtNum(row.xpts, 2),
+                  })}
                 >
-                  <span className={s.round}>J{round}</span>
+                  <span className={s.round}>{roundLabel}</span>
                   <span className={s.opponent}>
-                    <small>{row.side === "home" ? "dom." : "ext."}</small>
+                    <small>{row.side === "home" ? homeTag : awayTag}</small>
                     <Crest club={row.opponent} />
                     <b>{row.opponent.name}</b>
                   </span>
@@ -216,7 +236,7 @@ export function PointsPerMatch({ rows }) {
                     {row.gf}–{row.ga}
                   </span>
                   <b className={s.result} data-r={row.result}>
-                    {row.result}
+                    {localizeResultLetter(row.result, lang)}
                   </b>
                   <span className={s.gauge} data-gauge="">
                     <span data-fill="" style={{ width: `${(row.points / 3) * 100}%` }} />
@@ -232,8 +252,8 @@ export function PointsPerMatch({ rows }) {
         })}
       </ol>
       <figcaption className={s.caption}>
-        <span className={s.keyFill}>Points pris (sur 3)</span>
-        <span className={s.keyTick}>xPts du match</span>
+        <span className={s.keyFill}>{td("chart.points.pointsTaken")}</span>
+        <span className={s.keyTick}>{td("chart.points.matchXpts")}</span>
       </figcaption>
     </figure>
   );

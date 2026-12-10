@@ -447,11 +447,34 @@
 .profileTags .railLink {
   margin: 0;
 }
+.expectedCard > :first-child {
+  flex-wrap: wrap;
+}
+.expectedCard > :first-child > :first-child {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.expectedCard > :first-child > div:nth-child(2) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+@media (max-width: 640px) {
+  .expectedCard > :first-child > :first-child {
+    flex: 1 1 0;
+  }
+  .expectedCard > :first-child > :global(.phone-fold-toggle) {
+    order: 1;
+  }
+  .expectedCard > :first-child > div:nth-child(2) {
+    order: 2;
+    flex: 1 0 100%;
+  }
+}
 .expectedGrid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 24px;
-  align-items: stretch;
+  align-items: start;
 }
 /* The figures, then the chart down to the table's foot. */
 .expectedSide {
@@ -459,6 +482,18 @@
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+}
+@media (min-width: 1101px) {
+  .expectedSide {
+    position: sticky;
+    top: calc(var(--header-h) + 16px);
+  }
+}
+.expectedTableState {
+  display: grid;
+  justify-items: start;
+  align-content: start;
+  gap: 10px;
 }
 @media (max-width: 1100px) {
   .profileGrid,

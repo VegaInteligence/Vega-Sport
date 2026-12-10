@@ -90,8 +90,13 @@ def group_settings():
     """database.yaml's parameter group, the values a base can take (GH171-m): RDS's settings, not invented ones."""
     group = re.search(r"\n  Parameters:\n    Type: AWS::RDS::DBParameterGroup\n(?:    .*\n)+", DATABASE_YAML).group(0)
     values = dict(re.findall(r"\n        ([a-z_.]+): '?([^'\n]+)'?", group))
-    # shared_preload_libraries (static) and rds.* (RDS's own) are not a base's settings.
-    return {k: v for k, v in values.items() if k != "shared_preload_libraries" and not k.startswith("rds.")}
+    # shared_preload_libraries (static), autovacuum_work_mem (cluster-level sighup), and rds.* (RDS's own)
+    # cannot be set per database with ALTER DATABASE ... SET.
+    return {
+        k: v
+        for k, v in values.items()
+        if k not in ("shared_preload_libraries", "autovacuum_work_mem") and not k.startswith("rds.")
+    }
 
 
 def as_login(login, password):
@@ -571,7 +576,7 @@ class StatementStatisticsTest(unittest.TestCase):
         self.assertNotRegex(logs, r"log-group:/aws/rds/\*")
 
     def test_GH171_ci_preloads_the_module_as_the_base_does(self):
-        self.assertRegex(CI, r"ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'")
+        self.assertRegex(CI, r"(?:ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'|-c shared_preload_libraries=pg_stat_statements)")
 
     def test_GH171_l_ci_gives_the_server_s_container_to_the_python_suites(self):
         # Under CI=true a missing prerequisite fails (prerequisites.py): GH171-l reads the service container's log.

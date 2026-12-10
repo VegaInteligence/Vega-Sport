@@ -1,4 +1,6 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height, className = "") => (
   <span
@@ -12,13 +14,15 @@ const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
 /**
  * The competition page while it loads, in its shape since § 82 (piste B) and § 84: the logo and the name at the left,
  * the bar Saison · Compétition · Archives at the right, the views in a pill, the table on a 22 px card of the veil and
- * the three cards beside it. `detail`: the page's own title is already shown, the skeleton starts at the views.
+ * the two cards beside it. `detail`: the page's own title is already shown, the skeleton starts at the views.
  * Light on purpose: the site shell shows it before the page's code and data arrive.
  */
 export default function CompetitionSkeleton({
-  label = "Chargement de la compétition…",
+  label,
   detail = false,
 }) {
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.competition");
   return (
     <div
       className="competition-skeleton"
@@ -26,7 +30,7 @@ export default function CompetitionSkeleton({
       aria-busy="true"
       data-page-loading=""
     >
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       {!detail && (
         <div className="competition-skeleton-heading" aria-hidden="true">
           <div
@@ -66,7 +70,7 @@ export default function CompetitionSkeleton({
           ))}
         </div>
         <div className="competition-skeleton-side">
-          {[3, 4, 6].map((rows, i) => (
+          {[5, 7].map((rows, i) => (
             <div
               key={i}
               className="competition-skeleton-card"

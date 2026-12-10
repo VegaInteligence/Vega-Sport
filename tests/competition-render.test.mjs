@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const localRequire = createRequire(path.join(root, "dashboard/package.json"));
@@ -53,7 +55,8 @@ test("competition page renders a result-derived league table and its limits", as
     // The server render of a « ← » button (BackLink.jsx): its fixed link and label, or a button.
     "../components/BackLink.jsx": { __esModule: true, default: ({ href, label, prefix = "← ", onFallback, ...props }) => href ? elem("a", { href, ...props }, prefix, label) : elem("button", { type: "button", ...props }, prefix, label) },
     "../components/Icon.jsx": { __esModule: true, default: () => null },
-    "../components/CompetitionOptions.jsx": { __esModule: true, default: () => null },
+    "../components/CompetitionOptions.jsx": { __esModule: true, default: () => null, useCompetitionOptionGroups: () => [] },
+    "../components/SelectPill.jsx": { __esModule: true, default: ({ label, value }) => elem("button", { type: "button", "aria-label": label, "data-value": value }, value) },
     "../components/CompetitionSkeleton.jsx": { __esModule: true, default: ({ label = "Chargement de la compétition…" }) => elem("div", { "data-page-loading": "" }, label) },
     "../components/CupCompetition.jsx": { __esModule: true, default: ({ competition, initialSeason }) => elem("section", { "data-cup-id": competition.id, "data-edition": initialSeason }, competition.name) },
     "../components/NationsCompetition.jsx": { __esModule: true, default: ({ competition }) => elem("section", { "data-nations-id": competition.id }, competition.name) },
@@ -69,7 +72,7 @@ test("competition page renders a result-derived league table and its limits", as
     "../services/league-history.js": { ...(await import("../dashboard/frontend/src/services/league-history.js")), useLeagueHistory: () => ({ loading: false, value: null }) },
     "../components/LeagueHistory.jsx": { LeagueHistoryView: () => elem("div", null, "Saison archivée"), LeagueHistoryRail: () => null },
     "../components/Layout.jsx": { __esModule: true, default: ({ children, title, actions }) => elem("main", null, elem("h1", null, title), actions, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => context }, "../components/UI.jsx": UI,
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => context }, "../components/UI.jsx": UI,
     "../components/MatchLink.jsx": { MatchLink: ({ match }) => elem("p", { "data-match": match.id }, match.id) },
     "../components/MatchdaySchedule.jsx": { __esModule: true, default: ({ matches, initialStatus }) => elem("section", { "data-matchday-status": initialStatus }, matches.map((match) => elem("p", { key: match.id, "data-match": match.id }, match.id))) },
     "../services/format.js": { normalizeText: String, seasonLabel: String, number: String, date: String },
@@ -85,6 +88,11 @@ test("competition page renders a result-derived league table and its limits", as
     "../hooks/ResearchContext.jsx": { useResearch: () => null },
     "../services/standings-zones.js": await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js": standings,
+    "../services/visitor-country.js": {
+      readCachedVisitorCountry: () => ({ country: null, fresh: false }),
+      fetchVisitorCountry: async () => null,
+      writeCachedVisitorCountry: () => {},
+    },
     "../services/competition-selector.js": selector,
     "../services/season-snapshot-fixtures.js": { seasonSnapshotFixtures: async (_f, scoped, c, s) => scoped.fixtures.get(c.id + ":" + s) },
     "../services/cup-catalog.js": cups,
@@ -99,23 +107,29 @@ test("competition page renders a result-derived league table and its limits", as
     "../services/user-preferences.js": { preferencesChanged: () => {} },
     "../services/preference-effects.js": await import("../dashboard/frontend/src/services/preference-effects.js"),
     "../hooks/useFavourites.js": { __esModule: true, default: () => ({ clubs: new Set(), players: new Set(), order: { clubs: [], players: [] } }) },
+    // GH #443: the real module; outside a static page it passes the query through.
+    "../hooks/useStaticRender.js": await import("../dashboard/frontend/src/hooks/useStaticRender.js"),
   };
   stubs["./UI.jsx"] = UI;
   stubs["./NationalFlag.jsx"] = { __esModule: true, default: () => null };
   stubs["./PhoneFold.jsx"] = { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null };
   stubs["../services/national-flags.js"] = { nationalFlagCode: () => null, nationalTeamLabel: String, sameNationalTeam: () => false };
+  stubs["../services/knockout-bracket.js"] = { hasDomesticPlayoffs: () => false, domesticPlayoffBrackets: () => [] };
   // § 82: on the competition page the head carries the page's bar; written out here before the edition.
   stubs["../components/EditionHeader.jsx"] = { ...editionHeaderStub(React), EditionPageProvider: ({ bar, children }) => elem(React.Fragment, null, bar, children) };
   // § 82: the bar's choice of competition, its lists written out (the panel's own behaviour is in the E2E).
   stubs["../components/CompetitionPicker.jsx"] = { CompetitionSwitcher: ({ lists, current }) => elem("nav", { "data-switcher": current?.id }, lists.map((list) => elem("section", { key: list.key, "data-list": list.key }, elem("h2", null, list.label), list.competitions.map((c) => elem("h3", { key: c.id }, c.name))))) };
   stubs["../components/NationalFlag.jsx"] = { __esModule: true, default: () => null };
+  stubs["../components/PageFeedback.jsx"] = { __esModule: true, default: () => null };
   stubs["../services/trophy-art.js"] = trophies;
+  stubs["../i18n/I18nProvider.jsx"] = defaultI18nStub;
+  stubs["../i18n/engine.js"] = i18nEngine;
   const standingsFile = path.join(root, "dashboard/frontend/src/components/CompetitionStandings.jsx");
   const standingsSource = await fs.readFile(standingsFile, "utf8");
   const standingsCode = babel.transformSync(standingsSource, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: standingsFile }).code;
   const standingsModule = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + standingsCode + "\n})", { filename: standingsFile })(
-    (name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; },
+    (name) => { if (name.endsWith(".css")) return {}; if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; },
     standingsModule, standingsModule.exports,
   );
   stubs["../components/CompetitionStandings.jsx"] = { __esModule: true, default: standingsModule.exports.default };
@@ -126,6 +140,7 @@ test("competition page renders a result-derived league table and its limits", as
   const editionModule = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + editionCode + "\n})", { filename: editionFile })(
     (name) => {
+      if (name.endsWith(".css")) return {};
       const key = name in stubs ? name : name.replace(/^\.\//, "../components/");
       if (!(key in stubs)) throw Error("Unexpected import " + name);
       return stubs[key];
@@ -138,7 +153,7 @@ test("competition page renders a result-derived league table and its limits", as
   const compiled = babel.transformSync(source, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
   const run = vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename });
-  run((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  run((name) => { if (name.endsWith(".css")) return {}; if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
   const html = renderToStaticMarkup(elem(mod.exports.default));
   assert.match(html, /Classement calculé à partir des résultats disponibles/);
   // § 82: no row of cards nor « Toutes les compétitions » page; the bar chooses (its lists), Archives beside it.

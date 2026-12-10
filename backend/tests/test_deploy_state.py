@@ -66,6 +66,37 @@ class MaintenanceEntriesTest(unittest.TestCase):
         self.assertEqual(self.run_state(*args).returncode, 5, "a stale ETag must still be refused")
         self.assertEqual(self.doc(), saved)
 
+    def test_TrackA_before_panna_schedule_persists_and_stays_backwards_compatible(self):
+        owner = "gh-5552-1"
+        # 1. Legacy state.json missing before.panna_schedule emits empty STATE_BEFORE_PANNA_SCHEDULE cleanly.
+        self.held(owner, phase="stopped", before={"worker": 1, "backfill": 0, "image": "old", "digest": "d"})
+        acquired = self.run_state("acquire", "--owner", owner)
+        self.assertEqual(acquired.returncode, 0, acquired.stderr)
+        self.assertIn("STATE_BEFORE_PANNA_SCHEDULE=''", acquired.stdout)
+
+        # 2. Setting before.panna_schedule=ENABLED persists it and exports STATE_BEFORE_PANNA_SCHEDULE=ENABLED.
+        self.held(owner)
+        done = self.run_state(
+            "set", "--owner", owner, "--etag", '"held"',
+            "phase=stopped", "before.worker=1", "before.backfill=0",
+            "before.image=prev", "before.digest=d", "before.panna_schedule=ENABLED",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("STATE_BEFORE_PANNA_SCHEDULE=ENABLED", done.stdout)
+        self.assertEqual(self.doc()["before"]["panna_schedule"], "ENABLED")
+
+        # 3. Invalid before.panna_schedule value is rejected.
+        self.held(owner)
+        bad = self.run_state("set", "--owner", owner, "--etag", '"held"', "before.panna_schedule=MAYBE")
+        self.assertEqual(bad.returncode, 1)
+
+        # 4. release --done clears before and resets STATE_BEFORE_PANNA_SCHEDULE=''.
+        self.held(owner, phase="stopped", before={"worker": 1, "backfill": 0, "image": "prev", "digest": "d", "panna_schedule": "ENABLED"})
+        rel = self.run_state("release", "--owner", owner, "--etag", '"held"', "--done")
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertIn("STATE_BEFORE_PANNA_SCHEDULE=''", rel.stdout)
+        self.assertIsNone(self.doc()["before"])
+
     def test_GH157_ac_abandon_refuses_what_the_deploy_can_check(self):
         self.held("gh-5551-1")
         done = self.run_state("abandon", "--holder", "gh-5551-1", "--reason", "test")
@@ -195,6 +226,48 @@ class MachineIdentityTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 3, (done.stdout, done.stderr))
                 self.assertEqual(done.stdout, "", "no name: the short name alone would be any machine of that name")
                 self.assertIn("no identity of its own", done.stderr)
+
+    def test_GH348_R6_stopping_task_turning_missing_fails_closed(self):
+        """R5 P2-3: a task first seen in list-tasks STOPPED with lastStatus=STOPPING must NEVER be masked by --aged-out if it turns MISSING."""
+        import re
+        deploy_text = (ROOT / "infra/aws/deploy.sh").read_text(encoding="utf-8")
+        m_fn = re.search(r"(?m)^wait_ecs_family_stopped\(\) \{.*?\n\}", deploy_text, re.S)
+        self.assertIsNotNone(m_fn, "wait_ecs_family_stopped() missing from deploy.sh")
+        fn_body = m_fn.group(0)
+        py_bin = str(Path(sys.executable).parent)
+        script = f"""set -euo pipefail
+{fn_body}
+ITER=0
+call() {{
+  if [ "$1 $2" = "ecs list-tasks" ]; then
+    case " $* " in
+      *" RUNNING "*) ITER=$((ITER+1)); AWS_OUT="";;
+      *" STOPPED "*) [ $ITER -eq 1 ] && AWS_OUT="arn:T0" || AWS_OUT="";;
+    esac
+    AWS_CODE=
+    return 0
+  fi
+  if [ $ITER -eq 1 ]; then
+    AWS_OUT='{{"tasks":[{{"taskArn":"arn:T0","lastStatus":"STOPPING"}}],"failures":[]}}'
+  else
+    AWS_OUT='{{"tasks":[],"failures":[{{"arn":"arn:T0","reason":"MISSING"}}]}}'
+  fi
+  AWS_CODE=
+  return 0
+}}
+wait_ecs_family_stopped vega-v2-daily 1 0 "daily task" nohold
+"""
+        for label, cwd in (("with_deploy_components", str(ROOT)), ("inline_fallback", tempfile.gettempdir())):
+            with self.subTest(mode=label):
+                res = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    env={"PATH": f"{py_bin}:/usr/bin:/bin"},
+                    timeout=15,
+                )
+                self.assertNotEqual(res.returncode, 0, f"STOPPING->MISSING must fail closed ({label}): stdout={res.stdout} stderr={res.stderr}")
 
 
 if __name__ == "__main__":

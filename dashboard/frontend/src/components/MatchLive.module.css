@@ -1,21 +1,368 @@
-/* The live view of a match (MatchLive.jsx): the feed on the left, the chances and the
-   statistics beside it; one column under 1100 px. */
+/* The live view of a match (MatchLive.jsx):
+   - Top priority stage: full-width statistics (2 balanced columns when wide), sliding smoothly left
+     when the user toggles the "Fil du match" timeline drawer open on the right.
+   - Second row: full-width 3/4 + 1/4 split with Win Probability (3/4) and Live Insights (1/4). */
 .live {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
-  gap: 16px 32px;
-  align-items: start;
-}
-.side {
-  display: grid;
-  gap: 16px;
+  gap: 20px;
   min-width: 0;
 }
-.feedCard {
+.live > * {
   min-width: 0;
 }
 
-/* The state beside the title: a dot that beats while the match is played. */
+/* ------------------------------------------- Priority Stage: Stats <-> Slide-out Timeline */
+.stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0fr);
+  gap: 0;
+  align-items: start;
+  min-width: 0;
+  transition:
+    grid-template-columns 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    gap 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.stageOpen {
+  grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+  gap: 24px;
+}
+.statsCard {
+  min-width: 0;
+}
+.statsActions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px 14px;
+}
+
+/* Toggle button (inherits .match-detail .button pill styling from match-pills.css). */
+.timelineToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.toggleIcon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.eventBadge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  font-size: var(--text-2xs);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.timelineClose {
+  display: inline-grid;
+  place-items: center;
+  width: var(--pill-h, 32px);
+  min-width: var(--pill-h, 32px);
+  height: var(--pill-h, 32px);
+  padding: 0 !important;
+}
+.timelineClose :global(.icon) {
+  width: 14px;
+  height: 14px;
+}
+
+/* Wide grouped statistics inside the full-width Statistics card. */
+.statsCard :global(.live-stats-possession) {
+  padding: 12px 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+.statsCard :global(.live-stats-possession .stat-row) {
+  padding: 0;
+  gap: 8px 14px;
+}
+.statsCard :global(.live-stats-possession .stat-value) {
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+.statsCard :global(.live-stats-possession .stat-track) {
+  height: 7px;
+}
+.statsCard :global(.live-stats-groups) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding-top: 12px;
+}
+.statsCard :global(.live-stats-groups.is-two-col) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 40px;
+  align-items: start;
+}
+.statsCard :global(.live-stats-group) {
+  min-width: 0;
+}
+.statsCard :global(.live-stats-groups.is-two-col .live-stats-group:nth-child(2)) {
+  padding-left: 40px;
+  margin-left: -20px;
+  border-left: 1px solid var(--border);
+}
+.statsCard :global(.live-stats-group-title) {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.statsCard :global(.live-stats-group .stat-row:first-child) {
+  padding-top: 4px;
+}
+
+/* Right slide-in Timeline drawer. */
+.timelinePane {
+  min-width: 0;
+  max-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateX(22px);
+  transition:
+    opacity 0.22s ease,
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+    max-height 0s linear 0.32s,
+    visibility 0s linear 0.32s;
+}
+.stageOpen .timelinePane {
+  max-height: 820px;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(0);
+  transition:
+    opacity 0.28s ease 0.05s,
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    max-height 0s linear 0s,
+    visibility 0s linear 0s;
+}
+@media (min-width: 961px) {
+  .stageOpen .timelinePane {
+    position: sticky;
+    top: calc(var(--header-h, 56px) + 16px);
+  }
+}
+.feedCard {
+  min-width: 340px;
+}
+.feedScroll {
+  max-height: 680px;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+}
+
+/* ------------------------------------------- Second Row: Win Probability (3/4) + Insights (1/4) */
+.probRow {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: stretch;
+  min-width: 0;
+}
+.probRowSingle {
+  grid-template-columns: minmax(0, 1fr);
+}
+.probCol {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.probCol > :global(.card) {
+  grid-column: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.probCol > :global(.card > .card-body) {
+  flex: 1;
+}
+
+/* 1/4 Live Insights companion card */
+.insightsCard {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.insightsCard > :global(.card-body) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+}
+.insightsTeams {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.insightsTeam {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink);
+  font-size: var(--text-xs);
+  font-weight: 550;
+}
+.insightsTeam > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insightsTeamAway {
+  justify-content: flex-end;
+  text-align: right;
+}
+.insightsBlocks {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+.insightsStandalone .insightsBlocks {
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px 32px;
+}
+.insightGroup {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.insightGroup + .insightGroup {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.insightsStandalone .insightGroup + .insightGroup {
+  padding-top: 0;
+  border-top: 0;
+}
+.insightHeading {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.insightList {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+.insightRow {
+  display: grid;
+  grid-template-columns: minmax(46px, auto) minmax(0, 1fr) minmax(46px, auto);
+  align-items: baseline;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.insightLabel {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: center;
+  line-height: 1.3;
+}
+.insightVal {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  white-space: nowrap;
+}
+.insightValAway {
+  text-align: right;
+}
+.insightLead {
+  color: var(--ink-strong);
+  font-weight: 650;
+}
+.formationVal {
+  color: var(--ink);
+  font-size: var(--text-xs);
+  letter-spacing: 0.02em;
+}
+.deltaPos {
+  color: light-dark(#0f8a5f, #34d399);
+  font-weight: 650;
+}
+.deltaNeg {
+  color: var(--danger);
+}
+.turningPoint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-subtle);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.tpMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  min-width: 0;
+}
+.tpDot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+}
+.tpValue {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+.tpValue b {
+  color: var(--ink-strong);
+  font-weight: 650;
+}
+.tpValue em {
+  color: light-dark(#0f8a5f, #34d399);
+  font-style: normal;
+  font-weight: 600;
+}
+.cardPills {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.cardPair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink);
+}
+.miniCard {
+  display: inline-block;
+  width: 8px;
+  height: 11px;
+  flex: none;
+}
+
+/* ------------------------------------------- Live status indicator */
 .state {
   display: inline-flex;
   align-items: baseline;
@@ -45,6 +392,18 @@
 .state.pause i {
   background: var(--gold);
 }
+.state.stale {
+  color: var(--muted);
+}
+.state.stale i {
+  background: var(--muted);
+  animation: none;
+}
+.state.over {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
 @keyframes beat {
   0%,
   100% {
@@ -56,14 +415,8 @@
     box-shadow: 0 0 0 6px transparent;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .state.live i {
-    animation: none;
-  }
-}
 
-/* The feed: the minute on a centre line, the home side's events to its left, the away
-   side's to its right. */
+/* ------------------------------------------- Live Feed ("Fil du match") */
 .feed {
   position: relative;
   display: grid;
@@ -246,7 +599,10 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* The shoot-out: a mark per kick, in the order taken. */
+/* ------------------------------------------- Shootout */
+.shootoutCard {
+  min-width: 0;
+}
 .shootout {
   display: grid;
   gap: 10px;
@@ -289,11 +645,67 @@
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 1100px) {
-  .live {
-    grid-template-columns: minmax(0, 1fr);
+/* ------------------------------------------- Reduced motion & Responsive breakpoints */
+@media (prefers-reduced-motion: reduce) {
+  .stage,
+  .timelinePane,
+  .stageOpen .timelinePane {
+    transition: none;
+  }
+  .state.live i {
+    animation: none;
   }
 }
+
+@media (max-width: 1060px) {
+  .probRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .insightsBlocks {
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px 28px;
+  }
+  .insightGroup + .insightGroup {
+    padding-top: 0;
+    border-top: 0;
+  }
+}
+
+@media (max-width: 960px) {
+  .stage,
+  .stageOpen {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .stageOpen {
+    gap: 20px;
+  }
+  .timelinePane {
+    order: -1;
+    transform: translateY(-10px);
+  }
+  .stageOpen .timelinePane {
+    transform: translateY(0);
+  }
+  .feedCard {
+    min-width: 0;
+  }
+  .feedScroll {
+    max-height: 460px;
+  }
+  .statsCard :global(.live-stats-groups.is-two-col) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .statsCard :global(.live-stats-groups.is-two-col .live-stats-group:nth-child(2)) {
+    padding-left: 0;
+    margin-left: 0;
+    border-left: 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+}
+
 @media (max-width: 760px) {
   .row {
     grid-template-columns: minmax(0, 1fr) 50px minmax(0, 1fr);
@@ -310,5 +722,20 @@
   }
   .what strong {
     white-space: normal;
+  }
+  .insightsBlocks {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .insightGroup + .insightGroup {
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 640px) {
+  .statsActions {
+    width: 100%;
+    justify-content: space-between;
   }
 }

@@ -19,10 +19,6 @@
 .standings-legend-fold {
   display: contents;
 }
-/* The header's calendar button: a phone's only (its tab bar has no calendar). */
-.topbar-calendar {
-  display: none;
-}
 /* In the competitions directory the scope stays first on a wide screen. */
 .competition-directory-toolbar .competition-scope-button {
   order: -1;
@@ -54,14 +50,11 @@
   .filter-rail .filter-input-wrap,
   .filter-rail .competition-scope-button,
   .filter-rail .button,
-  .filter-rail .club-directory-select select,
   .home-toolbar-filters .filter-input-wrap,
-  .home-toolbar-filters .button,
-  .competition-detail-controls select,
-  .player-ranking-field select {
-    height: 40px;
-    min-height: 40px;
-    border-radius: 0;
+  .home-toolbar-filters .button {
+    height: var(--pill-h);
+    min-height: var(--pill-h);
+    border-radius: 999px;
   }
   .filter-rail .filter-field {
     flex: none;
@@ -84,16 +77,13 @@
   }
 
   /* A search field takes the same rounded shape, on its own row. */
-  .filter-search .filter-input-wrap,
-  .club-directory-search {
-    border-radius: 0;
+  .filter-search .filter-input-wrap {
+    border-radius: 999px;
   }
-  .filter-search .filter-input-wrap > .icon:first-child,
-  .club-directory-search > .icon:first-child {
+  .filter-search .filter-input-wrap > .icon:first-child {
     left: 14px;
   }
-  .filter-search .filter-input-wrap input:not([type="checkbox"]),
-  .club-directory-search input:not([type="checkbox"]) {
+  .filter-search .filter-input-wrap input:not([type="checkbox"]) {
     padding-left: 38px;
   }
 
@@ -111,20 +101,6 @@
   }
   .filter-rail .club-directory-select {
     display: block;
-  }
-  .filter-rail .club-directory-select > span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .filter-rail .club-directory-select select {
-    width: auto;
-    max-width: 240px;
-    padding: 0 12px 0 14px;
-    field-sizing: content;
   }
 
   /* Home: the season and the scope sit under the title, as two pills. */
@@ -188,28 +164,26 @@
   .competition-detail-controls > * {
     flex: none;
   }
-  .competition-detail-controls label,
-  .player-ranking-field {
+  .competition-detail-controls label {
     gap: 0;
     font-size: 0;
   }
-  .competition-detail-controls select,
-  .player-ranking-field select {
-    width: auto;
-    min-width: 0;
-    padding: 0 12px 0 14px;
-    field-sizing: content;
+  .player-ranking-field {
+    gap: 0;
+  }
+  .player-ranking-field > span {
+    display: none;
   }
 
   /* A switch in one of these rows is a pill too. */
   .filter-rail .segmented-control,
   .competition-detail-controls .segmented-control {
-    border-radius: 0;
+    border-radius: 999px;
   }
   .filter-rail .segmented-control button,
   .competition-detail-controls .segmented-control button {
-    min-height: 40px;
-    border-radius: 0;
+    min-height: 34px;
+    border-radius: 999px;
   }
   /* The players table's toolbar: its rail takes the row, the count goes
      under it. */
@@ -281,11 +255,6 @@
   .home-scorers-list > li:nth-child(n + 6) {
     display: none;
   }
-  /* Footer: the « Explorer » links are the tab bar's own, always on screen:
-     the footer keeps « Joueurs ». */
-  .site-footer-main > nav.site-footer-column:first-of-type {
-    display: none;
-  }
   /* Competitions: each match list shows its first three; « Voir tout » has
      the rest. */
   .competition-highlights-card
@@ -303,26 +272,5 @@
   }
   .standings-legend-fold > .phone-fold-toggle {
     margin-top: 12px;
-  }
-
-  /* Header: the calendar beside the theme, both 44px, as one pair. */
-  .topbar-actions {
-    gap: 2px;
-  }
-  .topbar-calendar {
-    display: grid;
-    place-items: center;
-    width: 44px;
-    height: 44px;
-    border-radius: var(--radius);
-    color: var(--muted);
-    -webkit-tap-highlight-color: transparent;
-  }
-  .topbar-calendar .icon {
-    width: 19px;
-    height: 19px;
-  }
-  .topbar-calendar[aria-current="page"] {
-    color: var(--accent-dark);
   }
 }

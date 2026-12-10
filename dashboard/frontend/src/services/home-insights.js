@@ -2,6 +2,7 @@ import { fixtureWeek, parisDay, shiftDay, validDay } from "./fixtures.js";
 import { FEATURED_CLUB_IDS } from "./home.js";
 import { knockoutStage } from "./knockout-bracket.js";
 import { SIMPLE_LEAGUES } from "./competition-standings.js";
+export { preferredOverallTables } from "./competition-standings.js";
 import { rankSeasonPlayers } from "./player-leaderboard.js";
 import { GRADE_SEASON_MINUTES, gradeOf } from "./grades.js";
 import { HOME_PRIORITY, isLocal } from "./home-priority.js";
@@ -28,6 +29,7 @@ export const TOP_FIVE_IDS = [
 ];
 /** The seven domestic leagues of the Top 7 Europe scope, in display order. */
 export const TOP_SEVEN_IDS = [...TOP_FIVE_IDS, "l_4QexZg", "l_4H43wr"];
+const TOP_TICKER_LEAGUES = new Set([...UEFA_IDS, ...TOP_SEVEN_IDS]);
 const PRESTIGE_IDS = new Set([...TOP_FIVE_IDS, ...UEFA_IDS]);
 const SHORT_NAMES = {
   l_4WFCIZ: "PL",
@@ -85,15 +87,17 @@ export const finishedMatch = (match) =>
   hasScore(match.home?.score) &&
   hasScore(match.away?.score);
 
-// Mirrors LATEST_WEEK_DAYS in backend/services/relational-home.js.
+// Legacy constant retained for backwards compatibility; live fallback keeps the latest played week of the season.
 export const LATEST_WEEK_DAYS = 14;
+// Vega grade >= 70 (GRADE_HIGH, top ~7 % of full matches: 100 / (1 + 10^(-z/4)) >= 70).
+export const WORTH_SHOWING_GRADE_Z = 1.4719;
 
 /**
  * Live widgets follow the current Monday–Sunday in Paris. While that week has
- * no result yet (Monday morning, international breaks), they keep the latest
- * week with results, flagged `latest`, if it is under LATEST_WEEK_DAYS old;
- * otherwise the empty current week. An archive uses its last played week.
- * Calendar days, rather than 7 × 24 hours, preserve the boundaries across DST.
+ * no result yet (Monday morning, international breaks, multi-week cup gaps),
+ * they keep the latest played week of the season, flagged `latest`; only a
+ * season with no finished matches yet shows the empty current week. An archive
+ * uses its last played week. Calendar days preserve the boundaries across DST.
  */
 export function matchdayWindow(matches, now, { archive = false } = {}) {
   let last = -Infinity;
@@ -108,8 +112,7 @@ export function matchdayWindow(matches, now, { archive = false } = {}) {
   const latest =
     !archive &&
     Boolean(lastDay) &&
-    lastDay < fixtureWeek(today).start &&
-    lastDay > shiftDay(today, -LATEST_WEEK_DAYS);
+    lastDay < fixtureWeek(today).start;
   return {
     ...fixtureWeek(archive || latest ? lastDay : today),
     current: !archive,
@@ -118,6 +121,45 @@ export function matchdayWindow(matches, now, { archive = false } = {}) {
     asOfDay: today,
   };
 }
+
+/**
+ * Latest played Monday–Sunday week strictly before `beforeDay` (Paris day).
+ * When `prestigeOnly` is true, prefers the latest Top 5 / UEFA played week and
+ * falls back to any finished match before `beforeDay` if none exist.
+ */
+export function previousMatchdayWindow(
+  matches,
+  beforeDay,
+  now,
+  { prestigeOnly = false } = {},
+) {
+  if (!validDay(beforeDay)) return null;
+  const findLast = (predicate) => {
+    let last = -Infinity;
+    for (const match of matches || []) {
+      if (!finishedMatch(match) || !predicate(match)) continue;
+      const time = kickoffTime(match);
+      if (!Number.isFinite(time) || time > now) continue;
+      const day = matchDay(match);
+      if (validDay(day) && day < beforeDay && time > last) last = time;
+    }
+    return Number.isFinite(last) ? parisDay(last) : "";
+  };
+  const lastDay =
+    (prestigeOnly && findLast((m) => PRESTIGE_IDS.has(leagueOf(m)))) ||
+    findLast(() => true);
+  if (!lastDay) return null;
+  return {
+    ...fixtureWeek(lastDay),
+    current: true,
+    latest: true,
+    asOf: now,
+    asOfDay: parisDay(now),
+  };
+}
+
+export const scopeHasPrestige = (scopeIds) =>
+  scopeIds == null || [...scopeIds].some((id) => PRESTIGE_IDS.has(id));
 
 /** A calendar-year season may still be active beside a split-year season. */
 export function archiveSeason(season, defaultSeason, now) {
@@ -129,18 +171,39 @@ export function archiveSeason(season, defaultSeason, now) {
   );
 }
 
-const periodFormat = new Intl.DateTimeFormat("fr-FR", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  timeZone: "UTC",
-});
-export function weekPeriodLabel(period) {
+const periodFormatters = new Map();
+const PERIOD_LOCALES = {
+  fr: "fr-FR",
+  en: "en-GB",
+  es: "es-ES",
+  de: "de-DE",
+  it: "it-IT",
+  nl: "nl-NL",
+  pt: "pt-BR",
+  ru: "ru-RU",
+};
+function periodFormatFor(lang = "fr") {
+  const locale = PERIOD_LOCALES[lang] || "fr-FR";
+  let fmt = periodFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+    periodFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+export function weekPeriodLabel(period, lang = "fr") {
   if (!period || !validDay(period.start) || !validDay(period.end)) return "";
-  return periodFormat.formatRange(
-    new Date(period.start + "T12:00:00Z"),
-    new Date(period.end + "T12:00:00Z"),
-  );
+  return periodFormatFor(lang)
+    .formatRange(
+      new Date(period.start + "T12:00:00Z"),
+      new Date(period.end + "T12:00:00Z"),
+    )
+    .replace(/[\u00a0\u2009\u202f]/g, " ");
 }
 
 export function inWindow(record, window) {
@@ -235,7 +298,7 @@ export function weekTicker(results, internationals = [], ranks = new Map(), { le
 }
 
 // Statuses after which a match is no longer under way, whatever its kick-off.
-const OVER = new Set(["finished", "postponed", "canceled", "abandoned"]);
+const OVER = new Set(["finished", "postponed", "canceled", "abandoned", "awarded"]);
 /**
  * A match of the strip that is not a result, at `now`: "upcoming" while its kick-off is ahead and the feed has not
  * started it (the « À l'affiche » rule, home-upcoming.js), then "live" when the feed says in_play or, the feed still
@@ -290,18 +353,37 @@ export function scoreboardTicker(
   }
   if (!byDay.size) return none;
   const heavier = (a, b) => (b.weight ?? 0) - (a.weight ?? 0);
+  const isTopLeague = (m) => TOP_TICKER_LEAGUES.has(leagueOf(m.fixture || m));
+  const isLocalTop = (m) => isLocal(m, leagues) && isTopLeague(m);
+  const isLiveTop = (m) => m.tick === "live" && isTopLeague(m);
+  const isFav = (m) => involvesFavourite(m, favourites);
   const rule = preferenceOrder({
-    favourite: (m) => involvesFavourite(m, favourites),
+    favourite: isFav,
     local: (m) => isLocal(m, leagues),
     weight: heavier,
     priority,
   });
-  const choice = (a, b) => rule(a, b) || a.time - b.time || String(a.id).localeCompare(String(b.id));
+  // PL-78 / P3-4: strict weak ordering (total preorder per day). On a live day under "location" priority:
+  // favourites -> local Top-7/UEFA -> live Top-7/UEFA -> local lower-tier (live or upcoming) -> rest,
+  // so neither live nor upcoming local tier-2 matches (e.g. Ligue 2) displace live Big-5/Top-7/UEFA matches.
+  const liveLocationTier = (m) =>
+    isFav(m) ? 0 : isLocalTop(m) ? 1 : isLiveTop(m) ? 2 : isLocal(m, leagues) ? 3 : 4;
+  const choiceForDay = (list) => {
+    const useLiveLocation = priority === "location" && list.some((m) => m.tick === "live");
+    if (!useLiveLocation) {
+      return (a, b) => rule(a, b) || a.time - b.time || String(a.id).localeCompare(String(b.id));
+    }
+    return (a, b) =>
+      liveLocationTier(a) - liveLocationTier(b) ||
+      heavier(a, b) ||
+      a.time - b.time ||
+      String(a.id).localeCompare(String(b.id));
+  };
   const shown = (a, b) =>
     Number(b.tick === "live") - Number(a.tick === "live") || a.time - b.time || heavier(a, b) || String(a.id).localeCompare(String(b.id));
   const days = new Map(past.map((d) => [d.day, { day: d.day, matches: [...d.matches] }]));
   for (const [day, list] of byDay) {
-    const picked = list.sort(choice).slice(0, 8).sort(shown);
+    const picked = list.sort(choiceForDay(list)).slice(0, 8).sort(shown);
     if (days.has(day)) days.get(day).matches.push(...picked);
     else days.set(day, { day, matches: picked });
   }
@@ -328,22 +410,70 @@ export function tickForecast(m) {
   return { home: whole[0], draw: whole[1], away: whole[2] };
 }
 
-/** The week's showcase: a meeting of big clubs, ideally near the top of the table. */
+/** Whether a match is rich and prominent enough to take over Match of the Week. */
+export function isMatchWorthShowing(match, { hasPrestigeScope = false } = {}) {
+  if (!match || !match.shots?.length) return false;
+  if (!hasPrestigeScope) return true;
+  return PRESTIGE_IDS.has(leagueOf(match)) || featuredCount(match) > 0;
+}
+
+/**
+ * Match of the Week score balancing competition/club/table stakes with on-pitch spectacle.
+ * Mirrors `showcaseScoreSql` in backend/api/src/routes/home.mjs.
+ */
+export function matchOfTheWeekScore(match, ranks = new Map()) {
+  if (!match) return -Infinity;
+  const league = leagueOf(match);
+  const competition =
+    league === CHAMPIONS_LEAGUE_ID
+      ? 10
+      : TOP_FIVE_IDS.includes(league)
+        ? 8
+        : league === EUROPA_LEAGUE_ID || league === CONFERENCE_LEAGUE_ID
+          ? 6
+          : 0;
+  const clubs = featuredCount(match) * 3;
+  const rh = ranks.get(match.home?.id)?.rank,
+    ra = ranks.get(match.away?.id)?.rank;
+  const rankPoints =
+    (rh > 0 && rh <= 4 ? 2 : 0) +
+    (ra > 0 && ra <= 4 ? 2 : 0) +
+    (rh > 0 && ra > 0 && rh <= 4 && ra <= 4 ? 2 : 0) +
+    (rh > 0 && ra > 0 && rh <= 2 && ra <= 2 ? 1 : 0);
+  const hs = match.home?.score,
+    as = match.away?.score;
+  let spectacle = 0;
+  if (hasScore(hs) && hasScore(as)) {
+    const goals = hs + as,
+      margin = Math.abs(hs - as),
+      loser = Math.min(hs, as);
+    const closeness =
+      goals >= 4 && margin <= 1
+        ? 4
+        : goals >= 2 && margin <= 1
+          ? 2
+          : goals === 0
+            ? -2
+            : 0;
+    spectacle =
+      2 * Math.min(loser, 3) + Math.min(Math.max(goals - 2, 0), 5) + closeness;
+  }
+  return (
+    competition +
+    clubs +
+    rankPoints +
+    spectacle +
+    (match.shots?.length ? 1 : 0)
+  );
+}
+
+/** The week's showcase: balances stakes/prestige with how the match played out. */
 export function selectMatchOfTheWeek(results, ranks = new Map()) {
   let best = null,
     bestScore = -Infinity;
   for (const match of results || []) {
-    const clubs = featuredCount(match);
-    const rh = ranks.get(match.home?.id)?.rank,
-      ra = ranks.get(match.away?.id)?.rank;
-    const score =
-      clubs * 4 +
-      (rh && rh <= 4 ? 2 : 0) +
-      (ra && ra <= 4 ? 2 : 0) +
-      (rh && ra && Math.max(rh, ra) <= 3 ? 2 : 0) +
-      (leagueOf(match) === CHAMPIONS_LEAGUE_ID ? 3 : 0) +
-      (TOP_FIVE_IDS.includes(leagueOf(match)) ? 1 : 0) +
-      (match.shots?.length ? 1 : 0);
+    if (!match) continue;
+    const score = matchOfTheWeekScore(match, ranks);
     if (
       score > bestScore ||
       (score === bestScore && kickoffTime(match) > kickoffTime(best))
@@ -437,6 +567,12 @@ export function shotOutcome(shot) {
     return shot.isOnTarget === false ? "Contré" : "Arrêté";
   return "Non cadré";
 }
+/** Keep plotted shot coordinates within the 105 × 68 m pitch rectangle (FAILURE_MODES § 90). */
+export const onPitch = (x, y) => [
+  Math.min(105, Math.max(0, x)),
+  Math.min(68, Math.max(0, y)),
+];
+
 /** Shots placed on one pitch: the home team attacks left, the visitors right. */
 export function shotMapPoints(match) {
   return (match?.shots || [])
@@ -449,7 +585,8 @@ export function shotMapPoints(match) {
     )
     .map((s) => {
       const home = shotSide(s, match) === "home",
-        flip = (x, y) => (home ? [105 - x, 68 - y] : [x, y]);
+        flip = (x, y) => onPitch(...(home ? [105 - x, 68 - y] : [x, y])),
+        [x, y] = flip(s.x, s.y);
       // The real end of the shot: where it was blocked, else where it crossed the goal line.
       const end =
         s.isBlocked &&
@@ -461,8 +598,8 @@ export function shotMapPoints(match) {
             : null;
       return {
         side: home ? "home" : "away",
-        x: home ? 105 - s.x : s.x,
-        y: home ? 68 - s.y : s.y,
+        x,
+        y,
         end,
         measured: Boolean(end),
         height:
@@ -685,6 +822,14 @@ export function weekPerformances(
       String(a.name).localeCompare(String(b.name), "fr"),
   );
 }
+/** Whether a performance is strong and prominent enough to take over Player of the Week. */
+export function isPlayerWorthShowing(perf, { hasPrestigeScope = false } = {}) {
+  if (!perf || !Number.isFinite(perf.gradeZ) || perf.gradeZ < WORTH_SHOWING_GRADE_Z)
+    return false;
+  if (!hasPrestigeScope) return true;
+  return PRESTIGE_IDS.has(leagueOf(perf));
+}
+
 /** The player of the week comes from a Top 5 league or a European cup when the selection has one. */
 export function playerOfTheWeek(performances) {
   return (

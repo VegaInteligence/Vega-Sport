@@ -1,38 +1,41 @@
 "use client";
-import React, { useMemo, useState } from "react";
-import { marketDate, marketValue } from "../services/player-market-values.js";
+import React, { useMemo } from "react";
 import {
   loadMarketClubCrests,
   marketClubCrest,
 } from "../services/player-market-clubs.js";
-import { careerMoves } from "../services/career-moves.js";
-import { moveNote, moveTip } from "../services/player-transfers.js";
+import { careerMoves, clubChanges } from "../services/career-moves.js";
 import { useResource } from "../services/resources.js";
 import { LineChart, TipBody } from "./PlayerScoutCharts.jsx";
 import { Media, Skeleton } from "./UI.jsx";
+import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  formatLocalizedDate,
+  formatMarketAmount,
+  formatShortIsoDate,
+  localizeTransferTip,
+} from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
 
 const day = 86_400_000;
 const time = (date) => Date.parse(`${date}T00:00:00Z`);
-const timeFormats = [
-  { day: "numeric", month: "short" },
-  { month: "short", year: "2-digit" },
-  { year: "numeric" },
-].map(
-  (options) =>
-    new Intl.DateTimeFormat("fr-FR", { ...options, timeZone: "UTC" }),
-);
+const TIME_OPTS = [
+  { day: "numeric", month: "short", timeZone: "UTC" },
+  { month: "short", year: "2-digit", timeZone: "UTC" },
+  { year: "numeric", timeZone: "UTC" },
+];
 
 /** From the first valuation to the last, or to a transfer made since. */
-function timeTicks(points, end) {
+function timeTicks(points, end, locale) {
   const first = points[0].time;
   const span = end - first;
   if (!span) return [{ value: first, label: points[0].x }];
   const count = Math.max(2, Math.min(5, points.length));
-  const format = timeFormats[span < 180 * day ? 0 : span < 1461 * day ? 1 : 2];
+  const opts = TIME_OPTS[span < 180 * day ? 0 : span < 1461 * day ? 1 : 2];
   return Array.from({ length: count }, (_, i) => {
     const value = first + (span * i) / (count - 1);
-    return { value, label: format.format(value) };
+    return { value, label: formatLocalizedDate(new Date(value), locale, opts) };
   });
 }
 
@@ -59,17 +62,18 @@ export default function PlayerMarketValueCard({
   teams,
   lookupSeason,
 }) {
-  const [active, setActive] = useState(null);
+  const { td, locale } = useI18n();
   const latest = values.at(-1);
-  const moves = useMemo(
+  const changes = useMemo(
     () =>
-      transfersPending
-        ? { curve: [], list: [] }
-        : careerMoves(values, transfers),
+      transfersPending || !values.length
+        ? []
+        : clubChanges(careerMoves(values, transfers).curve, values[0].date),
     [values, transfers, transfersPending],
   );
+  const fmtValue = (v) => formatMarketAmount(v, locale, td);
   const points = values.map((value) => ({
-    x: marketDate(value.date),
+    x: formatShortIsoDate(value.date, locale),
     y: value.valueEur,
     time: time(value.date),
     club: value.club?.name,
@@ -78,7 +82,7 @@ export default function PlayerMarketValueCard({
   const known = (club) => club.image_url || marketClubCrest(club.name, teams);
   const missing = [
     ...new Set(
-      [...moves.curve, ...moves.list]
+      changes
         .filter((move) => !known(move.club))
         .map((move) => move.club.name),
     ),
@@ -95,88 +99,74 @@ export default function PlayerMarketValueCard({
       className={s.marketClubCrest}
     />
   );
-  const badges = moves.curve.map((move) => {
-    const tip = moveTip(move);
+  const badges = changes.map((move) => {
+    const tip = localizeTransferTip(move, td, locale);
     return {
       key: move.key,
       x: time(move.at),
       name: [tip.title, ...tip.rows.map((row) => row.join(" "))].join(", "),
       icon: crest(move.club),
       tip: <TipBody title={tip.title} rows={tip.rows} />,
-      onActive: (on) => setActive(on ? move.key : null),
     };
   });
 
   return (
-    <section className={s.card}>
-      <div className={s.marketHeading}>
-        <div>
-          <h2>Valeur marchande</h2>
-          <p className={s.note}>Historique des estimations</p>
+    <section className={s.evolutionCard}>
+      <header className={s.evolutionHead}>
+        <div className={s.evolutionTitleGroup}>
+          <h2>
+            <Term label="Valeur marchande">{td("player.tile.marketValue")}</Term>
+          </h2>
+          <p className={s.note}>{td("player.market.sub")}</p>
         </div>
         {latest && (
-          <div className={s.marketLatest}>
-            <strong>{marketValue(latest.valueEur)}</strong>
-            <p className={s.note}>Au {marketDate(latest.date)}</p>
+          <div className={s.evolutionLatest}>
+            <strong>{fmtValue(latest.valueEur)}</strong>
+            <span className={s.note}>
+              {td("player.market.asOf", { date: formatShortIsoDate(latest.date, locale) })}
+            </span>
+          </div>
+        )}
+      </header>
+      <div className={s.evolutionPlot}>
+        {latest ? (
+          <LineChart
+            {...valueScale(points)}
+            width={600}
+            height={badges.length ? 200 : 220}
+            leftMargin={58}
+            points={points}
+            xValue={(point) => point.time}
+            xTicks={timeTicks(
+              points,
+              Math.max(points.at(-1).time, ...badges.map((badge) => badge.x)),
+              locale,
+            )}
+            badges={badges}
+            format={fmtValue}
+            tip={(point) => (
+              <TipBody
+                title={point.x}
+                rows={[
+                  [td("player.chart.value"), fmtValue(point.y)],
+                  ...(point.club ? [[td("club.leagueTable.club"), point.club]] : []),
+                ]}
+              />
+            )}
+            ariaLabel={td("player.market.aria")}
+          />
+        ) : (
+          <div className={s.evolutionEmpty}>
+            <p className={s.note}>
+              {loading
+                ? <Skeleton kind="inline" label={td("player.market.loading")} />
+                : error
+                  ? td("player.injuries.unavailable")
+                  : td("player.market.empty")}
+            </p>
           </div>
         )}
       </div>
-      {latest ? (
-        <>
-          <div className={s.marketPlot}>
-            <LineChart
-              {...valueScale(points)}
-              width={560}
-              height={226}
-              leftMargin={64}
-              points={points}
-              xValue={(point) => point.time}
-              xTicks={timeTicks(
-                points,
-                Math.max(points.at(-1).time, ...badges.map((badge) => badge.x)),
-              )}
-              badges={badges}
-              format={marketValue}
-              tip={(point) => (
-                <TipBody
-                  title={point.x}
-                  rows={[
-                    ["Valeur", marketValue(point.y)],
-                    ...(point.club ? [["Club", point.club]] : []),
-                  ]}
-                />
-              )}
-              ariaLabel="Historique des estimations de valeur marchande"
-            />
-          </div>
-          {moves.list.length > 0 && (
-            <ol className={s.marketClubs}>
-              {moves.list.map((move) => (
-                <li
-                  key={move.key}
-                  className={
-                    move.key === active ? s.marketClubActive : undefined
-                  }
-                >
-                  {crest(move.club)}
-                  <div>
-                    <strong>{move.club.name}</strong>
-                    <small>{moveNote(move)}</small>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          )}
-        </>
-      ) : (
-        <p className={s.note}>
-          {loading
-            ? <Skeleton kind="inline" label="Chargement de l’historique…" />
-            : error
-              ? "Historique indisponible."
-              : "Aucune estimation disponible."}
-        </p>
-      )}
     </section>
   );
 }

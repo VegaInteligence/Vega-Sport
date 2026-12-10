@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Empty, Media, Skeleton } from "./UI.jsx";
 import { PhoneFoldToggle, usePhoneFold } from "./PhoneFold.jsx";
 import NationalFlag from "./NationalFlag.jsx";
@@ -34,14 +34,24 @@ import {
 } from "../services/standings-zones.js";
 import {
   SIMPLE_LEAGUES,
+  localizeStandingsGroup,
+  localizeStandingsStage,
   plainLeagueTable,
   resultDerived,
   standingsFromFixtures,
+  standingsPhaseGroups,
   hasCompleteHomeAwaySchedule,
 } from "../services/competition-standings.js";
 import { matchStandingsClubs } from "../services/standings-clubs.js";
 import { useLeagueFates } from "../services/league-fates.js";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal } from "../i18n/engine.js";
+const zoneLabel = (zone, t) => {
+  const key = `competitions.zone.${zone}`;
+  const translated = t(key);
+  return translated === key ? ZONES[zone]?.label || zone : translated;
+};
 const teamKey = (name) => normalizeText(name).replace(/[^a-z0-9]/g, "");
 const isMatchTeam = (row, club, teams) =>
   teams.some(
@@ -66,7 +76,7 @@ function useFollowedClubs() {
  * performance spots of the season itself.
  */
 export function useEuropeanPlaces(competition, season) {
-  const f = useFootball();
+  const f = useFootballData();
   const year = seasonStartYear(season),
     country = competitionCountry(competition),
     top = isTopFlight(competition, f.allCatalog || f.catalog || []),
@@ -99,35 +109,43 @@ export function useEuropeanPlaces(competition, season) {
   }, [ranking.value, running.value, country, year]);
 }
 export function ZoneLegend({ zones, places, observed = false }) {
+  const { lang, t } = useI18n();
   // On a phone the legend opens on demand, under the table.
   const legend = usePhoneFold();
   const items = legendZones(zones);
   if (!items.length) return null;
   return (
     <div className="standings-legend-fold" {...legend.fold}>
-      <PhoneFoldToggle {...legend.toggle} label="Légende du classement" />
+      <PhoneFoldToggle {...legend.toggle} label={t("competitions.legendToggle")} />
       <div
         className="standings-legend phone-fold-part"
-        aria-label="Légende du classement"
+        aria-label={t("competitions.legendToggle")}
       >
         {items.map((zone) => (
           <span key={zone} data-zone={zone}>
             <i aria-hidden="true" />
-            {ZONES[zone].label}
+            {zoneLabel(zone, t)}
           </span>
         ))}
         {observed ? (
-          <small>
-            Couleurs : la compétition que chaque club a jouée la saison
-            suivante.
-          </small>
+          <small>{t("competitions.legendObserved")}</small>
         ) : places?.rank && (
           <small>
-            Places européennes selon le classement UEFA des pays ({places.rank}
-            <sup>{places.rank === 1 ? "er" : "e"}</sup>
-            {places.performanceSpot ? ", place de performance européenne" : ""}
-            {places.provisional ? ", provisoire" : ""}), hors vainqueurs de
-            coupe.
+            {lang === "fr" ? (
+              <>
+                Places européennes selon le classement UEFA des pays ({places.rank}
+                <sup>{places.rank === 1 ? "er" : "e"}</sup>
+                {places.performanceSpot ? ", place de performance européenne" : ""}
+                {places.provisional ? ", provisoire" : ""}), hors vainqueurs de
+                coupe.
+              </>
+            ) : (
+              t("competitions.legendUefa", {
+                rank: formatOrdinal(places.rank, lang),
+                perf: places.performanceSpot ? t("competitions.legendPerfSpot") : "",
+                prov: places.provisional ? t("competitions.legendProvisional") : "",
+              })
+            )}
           </small>
         )}
       </div>
@@ -157,7 +175,8 @@ function ResultStandings({
   competition,
   season,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t, formatDate } = useI18n();
   const table = useMemo(() => standingsFromFixtures(matches), [matches]);
   const followed = useFollowedClubs();
   const places = useEuropeanPlaces(competition, season);
@@ -168,63 +187,56 @@ function ResultStandings({
     fates,
   });
   if (table.complexSchedule)
-    return (
-      <Empty>
-        Ce format de compétition ne permet pas de calculer un classement à
-        partir des seuls scores.
-      </Empty>
-    );
+    return <Empty>{t("competitions.complexFormat")}</Empty>;
   if (!table.played)
-    return (
-      <Empty>
-        Aucun résultat terminé disponible pour établir le classement.
-      </Empty>
-    );
+    return <Empty>{t("competitions.noResultsForStandings")}</Empty>;
   return (
     <div className="competition-standings">
       <div className="standings-meta">
         <span>
-          {number(table.played)} matchs pris en compte
-          {table.lastDate ? " · dernier match le " + date(table.lastDate) : ""}
+          {t("competitions.matchesCounted", { count: number(table.played) })}
+          {table.lastDate
+            ? t("competitions.lastMatchOn", { date: formatDate ? formatDate(table.lastDate) : date(table.lastDate) })
+            : ""}
         </span>
       </div>
       <div
         className="table-scroll standings-scroll"
         role="region"
-        aria-label="Classement de la compétition"
+        aria-label={t("competitions.standingsRegionAria")}
         tabIndex={0}
       >
         <table className="data-table standings-table">
           <caption className="sr-only">
-            Classement calculé à partir des résultats disponibles
+            {t("competitions.standingsDerivedCaption")}
           </caption>
           <thead>
             <tr>
               <th scope="col">#</th>
-              <th scope="col"><Term>Équipe</Term></th>
+              <th scope="col"><Term label="Équipe">{t("calendar.team")}</Term></th>
               <th scope="col">
-                <Term>Pts</Term>
+                <Term label="Pts">{t("competitions.colPts")}</Term>
               </th>
               <th scope="col">
-                <Term>J</Term>
+                <Term label="J">{t("competitions.colPlayed")}</Term>
               </th>
               <th scope="col">
-                <Term>G</Term>
+                <Term label="G">{t("competitions.colWon")}</Term>
               </th>
               <th scope="col">
-                <Term>N</Term>
+                <Term label="N">{t("competitions.colDrawn")}</Term>
               </th>
               <th scope="col">
-                <Term>D</Term>
+                <Term label="D">{t("competitions.colLost")}</Term>
               </th>
               <th scope="col">
-                <Term>BP</Term>
+                <Term label="BP">{t("competitions.colGF")}</Term>
               </th>
               <th scope="col">
-                <Term>BC</Term>
+                <Term label="BC">{t("competitions.colGA")}</Term>
               </th>
               <th scope="col">
-                <Term>Diff.</Term>
+                <Term label="Diff.">{t("competitions.colGD")}</Term>
               </th>
             </tr>
           </thead>
@@ -237,11 +249,11 @@ function ResultStandings({
                 }
                 data-followed={followedTeam(row, null, followed) || undefined}
                 data-zone={zones[index] || undefined}
-                title={zones[index] ? ZONES[zones[index]].label : undefined}
+                title={zones[index] ? zoneLabel(zones[index], t) : undefined}
               >
                 <td>{index + 1}</td>
                 <th scope="row">
-                  <Link
+                  <Link prefetch={false}
                     className="standings-team"
                     href={clubHref(f, competition, season, false, row, row)}
                   >
@@ -272,12 +284,9 @@ function ResultStandings({
       </div>
       <ZoneLegend zones={zones} places={places} observed={observed} />
       <p className="standings-note">
-        Classement calculé à partir des résultats disponibles. Les sanctions et
-        certains critères de départage ne sont pas pris en compte.
+        {t("competitions.derivedDisclaimer")}
         {table.excluded
-          ? " " +
-            table.excluded +
-            " match(s) terminé(s) sans score exploitable ont été exclus."
+          ? t("competitions.excludedMatches", { count: table.excluded })
           : ""}
       </p>
     </div>
@@ -296,7 +305,8 @@ function SportscoreTable({
   cup,
   derived = false,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t } = useI18n();
   const followed = useFollowedClubs();
   // European places only apply to a single league table.
   const { zones, observed } = multiple
@@ -323,55 +333,58 @@ function SportscoreTable({
     );
   }, [table.rows, matches]);
   const display = (value) => (value == null ? "—" : number(value));
+  const tableTitle = table.name ? localizeStandingsGroup(table.name, t) : "";
   return (
     <section className="standings-group">
       {/* The base names its own single table after the league: the card already does. */}
-      {(multiple || (table.name && !derived)) && (
-        <h3>{table.name || "Tableau " + (index + 1)}</h3>
+      {(multiple || (tableTitle && !derived)) && (
+        <h3>{tableTitle || t("competitions.tableIndex", { index: index + 1 })}</h3>
       )}
       <div
         className="table-scroll standings-scroll"
         role="region"
         aria-label={
-          table.name
-            ? `Classement ${table.name}`
-            : "Classement de la compétition"
+          tableTitle
+            ? t("competitions.standingsNamedAria", { name: tableTitle })
+            : t("competitions.standingsRegionAria")
         }
         tabIndex={0}
       >
         <table className="data-table standings-table">
           <caption className="sr-only">
             {derived
-              ? "Classement calculé à partir des résultats disponibles"
-              : "Classement" + (table.name ? " : " + table.name : "")}
+              ? t("competitions.standingsDerivedCaption")
+              : tableTitle
+                ? t("competitions.standingsNamedCaption", { name: tableTitle })
+                : t("competitions.standingsTab")}
           </caption>
           <thead>
             <tr>
               <th scope="col">#</th>
-              <th scope="col"><Term>Équipe</Term></th>
+              <th scope="col"><Term label="Équipe">{t("calendar.team")}</Term></th>
               <th scope="col">
-                <Term>Pts</Term>
+                <Term label="Pts">{t("competitions.colPts")}</Term>
               </th>
               <th scope="col">
-                <Term>J</Term>
+                <Term label="J">{t("competitions.colPlayed")}</Term>
               </th>
               <th scope="col">
-                <Term>G</Term>
+                <Term label="G">{t("competitions.colWon")}</Term>
               </th>
               <th scope="col">
-                <Term>N</Term>
+                <Term label="N">{t("competitions.colDrawn")}</Term>
               </th>
               <th scope="col">
-                <Term>D</Term>
+                <Term label="D">{t("competitions.colLost")}</Term>
               </th>
               <th scope="col">
-                <Term>BP</Term>
+                <Term label="BP">{t("competitions.colGF")}</Term>
               </th>
               <th scope="col">
-                <Term>BC</Term>
+                <Term label="BC">{t("competitions.colGA")}</Term>
               </th>
               <th scope="col">
-                <Term>Diff.</Term>
+                <Term label="Diff.">{t("competitions.colGD")}</Term>
               </th>
             </tr>
           </thead>
@@ -402,11 +415,11 @@ function SportscoreTable({
                   }
                   data-followed={followedTeam(row, club, followed) || undefined}
                   data-zone={zones[i] || undefined}
-                  title={zones[i] ? ZONES[zones[i]].label : undefined}
+                  title={zones[i] ? zoneLabel(zones[i], t) : undefined}
                 >
                   <td>{display(row.position)}</td>
                   <th scope="row">
-                    <Link
+                    <Link prefetch={false}
                       className="standings-team"
                       href={clubHref(f, competition, season, cup, row, club)}
                     >
@@ -450,12 +463,14 @@ export default function CompetitionStandings({
   fixturesError,
   onRetry,
   onNeedFixtures,
+  onStandings,
   highlightTeams = [],
   // Read the table the API serves for this season, whichever it is (the official one,
   // else the one the base computes from the results), before any fixture is loaded.
   served = false,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t } = useI18n();
   const latest = competition?.seasons?.[0];
   const current = Boolean(latest) && String(latest) === String(season);
   const historicUefa = !current && hasUefaStandings(competition.id, season);
@@ -492,6 +507,14 @@ export default function CompetitionStandings({
     },
     enabled,
   );
+  const [selectedStage, setSelectedStage] = useState(null);
+  useEffect(() => {
+    setSelectedStage(null);
+  }, [competition.id, season]);
+  const phaseLayout = useMemo(
+    () => standingsPhaseGroups(external.value?.tables),
+    [external.value?.tables],
+  );
   const derived = resultDerived(external.value);
   const readable =
     Boolean(external.value?.tables?.length) &&
@@ -499,12 +522,19 @@ export default function CompetitionStandings({
   useEffect(() => {
     if (!enabled || (!external.loading && !readable)) onNeedFixtures?.();
   }, [enabled, external.loading, readable, onNeedFixtures]);
+  useEffect(() => {
+    if (external.value) onStandings?.(external.value);
+  }, [external.value, onStandings]);
   if (enabled && external.loading)
     return (
-      <Skeleton data-page-loading="" label="Chargement du classement…" kind="table" lines={8} />
+      <Skeleton data-page-loading="" label={t("competitions.loadingStandings")} kind="table" lines={8} />
     );
   if (enabled && readable) {
-    const tables = external.value.tables;
+    const activePhase =
+      (phaseLayout.hasPhases &&
+        phaseLayout.phases.find((phase) => phase.stage === selectedStage)) ||
+      phaseLayout.phases[0];
+    const tables = activePhase?.tables || [];
     const counted =
       tables.reduce(
         (sum, table) =>
@@ -513,14 +543,32 @@ export default function CompetitionStandings({
       ) / 2;
     return (
       <div className="competition-standings">
+        {phaseLayout.hasPhases && (
+          <div
+            className="segmented-control standings-phases"
+            role="group"
+            aria-label={t("competitions.phaseAria")}
+          >
+            {phaseLayout.phases.map((phase) => (
+              <button
+                key={phase.stage}
+                type="button"
+                aria-pressed={phase.stage === activePhase.stage}
+                onClick={() => setSelectedStage(phase.stage)}
+              >
+                {localizeStandingsStage(phase.stage, t)}
+              </button>
+            ))}
+          </div>
+        )}
         {derived && (
           <div className="standings-meta">
-            <span>{number(counted)} matchs pris en compte</span>
+            <span>{t("competitions.matchesCounted", { count: number(counted) })}</span>
           </div>
         )}
         {tables.map((table, index) => (
           <SportscoreTable
-            key={index}
+            key={(activePhase?.stage || "single") + ":" + (table.name || index)}
             table={table}
             index={index}
             multiple={tables.length > 1}
@@ -534,9 +582,9 @@ export default function CompetitionStandings({
             derived={derived}
           />
         ))}
-        {tables.length > 1 && tables.some((table) => !table.name) && (
+        {!phaseLayout.hasPhases && tables.length > 1 && tables.some((table) => !table.name) && (
           <p className="standings-note">
-            Le nom de certaines phases n’est pas précisé.
+            {t("competitions.unnamedPhases")}
           </p>
         )}
       </div>
@@ -544,14 +592,14 @@ export default function CompetitionStandings({
   }
   if (fixturesLoading)
     return (
-      <Skeleton data-page-loading="" label="Chargement du classement…" kind="table" lines={8} />
+      <Skeleton data-page-loading="" label={t("competitions.loadingStandings")} kind="table" lines={8} />
     );
   if (fixturesError)
     return (
       <div className="standings-unavailable">
         <p role="status">{fixturesError}</p>
         <button className="button button-secondary" onClick={onRetry}>
-          Réessayer
+          {t("errors.retry")}
         </button>
       </div>
     );
@@ -571,17 +619,17 @@ export default function CompetitionStandings({
   if (enabled && external.error)
     return (
       <div className="standings-unavailable">
-        <p role="status">Le classement est temporairement indisponible.</p>
+        <p role="status">{t("competitions.standingsTempUnavailable")}</p>
         <button className="button button-secondary" onClick={external.retry}>
-          Réessayer
+          {t("errors.retry")}
         </button>
       </div>
     );
   return (
     <Empty>
       {!current
-        ? "Aucun classement de cette saison n’est disponible."
-        : "Classement indisponible pour cette compétition pour le moment."}
+        ? t("competitions.noSeasonStandings")
+        : t("competitions.standingsUnavailableNow")}
     </Empty>
   );
 }

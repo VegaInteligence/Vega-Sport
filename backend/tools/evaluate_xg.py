@@ -41,6 +41,7 @@ predictive performance, which stays unavailable until a real snapshot is evaluat
 import argparse
 import hashlib
 import json
+import os
 import random
 import sys
 from datetime import date, timedelta
@@ -111,6 +112,53 @@ def synthetic(seed):
             "generated_by": "backend/tools/evaluate_xg.py --synthetic",
             "seed": seed,
             "snapshot_sha256": None,
+            "observation_times": False,
+        },
+        "shots": shots,
+    }
+
+
+# Real DB snapshot query: excludes penalty shoot-outs and invalid (0, 0) coordinates.
+DB_SHOTS_SQL = """
+SELECT s.match_id::text, s.shot_no::text, m.match_date::text, s.x::float8, s.y::float8,
+       coalesce(s.body_part::text, 'other'), coalesce(s.situation::text, 'regular_play'),
+       s.outcome::text, coalesce(s.is_own_goal, false)
+FROM core.shots s
+JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
+WHERE s.period IS DISTINCT FROM 'penalties'
+  AND s.x IS NOT NULL AND s.y IS NOT NULL
+  AND NOT (s.x = 0 AND s.y = 0)
+  AND s.x >= 0 AND s.x <= 105 AND s.y >= 0 AND s.y <= 68
+  AND s.outcome::text IN ('goal', 'saved', 'miss', 'post')
+ORDER BY m.match_date, s.match_id, s.shot_no
+"""
+
+
+def from_db(conn, limit=None):
+    """Read real finished non-shootout shots with valid coordinates from core.shots into schema vega-xg-evaluation-input/1."""
+    sql = DB_SHOTS_SQL + (f" LIMIT {int(limit)}" if limit else "")
+    shots = []
+    for match_id, shot_id, day, x, y, body, situation, outcome, own_goal in conn.execute(sql).fetchall():
+        shots.append({
+            "match": str(match_id),
+            "shot": str(shot_id),
+            "date": str(day)[:10],
+            "x": round(float(x), 3),
+            "y": round(float(y), 3),
+            "body": body if body in BODIES else "other",
+            "situation": situation if situation in SITUATIONS else "regular_play",
+            "outcome": outcome,
+            "own_goal": bool(own_goal),
+        })
+    digest = hashlib.sha256(json.dumps(shots, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {
+        "schema": SCHEMA,
+        "provenance": {
+            "kind": "snapshot",
+            "description": "Real finished non-shootout shots from core.shots excluding (0, 0) coordinates.",
+            "generated_by": "backend/tools/evaluate_xg.py --from-db",
+            "seed": None,
+            "snapshot_sha256": digest,
             "observation_times": False,
         },
         "shots": shots,
@@ -316,6 +364,8 @@ def _cap(text):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--synthetic", action="store_true")
+    parser.add_argument("--from-db", action="store_true")
+    parser.add_argument("--limit", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--write-input", type=Path)
     parser.add_argument("--input", type=Path)
@@ -323,6 +373,18 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--iterations", type=_cap, help="the fits' cap of Newton steps (default: vega/xg.py's)")
     args = parser.parse_args(argv)
+    if args.from_db:
+        if args.write_input is None:
+            parser.error("--from-db requires --write-input FILE")
+        import psycopg
+        dsn = os.environ.get("VEGA_EVALUATE_DSN")
+        if not dsn:
+            print("evaluate_xg: VEGA_EVALUATE_DSN is required for --from-db", file=sys.stderr)
+            return 4
+        with psycopg.connect(dsn) as conn:
+            snap = from_db(conn, limit=args.limit)
+        args.write_input.write_text(json.dumps(snap, sort_keys=True, separators=(",", ":")) + "\n")
+        return 0
     if args.synthetic:
         if args.seed is None or args.write_input is None or args.input or args.cutoff or args.output or args.iterations is not None:
             parser.error("--synthetic takes --seed N and --write-input FILE only")

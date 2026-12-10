@@ -14,6 +14,8 @@ export const PRIVACY_HREF = "/confidentialite#cookies";
 /** Sent by the footer's « Cookies » button (ConsentSettingsLink) to show the banner again. */
 export const CONSENT_OPEN_EVENT = "vega:consent-open";
 export const CONSENT_REGION_PATH = "/api/consent-region";
+export const CONSENT_REGION_KEY = "vega.consent-region.v1";
+export const CONSENT_REGION_TTL_MS = 24 * 60 * 60 * 1000;
 /** Six months: after that the choice is asked again. */
 export const CONSENT_MAX_AGE_MS = 183 * 24 * 60 * 60 * 1000;
 
@@ -64,6 +66,62 @@ export function writeConsent(measurement, now = new Date()) {
     storage()?.setItem(CONSENT_KEY, JSON.stringify(choice));
   } catch {}
   return choice;
+}
+
+function regionStorage() {
+  try {
+    return globalThis.sessionStorage ?? globalThis.localStorage ?? null;
+  } catch {
+    return storage();
+  }
+}
+
+/** Cached /api/consent-region decision ("required" | "none") within 24h TTL, or null if absent/stale. */
+export function readConsentRegion(now = Date.now()) {
+  for (const store of [regionStorage(), storage()]) {
+    if (!store) continue;
+    try {
+      const saved = JSON.parse(store.getItem(CONSENT_REGION_KEY) ?? "null");
+      const consent = saved?.consent;
+      const at = Number(saved?.at);
+      if ((consent !== "required" && consent !== "none") || !Number.isFinite(at)) continue;
+      if (at > now + 60_000 || now - at > CONSENT_REGION_TTL_MS) continue;
+      return consent;
+    } catch {}
+  }
+  return null;
+}
+
+/** Caches /api/consent-region decision in sessionStorage + localStorage to avoid repeated cold edge lookups. */
+export function writeConsentRegion(consent, now = Date.now()) {
+  if (consent !== "required" && consent !== "none") return;
+  const serialized = JSON.stringify({ consent, at: now });
+  for (const store of [regionStorage(), storage()]) {
+    if (!store) continue;
+    try {
+      store.setItem(CONSENT_REGION_KEY, serialized);
+    } catch {}
+  }
+}
+
+let measurementGranted = false;
+
+export function setMeasurementGranted(value) {
+  measurementGranted = Boolean(value);
+}
+
+export function isMeasurementGranted() {
+  return measurementGranted;
+}
+
+/**
+ * Duration (ms) for the `content_ready` RUM event: initial document load reports
+ * `performance.now()` from navigation start; subsequent SPA `PageWorkspace` mounts
+ * report elapsed time since that mount started so session age is never reported.
+ */
+export function measureContentReadyMs(nowMs, mountedAtMs, isInitial) {
+  const delta = isInitial ? nowMs : nowMs - mountedAtMs;
+  return Math.max(0, Math.round(Number.isFinite(delta) ? delta : 0));
 }
 
 /** Shows the banner again with the current choice (the footer's « Cookies »). */

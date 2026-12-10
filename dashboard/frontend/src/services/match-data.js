@@ -39,6 +39,11 @@ const definitions = [
   ["yellow_cards", "Cartons jaunes", "Discipline"],
   ["red_cards", "Cartons rouges", "Discipline"],
   ["Offsides", "Hors-jeu", "Discipline"],
+  ["physical_metrics_distance_covered", "Distance parcourue", "Physique"],
+  ["physical_metrics_running", "Distance en course", "Physique"],
+  ["physical_metrics_sprinting", "Distance en sprint", "Physique"],
+  ["physical_metrics_walking", "Distance en marche", "Physique"],
+  ["physical_metrics_number_of_sprints", "Sprints", "Physique"],
 ];
 // Section order also balances the two reading columns: attack and contest on
 // the left, circulation, defence and discipline on the right.
@@ -63,6 +68,7 @@ export const STAT_GROUPS = [
   "Pressing et territoire",
   "Défense",
   "Discipline",
+  "Physique",
 ];
 const known = new Map(
   [...definitions, ...pressing].map(([key, label, group], order) => [
@@ -89,9 +95,17 @@ export const overviewStats = (match) => [
   matchStat(match, "big_chance"),
   matchStat(match, "corners"),
 ];
+const KM_KEYS = new Set([
+  "physical_metrics_distance_covered",
+  "physical_metrics_running",
+  "physical_metrics_walking",
+]);
 export function statValue(stat, side) {
   const value = stat[side] ?? stat[side + "Value"];
   if (!isNumber(value)) return "—";
+  if (KM_KEYS.has(stat.key)) return `${number(value / 1000, 1)} km`;
+  if (stat.key === "physical_metrics_sprinting" || stat.format === "distance")
+    return `${number(value, 0)} m`;
   return (
     number(
       value,

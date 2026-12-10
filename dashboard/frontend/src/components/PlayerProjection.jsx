@@ -6,9 +6,10 @@ import { CompetitionPicker } from "./CompetitionPicker.jsx";
  * chosen club. Clubs and players come from the published compact reads. */
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import { compactGeneration } from "../services/compact-reads.js";
+import { isExplicitPublication } from "../services/publication-change.js";
 import { buildCohorts } from "../services/scouting.js";
 import { MIN_SEASON_MINUTES } from "../services/season-player.js";
 import {
@@ -19,22 +20,22 @@ import {
   projectionLeagues,
   SHORT_SAMPLE_MINUTES,
 } from "../services/player-projection.js";
-import { number } from "../services/format.js";
 import { Picture } from "./ClubScoutUI.jsx";
 import scout from "./PlayerScout.module.css";
 import s from "./PlayerProjection.module.css";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal, pluralKey } from "../i18n/engine.js";
+import {
+  formatLocalizedNumber,
+  localizePeerGroup,
+  localizeRoleProfile,
+} from "../i18n/details-client.js";
 
-const signed = (value) =>
+const signed = (value, locale) =>
   value == null
     ? "—"
-    : `${value > 0 ? "+" : value < 0 ? "−" : ""}${number(Math.abs(value), 0)}`;
-const ordinal = (n) => (n === 1 ? "1er" : `${n}e`);
-const VERDICT = {
-  above: "au-dessus de ses titulaires",
-  level: "au niveau de ses titulaires",
-  below: "en dessous de ses titulaires",
-};
+    : `${value > 0 ? "+" : value < 0 ? "−" : ""}${formatLocalizedNumber(Math.abs(value), 0, locale)}`;
 
 function Crests({ clubs, selected, onSelect, describe, dashed }) {
   return (
@@ -58,13 +59,20 @@ function Crests({ clubs, selected, onSelect, describe, dashed }) {
 }
 
 function ClubDepth({ club, result, profile }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t, td, lang, locale } = useI18n();
   const value = result.own.value;
   const rows = [
     ...club.squad.map((row) => ({ ...row, value: row.index.value })),
-    { id: profile.id, name: `${profile.name} (projeté)`, value, self: true },
+    {
+      id: profile.id,
+      name: td("player.proj.projectedTag", { name: profile.name }),
+      value,
+      self: true,
+    },
   ].sort((a, b) => b.value - a.value);
-  const peers = profile.role?.peers || "joueurs du poste";
+  const peers = localizePeerGroup(profile.role, td);
+  const verdictText = td(`player.proj.verdict.${club.tier}`);
   return (
     <section className={scout.card}>
       <div className={scout.cardHead}>
@@ -76,8 +84,15 @@ function ClubDepth({ club, result, profile }) {
             </h3>
             <p>
               {club.level == null
-                ? "Aucun titulaire mesurable au poste."
-                : `Titulaires à ${number(club.level, 0)} : ${profile.name} serait ${VERDICT[club.tier]} (${signed(club.gap)}), ${ordinal(club.place)} sur ${club.depth} au poste.`}
+                ? td("player.proj.noStarter")
+                : td("player.proj.depthLead", {
+                    level: formatLocalizedNumber(club.level, 0, locale),
+                    name: profile.name,
+                    verdict: verdictText,
+                    gap: signed(club.gap, locale),
+                    rank: formatOrdinal(club.place, lang),
+                    depth: club.depth,
+                  })}
             </p>
           </div>
         </div>
@@ -85,14 +100,14 @@ function ClubDepth({ club, result, profile }) {
       <div className="table-scroll">
         <table className={`data-table ${s.depth}`}>
           <caption className="sr-only">
-            Joueurs de {club.name} au poste, classés par indice Vega
+            {td("player.proj.depthCaption", { club: club.name })}
           </caption>
           <thead>
             <tr>
-              <th><Term>Joueur</Term></th>
-              <th className={s.num}><Term>Minutes</Term></th>
-              <th className={s.num}><Term>Indice Vega</Term></th>
-              <th className={s.num}><Term>Écart</Term></th>
+              <th><Term label="Joueur">{t("home.colPlayer")}</Term></th>
+              <th className={s.num}><Term label="Minutes">{t("report.minutes")}</Term></th>
+              <th className={s.num}><Term label="Profil par rôle">{td("player.overview.vegaByRole")}</Term></th>
+              <th className={s.num}><Term label="Écart">{td("player.form.colDelta")}</Term></th>
             </tr>
           </thead>
           <tbody>
@@ -102,7 +117,7 @@ function ClubDepth({ club, result, profile }) {
                   {row.self ? (
                     <strong>{row.name}</strong>
                   ) : (
-                    <Link
+                    <Link prefetch={false}
                       href={f.href("/joueurs/", {
                         id: row.id,
                         q: "",
@@ -113,18 +128,20 @@ function ClubDepth({ club, result, profile }) {
                     </Link>
                   )}
                   {club.regulars.has(row.id) && (
-                    <span className={s.regular}>Titulaire</span>
+                    <span className={s.regular}>{td("player.phys.starter")}</span>
                   )}
                   {row.index && (
-                    <small className={s.role}>{row.index.label}</small>
+                    <small className={s.role}>
+                      {localizeRoleProfile(row.index.id || row.index.label, td, row.index.label)}
+                    </small>
                   )}
                 </th>
                 <td className={s.num}>
-                  {row.self ? "—" : number(row.minutes)}
+                  {row.self ? "—" : formatLocalizedNumber(row.minutes, 0, locale)}
                 </td>
-                <td className={s.num}>{number(row.value, 0)}</td>
+                <td className={s.num}>{formatLocalizedNumber(row.value, 0, locale)}</td>
                 <td className={s.num}>
-                  {row.self ? "—" : signed(value - row.value)}
+                  {row.self ? "—" : signed(value - row.value, locale)}
                 </td>
               </tr>
             ))}
@@ -136,7 +153,8 @@ function ClubDepth({ club, result, profile }) {
 }
 
 export default function PlayerProjection({ profile, profiles, team, ready }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t, td, locale } = useI18n();
   const leagues = useMemo(
     () => projectionLeagues(f.manifest, f.season),
     [f.manifest, f.season],
@@ -145,12 +163,17 @@ export default function PlayerProjection({ profile, profiles, team, ready }) {
     () => new Set(leagues.map((league) => league.id)),
     [leagues],
   );
+  const generation = compactGeneration(f.manifest);
+  const versionedClubs =
+    !isExplicitPublication(generation) &&
+    f.manifest.capabilities?.versionedReads?.clubs === true;
   const clubsRead = useCompactRead(
     "clubs",
     {
       season: f.season,
       leagues: [...leagueIds].sort().join(","),
-      generation: compactGeneration(f.manifest),
+      generation,
+      ...(versionedClubs ? { versioned: 1 } : {}),
       page: 1,
       limit: 100,
     },
@@ -195,36 +218,42 @@ export default function PlayerProjection({ profile, profiles, team, ready }) {
   if (!leagues.length)
     return (
       <p className="notice" role="status">
-        Aucun championnat du Top 7 européen n’est publié pour cette saison.
+        {td("player.proj.noTop7")}
       </p>
     );
   if (clubsRead.error)
     return (
       <p className="notice notice-warning" role="alert">
-        Clubs indisponibles. {clubsRead.error}{" "}
-        <button onClick={clubsRead.retry}>Réessayer</button>
+        {td("player.proj.clubsUnavail")} {clubsRead.error}{" "}
+        <button onClick={clubsRead.retry}>{t("errors.retry")}</button>
       </p>
     );
   if (!clubs || !ready)
     return (
       <p className="loading-state" data-page-loading="" role="status">
-        Lecture des clubs et des joueurs du même poste…
+        {td("player.proj.loading")}
       </p>
     );
   if (!result?.own)
     return (
       <p className="notice" role="status">
-        Indice Vega indisponible pour {profile.name} : il faut au moins{" "}
-        {MIN_SEASON_MINUTES} minutes et des indicateurs renseignés sur tous ses
-        matchs.
+        {td("player.proj.noOwn", {
+          name: profile.name,
+          min: formatLocalizedNumber(MIN_SEASON_MINUTES, 0, locale),
+        })}
       </p>
     );
 
-  const peers = profile.role?.peers || "joueurs du même poste";
+  const peers = localizePeerGroup(profile.role, td);
   const describe = (club) =>
     club.level == null
-      ? `${club.name} : aucun titulaire mesurable au poste`
-      : `${club.name} : titulaires à ${number(club.level, 0)}, écart ${signed(club.gap)}${club.short ? " · échantillon court" : ""}`;
+      ? td("player.proj.clubDescNone", { club: club.name })
+      : td("player.proj.clubDesc", {
+          club: club.name,
+          level: formatLocalizedNumber(club.level, 0, locale),
+          gap: signed(club.gap, locale),
+          short: club.short ? td("player.proj.shortTag") : "",
+        });
   const shortClubs = result.clubs.filter((club) => club.short).length;
   // Early season every club is short: one sentence, no dashed outlines.
   const allShort = shortClubs > 0 && shortClubs === result.clubs.length;
@@ -234,19 +263,31 @@ export default function PlayerProjection({ profile, profiles, team, ready }) {
       <div className={`${scout.overview} ${scout.block}`}>
         <div className={scout.sectionHead}>
           <div>
-            <h2>Où peut-il jouer ?</h2>
+            <h2>{td("player.proj.heading")}</h2>
             <p>
-              Indice Vega {number(result.own.value, 0)} ({result.own.label})
-              face aux {peers}
-              {f.focus === "europe" ? " du Top 7 européen" : " comparés"} ·
-              saison {f.season}
+              {td("player.proj.lead", {
+                value: formatLocalizedNumber(result.own.value, 0, locale),
+                role: localizeRoleProfile(result.own.id || result.own.label, td, result.own.label),
+                peers,
+                scope:
+                  f.focus === "europe"
+                    ? td("player.proj.scopeTop7")
+                    : td("player.proj.scopeCompared"),
+                season: f.season,
+              })}
             </p>
           </div>
         </div>
         <CompetitionPicker
-          label="Championnat projeté"
+          label={td("player.proj.leaguePicker")}
           value={leagueId}
-          competitions={leagues.map((item) => ({ ...item, name: item.id === home ? `${item.name} · actuel` : item.name }))}
+          competitions={leagues.map((item) => ({
+            ...item,
+            name:
+              item.id === home
+                ? td("player.proj.currentSuffix", { name: item.name })
+                : item.name,
+          }))}
           allLabel={null}
           onChange={(id) => {
             setPicked(id);
@@ -259,31 +300,44 @@ export default function PlayerProjection({ profile, profiles, team, ready }) {
         <div className={scout.cardHead}>
           <div>
             <h3>
-              Compatibilité par niveau{" "}
+              {td("player.proj.compatTitle")}{" "}
               <span className={s.count}>· {result.clubs.length}</span>
             </h3>
             <p>
-              {league?.name} · titulaires = les plus utilisés au poste, pondérés
-              par leurs minutes · « au niveau » à ±{LEVEL_MARGIN} points
-              {team?.name && home === leagueId ? ` · hors ${team.name}` : ""}
+              {td("player.proj.compatSub", {
+                league: league?.name || "",
+                margin: LEVEL_MARGIN,
+                excl:
+                  team?.name && home === leagueId
+                    ? td("player.proj.exclTeam", { team: team.name })
+                    : "",
+              })}
             </p>
           </div>
         </div>
         {(result.short || shortClubs > 0) && (
           <p className={s.warning}>
-            <strong>Échantillon encore court.</strong>{" "}
+            <strong>{td("player.proj.shortTitle")}</strong>{" "}
             {result.short
-              ? `${profile.name} compte ${number(profile.minutes)} minutes : ses verdicts peuvent encore évoluer nettement.`
+              ? td("player.proj.shortOwn", {
+                  name: profile.name,
+                  minutes: formatLocalizedNumber(profile.minutes, 0, locale),
+                })
               : allShort
-                ? `Les titulaires comparés ici comptent moins de ${SHORT_SAMPLE_MINUTES} minutes en moyenne : ces verdicts peuvent encore évoluer nettement.`
-                : `Les titulaires de ${shortClubs} club${shortClubs > 1 ? "s" : ""} (logos en pointillé) ont moins de ${SHORT_SAMPLE_MINUTES} minutes en moyenne : ces verdicts peuvent encore évoluer.`}
+                ? td("player.proj.shortAll", {
+                    min: formatLocalizedNumber(SHORT_SAMPLE_MINUTES, 0, locale),
+                  })
+                : td(pluralKey("player.proj.shortSome", shortClubs), {
+                    count: formatLocalizedNumber(shortClubs, 0, locale),
+                    min: formatLocalizedNumber(SHORT_SAMPLE_MINUTES, 0, locale),
+                  })}
           </p>
         )}
         {result.tiers.map((tier) => (
           <div className={s.tier} data-tier={tier.id} key={tier.id}>
             <span className={s.tierLabel}>
               <i aria-hidden="true" />
-              {tier.label} <small>({tier.clubs.length})</small>
+              {td(`player.proj.tier.${tier.id}`)} <small>({tier.clubs.length})</small>
             </span>
             {tier.clubs.length ? (
               <Crests
@@ -294,7 +348,7 @@ export default function PlayerProjection({ profile, profiles, team, ready }) {
                 dashed={!allShort}
               />
             ) : (
-              <span className={s.none}>Aucun club</span>
+              <span className={s.none}>{td("player.proj.noClub")}</span>
             )}
           </div>
         ))}

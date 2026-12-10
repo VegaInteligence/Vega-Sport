@@ -5,6 +5,7 @@
 import Link from "next/link";
 import { BadgeEuro, Info, UserRound } from "lucide-react";
 import { LegalField } from "../components/Legal.jsx";
+import { SITE_URL } from "../brand-config.js";
 
 export const terms = {
   path: "/conditions-utilisation",
@@ -49,8 +50,8 @@ export const terms = {
         <>
           <p>
             Ces conditions s'appliquent au site Vega Sport (
-            <a href="https://vegasport.vercel.app">
-              https://vegasport.vercel.app
+            <a href={SITE_URL}>
+              {SITE_URL}
             </a>
             ).
           </p>
@@ -62,7 +63,7 @@ export const terms = {
           <p>
             En utilisant le site, vous acceptez ces conditions. La façon dont
             vos données sont traitées est décrite dans la page «{" "}
-            <Link href="/confidentialite">Confidentialité</Link> ».
+            <Link prefetch={false} href="/confidentialite">Confidentialité</Link> ».
           </p>
         </>
       ),
@@ -123,7 +124,7 @@ export const terms = {
           <p>
             Quand des abonnements payants seront ouverts, ils seront régis par
             les «{" "}
-            <Link href="/conditions-generales-de-vente">
+            <Link prefetch={false} href="/conditions-generales-de-vente">
               Conditions générales de vente
             </Link>{" "}
             », présentées et acceptées avant tout paiement.

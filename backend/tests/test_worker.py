@@ -20,9 +20,10 @@ sys.path.insert(0, str(ROOT))
 from vega import calculator, models, planner, scope
 from vega.jobs import DETAIL_FAMILIES, claim, enqueue, enqueue_or_revive
 from vega.pitchapi import PitchClient
-from vega.store import Store, StoreError, connect_local, migrate
+from vega.store import Store, StoreError, connect_local
 from vega.worker import (HEALTHY_AFTER, PUBLISH_EVERY, RECOMPUTE_AFTER, RECOMPUTE_PAST_AFTER, RECONNECT_FOR, RETRY_DAILY_AFTER, SideProcess, Worker, connect,
                             due_seasons, error_code, keep_running, main, prefer_as_oom_victim, publish, report, side_loop)
+from template_base import fresh
 
 DSN = os.environ.get("VEGA_V2_WORKER_TEST_DSN")
 HOME = {"id": "t_aaaaaa", "name": "Home FC"}
@@ -35,11 +36,11 @@ def iso(value):
     return value.isoformat().replace("+00:00", "Z")
 
 
-def match(key, kickoff, status, score=None, season="2025/2026"):
+def match(key, kickoff, status, score=None, season="2025/2026", home=HOME, away=AWAY):
     item = {
         "id": key,
-        "home_team": HOME,
-        "away_team": AWAY,
+        "home_team": home,
+        "away_team": away,
         "league": LIGUE1,
         "season": season,
         "status": status,
@@ -273,9 +274,14 @@ class SideProcessTest(unittest.TestCase):
         def sleep(seconds):
             now[0] += seconds
 
-        side_loop(worker, stop=lambda: now[0] > 300, sleep=sleep, clock=lambda: now[0])
-        # Five minutes: a daily pass each minute, the image copies at the start and the end.
+        side_loop(worker, stop=lambda: now[0] > 300, daily_every=60, sleep=sleep, clock=lambda: now[0])
+        # Five minutes at 60 s cadence: a daily pass each minute, image copies at start and end.
         self.assertEqual((calls.count("daily"), calls.count("mirror")), (6, 2))
+        calls.clear()
+        now[0] = 0.0
+        side_loop(worker, stop=lambda: now[0] > 300, sleep=sleep, clock=lambda: now[0])
+        # Default SIDE_DAILY_EVERY=300 s (#165): two daily passes in 300 s (0 s and 300 s).
+        self.assertEqual((calls.count("daily"), calls.count("mirror")), (2, 2))
         worker.calc_conn.closed = True
         with self.assertRaises(psycopg.OperationalError):
             side_loop(worker, stop=lambda: False, sleep=sleep, clock=lambda: now[0])
@@ -298,7 +304,9 @@ class WorkerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_worker_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not (
+            target.path == "/vega_v2_worker_test" or target.path.startswith("/vega_v2_ta_")
+        ):
             raise RuntimeError("dedicated local worker DB required")
         cls.db = connect_local(DSN)
 
@@ -308,8 +316,7 @@ class WorkerTest(unittest.TestCase):
         cls.db.close()
 
     def setUp(self):
-        self.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(self.db)
+        type(self).db = fresh(DSN, self.db)
         # Leases are checked against the database clock: the fake clock only moves forward.
         self.now = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(minutes=1)
         self.api = FakeApi()
@@ -425,7 +432,7 @@ class WorkerTest(unittest.TestCase):
             x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,home_score,away_score,match_date,kickoff_at,updated_at)
                  VALUES (%s,%s,%s,'pitchapi','finished',900,901,1,0,%s,%s,%s)""", (edition, edition, s, played.date(), played, played))
             x("INSERT INTO agg.calc_runs(kind,model_version,cohort_definition,status,started_at,finished_at) VALUES ('levels','m',%s,'published',%s,%s)",
-              (f"season:{s}", noon - timedelta(hours=2), noon - timedelta(hours=2)))
+              (f"season:{s}", noon - RECOMPUTE_AFTER - timedelta(minutes=10), noon - RECOMPUTE_AFTER - timedelta(minutes=10)))
             x("INSERT INTO agg.power_runs(kind,season_id,method_version,status,linked_leagues) VALUES ('players',%s,%s,'published',0)", (s, METHOD_VERSION))
             # Its breakouts were looked for with that ranking (088): the season is not due for them either.
             x("INSERT INTO agg.breakout_runs(season_id,version,candidates,flagged) VALUES (%s,%s,0,0)", (s, BREAKOUT_VERSION))
@@ -443,7 +450,7 @@ class WorkerTest(unittest.TestCase):
         # The same when a league has joined the common scale since the ranking was computed
         # (the ranking read none on it; there is one now): the recent season follows, the old one does not.
         x("UPDATE agg.power_runs SET method_version=%s WHERE kind='players'", (METHOD_VERSION,))
-        x("UPDATE agg.calc_runs SET started_at=%(t)s, finished_at=%(t)s WHERE cohort_definition=%(c)s", {"t": noon - timedelta(hours=2), "c": f"season:{season}"})
+        x("UPDATE agg.calc_runs SET started_at=%(t)s, finished_at=%(t)s WHERE cohort_definition=%(c)s", {"t": noon - RECOMPUTE_AFTER - timedelta(minutes=10), "c": f"season:{season}"})
         self.assertEqual(due_seasons(self.db, noon), [])
         run = x("INSERT INTO agg.power_runs(kind,method_version,status) VALUES ('elo',%s,'published') RETURNING id", (METHOD_VERSION,)).fetchone()[0]
         x("INSERT INTO agg.league_levels(competition_id,entry_level,level,teams,links,linked,run_id) VALUES (900,1500,1500,2,12,true,%s)", (run,))
@@ -564,7 +571,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(self.worker.daily(), [season])
         self.assertEqual((calls, elo()), ([(season,)] * 2, 2))
         # Once it works again it is no longer held back.
-        setattr(models, "refresh_daily", lambda conn, season, elo=True: None)
+        setattr(models, "refresh_daily", lambda conn, season, elo=True, global_models=True: None)
         self.now += RETRY_DAILY_AFTER
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.worker.daily(), [season])
@@ -924,8 +931,8 @@ class WorkerTest(unittest.TestCase):
         a_kick, b_kick = start - timedelta(hours=3), start + timedelta(hours=30)
         self.calendar(
             match("m_aaaaaa", a_kick, "finished", (2, 0)),
-            match("m_bbbbbb", b_kick, "not_started"),
-            match("m_cccccc", start + timedelta(hours=2), "postponed"),
+            match("m_bbbbbb", b_kick, "not_started", home=AWAY, away=HOME),
+            match("m_cccccc", start + timedelta(days=4), "postponed"),
         )
         counts = self.at(start)
         self.assertEqual(counts["calendar"], 9)
@@ -946,7 +953,10 @@ class WorkerTest(unittest.TestCase):
         self.api.routes["/matches/m_bbbbbb/h2h"] = {"home_wins": 0, "draws": 1, "away_wins": 0, "total_matches": 1}
         self.api.routes["/leagues/l_aaaaaa/matches"] = {
             "league": {"id": "l_aaaaaa", "name": "Ligue 1"},
-            "matches": [match("m_aaaaaa", a_kick, "finished", (2, 0)), match("m_bbbbbb", b_kick, "not_started")],
+            "matches": [
+                match("m_aaaaaa", a_kick, "finished", (2, 0)),
+                match("m_bbbbbb", b_kick, "not_started", home=AWAY, away=HOME),
+            ],
         }
         counts = self.at(start)
         self.assertEqual((counts["summary"], counts["lineups"], counts["h2h"], counts["reference"]), (1, 1, 1, 2))
@@ -981,7 +991,9 @@ class WorkerTest(unittest.TestCase):
         self.worker.lanes = ("score",)
         self.drain()
         self.assertEqual(self.watch("m_aaaaaa")[0], "corrected")
-        self.assertEqual(len(self.jobs("m_aaaaaa", state="pending")), len(DETAIL_FAMILIES))
+        # #168: pre-match h2h is already collected ('ok') and is not re-fetched on post-match score correction.
+        self.assertEqual(len(self.jobs("m_aaaaaa", state="pending")), len(DETAIL_FAMILIES) - 1)
+        self.assertEqual(self.jobs("m_aaaaaa", "h2h", "pending"), [])
         self.assertEqual(
             self.db.execute("SELECT away_score FROM core.matches WHERE id=%s", (self.mid("m_aaaaaa"),)).fetchone()[0],
             1,
@@ -1003,8 +1015,8 @@ class WorkerTest(unittest.TestCase):
         self.at(b_kick + timedelta(minutes=107))
         self.drain()
         self.assertEqual(self.watch("m_bbbbbb")[0], "final")
-        # lineups at kickoff, h2h before, two score checks, then the 12 families.
-        self.assertEqual(len(self.jobs("m_bbbbbb", state="done")), 1 + 1 + 2 + len(DETAIL_FAMILIES))
+        # lineups at kickoff, h2h before, two score checks, then the 11 remaining families (h2h already collected, #168).
+        self.assertEqual(len(self.jobs("m_bbbbbb", state="done")), 1 + 1 + 2 + (len(DETAIL_FAMILIES) - 1))
 
         # The run report carries measurements only, never names or other provider values.
         with tempfile.TemporaryDirectory() as folder:
@@ -1072,8 +1084,11 @@ class WorkerTest(unittest.TestCase):
     def test_rescheduled_and_never_final_watches(self):
         start = self.now
         e_kick = start - timedelta(hours=1)
-        self.api.routes["/matches/m_eeeeee"] = match("m_eeeeee", e_kick, "in_play")
-        self.calendar(match("m_dddddd", start + timedelta(hours=5), "postponed"), match("m_eeeeee", e_kick, "in_play"))
+        self.api.routes["/matches/m_eeeeee"] = match("m_eeeeee", e_kick, "in_play", home=AWAY, away=HOME)
+        self.calendar(
+            match("m_dddddd", start + timedelta(hours=5), "postponed"),
+            match("m_eeeeee", e_kick, "in_play", home=AWAY, away=HOME),
+        )
         self.at(start)
         self.drain()
         self.assertEqual(self.watch("m_dddddd")[0], "stopped")
@@ -1088,7 +1103,7 @@ class WorkerTest(unittest.TestCase):
         # (a run started after 23:15 UTC): an hour past the same time next day, a day's
         # read is due whatever the hour this runs at.
         new_kick = start + timedelta(days=3)
-        self.calendar(match("m_eeeeee", e_kick, "in_play"))
+        self.calendar(match("m_eeeeee", e_kick, "in_play", home=AWAY, away=HOME))
         self.calendar(match("m_dddddd", new_kick, "not_started"), day=new_kick.date())
         self.at(start + timedelta(days=1, hours=1))
         self.drain()
@@ -1106,7 +1121,10 @@ class WorkerTest(unittest.TestCase):
     def test_a_match_left_not_started_after_its_kickoff_is_asked_again_once_a_day(self):
         start = self.now
         old = start - timedelta(days=10)
-        self.calendar(match("m_gggggg", start + timedelta(days=2), "not_started"), match("m_hhhhhh", start + timedelta(days=2), "not_started"))
+        self.calendar(
+            match("m_gggggg", start + timedelta(days=2), "not_started"),
+            match("m_hhhhhh", start + timedelta(days=2), "not_started", home=AWAY, away=HOME),
+        )
         self.at(start)
         self.drain()
         # Both were to be played ten days ago and nothing follows them (the base met them after their day).
@@ -1117,7 +1135,7 @@ class WorkerTest(unittest.TestCase):
         # The provider has given the first a new date and left the second where it was.
         moved = start + timedelta(days=15)
         self.api.routes["/matches/m_gggggg"] = match("m_gggggg", moved, "not_started")
-        self.api.routes["/matches/m_hhhhhh"] = match("m_hhhhhh", old, "not_started")
+        self.api.routes["/matches/m_hhhhhh"] = match("m_hhhhhh", old, "not_started", home=AWAY, away=HOME)
         self.calendar()
         self.worker.lanes = ("score",)
         self.assertEqual(self.at(start + timedelta(minutes=1))["overdue"], 2)
@@ -1222,13 +1240,122 @@ class WorkerTest(unittest.TestCase):
             self.worker.client.fetch("/matches/m_aaaaaa/lineups")
         self.assertEqual((refused.exception.code, refused.exception.status), ("PLAN_UPGRADE_REQUIRED", 403))
 
+    def test_PL19_daily_quota_and_subscription_suspended_defer_without_burning_attempts_or_watches(self):
+        start = self.now
+        kick = start - timedelta(hours=2)
+        self.calendar(match("m_quot01", kick, "in_play"))
+        self.at(start)
+        self.drain()
+        mid = self.mid("m_quot01")
+        self.db.execute("DELETE FROM ops.fetch_jobs")
+        enqueue(self.db, "score", "summary", entity_type="match", entity_id=mid, run_after=start)
+        watch_before = self.watch("m_quot01")[0]
+
+        # 1. 429 DAILY_QUOTA_EXCEEDED defers summary job to now + Retry-After without burning attempts or stopping watch.
+        def quota_exceeded(request, timeout):
+            return (
+                429,
+                {"Retry-After": "7200", "X-Quota-Limit": "15000", "X-Quota-Remaining": "0", "X-Quota-Reset": "7200"},
+                json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED", "message": "daily quota exceeded"}}).encode(),
+            )
+
+        self.worker.client._transport = quota_exceeded
+        self.worker.lanes = ("score",)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.worker.step())
+        row = self.db.execute(
+            "SELECT state::text, attempts, run_after, last_error_code FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s",
+            (mid,),
+        ).fetchone()
+        self.assertEqual((row[0], row[1], row[3]), ("pending", 0, "DAILY_QUOTA_EXCEEDED"))
+        self.assertEqual(row[2], start + timedelta(seconds=7200))
+        self.assertEqual(self.watch("m_quot01")[0], watch_before)
+        self.assertIn("DAILY_QUOTA_EXCEEDED", out.getvalue())
+        self.assertEqual(out.getvalue().count("provider_paused=true"), 1, "emit exactly one provider_paused=true line per pause")
+        self.assertIn("release=ok", out.getvalue())
+
+        # 1b. planner.observe() MUST NOT shorten a provider-deferred run_after (P1-18).
+        planner.observe(self.db, mid, kickoff_at=kick, status="finished", now=start + timedelta(minutes=1))
+        row_after_obs = self.db.execute(
+            "SELECT run_after FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s", (mid,)
+        ).fetchone()
+        self.assertEqual(row_after_obs[0], start + timedelta(seconds=7200))
+
+        # 1c. Process-wide provider pause blocks claiming another due job until pause_until (Fable P2-5).
+        enqueue(self.db, "score", "calendar", target_date=start.date() + timedelta(days=5), run_after=start + timedelta(minutes=5))
+        self.now = start + timedelta(minutes=10)
+        self.assertIsNone(self.worker.claim_next(), "process-wide pause must block doomed claims until provider reset")
+        self.assertFalse(self.worker.step())
+        self.db.execute("DELETE FROM ops.fetch_jobs WHERE family='calendar'")
+
+        # 2. 403 SUBSCRIPTION_SUSPENDED defers by 15m without burning attempts or stopping watch, emitting billing log.
+        def suspended(request, timeout):
+            return 403, {}, json.dumps({"error": {"code": "SUBSCRIPTION_SUSPENDED", "message": "billing issue"}}).encode()
+
+        self.now = start + timedelta(seconds=7200)
+        self.worker.client._transport = suspended
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            self.assertTrue(self.worker.step())
+        row2 = self.db.execute(
+            "SELECT state::text, attempts, run_after, last_error_code FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s",
+            (mid,),
+        ).fetchone()
+        self.assertEqual((row2[0], row2[1], row2[3]), ("pending", 0, "SUBSCRIPTION_SUSPENDED"))
+        self.assertEqual(row2[2], self.now + timedelta(minutes=15))
+        self.assertEqual(self.watch("m_quot01")[0], watch_before)
+        self.assertIn("SUBSCRIPTION_SUSPENDED", out2.getvalue())
+        self.assertIn("billing_error", out2.getvalue())
+        self.assertEqual(out2.getvalue().count("provider_paused=true"), 1)
+
+        # 3. Huge or tiny Retry-After clamps cleanly to [60, 86400] without OverflowError (Fable P2-5).
+        self.now = row2[2]
+        self.worker.client._transport = lambda *_: (
+            429,
+            {"Retry-After": "9999999999999999"},
+            json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode(),
+        )
+        self.assertTrue(self.worker.step())
+        row3 = self.db.execute(
+            "SELECT run_after FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s", (mid,)
+        ).fetchone()
+        self.assertEqual(row3[0], self.now + timedelta(seconds=86400))
+
+        self.now = row3[0]
+        self.worker.client._transport = lambda *_: (
+            429,
+            {"Retry-After": "5"},
+            json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode(),
+        )
+        self.assertTrue(self.worker.step())
+        row4 = self.db.execute(
+            "SELECT run_after FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s", (mid,)
+        ).fetchone()
+        self.assertEqual(row4[0], self.now + timedelta(seconds=60))
+
+        # 4. If release() fails (lost lease token), worker logs release failure instead of claiming outcome=deferred (P1-18).
+        self.now = row4[0]
+        def steal_and_quota(request, timeout):
+            self.db.execute("UPDATE ops.fetch_jobs SET lease_token='00000000-0000-0000-0000-000000000001' WHERE family='summary' AND entity_id=%s", (mid,))
+            return 429, {"Retry-After": "300"}, json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode()
+
+        self.worker.client._transport = steal_and_quota
+        out3 = io.StringIO()
+        with contextlib.redirect_stdout(out3):
+            self.assertTrue(self.worker.step())
+        self.assertIn("outcome=release_lease_lost", out3.getvalue())
+        self.assertNotIn("outcome=deferred", out3.getvalue())
+        self.assertEqual(out3.getvalue().count("provider_paused=true"), 1, "provider_paused=true MUST still fire when release loses lease")
+        self.assertIn("release=lease_lost", out3.getvalue())
+
     def test_date_matches_without_edition_and_new_statuses(self):
         # Real /date responses name the competition but not the edition.
         start = self.now
         self.api.routes["/leagues/" + LIGUE1["id"]] = dict(LIGUE1, seasons=["2024/2025", "2025/2026"])
         self.calendar(
             match("m_iiiiii", start + timedelta(hours=4), "not_started", season=None),
-            dict(match("m_jjjjjj", start - timedelta(hours=1), "in_play", season=None), status="abandoned"),
+            dict(match("m_jjjjjj", start - timedelta(hours=1), "in_play", season=None, home=AWAY, away=HOME), status="abandoned"),
         )
         self.at(start)
         self.worker.lanes = ("score",)
@@ -1542,7 +1669,10 @@ class WorkerTest(unittest.TestCase):
     def test_bad_match_does_not_block_the_day_and_jobs_are_pruned(self):
         start = self.now
         kick = start + timedelta(hours=6)
-        self.calendar(match("m_gggggg", kick, "not_started"), match("m_kkkkkk", kick, "not_started"))
+        self.calendar(
+            match("m_gggggg", kick, "not_started"),
+            match("m_kkkkkk", kick, "not_started", home=AWAY, away=HOME),
+        )
         self.at(start)
         self.drain()
         # G already has after-match facts, K only a forecast lineup.
@@ -1555,7 +1685,7 @@ class WorkerTest(unittest.TestCase):
         self.calendar(
             match("m_gggggg", kick, "not_started", season="2024/2025"),
             match("m_hhhhhh", kick, "not_started", season="2024/2025"),
-            match("m_kkkkkk", kick, "not_started", season="2024/2025"),
+            match("m_kkkkkk", kick, "not_started", season="2024/2025", home=AWAY, away=HOME),
         )
         self.at(start + timedelta(days=1))
         self.drain()
@@ -1576,6 +1706,907 @@ class WorkerTest(unittest.TestCase):
         done = self.db.execute("SELECT count(*) FROM ops.fetch_jobs WHERE state='done'").fetchone()[0]
         self.assertGreater(done, 0)
         self.assertGreaterEqual(self.at(start + timedelta(days=16))["pruned"], done)
+
+    def test_W11_daily_once_advisory_lock_skips_when_held_and_releases_after_pass(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        with connect_local(DSN) as holder:
+            got = holder.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                (worker_mod.DAILY_LOCK_NAME,),
+            ).fetchone()[0]
+            self.assertTrue(got)
+            daily_calls = []
+            with patch.object(self.worker, "daily", side_effect=lambda **kw: daily_calls.append(True)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    outcome = worker_mod.run_daily_once(self.worker)
+            self.assertEqual(outcome, "skipped_locked")
+            self.assertEqual(daily_calls, [], "must not run daily() while advisory lock is held")
+            self.assertIn("skipped=locked", out.getvalue())
+
+        # Once holder disconnects, advisory lock is released and run_daily_once executes cleanly + unlocks.
+        ran, published = [], []
+        with patch.object(self.worker, "daily", side_effect=lambda **kw: ran.append(True)), \
+             patch.object(self.worker, "publish", side_effect=lambda **kw: published.append(kw)):
+            outcome = worker_mod.run_daily_once(self.worker)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(ran, [True])
+        self.assertEqual(published, [{"force": True}])
+        # Another session can immediately acquire the lock (proving unlock ran in finally).
+        with connect_local(DSN) as check:
+            self.assertTrue(
+                check.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                    (worker_mod.DAILY_LOCK_NAME,),
+                ).fetchone()[0]
+            )
+
+    def test_W11_daily_work_due_respects_daily_steps_backoff_and_ignores_probable_only(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        now = self.now.replace(hour=12, minute=0, second=0, microsecond=0)
+        # Fresh DB: once-per-day steps have never run, so daily_work_due reports them.
+        reasons = worker_mod.daily_work_due(self.db, self.db, now, check_sources=False)
+        self.assertIn("scope", reasons)
+
+        # Mark all once-per-day steps + award due as succeeded today; leave probable lineups untouched (stale).
+        for step in (*worker_mod.DAILY_ONCE_STEPS, "award due"):
+            self.db.execute(
+                """INSERT INTO ops.daily_steps(step, last_success_on, last_success_at, retry_at)
+                   VALUES (%s, %s, %s, NULL)
+                   ON CONFLICT (step) DO UPDATE SET last_success_on=EXCLUDED.last_success_on,
+                     last_success_at=EXCLUDED.last_success_at, retry_at=NULL""",
+                (step, now.date(), now),
+            )
+        # With probable lineups never run, daily_work_due MUST still be empty (probable stays in WorkerTask).
+        self.assertEqual(worker_mod.daily_work_due(self.db, self.db, now, check_sources=False), [])
+
+        # A failing once-per-day step in retry_at backoff must NOT trigger a launch storm.
+        self.db.execute(
+            "UPDATE ops.daily_steps SET last_success_on=NULL, last_success_at=NULL, retry_at=%s WHERE step='analyze'",
+            (now + timedelta(minutes=45),),
+        )
+        self.assertEqual(worker_mod.daily_work_due(self.db, self.db, now, check_sources=False), [])
+        # Once retry_at has elapsed, analyze becomes due again.
+        self.assertIn("analyze", worker_mod.daily_work_due(self.db, self.db, now + timedelta(minutes=50), check_sources=False))
+
+        # Award due retry backoff: if every award.due() season is in retry backoff, do not spin-launch.
+        self.db.execute("UPDATE ops.daily_steps SET last_success_on=%s, retry_at=NULL WHERE step='analyze'", (now.date(),))
+        self.db.execute("UPDATE ops.daily_steps SET last_success_on=NULL, retry_at=NULL WHERE step='award due'")
+        self.db.execute(
+            """INSERT INTO ops.daily_steps(step, retry_at) VALUES ('award 2025', %s)
+               ON CONFLICT (step) DO UPDATE SET retry_at=EXCLUDED.retry_at""",
+            (now + timedelta(minutes=30),),
+        )
+        with patch("vega.award.due", return_value=[2025]):
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, now, check_sources=False), [])
+            self.assertIn("award due", worker_mod.daily_work_due(self.db, self.db, now + timedelta(minutes=35), check_sources=False))
+
+    def test_W11_daily_work_due_detects_time_driven_round_closure_and_respects_backoff(self):
+        from vega import rounds, worker as worker_mod
+
+        kickoff = datetime(2026, 11, 20, 18, 0, tzinfo=timezone.utc)
+        # Match end = 20:00 UTC; 6h grace expires at 2026-11-21 02:00 UTC.
+        ranked_at = kickoff + timedelta(hours=3)
+        before_grace = kickoff + timedelta(hours=5)   # 23:00 UTC: open
+        after_grace = kickoff + timedelta(hours=8, minutes=1)  # 02:01 UTC next day: eligible to close!
+
+        # Seed minimal league + season + round + finished match + published player ranking.
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2026, '2026/2027') ON CONFLICT DO NOTHING")
+        comp_id = self.db.execute(
+            "INSERT INTO core.competitions(name, kind) VALUES ('W11 Test League', 'league') RETURNING id"
+        ).fetchone()[0]
+        ed_id = self.db.execute(
+            "INSERT INTO core.competition_seasons(competition_id, season_id, native_label) VALUES (%s, 2026, '2026/2027') RETURNING id",
+            (comp_id,),
+        ).fetchone()[0]
+        t1 = self.db.execute("INSERT INTO core.teams(name) VALUES ('W11 Home') RETURNING id").fetchone()[0]
+        t2 = self.db.execute("INSERT INTO core.teams(name) VALUES ('W11 Away') RETURNING id").fetchone()[0]
+        round_id = self.db.execute(
+            "INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, 'J1', 'regular') RETURNING id",
+            (ed_id,),
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, round_id, home_team_id, away_team_id,
+                                        match_date, kickoff_at, status, home_score, away_score, source)
+               VALUES (%s, 2026, %s, %s, %s, %s, %s, 'finished', 2, 1, 'pitchapi')""",
+            (ed_id, round_id, t1, t2, kickoff.date(), kickoff),
+        )
+        run_id = self.db.execute(
+            """INSERT INTO agg.power_runs(kind, season_id, method_version, status, started_at, finished_at)
+               VALUES ('players', 2026, 'v9.1', 'published', %s, %s) RETURNING id""",
+            (ranked_at, ranked_at),
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO agg.league_levels(competition_id, entry_level, level, teams, links, linked, run_id)
+               VALUES (%s, 1500, 1500, 2, 1, true, %s)""",
+            (comp_id, run_id),
+        )
+
+        # Open the round at before_grace (before 6h grace period expires).
+        closed_early = rounds.refresh(self.db, 2026, before_grace)
+        self.assertEqual(closed_early, set())
+
+        # Mark all once-per-day steps + award due succeeded on BOTH days so ONLY rounds can be due;
+        # patch out unrelated due_seasons/elo/actions/usuals/stale_rankings so we isolate time-driven rounds.
+        from unittest.mock import patch
+
+        def mark_daily_done(at):
+            for step in (*worker_mod.DAILY_ONCE_STEPS, "award due"):
+                self.db.execute(
+                    """INSERT INTO ops.daily_steps(step, last_success_on, last_success_at, retry_at)
+                       VALUES (%s, %s, %s, NULL)
+                       ON CONFLICT (step) DO UPDATE SET last_success_on=EXCLUDED.last_success_on,
+                         last_success_at=EXCLUDED.last_success_at, retry_at=NULL""",
+                    (step, at.date(), at),
+                )
+
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[]):
+            # 1. Before grace period: round is open & unchanged -> NOT due (no false launch).
+            mark_daily_done(before_grace)
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, before_grace, check_sources=False), [])
+
+            # 2. Purely elapsed time past 6h grace (zero DB mutations!) -> rounds becomes due!
+            mark_daily_done(after_grace)
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, after_grace, check_sources=False), ["rounds"])
+
+            # 3. Persisted retry_at backoff on "rounds 2026" suppresses spin-launches until expiry.
+            self.db.execute(
+                """INSERT INTO ops.daily_steps(step, retry_at) VALUES ('rounds 2026', %s)
+                   ON CONFLICT (step) DO UPDATE SET retry_at=EXCLUDED.retry_at""",
+                (after_grace + timedelta(minutes=30),),
+            )
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, after_grace, check_sources=False), [])
+            self.assertEqual(
+                worker_mod.daily_work_due(self.db, self.db, after_grace + timedelta(minutes=35), check_sources=False),
+                ["rounds"],
+            )
+
+            # 4. Once rounds.refresh() closes the round, daily_work_due returns [] again (no spin).
+            self.db.execute("DELETE FROM ops.daily_steps WHERE step = 'rounds 2026'")
+            closed_after = rounds.refresh(self.db, 2026, after_grace)
+            self.assertEqual(closed_after, {ed_id})
+            self.assertEqual(
+                worker_mod.daily_work_due(self.db, self.db, after_grace + timedelta(minutes=5), check_sources=False),
+                [],
+            )
+
+
+class W11WorkerDispatchTest(unittest.TestCase):
+    """Unit tests for W11 (#167 / VI-107): --side-work once/ecs/media/off, EcsDailyDispatcher, GC & CLI."""
+
+    def test_W11_daily_work_due_matches_stale_rankings_slice_window(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        backed_off = [2000 + i for i in range(worker_mod.STALE_RANKINGS)]
+        extra_unblocked = 2000 + worker_mod.STALE_RANKINGS
+        rows = [(step, now.date(), now, None) for step in (*worker_mod.DAILY_ONCE_STEPS, "award due")]
+        rows += [(f"ranking {s}", None, None, now + timedelta(minutes=30)) for s in backed_off]
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if "ops.daily_steps" in str(sql):
+                    return types.SimpleNamespace(fetchall=lambda: list(rows))
+                return types.SimpleNamespace(fetchall=lambda: [])
+
+        conn = FakeConn()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[*backed_off, extra_unblocked]):
+            # First STALE_RANKINGS seasons are all in backoff; season #21 outside Worker.daily()'s slice must NOT spin-launch.
+            self.assertEqual(worker_mod.daily_work_due(conn, conn, now, check_sources=False), [])
+            # Once the first STALE_RANKINGS window's backoff expires, stale_rankings becomes due.
+            self.assertIn(
+                "stale_rankings",
+                worker_mod.daily_work_due(conn, conn, now + timedelta(minutes=35), check_sources=False),
+            )
+
+    def test_W11_cli_modes_and_env_validation(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        # Invalid combinations fail fast with parser error (SystemExit 2).
+        for argv in (
+            ["--side-work", "once", "--calc-work", "process"],
+            ["--side-work", "once", "--calc-work", "only"],
+            ["--side-work", "once", "--transfermarkt", "process"],
+            ["--side-work", "once", "--lanes", "backfill"],
+            ["--side-work", "once", "--until-idle"],
+            ["--side-work", "ecs", "--lanes", "backfill"],
+            ["--side-work", "ecs", "--until-idle"],
+            ["--side-work", "ecs", "--calc-work", "only"],
+            ["--side-work", "media", "--lanes", "backfill"],
+            ["--side-work", "media", "--until-idle"],
+            ["--side-work", "media", "--calc-work", "process"],
+            ["--side-work", "media", "--calc-work", "only"],
+            ["--side-work", "media", "--transfermarkt", "process"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                worker_mod.main(argv)
+
+        # --side-work ecs fails fast with exit 2 when required VEGA_DAILY_* env vars are absent.
+        env = {"V2_DATABASE_URL": "postgresql://u:p@127.0.0.1:5432/vega_v2", "PITCHAPI_API_KEY": "pk_test_synthetic"}
+        err = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(err):
+            rc = worker_mod.main(["--side-work", "ecs"])
+        self.assertEqual(rc, 2)
+        self.assertIn("VEGA_DAILY_CLUSTER", err.getvalue())
+
+    def test_W11_side_work_once_needs_no_pitchapi_key_and_skips_calc_conn_when_locked(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        opened = []
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                class Cur:
+                    def fetchone(self_inner):
+                        if "pg_try_advisory_lock" in str(sql):
+                            return (False,)
+                        return (None,)
+
+                    def fetchall(self_inner):
+                        return []
+
+                    def __iter__(self_inner):
+                        return iter(())
+
+                return Cur()
+
+            def close(self):
+                self.closed = True
+
+        env = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened.append(d), FakeConn())[1]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = worker_mod.main(["--side-work", "once", "--calc-work", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened, [env["V2_DATABASE_URL"]], "locked --side-work once must not open calc_conn")
+        self.assertIn("skipped=locked", out.getvalue())
+
+    def test_W11_ecs_dispatcher_dedup_launch_backoff_and_metrics(self):
+        from vega import worker as worker_mod
+
+        now_mono = [1000.0]
+        now_utc = [datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)]
+        version = [10]
+        due = [["due_seasons"]]
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return types.SimpleNamespace(fetchone=lambda: (version[0],))
+
+        fake_worker = types.SimpleNamespace(
+            conn=FakeConn(),
+            calc_conn=FakeConn(),
+            clock=lambda: now_utc[0],
+            source_get=object(),
+        )
+
+        class FakeEcs:
+            def __init__(self):
+                self.list_calls = []
+                self.run_calls = []
+                self.active_by_status = {"RUNNING": [], "PENDING": []}
+                self.run_response = {"tasks": [{"taskArn": "arn:aws:ecs:us-east-2:123:task/vega-v2/abc"}], "failures": []}
+                self.raise_on_run = None
+
+            def list_tasks(self, **kw):
+                self.list_calls.append(kw)
+                return {"taskArns": list(self.active_by_status.get(kw["desiredStatus"], []))}
+
+            def run_task(self, **kw):
+                self.run_calls.append(kw)
+                if self.raise_on_run:
+                    raise self.raise_on_run
+                return self.run_response
+
+        ecs = FakeEcs()
+        disp = worker_mod.EcsDailyDispatcher(
+            cluster="vega-v2",
+            task_definition="arn:aws:ecs:us-east-2:361769570630:task-definition/vega-v2-daily:7",
+            subnets=("subnet-1", "subnet-2"),
+            security_groups=("sg-1",),
+            daily_every=300,
+            idle_max=600,
+            backoff=(60, 240),
+            clock=lambda: now_mono[0],
+            ecs_client=ecs,
+            due_check=lambda c, cc, t, check_sources=True: list(due[0]),
+        )
+        self.assertEqual(disp.family, "vega-v2-daily")
+
+        # 1. Active task (desiredStatus="RUNNING" covers PROVISIONING/PENDING/ACTIVATING/RUNNING in ECS) deduplicates in 1 call.
+        ecs.active_by_status["RUNNING"] = ["arn:aws:ecs:us-east-2:123:task/vega-v2/existing"]
+        self.assertEqual(disp.tick(fake_worker), "already_running")
+        self.assertEqual(ecs.run_calls, [])
+        self.assertEqual(ecs.list_calls, [{"cluster": "vega-v2", "family": "vega-v2-daily", "desiredStatus": "RUNNING"}])
+
+        # 2. Idle when nothing is due -> never calls ECS.
+        now_mono[0] += 300
+        version[0] += 1
+        due[0] = []
+        ecs.list_calls.clear()
+        self.assertEqual(disp.tick(fake_worker), "idle")
+        self.assertEqual(ecs.list_calls, [])
+
+        # 3. Idle throttling (#165): unchanged version & day skips check at 300s, runs at 600s with single RUNNING list_tasks call.
+        due[0] = ["due_seasons"]
+        ecs.active_by_status["RUNNING"] = []
+        now_mono[0] += 300
+        self.assertEqual(disp.tick(fake_worker), "throttled")
+        now_mono[0] += 300
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(disp.tick(fake_worker), "launched")
+        self.assertEqual(ecs.list_calls, [{"cluster": "vega-v2", "family": "vega-v2-daily", "desiredStatus": "RUNNING"}])
+        self.assertEqual(len(ecs.run_calls), 1)
+        req = ecs.run_calls[0]
+        self.assertEqual(req["cluster"], "vega-v2")
+        self.assertEqual(req["taskDefinition"], "arn:aws:ecs:us-east-2:361769570630:task-definition/vega-v2-daily:7")
+        self.assertEqual(req["launchType"], "FARGATE")
+        self.assertEqual(req["count"], 1)
+        self.assertEqual(req["startedBy"], "vega-daily")
+        self.assertEqual(
+            req["networkConfiguration"]["awsvpcConfiguration"],
+            {"subnets": ["subnet-1", "subnet-2"], "securityGroups": ["sg-1"], "assignPublicIp": "ENABLED"},
+        )
+        self.assertIn("outcome=launched", out.getvalue())
+
+        # 5. ECS failures list triggers exact exponential backoff (60s -> 120s -> 240s) without raising.
+        ecs.run_response = {"tasks": [], "failures": [{"reason": "CAPACITY"}]}
+        now_mono[0] += 300
+        version[0] += 1
+        self.assertEqual(disp.tick(fake_worker), "error")
+        now_mono[0] += 59
+        self.assertEqual(disp.tick(fake_worker), "backoff")
+        now_mono[0] += 1  # exactly 60s elapsed -> retries on schedule (does not wait 300s)
+        ecs.raise_on_run = RuntimeError("transient boto error")
+        self.assertEqual(disp.tick(fake_worker), "error")
+        now_mono[0] += 119
+        self.assertEqual(disp.tick(fake_worker), "backoff")
+        now_mono[0] += 1  # exactly 120s elapsed -> retries and resets backoff once healthy
+        ecs.raise_on_run = None
+        ecs.run_response = {"tasks": [{"taskArn": "arn:aws:ecs:us-east-2:123:task/vega-v2/recovered"}], "failures": []}
+        self.assertEqual(disp.tick(fake_worker), "launched")
+
+    def test_W11_daily_calls_gc_collect_between_seasons(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class DummyCur:
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                return (0,)
+
+            def __iter__(self):
+                return iter(())
+
+        class DummyConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return DummyCur()
+
+        client = PitchClient("pk_test_synthetic", interval=0, retries=0, transport=lambda *a: (200, {}, b"{}"), sleep=lambda _: None)
+        w = Worker(Store(DummyConn()), client, clock=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc), source_get=None)
+        w._scoped = w._archive_twins = w._analyzed = w._fetch_log_purged = w._archives = w._lineups = w._award = datetime(2026, 12, 1).date()
+        w._probable = datetime(2026, 12, 1, 11, 59, tzinfo=timezone.utc)
+        gc_calls = []
+        with patch.object(worker_mod, "due_seasons", return_value=[2025, 2024]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo"), \
+             patch("vega.power.stale_rankings", return_value=[2023]), \
+             patch("vega.power.refresh_players", return_value=10), \
+             patch("vega.models.refresh_daily"), \
+             patch("vega.inplay.refresh"), \
+             patch("vega.returns.refresh"), \
+             patch.object(worker_mod.gc, "collect", side_effect=lambda: gc_calls.append(True)):
+            w.daily()
+        self.assertGreaterEqual(len(gc_calls), 3, "gc.collect must run after each due and stale season")
+
+    def test_W11_worker_run_ecs_mode_runs_probable_and_dispatcher_and_off_mode_skips_daily(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class DummyCur:
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                return (0,)
+
+            def __iter__(self):
+                return iter(())
+
+        class DummyConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return DummyCur()
+
+        client = PitchClient("pk_test_synthetic", interval=0, retries=0, transport=lambda *a: (200, {}, b"{}"), sleep=lambda _: None)
+
+        # Case 1: daily_dispatcher set (--side-work ecs) -> ticks media_process + probable_lineups + dispatcher.tick,
+        # NEVER runs daily() or synchronous mirror() on the collector thread (W11-11).
+        events = []
+        w = Worker(Store(DummyConn()), client, clock=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc), source_get=None)
+        w.daily_dispatcher = types.SimpleNamespace(tick=lambda wk: events.append("dispatch"))
+        w.media_process = types.SimpleNamespace(tick=lambda: events.append("media_proc"))
+        loops = [0]
+
+        def stop_after_one():
+            loops[0] += 1
+            return loops[0] > 1
+
+        with patch.object(worker_mod.planner, "plan"), \
+             patch.object(w, "lineup_forecasts"), \
+             patch.object(w, "match_grades"), \
+             patch.object(w, "probable_lineups", side_effect=lambda: events.append("probable")), \
+             patch.object(w, "daily", side_effect=lambda **kw: events.append("daily")), \
+             patch.object(w, "mirror", side_effect=lambda: events.append("mirror")), \
+             patch.object(w, "publish"), \
+             patch.object(w, "step", return_value=0), \
+             patch.object(w, "calculate"):
+            w.run(stop=stop_after_one, idle_sleep=0)
+        self.assertEqual(events, ["media_proc", "probable", "dispatch"])
+        self.assertNotIn("mirror", events, "collector thread must never run synchronous mirror() in --side-work ecs mode")
+
+        # Case 2: side_enabled=False (--side-work off) -> never calls daily().
+        events.clear()
+        w2 = Worker(Store(DummyConn()), client, clock=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc), source_get=None)
+        w2.side_enabled = False
+        loops2 = [0]
+
+        def stop_after_one_2():
+            loops2[0] += 1
+            return loops2[0] > 1
+
+        with patch.object(worker_mod.planner, "plan"), \
+             patch.object(w2, "lineup_forecasts"), \
+             patch.object(w2, "match_grades"), \
+             patch.object(w2, "daily", side_effect=lambda **kw: events.append("daily")), \
+             patch.object(w2, "mirror"), \
+             patch.object(w2, "publish"), \
+             patch.object(w2, "step", return_value=0), \
+             patch.object(w2, "calculate"):
+            w2.run(stop=stop_after_one_2, idle_sleep=0)
+        self.assertEqual(events, [])
+
+    def test_W11_side_work_ecs_offloads_media_to_child_process_and_media_mode_loop(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class FakeCur:
+            def fetchone(self):
+                return (0,)
+
+            def fetchall(self):
+                return []
+
+            def __iter__(self):
+                return iter(())
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return FakeCur()
+
+            def close(self):
+                self.closed = True
+
+        # 1. --side-work ecs with V2_MEDIA_BUCKET spawns a dedicated SideProcess running --side-work media
+        #    and does NOT attach worker.media_io on the collector process.
+        spawned = []
+        captured_workers = []
+
+        class FakeSideProcess:
+            def __init__(self, command, **kw):
+                self.command = list(command)
+                self.kw = kw
+                self.process = None
+                spawned.append((self.command, self.kw))
+
+            def tick(self):
+                pass
+
+        env_ecs = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "PITCHAPI_API_KEY": "pk_test_synthetic",
+            "V2_MEDIA_BUCKET": "vega-v2-media-test",
+            "VEGA_DAILY_CLUSTER": "vega-v2",
+            "VEGA_DAILY_TASK_DEFINITION": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-daily:1",
+            "VEGA_DAILY_SUBNETS": "subnet-1",
+            "VEGA_DAILY_SECURITY_GROUPS": "sg-1",
+        }
+
+        def fake_run(self_w, **kw):
+            captured_workers.append(self_w)
+            return 0
+
+        with patch.dict(os.environ, env_ecs, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: FakeConn()), \
+             patch.object(worker_mod, "SideProcess", FakeSideProcess), \
+             patch.object(worker_mod.Worker, "run", fake_run):
+            rc = worker_mod.main(["--side-work", "ecs"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(spawned), 1)
+        cmd, kw = spawned[0]
+        self.assertEqual(kw.get("name"), "media")
+        self.assertIn("--side-work", cmd)
+        self.assertEqual(cmd[cmd.index("--side-work") + 1], "media")
+        self.assertEqual(len(captured_workers), 1)
+        self.assertIsNone(captured_workers[0].media_io, "collector must not hold media_io in --side-work ecs mode")
+        self.assertIsNotNone(captured_workers[0].media_process, "collector must supervise media SideProcess")
+
+        # 2. --side-work media requires NO PITCHAPI_API_KEY, opens ONLY collect conn (0 calc conns),
+        #    sets prefer_as_oom_victim(), attaches media_io, and runs media_loop().
+        opened = []
+        loop_workers = []
+        oom_called = []
+        env_media = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "V2_MEDIA_BUCKET": "vega-v2-media-test",
+        }
+        with patch.dict(os.environ, env_media, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened.append(d), FakeConn())[1]), \
+             patch.object(worker_mod, "prefer_as_oom_victim", side_effect=lambda: (oom_called.append(True), True)[1]), \
+             patch.object(worker_mod.media, "downloader", return_value="dl"), \
+             patch.object(worker_mod.media, "s3_writer", return_value="s3"), \
+             patch.object(worker_mod, "media_loop", side_effect=lambda w, **kw: loop_workers.append(w)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = worker_mod.main(["--side-work", "media"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened, [env_media["V2_DATABASE_URL"]], "--side-work media must NOT open calc_conn")
+        self.assertEqual(oom_called, [True])
+        self.assertEqual(len(loop_workers), 1)
+        self.assertEqual(loop_workers[0].media_io, ("dl", "s3"))
+
+        # 3. media_loop schedules mirror() every media_every seconds and raises OperationalError if DB drops.
+        now = [100.0]
+        mirrors = []
+        ticks = [0]
+
+        def fake_stop():
+            ticks[0] += 1
+            return ticks[0] > 4
+
+        fake_conn = FakeConn()
+        fake_w = types.SimpleNamespace(
+            conn=fake_conn,
+            mirror=lambda: mirrors.append(now[0]),
+        )
+        worker_mod.media_loop(
+            fake_w,
+            stop=fake_stop,
+            media_every=300,
+            sleep=lambda s: now.__setitem__(0, now[0] + 150.0),
+            clock=lambda: now[0],
+        )
+        self.assertEqual(mirrors, [100.0, 400.0])
+
+        fake_conn.closed = True
+        with self.assertRaises(psycopg.OperationalError):
+            worker_mod.media_loop(fake_w, stop=lambda: False, media_every=300, sleep=lambda _: None, clock=lambda: 0.0)
+
+    def test_TrackA_OP01_daily_once_reports_partial_error_when_any_step_fails(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class DummyCur:
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                return (True,)
+
+            def __iter__(self):
+                return iter(())
+
+        class DummyConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return DummyCur()
+
+        client = PitchClient("pk_test_synthetic", interval=0, retries=0, transport=lambda *a: (200, {}, b"{}"), sleep=lambda _: None)
+        clock_now = [datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)]
+        w = Worker(Store(DummyConn()), client, clock=lambda: clock_now[0], source_get=None)
+        w._scoped = w._archive_twins = w._analyzed = w._fetch_log_purged = w._archives = w._lineups = w._award = datetime(2026, 12, 2).date()
+        w._probable = datetime(2026, 12, 2, 11, 59, tzinfo=timezone.utc)
+
+        # 1. When an individual step inside daily() fails (e.g. elo raises), run_daily_once MUST NOT emit daily_once outcome=ok!
+        out = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=True), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo", side_effect=RuntimeError("elo boom")), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w, "publish"), \
+             contextlib.redirect_stdout(out):
+            outcome = worker_mod.run_daily_once(w, lock_held=True)
+        logs = out.getvalue()
+        self.assertEqual(outcome, "partial_error", f"step failure must not report ok; logs:\n{logs}")
+        self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs.splitlines()), f"must never emit daily_once outcome=ok on step failure:\n{logs}")
+        self.assertTrue(any("step=daily_once" in ln and "outcome=partial_error" in ln for ln in logs.splitlines()), logs)
+        self.assertIn("failed_steps=elo", logs)
+
+        # 2. Track A #216 P2-3: Run 2 five minutes later while `elo` is still in 1h retry_at backoff ->
+        #    _daily_step skips `elo` so _last_daily_errors==[], yet run_daily_once MUST still report partial_error!
+        clock_now[0] = datetime(2026, 12, 2, 12, 5, tzinfo=timezone.utc)
+        out2 = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=True), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo", side_effect=AssertionError("elo must stay skipped during backoff")), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w, "publish"), \
+             contextlib.redirect_stdout(out2):
+            outcome2 = worker_mod.run_daily_once(w, lock_held=True)
+        logs2 = out2.getvalue()
+        self.assertEqual(outcome2, "partial_error", f"active in-memory backoff must not emit ok; logs:\n{logs2}")
+        self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs2.splitlines()), logs2)
+        self.assertIn("failed_steps=elo", logs2)
+
+        # 3. Fresh DailyTask container hydrated from persisted ops.daily_steps retry_at (e.g. season 2026) ->
+        #    MUST ALSO emit partial_error (never ok) until backoff expires and succeeds!
+        class PersistedBackoffConn(DummyConn):
+            def execute(self, sql, params=None):
+                if "FROM ops.daily_steps" in str(sql):
+                    class RowsCur(DummyCur):
+                        def fetchall(self_inner):
+                            return [("season 2026", None, None, datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc))]
+                    return RowsCur()
+                return DummyCur()
+
+        w_fresh = Worker(Store(PersistedBackoffConn()), client, clock=lambda: clock_now[0], source_get=None)
+        w_fresh._scoped = w_fresh._archive_twins = w_fresh._analyzed = w_fresh._fetch_log_purged = w_fresh._archives = w_fresh._lineups = w_fresh._award = datetime(2026, 12, 2).date()
+        w_fresh._probable = datetime(2026, 12, 2, 12, 4, tzinfo=timezone.utc)
+        out3 = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[2026]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w_fresh, "publish"), \
+             contextlib.redirect_stdout(out3):
+            outcome3 = worker_mod.run_daily_once(w_fresh, lock_held=True)
+        logs3 = out3.getvalue()
+        self.assertEqual(outcome3, "partial_error", f"persisted retry_at backoff must not emit ok; logs:\n{logs3}")
+        self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs3.splitlines()), logs3)
+        self.assertIn("season 2026", logs3)
+
+        # 4. Once retry_at expires (13:00) and `elo` succeeds, run_daily_once clears backoff and emits outcome=ok!
+        clock_now[0] = datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc)
+        w._probable = datetime(2026, 12, 2, 12, 59, tzinfo=timezone.utc)
+        out4 = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=True), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo", return_value={"matches": 1}), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w, "publish"), \
+             contextlib.redirect_stdout(out4):
+            outcome4 = worker_mod.run_daily_once(w, lock_held=True)
+        logs4 = out4.getvalue()
+        self.assertEqual(outcome4, "ok", f"clean retry recovery must emit ok; logs:\n{logs4}")
+        self.assertTrue(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs4.splitlines()), logs4)
+
+        # 5. Clockless stub worker falls back to _now() cleanly without NameError (#224).
+        stub_w = types.SimpleNamespace(conn=DummyConn(), daily=lambda stop=None: None, publish=lambda force=False: None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(worker_mod.run_daily_once(stub_w, lock_held=True), "ok")
+
+    def test_TrackA_F11_calc_work_off_never_opens_calc_conn_on_backfill_or_side_off(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                class Cur:
+                    def fetchone(self_inner):
+                        return (True,) if "pg_try_advisory_lock" in str(sql) else (None,)
+
+                    def fetchall(self_inner):
+                        return []
+
+                    def __iter__(self_inner):
+                        return iter(())
+
+                return Cur()
+
+            def close(self):
+                self.closed = True
+
+        env = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "PITCHAPI_API_KEY": "pk_test_synthetic",
+        }
+        # 1. Backfill (--lanes backfill --calc-work off): MUST open ONLY collect conn, NEVER V2_CALC_DATABASE_URL.
+        opened_bf = []
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened_bf.append(d), FakeConn())[1]), \
+             patch.object(worker_mod.Worker, "run", return_value=0):
+            rc = worker_mod.main(["--lanes", "backfill", "--calc-work", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened_bf, [env["V2_DATABASE_URL"]], "F11: backfill --calc-work off must NOT open calc_conn")
+
+        # 2. Collector with --side-work off --calc-work off: MUST open ONLY collect conn, NEVER V2_CALC_DATABASE_URL.
+        opened_off = []
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened_off.append(d), FakeConn())[1]), \
+             patch.object(worker_mod.Worker, "run", return_value=0):
+            rc = worker_mod.main(["--lanes", "score", "--side-work", "off", "--calc-work", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened_off, [env["V2_DATABASE_URL"]], "F11: --side-work off --calc-work off must NOT open calc_conn")
+
+        # 3. DailyTask (--side-work once --calc-work off --transfermarkt off) when advisory lock IS acquired:
+        #    MUST still open calc_conn because daily() writes agg.* as vega_v2_calc!
+        opened_daily = []
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened_daily.append(d), FakeConn())[1]), \
+             patch.object(worker_mod, "run_daily_once", return_value="ok"):
+            rc = worker_mod.main(["--lanes", "score,details,reference", "--side-work", "once", "--calc-work", "off", "--transfermarkt", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened_daily, [env["V2_DATABASE_URL"], env["V2_CALC_DATABASE_URL"]], "unlocked DailyTask still needs calc_conn for daily() agg writes")
+
+    def test_rounds_due_holds_open_for_unlabelled_peers_and_projections_due_catches_stale_amended_rounds(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        sat = datetime(2026, 12, 5, 15, 0, tzinfo=timezone.utc)
+        sat_late = datetime(2026, 12, 5, 20, 0, tzinfo=timezone.utc)
+        sun_late = datetime(2026, 12, 6, 16, 30, tzinfo=timezone.utc)
+        sun_morning = sat_late + timedelta(hours=8, minutes=1)  # 04:01 UTC Sun
+
+        # 1. rounds_due mirrors rounds.refresh: Saturday round already open with 7 matches + 3 unlabelled Sunday peers -> NOT due!
+        match_rows = [
+            (42, 100 + i, 675804, "14", "finished", sat if i < 6 else sat_late, 2 * i + 1, 2 * i + 2)
+            for i in range(7)
+        ] + [
+            (42, 201, None, None, "not_started", sun_late - timedelta(hours=2, minutes=30), 15, 16),
+            (42, 202, None, None, "not_started", sun_late - timedelta(hours=2, minutes=30), 17, 18),
+            (42, 203, None, None, "not_started", sun_late, 19, 20),
+        ]
+        known_rows = [(42, "r675804", "open", 7, 7, 0, sat_late, "14", sat, sat_late)]
+        known_matches = [(42, "r675804", [100 + i for i in range(7)])]
+        stale_proj_seasons = []
+        daily_steps = [(step, sun_morning.date(), sun_morning, None) for step in (*worker_mod.DAILY_ONCE_STEPS, "award due")]
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                s = str(sql)
+                if "ops.daily_steps" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(daily_steps))
+                if "SELECT DISTINCT season_id FROM core.matches" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(2026,)])
+                if "FROM core.matches m" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(match_rows))
+                if "FROM agg.power_runs" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(2026, sat_late + timedelta(hours=3))])
+                if "FROM agg.league_rounds WHERE season_id" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(known_rows))
+                if "FROM agg.league_round_matches" in s:
+                    return types.SimpleNamespace(fetchall=lambda: list(known_matches))
+                if "FROM agg.season_projections" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(x,) for x in stale_proj_seasons])
+                return types.SimpleNamespace(fetchall=lambda: [])
+
+        conn = FakeConn()
+        self.assertEqual(worker_mod.rounds_due(conn, sun_morning), [])
+
+        # 2. projections_due + daily_work_due detect stale season_projections after an amended/closed round,
+        #    and honor persisted retry_at backoff on `projections 2026`.
+        stale_proj_seasons[:] = [2026]
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[]):
+            self.assertEqual(worker_mod.daily_work_due(conn, conn, sun_morning, check_sources=False), ["projections"])
+            daily_steps.append(("projections 2026", None, None, sun_morning + timedelta(minutes=30)))
+            self.assertEqual(worker_mod.daily_work_due(conn, conn, sun_morning, check_sources=False), [])
+            self.assertEqual(
+                worker_mod.daily_work_due(conn, conn, sun_morning + timedelta(minutes=35), check_sources=False),
+                ["projections"],
+            )
+
+    def test_daily_refreshes_stale_projections_without_duplicate_pass(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        now = datetime(2026, 12, 6, 23, 50, tzinfo=timezone.utc)
+
+        class DummyCur:
+            def fetchone(self):
+                return (0,)
+
+            def fetchall(self):
+                return []
+
+            def __iter__(self):
+                return iter(())
+
+        class DummyConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                s = str(sql)
+                if "SELECT DISTINCT season_id FROM core.matches" in s:
+                    return types.SimpleNamespace(fetchall=lambda: [(2026,)])
+                return DummyCur()
+
+            @contextlib.contextmanager
+            def transaction(self):
+                yield
+
+        client = types.SimpleNamespace(wait_seconds=lambda: 0.0, cooldown_seconds=lambda: 0.0)
+        w = Worker(Store(DummyConn()), client, clock=lambda: now, source_get=None)
+        w._scoped = w._archive_twins = w._analyzed = w._fetch_log_purged = w._archives = w._lineups = w._award = now.date()
+        w._probable = now
+
+        # Case A: rounds.refresh returns empty (e.g. PL R14 already amended before deploy), projections_due catches 2026.
+        calls_a = []
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch.object(worker_mod, "projections_due", return_value=[2026]), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.rounds.refresh", return_value=set()), \
+             patch("vega.forecast.refresh", side_effect=lambda _c, s: calls_a.append(s) or (10, 5)), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            w.daily()
+        self.assertEqual(calls_a, [2026])
+
+        # Case B: rounds.refresh returns {42} (newly closed or amended) AND projections_due also lists 2026 -> refresh ONCE!
+        calls_b = []
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch.object(worker_mod, "projections_due", return_value=[2026]), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.rounds.refresh", return_value={42}), \
+             patch("vega.forecast.refresh", side_effect=lambda _c, s: calls_b.append(s) or (10, 5)), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            w.daily()
+        self.assertEqual(calls_b, [2026])
 
 
 if __name__ == "__main__":

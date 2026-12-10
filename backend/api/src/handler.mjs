@@ -31,21 +31,10 @@ import { createNationRoute } from "./routes/nations.mjs";
 import { createLeagueHistoryRoute } from "./routes/league-history.mjs";
 import { createWorldCupRoute } from "./routes/worldcup.mjs";
 import { createArchiveDetailRoute } from "./routes/archive-details.mjs";
-import { compactHomePresentation } from "./home-presentation.mjs";
+import { compactHomePresentation, presentHome } from "./home-presentation.mjs";
 import { createDataVersions } from "./data-versions.mjs";
 
-/** The compact home cards (media=1), plus what the choice of « Prochains matchs »
- * reads (home-upcoming.js on the site): each offered match's editorial weight, its
- * importance v2 (weight2, VI-48) and cup flag, and every club's rank, a favourite's
- * match coming from the personal read. */
-export function presentHome(data) {
-  const out = compactHomePresentation(data);
-  if (!out || !data) return out;
-  if (Array.isArray(out.highlights))
-    out.highlights = out.highlights.map((h, i) => ({ ...h, weight: data.highlights[i]?.weight, weight2: data.highlights[i]?.weight2, europe: data.highlights[i]?.europe }));
-  if (Array.isArray(data.ranks)) out.ranks = data.ranks.map(([id, v]) => [id, { rank: v?.rank, form: v?.form }]);
-  return out;
-}
+export { presentHome };
 
 function pathOf(req) {
   try {
@@ -72,6 +61,9 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
     const request = spent.getStore(),
       started = performance.now();
     try {
+      // GH140: the statement carries its own request's count of the connections opened for it
+      // (the reader tells the request that asked, whichever request's callback opens it).
+      if (request?.opened) args = [args[0], args[1], { ...args[2], opened: request.opened }];
       return await query(...args);
     } finally {
       if (request) {
@@ -84,7 +76,7 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
   // and matchdays keep their own one-statement validators (GH137, GH137M), the standings, the cup editions and the
   // transfers their content tags (GH137A-o).
   const versioned = createDataVersions(read, { ...versions, mediaBase });
-  const routes = [createSystemRoute(read), createOpsRoute(read, { key: opsKey, clock }), createClubReadRoute(read), createPlayerReadRoute(read, { clock }), createMatchRoute(read), createMatchDetailRoute(read, { versioned }), createProfileRoute(read, { versioned }), createPlayerFormRoute(read, { versioned }), createPartitionRoute(read), createReferenceRoute(read), createDisciplineRoute(read), createPresenceRoute(read), createPerformanceRoute(read), createActorRoute(read, { clock }), createHomeReadRoute(read, clock), createHomeFavouritesRoute(read, clock), createHomeLocalRoute(read, clock), createSearchRoute(read), createArchiveRoute(read, { versioned }), createArchiveDetailRoute(read, { versioned }), createRankingRoute(read, { versioned }), createSupportRoute(read, { mediaBase, versioned }), createCupRoute(read, { versioned }), createEuropeRoute(read, { clock }), createNationRoute(read, { versioned }), createWorldCupRoute(read, { versioned }), createLeagueHistoryRoute(read)];
+  const routes = [createSystemRoute(read), createOpsRoute(read, { key: opsKey, clock }), createClubReadRoute(read, clock), createPlayerReadRoute(read, { clock }), createMatchRoute(read, { clock }), createMatchDetailRoute(read, { versioned, clock }), createProfileRoute(read, { versioned }), createPlayerFormRoute(read, { versioned }), createPartitionRoute(read), createReferenceRoute(read), createDisciplineRoute(read), createPresenceRoute(read), createPerformanceRoute(read), createActorRoute(read, { clock }), createHomeReadRoute(read, clock), createHomeFavouritesRoute(read, clock), createHomeLocalRoute(read, clock), createSearchRoute(read), createArchiveRoute(read, { versioned }), createArchiveDetailRoute(read, { versioned }), createRankingRoute(read, { versioned }), createSupportRoute(read, { mediaBase, versioned }), createCupRoute(read, { versioned }), createEuropeRoute(read, { clock }), createNationRoute(read, { versioned }), createWorldCupRoute(read, { versioned }), createLeagueHistoryRoute(read)];
   async function route(req) {
     const url = new URL(req.url),
       path = url.pathname;
@@ -112,8 +104,14 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
     }
   }
   return async function handleRequest(req) {
-    const request = { db: 0, queries: 0 },
+    const request = { db: 0, queries: 0, opens: 0, reopens: 0 },
       started = performance.now();
+    // GH140: the connections the request's statements opened, for its line only (no log, no count).
+    if (log)
+      request.opened = (first) => {
+        request.opens++;
+        if (!first) request.reopens++;
+      };
     const response = await spent.run(request, () => answer(req));
     const total = performance.now() - started;
     const ms = (value) => (Math.round(value * 10) / 10).toFixed(1);
@@ -126,9 +124,23 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
     // not answer by itself, what they cost, and how many only ask "unchanged?"
     // (`conditional`). The path alone, never the query; its route (`other` for a path no
     // route serves), which alerts.yaml's rule counts the 5xx answers by (GH204).
+    // GH140 records each connection opened for the request, including openings on retry.
     try {
       const path = pathOf(req);
-      log?.(JSON.stringify({ request: "read", path, route: request.unclaimed ? "other" : routeFamily(path), status: response.status, ms: Number(ms(total)), db: Number(ms(request.db)), queries: request.queries, conditional: req.headers.has("if-none-match") }));
+      log?.(JSON.stringify({
+        request: "read",
+        path,
+        route: request.unclaimed ? "other" : routeFamily(path),
+        status: response.status,
+        ms: Number(ms(total)),
+        db: Number(ms(request.db)),
+        queries: request.queries,
+        conditional: req.headers.has("if-none-match"),
+        connect: request.opens > 0,
+        reconnect: request.reopens > 0,
+        dbOpens: request.opens,
+        dbReopens: request.reopens,
+      }));
     } catch {
       /* a log that fails takes no answer with it */
     }

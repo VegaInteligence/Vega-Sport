@@ -1,5 +1,6 @@
 "use client";
 import { usePathname, useSearchParams } from "next/navigation";
+import { useStaticQuery } from "./useStaticRender.js";
 import React, {
   createContext,
   useCallback,
@@ -10,7 +11,6 @@ import React, {
   useState,
   useEffect,
 } from "react";
-import { loadSeason } from "../season_data.js";
 import {
   filterAppearances,
   filterMatches,
@@ -26,7 +26,6 @@ import {
   primeResource,
   cachedResource,
 } from "../services/resources.js";
-import { warmProfiles } from "../services/player-profile.js";
 import { expandManifest } from "../services/manifest-shape.js";
 import {
   filterSeasonPlayerScope,
@@ -65,15 +64,19 @@ import {
   playerReadParams,
   supportsCompactRead,
 } from "../services/compact-reads.js";
-import { directoryCSV } from "../services/player-directory.js";
+import { t as translateActive } from "../i18n/engine.js";
 import { enrichSeasonCompetitions } from "../services/competition-identity.js";
-import { clubDataTeam, loadClubSeason } from "../services/scouting-history.js";
 import { actorReadKey, actorReadParams } from "../services/actor-reads.js";
-import { prefetchPlayerPage } from "../services/player-prefetch.js";
 import {
   holdExplicitPublication,
   onPublicationChanged,
 } from "../services/publication-change.js";
+
+function clubDataTeam(params, { playerOpen = false, comparing = false } = {}) {
+  if (playerOpen || comparing || ["style", "compare"].includes(params.get("clubView"))) return null;
+  const id = params.get("id");
+  return /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "") ? id : null;
+}
 import { AsyncState, Skeleton } from "../components/UI.jsx";
 import LoadingPage from "../components/LoadingPage.jsx";
 import {
@@ -82,6 +85,9 @@ import {
   PREFERENCES_KEY,
 } from "../../../shared/competition-scope.js";
 export const FootballContext = createContext(null);
+export const FootballDataContext = createContext(null);
+export const FootballFilterContext = createContext(null);
+export const FootballUIContext = createContext(null);
 const loadedScopes = new Set();
 const PAGE_SEASONS_KEY = "statarena:page-seasons:v1";
 const EMPTY_PREFERENCES = {
@@ -130,29 +136,52 @@ const pageSeasonStore = createBrowserStateStore({
     ));
   },
 });
-const seasonPage = (path) => path.replace(/\/$/, "") || "/";
+import { publicPathname, routeEntitySegment, routeHomeSegment } from "../services/route-data.js";
+const seasonPage = (path) => publicPathname(path);
 const metricBasis = (value) =>
   value === "per90" || value === "total" ? value : "perMatch";
+const FILTER_QUERY_KEYS = ["q", "league", "minutes", "basis", "ranking", "leagues"];
+const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "smin", "from", "to", "stats"];
 const Context = FootballContext;
 export const useFootball = () => useContext(Context);
-export function FootballProvider({ children, loadData = true, initialState }) {
-  const initial = useSearchParams();
-  const pathname = usePathname() || "";
+export const useFootballData = () => useContext(FootballDataContext) || useContext(Context);
+export const useFootballFilters = () => useContext(FootballFilterContext) || useContext(Context);
+export const useFootballUI = () => useContext(FootballUIContext) || useContext(Context);
+export function FootballProvider({
+  children,
+  loadData = true,
+  initialState,
+  passthroughWhileBootstrapping = false,
+}) {
+  // On a static page, the query its HTML was made with (none) while it hydrates, then the real one (GH #439).
+  const initial = useStaticQuery(useSearchParams());
+  const rawPathname = usePathname();
+  const pathname = publicPathname(rawPathname);
+  const entitySeg = routeEntitySegment(rawPathname);
+  const homeSeg = routeHomeSegment(rawPathname);
+  const urlId = initial.get("id") || entitySeg?.id || null;
   const currentPage = seasonPage(pathname);
-  const playerDirectory = currentPage === "/joueurs" && !initial.get("id");
+  const playerDirectory = currentPage === "/joueurs" && !urlId;
   const [matchFilter, setMatchFilter] = useState("all");
+  const [allowOuterManifest, setAllowOuterManifest] = useState(!passthroughWhileBootstrapping);
+  useEffect(() => {
+    if (!allowOuterManifest) setAllowOuterManifest(true);
+  }, [allowOuterManifest]);
   const [preferences, setPreferences, preferencesLoaded] = useBrowserState(
     preferenceStore, initialState?.preferences || EMPTY_PREFERENCES,
   );
   const serverPageSeasons = useMemo(
-    () => initialState?.season ? { "/": initialState.season } : EMPTY_PAGE_SEASONS,
-    [initialState?.season],
+    () =>
+      initialState?.season
+        ? { [initialState.page || "/"]: initialState.season }
+        : EMPTY_PAGE_SEASONS,
+    [initialState?.page, initialState?.season],
   );
   const [pageSeasons, setPageSeasons, pageSeasonsLoaded] = useBrowserState(
     pageSeasonStore, serverPageSeasons,
   );
   const preferencesReady = preferencesLoaded && pageSeasonsLoaded;
-  const requestedFocus = initial.get("focus");
+  const requestedFocus = initial.get("focus") || homeSeg?.focus || null;
   const defaultPlayerScope =
     playerDirectory && !initial.get("league") && !initial.get("leagues");
   const focus =
@@ -161,28 +190,42 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       : defaultPlayerScope
         ? "europe"
         : preferences.focus;
-  function savePreferences(values) {
-    setPreferences((previous) => ({ ...previous, ...values }));
-  }
-  const season = initial.get("season") || "";
+  const savePreferences = useCallback(
+    (values) => {
+      setPreferences((previous) => ({ ...previous, ...values }));
+    },
+    [setPreferences],
+  );
+  const season = initial.get("season") || entitySeg?.season || homeSeg?.season || "";
   // Playing time and advanced filters belong to the players page: they stay
   // in the URL across pages but only narrow the data there.
   const playerScope = pathname.startsWith("/joueurs"),
     // The home page has no list filter: the navbar search navigates instead.
     homeScope = pathname === "/" || pathname === "";
-  const urlFilters = useMemo(
-    () => ({
-      query: initial.get("q") || "",
-      league: initial.get("league") || "all",
-      minutes: Number(initial.get("minutes") ?? 1),
-      basis: metricBasis(initial.get("basis")),
-      ranking: playerRankingKey(initial.get("ranking")),
-      leagues: playerLeagueIds(initial.get("leagues")),
+  // Isolate filter-relevant URL keys so local view/tab params (playerView, clubView, view, tab,
+  // forme, day, performanceCompetition, performanceSeason, etc.) never rebuild urlFilters,
+  // while keeping ADVANCED_QUERY_KEYS preserved in urlFilters so href() carries them across routes.
+  const filterSearchKey = useMemo(() => {
+    const out = new URLSearchParams();
+    for (const key of [...FILTER_QUERY_KEYS, ...ADVANCED_QUERY_KEYS]) {
+      const value = initial.get(key);
+      if (value != null) out.set(key, value);
+    }
+    return out.toString();
+  }, [initial]);
+  const urlFilters = useMemo(() => {
+    const scopedParams = new URLSearchParams(filterSearchKey);
+    return {
+      query: scopedParams.get("q") || "",
+      league: scopedParams.get("league") || "all",
+      minutes: Number(scopedParams.get("minutes") || 1),
+      basis: metricBasis(scopedParams.get("basis")),
+      ranking: playerRankingKey(scopedParams.get("ranking")),
+      leagues: playerLeagueIds(scopedParams.get("leagues")),
       match: matchFilter,
-      advanced: parseAdvanced(initial),
-    }),
-    [initial, matchFilter],
-  );
+      advanced: parseAdvanced(scopedParams),
+    };
+  }, [filterSearchKey, matchFilter]);
   const filters = useMemo(() => {
     const scoped = playerScope
       ? urlFilters
@@ -228,8 +271,10 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     [player, setPlayer] = useState(null),
     [comparing, setComparing] = useState(false),
     [notice, setNotice] = useState("");
-  const currentManifest = useResource("manifest", ({ signal } = {}) =>
-    json("/api/dashboard/manifest", { signal }),
+  const currentManifest = useResource(
+    "manifest",
+    ({ signal } = {}) => json("/api/dashboard/manifest", { signal }),
+    allowOuterManifest,
   );
   const requestedVersion = initial.get("v");
   const pinnedManifest = useResource(
@@ -239,7 +284,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         `/api/dashboard/manifest?v=${encodeURIComponent(requestedVersion)}`,
         { signal },
       ),
-    Boolean(requestedVersion),
+    Boolean(requestedVersion) && allowOuterManifest,
   );
   const receivedManifest = requestedVersion ? pinnedManifest : currentManifest;
   // The pages read each league's entry with its competition (manifest-shape.js).
@@ -250,6 +295,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         : receivedManifest,
     [receivedManifest],
   );
+  const isAwsRelational = manifest.value?.storage === "aws-relational";
   const readConnection = ({ signal } = {}) =>
     json("/api/status", { signal })
       .then((value) => value.configured === true)
@@ -257,9 +303,13 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         if (error.name === "AbortError") throw error;
         return false;
       });
-  // Start connectivity beside the manifest. Creating a client for a new route
-  // must not add another status round trip before its own requests can start.
-  const connection = useResource("status:api", readConnection);
+  // When manifest.storage === "aws-relational", connectivity is already proven by the manifest
+  // itself: skip the /api/status waterfall gate and keep FootballDataClient stable.
+  const connection = useResource(
+    "status:api",
+    readConnection,
+    Boolean(manifest.value) && !isAwsRelational,
+  );
   const catalogueManifest = manifest.value;
   // Background refresh never unpins an explicitly requested representation.
   const refreshCurrentManifest = currentManifest.revalidate;
@@ -293,10 +343,45 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     : validSeason(pageSeasons[currentPage])
       ? pageSeasons[currentPage]
       : manifest.value?.defaultSeason;
+  // OPT-5A: Hydrate the full manifest in the background when SSR seeded a slim projection.
+  // Urgent when switching away from the active season or entering /clubs or /competitions;
+  // deferred to browser idle otherwise (and suppressed under ?acceptance=1).
+  const slimHydratedRef = useRef(null);
+  useEffect(() => {
+    const raw = currentManifest.value;
+    if (!raw?._slim || requestedVersion) return undefined;
+    if (slimHydratedRef.current === raw) return undefined;
+    const urgent = Boolean(
+      (chosen && raw._slimSeason && chosen !== raw._slimSeason) ||
+        pathname.startsWith("/clubs") ||
+        pathname.startsWith("/competitions"),
+    );
+    const run = () => {
+      if (slimHydratedRef.current === raw) return;
+      slimHydratedRef.current = raw;
+      void Promise.resolve(refreshManifest()).catch(() => {});
+    };
+    if (urgent) {
+      run();
+      return undefined;
+    }
+    if (
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("acceptance") === "1"
+    ) {
+      return undefined;
+    }
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(run, { timeout: 2500 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = setTimeout(run, 1500);
+    return () => clearTimeout(timer);
+  }, [currentManifest.value, chosen, pathname, requestedVersion, refreshManifest]);
   // A competition filter only narrows the download when the whole scope has
   // not been loaded yet (deep link). Once it has, the filter runs in memory:
   // no second download, no re-merge, no loading screen.
-  const actorId = initial.get("id");
+  const actorId = urlId;
   const clubDetail = pathname.startsWith("/clubs") && Boolean(actorId);
   const playerDetail = playerScope && Boolean(actorId);
   const clubTeam =
@@ -318,13 +403,13 @@ export function FootballProvider({ children, loadData = true, initialState }) {
   useEffect(() => {
     if (!actorId || !actorGeneration) return;
     const quiet = (start) => start().catch(() => {});
-    if (/^\/joueurs\/?$/.test(pathname) && /^p_[A-Za-z0-9]{6}$/.test(actorId))
+    if (/^\/joueurs\/?$/.test(pathname) && /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId))
       quiet(() =>
         import("../components/PlayerSeasonProfile.jsx").then((profile) =>
           profile.preloadProfileParts?.(),
         ),
       );
-    if (clubDetail && /^t_[A-Za-z0-9]{6}$/.test(actorId)) {
+    if (clubDetail && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId)) {
       quiet(() => import("../components/ClubScoutProfile.jsx"));
       quiet(() =>
         import("../services/club-scout.js").then((scout) =>
@@ -343,7 +428,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
   const pagedMatches = pagedMatchList(
     manifest.value,
     pathname,
-    initial.get("id"),
+    urlId,
   );
   const compactKind = homeScope
       ? "home"
@@ -405,7 +490,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
   // actual competition membership. A changed intent never inherits stale data.
   const dataIntent = JSON.stringify([
     pathname,
-    initial.get("id"),
+    urlId,
     requestedVersion,
     chosen,
     dataFocus,
@@ -438,7 +523,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       loadData &&
       dataFocus === "all" &&
       (pathname.startsWith("/clubs") || filters.league === "all") &&
-      !initial.get("id") &&
+      !urlId &&
       !loadedScopes.has(scopeKey),
     fullKey = `season:${chosen}:${dataFocus}:${scopeVersion}:all:full`;
   const seasonKey = compactMode
@@ -454,8 +539,8 @@ export function FootballProvider({ children, loadData = true, initialState }) {
           : `season:${chosen}:${loadData ? `${dataFocus}:${leagueOnly ? versions.league : scopeVersion}:${leagueOnly ? filters.league : "all"}:full` : `catalog:${scopeVersion}`}`;
   const detailId =
     /^\/matchs\/?$/.test(pathname) &&
-    /^m_[A-Za-z0-9]{6}$/.test(initial.get("id") || "")
-      ? initial.get("id")
+    /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(urlId || "")
+      ? urlId
       : null;
   // Reuse the scope that exists on entering this match. Later intent loads must not
   // replace the rendered match, recreate its client, or discard the active tab.
@@ -507,23 +592,27 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     if (compactMode) return Promise.resolve(emptySeason);
     if (pagedMatches) return Promise.resolve(emptySeason);
     if (clubTeam)
-      return loadClubSeason(manifest.value, clubTeam, chosen, fetch, {
-        signal,
-      });
-    return loadSeason(
-      manifest.value,
-      chosen,
-      fetch,
-      leagueOnly
-        ? new Set(
-            dataFocus !== "europe" || EUROPE_FOCUS_IDS.has(filters.league)
-              ? [filters.league]
-              : [],
-          )
-        : dataFocus === "europe" || progressive
-          ? EUROPE_FOCUS_IDS
-          : null,
-      { signal },
+      return import("../services/scouting-history.js").then(({ loadClubSeason }) =>
+        loadClubSeason(manifest.value, clubTeam, chosen, fetch, {
+          signal,
+        }),
+      );
+    return import("../season_data.js").then(({ loadSeason }) =>
+      loadSeason(
+        manifest.value,
+        chosen,
+        fetch,
+        leagueOnly
+          ? new Set(
+              dataFocus !== "europe" || EUROPE_FOCUS_IDS.has(filters.league)
+                ? [filters.league]
+                : [],
+            )
+          : dataFocus === "europe" || progressive
+            ? EUROPE_FOCUS_IDS
+            : null,
+        { signal },
+      ),
     );
   }
   const dataset = useResource(
@@ -557,7 +646,18 @@ export function FootballProvider({ children, loadData = true, initialState }) {
   const prefetchManifest = manifest.value;
   useEffect(() => {
     if (!prefetchedPlayer || !prefetchManifest || !chosen) return undefined;
-    return prefetchPlayerPage({ manifest: prefetchManifest, season: chosen }, prefetchedPlayer);
+    let cancelled = false;
+    let release = null;
+    void import("../services/player-prefetch.js")
+      .then(({ prefetchPlayerPage }) => {
+        if (cancelled) return;
+        release = prefetchPlayerPage({ manifest: prefetchManifest, season: chosen }, prefetchedPlayer);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      release?.();
+    };
     // The manifest's publication, not its object: a re-read of the same publication keeps the reads held.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefetchedPlayer, prefetchManifest?.publicationVersion, chosen]);
@@ -568,7 +668,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     // keeps the page on screen (selectSeasonSnapshot).
     page: JSON.stringify([
       pathname,
-      initial.get("id"),
+      urlId,
       requestedVersion,
       dataFocus,
       clubTeam,
@@ -603,9 +703,14 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     currentSnapshot.scope,
     manifest.value,
   ]);
+  const instantEmptySeason = Boolean(
+    emptySeason && (!loadData || pagedMatches || (compactMode && !compactActor)),
+  );
   const displayedDataset = displayedSnapshot.retained
     ? { ...dataset, value: displayedSnapshot.data, loading: false, error: null }
-    : dataset;
+    : !dataset.value && !dataset.error && instantEmptySeason
+      ? { ...dataset, value: emptySeason, loading: false, error: null }
+      : dataset;
   const displayedManifest = displayedSnapshot.manifest;
   const refreshing =
     (displayedSnapshot.retained && dataset.loading) || dataset.refreshing;
@@ -682,9 +787,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     };
   }, [manifest.value, chosen, dataFocus, filters, selectedMatch, initial]);
   const unavailablePerformance = () =>
-    new Error(
-      "Les performances de cette compétition ne sont pas disponibles pour cette saison.",
-    );
+    new Error(translateActive("errors.perfCompUnavailable"));
   const compactPerformanceAvailable = supportsCompactRead(
       manifest.value,
       "performance",
@@ -725,7 +828,9 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       const target = performanceContext.season;
       if (!target) throw unavailablePerformance();
       const targetScope = () =>
-        loadSeason(manifest.value, target, fetch, new Set([match.leagueId]));
+        import("../season_data.js").then(({ loadSeason }) =>
+          loadSeason(manifest.value, target, fetch, new Set([match.leagueId])),
+        );
       if (performanceContext.matchOnly) return targetScope();
       const scope = await primeResource(seasonKey, loadScope);
       if (!scope.competitions.some((c) => c.id === match.leagueId))
@@ -760,10 +865,12 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     if (!progressive || !data) return;
     let active = true;
     primeResource(fullKey, () =>
-      loadSeason(manifest.value, chosen, fetch, null).then((value) => {
-        loadedScopes.add(scopeKey);
-        return value;
-      }),
+      import("../season_data.js").then(({ loadSeason }) =>
+        loadSeason(manifest.value, chosen, fetch, null).then((value) => {
+          loadedScopes.add(scopeKey);
+          return value;
+        }),
+      ),
     )
       .then(() => active && settle((n) => n + 1))
       .catch(() => {});
@@ -772,15 +879,13 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     };
   }, [progressive, data, fullKey]);
   const clientManifest = displayedManifest;
-  const relationalConnection = data?.meta?.storage === "aws-relational";
-  const connectionValue = relationalConnection ? connection.value : undefined;
+  const relationalConnection =
+    isAwsRelational || data?.meta?.storage === "aws-relational";
+  const connectionValue = relationalConnection ? true : connection.value;
   const client = useMemo(
     () => {
       if (!data) return null;
       const next = new FootballDataClient({ data, manifest: clientManifest });
-      // Relational routes already own one shared connectivity resource. A
-      // newly mounted client needs its state, not a new status:<sequence> job
-      // whose loader only reads that same fresh value again.
       if (typeof connectionValue === "boolean") {
         next.configured = connectionValue;
         next.statusKnown = true;
@@ -794,15 +899,15 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     async () => {
       client.configured = await primeResource("status:api", readConnection);
       client.statusKnown = true;
-      // The relational manifest already has the catalogue. Fetching all
-      // provider leagues again only delays competitions and match views.
       if (loadData && data.meta?.storage !== "aws-relational")
         await client.init();
       return client.configured;
     },
     Boolean(client) && !relationalConnection,
   );
-  const status = relationalConnection ? connection : clientStatus;
+  const status = relationalConnection
+    ? { value: true, loading: false }
+    : clientStatus;
   const seasonCompetitions = useMemo(() => {
     const season = catalogueManifest?.seasons.find(
       (item) => item.id === chosen,
@@ -845,10 +950,12 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     if (fullSeason && data && !displayedSnapshot.retained)
       return Promise.resolve(data);
     return primeResource(searchDataKey, () =>
-      loadSeason(manifest.value, chosen, fetch, null).then((value) => {
-        loadedScopes.add(`${chosen}:all:${versions.all}`);
-        return value;
-      }),
+      import("../season_data.js").then(({ loadSeason }) =>
+        loadSeason(manifest.value, chosen, fetch, null).then((value) => {
+          loadedScopes.add(`${chosen}:all:${versions.all}`);
+          return value;
+        }),
+      ),
     );
   }
   const competitions = useMemo(
@@ -952,10 +1059,17 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     return get;
   }, [performanceData]);
   useEffect(() => {
-    if (!loadData || !data || deferSeason) return;
+    if (!loadData || !data || deferSeason || (!player && !selectedPerformances.length)) return;
     // The performance card's peers: the read's finished appearances (VI-23 stage 7, §16.1).
-    const cancelProfiles = warmProfiles(finishedReadAppearances(data)),
-      idle =
+    let cancelled = false;
+    let cancelProfiles = () => {};
+    void import("../services/player-profile.js")
+      .then(({ warmProfiles }) => {
+        if (cancelled) return;
+        cancelProfiles = warmProfiles(finishedReadAppearances(data));
+      })
+      .catch(() => {});
+    const idle =
         window.requestIdleCallback ||
         ((callback) =>
           setTimeout(() => callback({ timeRemaining: () => 8 }), 50)),
@@ -963,6 +1077,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     let handle;
     const step = (deadline) => {
       if (
+        !cancelled &&
         !appearanceIndex.fill(
           Math.max(4, Math.min(12, deadline.timeRemaining())),
         )
@@ -971,10 +1086,11 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     };
     handle = idle(step, { timeout: 2000 });
     return () => {
+      cancelled = true;
       cancelProfiles();
       cancelIdle(handle);
     };
-  }, [data, loadData, appearanceIndex]);
+  }, [data, loadData, deferSeason, appearanceIndex, player, selectedPerformances.length]);
   function changeSeason(value) {
     updateQuery({
       season: value,
@@ -1015,7 +1131,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
   };
   // Site navigation restores the destination page's selection. Links to a
   // specific match, player or club keep using href with their source context.
-  const navigationHref = (page) => {
+  const navigationHref = (page, params = {}) => {
     const destination = seasonPage(page);
     const saved =
       destination === currentPage ? chosen : pageSeasons[destination];
@@ -1032,6 +1148,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
             q: "",
           }
         : {}),
+      ...params,
     });
   };
   function changeFocus(next) {
@@ -1076,7 +1193,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         ? list.filter((x) => x !== id)
         : list.length < 3
           ? [...list, id]
-          : (setNotice("La comparaison est limitée à3 performances."), list),
+          : (setNotice(translateActive("errors.compareMax3")), list),
     );
   }
   async function exportRows(mode = "total", selectedRows) {
@@ -1104,13 +1221,14 @@ export function FootballProvider({ children, loadData = true, initialState }) {
           ),
           result = await readCompactPages("players", params),
           allPlayers = result.pages.flatMap((page) => page.players);
+        const { directoryCSV } = await import("../services/player-directory.js");
         download(
-          "statarena-joueurs.csv",
+          translateActive("csv.playersFilename"),
           directoryCSV(allPlayers, mode),
           "text/csv;charset=utf-8",
         );
       } catch (error) {
-        setNotice(`Export indisponible : ${error.message}`);
+        setNotice(translateActive("csv.exportUnavailable", { message: error.message }));
       }
       return;
     }
@@ -1136,7 +1254,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       "goalsPrevented",
     ];
     download(
-      "statarena-performances.csv",
+      translateActive("csv.performancesFilename"),
       csvString(
         fields,
         selectedRows.map((r) =>
@@ -1163,6 +1281,8 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       "text/csv;charset=utf-8",
     );
   }
+  const urlSeason = initial.get("season") || "";
+  const defaultSeason = manifest.value?.defaultSeason || "";
   useEffect(() => {
     if (!preferencesReady || !chosen) return;
     setPageSeasons((previous) =>
@@ -1170,98 +1290,254 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         ? previous
         : { ...previous, [currentPage]: chosen },
     );
-    if (initial.get("season") !== chosen) updateQuery({ season: chosen });
-  }, [preferencesReady, chosen, initial, currentPage]);
-  const value = {
-    data,
-    compactMode,
-    compactKind,
-    actorScope,
-    pagedMatches,
-    refreshManifest,
-    refreshing: Boolean(refreshing),
-    refreshError,
-    focus,
-    changeFocus,
-    competitions,
-    catalog,
-    allCatalog,
-    allCompetitions: seasonCompetitions,
-    searchData,
-    searchDataKey,
-    preferences,
-    preferencesReady,
-    savePreferences,
-    manifest: displayedManifest,
-    season: chosen,
-    changeSeason,
-    filters,
-    setFilters,
-    rows,
-    get seasonPlayerScope() {
-      return seasonPlayerScope();
-    },
-    get matches() {
-      return matchList();
-    },
-    partial: progressive && Boolean(data),
-    client,
-    configured: status.value === true,
-    statusKnown: !status.loading,
-    href,
-    navigationHref,
-    comparison,
-    get comparisonRows() {
-      return selectedPerformances.map(
-        (row) => appearanceIndex().get(row.id) || row,
-      );
-    },
-    setComparison,
-    toggle,
-    performanceData,
-    compactPerformanceAvailable,
-    performanceSummary: compactPerformance ? performanceSummary : null,
-    deferredPerformance: compactPerformance
-      ? performanceSummary
-      : perfIntent
-        ? perf
-        : detailPlayer
-          ? { loading: false }
-          : null,
-    get byAppearance() {
-      return appearanceIndex();
-    },
-    player,
-    setPlayer,
-    comparing,
-    setComparing,
-    notice,
-    setNotice,
-    exportRows,
-  };
+    // Avoid mount replaceState storm when URL omits ?season= and chosen is already the default season.
+    if (urlSeason !== chosen && (urlSeason !== "" || chosen !== defaultSeason)) {
+      updateQuery({ season: chosen });
+    }
+  }, [preferencesReady, chosen, urlSeason, defaultSeason, currentPage]);
+  const dataValue = useMemo(
+    () => ({
+      data,
+      entityId: urlId,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      refreshManifest,
+      setPlayer,
+      focus,
+      changeFocus,
+      competitions,
+      catalog,
+      allCatalog,
+      allCompetitions: seasonCompetitions,
+      searchData,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      manifest: displayedManifest,
+      season: chosen,
+      changeSeason,
+      get seasonPlayerScope() {
+        return seasonPlayerScope();
+      },
+      partial: progressive && Boolean(data),
+      client,
+      configured: status.value === true,
+      statusKnown: !status.loading,
+      href,
+      navigationHref,
+      performanceData,
+      compactPerformanceAvailable,
+      performanceSummary: compactPerformance ? performanceSummary : null,
+      deferredPerformance: compactPerformance
+        ? performanceSummary
+        : perfIntent
+          ? perf
+          : detailPlayer
+            ? { loading: false }
+            : null,
+      get byAppearance() {
+        return appearanceIndex();
+      },
+      exportRows,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      data,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      refreshManifest,
+      setPlayer,
+      focus,
+      competitions,
+      catalog,
+      allCatalog,
+      seasonCompetitions,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      displayedManifest,
+      chosen,
+      seasonPlayerScope,
+      progressive,
+      client,
+      status.value,
+      status.loading,
+      appearanceIndex,
+      performanceData,
+      compactPerformanceAvailable,
+      compactPerformance,
+      performanceSummary,
+      perfIntent,
+      perf,
+      detailPlayer,
+      pageSeasons,
+      currentPage,
+      urlId,
+    ],
+  );
+  const filterValue = useMemo(
+    () => ({
+      filters,
+      setFilters,
+      rows,
+      get matches() {
+        return matchList();
+      },
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filters, rows, matchList],
+  );
+  const uiValue = useMemo(
+    () => ({
+      refreshManifest,
+      refreshing: Boolean(refreshing),
+      refreshError,
+      comparison,
+      get comparisonRows() {
+        return selectedPerformances.map(
+          (row) => appearanceIndex().get(row.id) || row,
+        );
+      },
+      setComparison,
+      toggle,
+      player,
+      setPlayer,
+      comparing,
+      setComparing,
+      notice,
+      setNotice,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      refreshManifest,
+      refreshing,
+      refreshError,
+      selectedPerformances,
+      appearanceIndex,
+      player,
+      comparing,
+      notice,
+    ],
+  );
+  const value = useMemo(
+    () => ({
+      data,
+      entityId: urlId,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      refreshManifest,
+      refreshing: Boolean(refreshing),
+      refreshError,
+      focus,
+      changeFocus,
+      competitions,
+      catalog,
+      allCatalog,
+      allCompetitions: seasonCompetitions,
+      searchData,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      manifest: displayedManifest,
+      season: chosen,
+      changeSeason,
+      filters,
+      setFilters,
+      rows,
+      get seasonPlayerScope() {
+        return seasonPlayerScope();
+      },
+      get matches() {
+        return matchList();
+      },
+      partial: progressive && Boolean(data),
+      client,
+      configured: status.value === true,
+      statusKnown: !status.loading,
+      href,
+      navigationHref,
+      comparison,
+      get comparisonRows() {
+        return selectedPerformances.map(
+          (row) => appearanceIndex().get(row.id) || row,
+        );
+      },
+      setComparison,
+      toggle,
+      performanceData,
+      compactPerformanceAvailable,
+      performanceSummary: compactPerformance ? performanceSummary : null,
+      deferredPerformance: compactPerformance
+        ? performanceSummary
+        : perfIntent
+          ? perf
+          : detailPlayer
+            ? { loading: false }
+            : null,
+      get byAppearance() {
+        return appearanceIndex();
+      },
+      player,
+      setPlayer,
+      comparing,
+      setComparing,
+      notice,
+      setNotice,
+      exportRows,
+    }),
+    // Memoized on meaningful state slices so local view/tab searchParams do not cascade full-tree renders.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dataValue, filterValue, uiValue],
+  );
+  if (passthroughWhileBootstrapping && !manifest.value && !manifest.error) {
+    return (
+      <FootballDataContext.Provider value={dataValue}>
+        <FootballFilterContext.Provider value={filterValue}>
+          <FootballUIContext.Provider value={uiValue}>
+            <Context.Provider value={value}>{children}</Context.Provider>
+          </FootballUIContext.Provider>
+        </FootballFilterContext.Provider>
+      </FootballDataContext.Provider>
+    );
+  }
   return (
-    <Context.Provider value={value}>
-      <AsyncState
-        resource={manifest}
-        loading={<LoadingPage href={navigationHref} />}
-      >
-        {() => (
-          <AsyncState
-            resource={deferSeason ? { value: data } : displayedDataset}
-            loading={<LoadingPage href={navigationHref} />}
-          >
-            {(value) =>
-              value ? (
-                <>
-                  {children}
-                </>
-              ) : (
-                <Skeleton label="Chargement de la saison…" />
-              )
-            }
-          </AsyncState>
-        )}
-      </AsyncState>
-    </Context.Provider>
+    <FootballDataContext.Provider value={dataValue}>
+      <FootballFilterContext.Provider value={filterValue}>
+        <FootballUIContext.Provider value={uiValue}>
+          <Context.Provider value={value}>
+            <AsyncState
+              resource={manifest}
+              loading={<LoadingPage href={navigationHref} />}
+            >
+              {() => (
+                <AsyncState
+                  resource={deferSeason ? { value: data } : displayedDataset}
+                  loading={<LoadingPage href={navigationHref} />}
+                >
+                  {(value) =>
+                    value ? (
+                      <>
+                        {children}
+                      </>
+                    ) : (
+                      <Skeleton label={translateActive("ui.loadingSeason")} />
+                    )
+                  }
+                </AsyncState>
+              )}
+            </AsyncState>
+          </Context.Provider>
+        </FootballUIContext.Provider>
+      </FootballFilterContext.Provider>
+    </FootballDataContext.Provider>
   );
 }

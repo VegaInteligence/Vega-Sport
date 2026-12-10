@@ -220,10 +220,10 @@
 /* ------------------------------------------------------ floating identity */
 .floating {
   position: fixed;
-  top: var(--header-h);
+  top: var(--nav-bottom, var(--header-h));
   right: 0;
   left: 0;
-  z-index: 35;
+  z-index: 26;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -237,7 +237,8 @@
   transform: translateY(-120%);
   transition:
     transform 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
-    opacity 180ms;
+    opacity 180ms,
+    top 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .floating[data-visible="true"] {
   opacity: 1;
@@ -310,6 +311,7 @@
 /* ----------------------------------------------------------- stats avancées */
 .advanced {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
   margin-bottom: 28px;
@@ -322,7 +324,7 @@
   padding: 0 0 12px;
   border: 0;
   border-bottom: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .control {
@@ -330,10 +332,6 @@
   gap: 5px;
   color: var(--muted);
   font-size: var(--text-xs);
-}
-.control select {
-  min-height: 30px;
-  font-size: var(--text-sm);
 }
 .control strong {
   display: flex;
@@ -406,7 +404,7 @@
   min-width: 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .panelTitle {
@@ -560,7 +558,7 @@
   padding: 10px 12px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .pillarHead strong {
@@ -582,7 +580,7 @@
   padding: 10px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .tile > span {
@@ -705,13 +703,13 @@
 }
 .kpis {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 1px;
   overflow: hidden;
   border: 0;
   /* Its top line only: the block after it brings the next one. */
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--border);
 }
 .kpi {
@@ -767,7 +765,7 @@
   padding: 16px 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   --mq-gap: var(--bg);
 }
@@ -835,70 +833,113 @@
   font-size: var(--text-xs);
   line-height: 1.5;
 }
-.marketHeading {
+/* Peer historical evolution cards in « Carrière et marché »: equal 50/50 split, one --veil
+   surface, and two shared rows (heading · plot) through a subgrid, so the two headings'
+   rules and the two plots line up even when one subtitle wraps and the other does not. */
+.careerCharts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto auto;
+  column-gap: 16px;
+  row-gap: 0;
+}
+.evolutionCard {
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  align-content: start;
+  min-width: 0;
+  padding: 20px 24px;
+  border-radius: 22px;
+  background: var(--veil);
+  --mq-gap: var(--veil);
+}
+.evolutionHead {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  margin-bottom: 10px;
+  gap: 12px 16px;
+  min-width: 0;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
 }
-.marketHeading h2 {
+.evolutionTitleGroup {
+  min-width: 0;
+}
+.evolutionTitleGroup h2 {
   margin: 0 0 3px;
   color: var(--ink-strong);
   font-size: 16px;
-  font-weight: 650;
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.25;
 }
-.marketLatest {
-  margin-left: auto;
+.evolutionLatest {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+  flex: none;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.marketLatest strong {
-  color: var(--accent);
+.evolutionLatest strong {
+  color: var(--ink-strong);
   font-size: 22px;
   font-weight: 650;
-  line-height: 1.15;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
 }
-@media (max-width: 560px) {
-  .marketPlot {
-    --mq-axis-size: 15px;
+.evolutionPlot {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-width: 0;
+  container-type: inline-size;
+}
+/* Loading, one season or no valuation: the message sits in a frame of the chart's own
+   shape (600 × 220), so the peer card beside it keeps its height and nothing jumps when
+   the curve arrives. */
+.evolutionEmpty {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 600 / 220;
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: 14px;
+  text-align: center;
+}
+.evolutionEmpty > * {
+  width: 100%;
+  max-width: 34ch;
+}
+/* Both charts are drawn 600 units wide: on a narrow card their axis text would shrink
+   below a readable size with the drawing, so it is enlarged in the drawing's units. */
+@container (max-width: 560px) {
+  .evolutionPlot svg {
+    --mq-axis-size: 14px;
   }
 }
-.marketClubs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 12px 0 0;
-  padding: 10px 0 0;
-  border-top: 1px solid var(--border);
-  list-style: none;
+@container (max-width: 420px) {
+  .evolutionPlot svg {
+    --mq-axis-size: 16px;
+  }
 }
-.marketClubs li {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  line-height: 1.3;
+@media (max-width: 1050px) {
+  .careerCharts {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    row-gap: 16px;
+  }
+  .evolutionCard {
+    grid-row: auto;
+    grid-template-rows: none;
+  }
 }
-/* The move whose badge is pointed at on the curve. */
-.marketClubs li.marketClubActive {
-  border-color: var(--accent);
-}
-.marketClubs strong,
-.marketClubs small {
-  display: block;
-  overflow-wrap: anywhere;
-}
-.marketClubs small {
-  margin-top: 1px;
-  color: var(--muted);
-  font-size: var(--text-2xs);
-  font-variant-numeric: tabular-nums;
+@media (max-width: 640px) {
+  .evolutionCard {
+    padding: 16px;
+  }
 }
 .marketClubCrest {
   flex: 0 0 var(--media-20);
@@ -1033,6 +1074,14 @@
   .kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  /* The phone's key figures: 20px (GH #422). */
+  .kpi {
+    gap: 2px;
+    padding: 10px 12px;
+  }
+  .kpi strong {
+    font-size: 20px;
+  }
   .grid4 {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1044,7 +1093,7 @@
   overflow: hidden;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
 }
 .tableCard :global(.data-table) {
@@ -1099,7 +1148,7 @@ p.similarIntro {
   padding: 14px 0;
   border: 0;
   border-top: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   --mq-gap: var(--bg);
 }
@@ -1193,7 +1242,7 @@ p.similarIntro {
   padding: 10px 12px;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 0;
   background: none;
 }
 .slot strong {
@@ -1228,18 +1277,6 @@ p.similarIntro {
 }
 .quickPicks button:hover {
   background: var(--surface-hover);
-}
-
-/* « Contexte d'équipe » on the whole width: its four axes two by two. */
-.teamSpectrum > :first-child {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 32px;
-}
-@media (max-width: 760px) {
-  .teamSpectrum > :first-child {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 /* « Profil de jeu » beside « Forme récente »: its lines spread over the card's height. */
@@ -1308,7 +1345,7 @@ p.similarIntro {
 }
 .indexRow {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   text-align: center;
 }
@@ -1465,7 +1502,7 @@ p.similarIntro {
   border: 0;
   /* Its top line only: the block after it brings the next one. */
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: var(--border);
 }
 .kpiStrip > div {
@@ -1653,7 +1690,11 @@ p.similarIntro {
   height: 4px;
   margin-left: 8px;
   vertical-align: middle;
-  background: linear-gradient(90deg, var(--tone) var(--w), var(--border) var(--w));
+  background: linear-gradient(
+    90deg,
+    var(--tone) var(--w),
+    var(--border) var(--w)
+  );
 }
 
 /* ------------------------------------------------ the head and the tiles (§ 87, piste B: no identity column) */
@@ -1761,33 +1802,57 @@ p.similarIntro {
   border-radius: 14px;
   background: var(--pill-track);
 }
-.tiles {
+.scoutTiles {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: stretch;
   gap: 12px;
 }
-.tile {
-  display: grid;
-  align-content: start;
+.scoutTile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   min-width: 0;
   padding: 14px 16px;
   border-radius: 22px;
   background: var(--veil);
   --mq-gap: var(--veil);
 }
-.tile .indexRow {
+.scoutTile .railTitle {
   margin: 0;
 }
+.scoutTileBody {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+}
+.scoutTile .indexRow {
+  margin: 0;
+}
+.scoutTile .indexRow strong {
+  white-space: nowrap;
+}
+.indexRowPair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.scoutTile .railLink {
+  align-self: center;
+  margin-top: 0;
+}
 @media (max-width: 1100px) {
-  .tiles {
+  .scoutTiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (max-width: 640px) {
+  /* Phase 3 (GH #457): topbar condenses the player's name on phones; hide the desktop floating strip. */
+  .floating {
+    display: none;
+  }
   .head {
-    padding: 16px;
-    border-radius: 18px;
+    gap: 12px;
   }
   .head .identity {
     grid-template-columns: auto minmax(0, 1fr);
@@ -1799,7 +1864,15 @@ p.similarIntro {
     flex-basis: var(--media-64);
   }
   .head .identity :global(.player-profile-name) {
-    font-size: 24px;
+    font-size: 22px;
+  }
+  .head .peers {
+    display: none;
+  }
+  .head .chip {
+    height: 24px;
+    padding: 0 9px;
+    font-size: 11.5px;
   }
   .headActions {
     grid-column: 1 / -1;
@@ -1810,7 +1883,19 @@ p.similarIntro {
   .head .facts {
     grid-template-columns: 1fr 1fr;
   }
-  .tiles {
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi {
+    padding: 10px 12px;
+  }
+  .kpi strong {
+    font-size: 20px;
+  }
+  .kpi:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+  .scoutTiles {
     grid-template-columns: minmax(0, 1fr);
   }
 }

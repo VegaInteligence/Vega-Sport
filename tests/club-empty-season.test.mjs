@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { clubSummary, seasonCoverage } from "../dashboard/frontend/src/services/club-analysis.js";
+import { resolveI18nStub } from "./support/render-component.mjs";
 const supported = await import("../dashboard/frontend/src/services/club-supported.js");
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -57,14 +58,17 @@ async function loadUI() {
     "../services/club-supported.js": supported,
     // The checked image resolver (the real module).
     "../services/format.js": await import("../dashboard/frontend/src/services/format.js"),
+    "../services/grades.js": await import("../dashboard/frontend/src/services/grades.js"),
     // A CSS module: every class reads as its own name.
     "./ClubScout.module.css": { __esModule: true, default: new Proxy({}, { get: (_, name) => String(name) }) },
   };
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import: " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import: " + name);
     },
     mod,
     mod.exports,

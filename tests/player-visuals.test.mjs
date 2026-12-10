@@ -9,6 +9,8 @@ import {
   observedMinutes,
   trendExtent,
 } from "../dashboard/frontend/src/services/trend-chart.js";
+import * as i18nDomain from "../dashboard/frontend/src/i18n/domain.js";
+import { defaultI18nStub, resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -35,8 +37,11 @@ async function component(file, stubs) {
     filename,
   })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import: " + name);
-      return stubs[name];
+      if (name.endsWith(".css")) return {};
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import: " + name);
     },
     mod,
     mod.exports,
@@ -63,6 +68,8 @@ test("performance identities use the observed club and competition logos", async
       react: React,
       "../hooks/FootballContext.jsx": { useFootball: () => ({ data }) },
       "./UI.jsx": { Media: ({ url }) => h("img", { src: url, alt: "" }) },
+      "../i18n/I18nProvider.jsx": defaultI18nStub,
+      "../i18n/domain.js": i18nDomain,
     },
   );
   const html = renderToStaticMarkup(

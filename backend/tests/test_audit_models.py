@@ -18,6 +18,7 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from template_base import fresh
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -32,11 +33,9 @@ def _connect():
     target = urlparse(DSN)
     if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_models_test":
         raise RuntimeError("dedicated local models DB required")
-    from vega.store import Store, connect_local, migrate
+    from vega.store import Store
 
-    db = connect_local(DSN)
-    db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-    migrate(db)
+    db = fresh(DSN)
     with db.transaction():
         Store(db).season("2025/2026")
     db.execute("INSERT INTO core.competitions(id,name,kind) VALUES(1,'League','league')")
@@ -112,21 +111,29 @@ class ReturnsClubStreamTest(unittest.TestCase):
             returns.MIN_RETURNS = minimum
 
     def test_1_the_players_coming_back(self):
+        # returns-v3 indexes post-return matches on the club's finished-match calendar through `today` (WEEK[18]),
+        # counting trailing 0-minute DNP club matches (6 club matches from WEEK[14] doubleheader through WEEK[18]).
         rows = self.db.execute(
             """SELECT player_id, team_id, absent_from, returned_on, days, matches_missed, matches_back, bucket, usual_minutes, minutes_back
                FROM agg.player_returns ORDER BY player_id"""
         ).fetchall()
         self.assertEqual(rows, [
-            (7001, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 60.0),
-            (7003, 501, WEEK[7], WEEK[14], 49, 6, 2, "30_59", 90.0, 45.0),
-            (7004, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 60.0),
+            (7001, 501, WEEK[7], WEEK[14], 49, 6, 6, "30_59", 90.0, 30.0),
+            (7003, 501, WEEK[7], WEEK[14], 49, 6, 6, "30_59", 90.0, 15.0),
+            (7004, 501, WEEK[7], WEEK[14], 49, 6, 6, "30_59", 90.0, 30.0),
         ])
 
     def test_2_the_curve_of_the_matches_back(self):
         rows = self.db.execute(
             "SELECT bucket, match_no, returns, minutes, usual_minutes FROM agg.return_curves ORDER BY bucket, match_no"
         ).fetchall()
-        self.assertEqual(rows, [("30_59", 1, 3, 45.0, 90.0), ("30_59", 2, 3, 45.0, 90.0), ("30_59", 3, 2, 90.0, 90.0)])
+        self.assertEqual(rows, [
+            ("30_59", 1, 3, 45.0, 90.0),
+            ("30_59", 2, 3, 10.0, 90.0),
+            ("30_59", 3, 3, 65.0, 90.0),
+            ("30_59", 4, 1, 0.0, 90.0),
+            ("30_59", 5, 1, 90.0, 90.0),
+        ])
 
     def test_3_the_club_stream_is_a_new_definition(self):
         versions = {v for (v,) in self.db.execute("SELECT DISTINCT version FROM agg.return_curves")}
@@ -262,10 +269,11 @@ class XgVersionTest(unittest.TestCase):
 
         self.db.execute("DELETE FROM agg.shot_xg")
         self.db.execute("DELETE FROM agg.xg_models")
+        padded = list(coefficients) + [0.0] * (len(xg.TERMS) - len(coefficients))
         return self.db.execute(
             f"""INSERT INTO agg.xg_models(version, shots, goals, penalty, {', '.join(xg.TERMS)})
                 VALUES (%s, %s, 600, %s, {', '.join(['%s'] * len(xg.TERMS))}) RETURNING id""",
-            (version, self.held, penalty, *coefficients),
+            (version, self.held, penalty, *padded),
         ).fetchone()[0]
 
     def test_1_a_stored_unconstrained_model_is_replaced_and_every_shot_rescored(self):
@@ -446,7 +454,8 @@ def _xg_snapshot(db):
 
 
 # The calls a season's daily pass makes, in models.refresh_daily's order, among those the test records.
-PASS = ["refresh_players", "forecast", "inplay", "xg", "embedding", "breakout", "actions", "returns"]
+# Global models (inplay, returns) are hoisted out of per-season refresh_daily to run once per pass (#165).
+PASS = ["refresh_players", "forecast", "xg", "embedding", "breakout", "actions"]
 
 
 @unittest.skipUnless(DSN and psycopg, "requires disposable local models DB and psycopg")
@@ -521,9 +530,11 @@ class DailyPassXgRejectionTest(unittest.TestCase):
         return out.getvalue()
 
     def passes(self):
-        """Each season's recorded calls, from its ranking on."""
+        """Each season's recorded calls, from its ranking on (excluding hoisted global models)."""
         out, current = {}, None
         for label, season in self.calls:
+            if label in ("inplay", "returns"):
+                continue
             if label == "refresh_players":
                 current = season
                 out[current] = []
@@ -566,7 +577,7 @@ class DailyPassXgRejectionTest(unittest.TestCase):
 
         self.patch(actions, "refresh", broken)
         log = self.daily()
-        self.assertEqual(self.passes(), {2026: PASS[:7], 2025: PASS[:7]})
+        self.assertEqual(self.passes(), {2026: PASS[:6], 2025: PASS[:6]})
         self.assertEqual(self.listed(), [], "the steps after the failing one ran")
         for season in (2026, 2025):
             self.assert_rejected(log, season)
@@ -606,7 +617,7 @@ class DailyPassXgRejectionTest(unittest.TestCase):
 
         self.patch(xg, "fit", bug)
         log = self.daily()
-        self.assertEqual(self.passes(), {2026: PASS[:4], 2025: PASS[:4]})
+        self.assertEqual(self.passes(), {2026: PASS[:3], 2025: PASS[:3]})
         self.assertEqual(self.listed(), [])
         for season in (2026, 2025):
             self.assertRegex(log, rf"daily step=season {season} error=WORKER_VALUEERROR@test_audit_models\.py:\d+ retry_at=")
@@ -619,7 +630,7 @@ class DailyPassXgRejectionTest(unittest.TestCase):
 
         self.patch(xg, "BINS", "SELECT FROM WHERE")  # a syntax error from the database (42601)
         log = self.daily()
-        self.assertEqual(self.passes(), {2026: PASS[:4], 2025: PASS[:4]})
+        self.assertEqual(self.passes(), {2026: PASS[:3], 2025: PASS[:3]})
         self.assertEqual(self.listed(), [])
         for season in (2026, 2025):
             self.assertRegex(log, rf"daily step=season {season} error=DATABASE_42601 retry_at=")

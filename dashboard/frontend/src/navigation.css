@@ -147,10 +147,7 @@ button.nav-button {
   .nav-panel.is-open.is-sliding {
     transition:
       opacity 0.18s ease,
-      transform 0.22s cubic-bezier(0.3, 0.7, 0.2, 1),
-      left 0.28s cubic-bezier(0.3, 0.7, 0.2, 1),
-      width 0.28s cubic-bezier(0.3, 0.7, 0.2, 1),
-      height 0.28s cubic-bezier(0.3, 0.7, 0.2, 1);
+      transform 0.22s cubic-bezier(0.3, 0.7, 0.2, 1);
   }
   .nav-panel-inner {
     position: absolute;
@@ -179,9 +176,9 @@ button.nav-button {
     gap: 6px;
   }
 }
-/* The account (hugo, 26 Nov 2026, 15 h 14: no square, no icon): a pill at every width. Signed in, a filled pill
-   « Mon compte » like « Se connecter » (hugo, 15 h 50: « en blanc »), with no monogram; where the label does not fit
-   (under 1024 px) a round holding the initial alone. */
+/* The account (hugo, 26 Nov 2026, 15 h 14: no square, no icon; 1 Dec 2026, § 90: width hugs the label): a pill at
+   every width. From 1024 px up, the width follows the text across all 8 languages (« Mon compte » / « Se connecter »
+   with 14 px horizontal padding); under 1024 px, a round holding the initial or icon alone. */
 .topbar .account-entry {
   border-radius: 999px;
 }
@@ -190,10 +187,18 @@ button.nav-button {
     height: 40px;
   }
 }
+@media (min-width: 1024px) {
+  .topbar .account-entry-in,
+  .topbar .account-entry-in[data-current],
+  .topbar .account-entry-out,
+  .topbar .account-entry-pending {
+    width: auto;
+    padding: 0 14px;
+  }
+}
 .topbar .account-entry-in,
 .topbar .account-entry-in[data-current] {
   justify-content: center;
-  padding: 0 16px;
   border-color: transparent;
   background: var(--account-cta);
   color: var(--account-cta-ink);
@@ -259,7 +264,7 @@ button.nav-button {
   }
 }
 /* Where the bar has the room, the track sits in its exact middle: two equal sides around it. */
-@media (min-width: 1120px) {
+@media (min-width: 1180px) {
   .topbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
@@ -284,17 +289,45 @@ button.nav-button {
     transform: translateY(-50%);
   }
 }
-/* Narrower, the pills tighten; under 761px the menus also drop their arrows (still announced
-   as menus), so the track keeps clear of the account at 641px. */
-@media (min-width: 641px) and (max-width: 919px) {
+/* Narrower, the 6 pills tighten progressively so the track stays clear of logo and actions at every width down to 641px. */
+@media (min-width: 920px) and (max-width: 1179px) {
+  .topbar {
+    gap: 16px;
+  }
   .topbar .nav-button {
     gap: 4px;
-    padding: 0 10px;
+    padding: 0 11px;
+  }
+}
+@media (min-width: 761px) and (max-width: 919px) {
+  .topbar {
+    gap: 12px;
+    padding: 0 16px;
+  }
+  .topbar .main-nav {
+    gap: 1px;
+  }
+  .topbar .nav-button {
+    gap: 3px;
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  .topbar .nav-caret {
+    display: none;
   }
 }
 @media (min-width: 641px) and (max-width: 760px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 14px;
+  }
+  .topbar .main-nav {
+    gap: 1px;
+  }
   .topbar .nav-button {
-    padding: 0 9px;
+    gap: 2px;
+    padding: 0 7px;
+    font-size: 12px;
   }
   .topbar .nav-caret {
     display: none;
@@ -404,142 +437,391 @@ html[data-theme="dark"]
   color: var(--muted);
 }
 
-/* ---------- Phones ---------- */
-@media (max-width: 640px) {
-  /* The tab bar: a floating pill; the current tab filled with its name, the others their symbol
-     (their name stays for screen readers). */
-  .tabbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    border: 0;
-    border-radius: 999px;
-    box-shadow:
-      var(--shadow-pop),
-      0 0 0 1px var(--pill-quiet);
-  }
-  .tabbar-item {
-    flex: none;
-    flex-direction: row;
-    gap: 7px;
-    min-width: 48px;
-    height: 48px;
-    padding: 0 14px;
-    border-radius: 999px;
-    font-size: 12.5px;
-    font-weight: 600;
-  }
-  .tabbar-item:not([aria-current="page"]) span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .tabbar-item[aria-expanded="true"]:not([aria-current="page"]) {
-    background: var(--pill-quiet-hover);
-    color: var(--ink-strong);
-  }
-  .tabbar-item[aria-current="page"],
-  .tabbar-item[aria-current="page"]:hover {
-    background: var(--pill-fill);
-    color: var(--pill-ink);
-  }
-  .tabbar-item:focus-visible {
-    outline: 2px solid var(--pill-focus);
-    outline-offset: 2px;
-  }
-  /* A section's pages in a sheet above the tab bar. */
-  .nav-sheet-layer {
-    position: fixed;
-    inset: 0;
-    z-index: 44;
-    background: var(--backdrop);
-    animation: nav-fade 0.16s ease-out;
-  }
-  .nav-sheet {
-    position: absolute;
-    left: 50%;
-    bottom: calc(var(--tabbar-space) + 8px);
-    width: min(430px, calc(100% - 20px));
-    padding: 16px;
-    border-radius: var(--match-radius, 22px);
-    background: var(--surface-raised);
-    box-shadow: var(--shadow-pop);
-    transform: translateX(-50%);
-    animation: nav-sheet-in 0.18s ease-out;
-  }
-  .nav-sheet .nav-menu-item {
-    min-height: 48px;
-  }
-  .nav-sheet .nav-league-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .nav-sheet .nav-league {
-    gap: 8px;
-    height: 88px;
-    min-height: 0;
-    font-size: 11.5px;
-  }
-  .nav-sheet .nav-league:hover {
-    transform: none;
-  }
-  .nav-sheet-pages {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-    margin-top: 10px;
-  }
-  .nav-sheet-pages .nav-menu-item {
-    justify-content: center;
-    min-height: 44px;
-    padding: 0 10px;
-    font-size: 13px;
-    line-height: 1.15;
-    text-align: center;
-    white-space: normal;
-  }
-}
-@media (max-width: 359px) {
-  .tabbar-item {
-    padding: 0 8px;
-  }
-  .tabbar-item[aria-current="page"] {
-    padding: 0 12px;
-  }
-}
 @keyframes nav-fade {
   from {
     opacity: 0;
   }
 }
-@keyframes nav-sheet-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 10px);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .nav-sheet-layer,
-  .nav-sheet,
   .nav-panel-inner {
     animation: none;
   }
   .nav-glide,
+  .topbar,
+  .app-shell::before,
   .topbar .main-nav,
   .topbar .global-search .global-search-field,
   .nav-panel,
   .nav-panel.is-open,
   .nav-panel.is-open.is-sliding,
-  .nav-menu-item {
+  .nav-menu-item,
+  :root main.workspace [data-secondary-nav] {
     transition: none;
   }
   .nav-league:hover,
   .nav-tile:hover {
     transform: none;
+  }
+}
+
+/* Header entry (hugo, 1 Dec 2026, § 90): width follows the label from 1024 px up — with 8 languages a fixed width no
+   longer fits; the pending slot renders the signed-out label hidden so the box still holds steady on load. */
+.account-entry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: auto;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  white-space: nowrap;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+.account-entry svg {
+  flex-shrink: 0;
+}
+.account-entry-out {
+  background: var(--account-cta);
+  color: var(--account-cta-ink);
+}
+.account-entry-out:hover {
+  background: color-mix(in srgb, var(--account-cta) 88%, var(--bg));
+  color: var(--account-cta-ink);
+}
+.account-entry-out svg {
+  display: none;
+}
+.account-entry-in {
+  justify-content: flex-start;
+  padding: 0 10px 0 5px;
+  border-color: var(--border-strong);
+}
+.account-entry-in:hover {
+  border-color: var(--muted-light);
+  background: var(--surface-hover);
+  color: var(--ink-strong);
+}
+.account-entry-in[data-current] {
+  border-color: var(--account-cta);
+  color: var(--ink-strong);
+}
+.account-entry-monogram {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  background: var(--account-cta);
+  color: var(--account-cta-ink);
+  font-family: var(--account-serif);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+}
+@media (max-width: 1023px) {
+  .account-entry {
+    width: 34px;
+    padding: 0;
+  }
+  .account-entry-out {
+    background: none;
+    color: var(--muted);
+  }
+  .account-entry-out:hover {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  .account-entry-out svg {
+    display: block;
+  }
+  .account-entry-in,
+  .account-entry-in[data-current] {
+    justify-content: center;
+    padding: 0;
+    border-color: transparent;
+  }
+  .account-entry-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+@media (max-width: 640px) {
+  .account-entry {
+    width: 44px;
+    height: 44px;
+  }
+  .account-entry-monogram {
+    width: 28px;
+    height: 28px;
+    font-size: 20px;
+  }
+}
+
+/* The header's menu (signed in): who, « Mon compte », « Paramètres », « Se déconnecter ». No icon: words only. */
+.account-menu-root {
+  position: relative;
+  display: flex;
+}
+/* The menu (piste A of https://claude.ai/artifact/HWrnX3K1t1JY5asLRUqW7j, chosen by hugo on 26 Nov 2026; § 76.2): the
+   bar's panel (22 px, no border), who is signed in with the formula in a pill, then pills with their symbol. */
+.account-menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 288px;
+  padding: 10px;
+  border: 0;
+  border-radius: var(--match-radius, 22px);
+  background: var(--surface-raised);
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--pill-quiet);
+}
+/* The gap down to the panel stays « inside » for the mouse. */
+.account-menu::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  left: 0;
+  height: 12px;
+}
+.account-menu-who {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px 12px;
+  border: 0;
+}
+.account-menu-address {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ink-strong);
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-menu-plan {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.account-menu-links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.account-menu-links a,
+.account-menu-out {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  transition:
+    background-color 0.15s,
+    color 0.15s;
+}
+.account-menu-icon {
+  flex: none;
+  color: var(--muted);
+}
+.account-menu-links a:hover,
+.account-menu-out:hover {
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
+}
+.account-menu-links a:focus-visible,
+.account-menu-out:focus-visible {
+  outline: 2px solid var(--pill-focus);
+  outline-offset: 2px;
+}
+.account-menu-foot {
+  margin-top: 6px;
+  padding-top: 0;
+  border: 0;
+}
+.account-menu-out {
+  color: var(--muted);
+}
+.account-menu-unsaved {
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: 16px;
+  background: var(--pill-quiet);
+  color: var(--warning-ink);
+  font-size: var(--text-sm);
+}
+@media (max-width: 640px) {
+  .account-menu {
+    position: fixed;
+    top: var(--header-h);
+    right: 8px;
+    left: 8px;
+    width: auto;
+  }
+  .account-menu-links a,
+  .account-menu-out {
+    min-height: 48px;
+  }
+}
+
+/* ---------- Secondary navbar alignment & discreet scroll takeover (desktop >= 641 px) ----------
+   Every page-level secondary pill bar aligns on the primary navbar's horizontal centre. While
+   scrolling down past its top slot, .topbar discreetly retracts and the secondary bar glides into
+   its 8 px top slot; scrolling back up reveals .topbar and returns the secondary bar beneath it. */
+@media (min-width: 641px) {
+  :root {
+    --secondary-nav-top: calc(var(--header-h) + 8px);
+    --nav-bottom: var(--header-h);
+  }
+  html[data-subnav-stuck="true"] {
+    --nav-bottom: calc(var(--header-h) + 56px);
+  }
+  html[data-subnav-takeover="true"] {
+    --secondary-nav-top: 8px;
+    --nav-bottom: var(--header-h);
+  }
+
+  .topbar {
+    transition:
+      transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.22s ease;
+  }
+  html[data-subnav-takeover="true"] .topbar {
+    transform: translateY(-100%);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Soft blurred fade along the top edge while the secondary navbar occupies the topbar's slot. */
+  .app-shell::before {
+    content: "";
+    position: fixed;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 28;
+    height: calc(var(--header-h) + 8px);
+    pointer-events: none;
+    opacity: 0;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg) 90%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 68%, transparent) 64%,
+      transparent 100%
+    );
+    -webkit-backdrop-filter: blur(12px) saturate(1.3);
+    backdrop-filter: blur(12px) saturate(1.3);
+    -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent);
+    mask-image: linear-gradient(to bottom, #000 58%, transparent);
+    transition: opacity 0.24s ease;
+  }
+  html[data-subnav-takeover="true"] .app-shell::before {
+    opacity: 1;
+  }
+
+  :root main.workspace [data-secondary-nav] {
+    position: sticky;
+    top: var(--secondary-nav-top);
+    z-index: 32;
+    transition:
+      top 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.22s ease,
+      background-color 0.22s ease;
+  }
+
+  /* Standalone pill tracks (.match-view-tabs, .research-tabs, .matches-view-switch, .fc-tabs). */
+  :root main.workspace [data-secondary-nav=""] {
+    display: flex;
+    width: fit-content;
+    max-width: 100%;
+    margin-inline: auto;
+  }
+
+  /* Wrapper bars (.edition-tools, .power-tabs, .account-tabs-wrap): centred track, no wide wall. */
+  :root main.workspace [data-secondary-nav="wrap"] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    width: fit-content;
+    max-width: 100%;
+    margin-inline: auto;
+  }
+
+  /* Side-accessory rows (.players-tabs-row, .report-head): keep empty grid space click-through when stuck. */
+  :root main.workspace [data-secondary-nav="row"][data-stuck="true"] {
+    pointer-events: none;
+  }
+  :root main.workspace [data-secondary-nav="row"][data-stuck="true"] > * {
+    pointer-events: auto;
+  }
+
+  /* Frosted pill fill + subtle elevation while docked over scrolling content. */
+  :root main.workspace [data-secondary-nav=""][data-stuck="true"],
+  :root
+    main.workspace
+    [data-secondary-nav="wrap"][data-stuck="true"]
+    > :is(.segmented-control, .account-tabs),
+  :root
+    main.workspace
+    [data-secondary-nav="row"][data-stuck="true"]
+    > :is(.research-tabs, .segmented-control, .players-search) {
+    background:
+      linear-gradient(var(--pill-track), var(--pill-track)),
+      color-mix(in srgb, var(--bg) 88%, transparent);
+    -webkit-backdrop-filter: blur(16px) saturate(1.4);
+    backdrop-filter: blur(16px) saturate(1.4);
+    box-shadow:
+      inset 0 0 0 1px var(--pill-quiet-hover),
+      0 10px 26px -12px rgb(0 0 0 / 0.48);
+  }
+  html[data-theme="light"]
+    main.workspace
+    [data-secondary-nav=""][data-stuck="true"],
+  html[data-theme="light"]
+    main.workspace
+    [data-secondary-nav="wrap"][data-stuck="true"]
+    > :is(.segmented-control, .account-tabs),
+  html[data-theme="light"]
+    main.workspace
+    [data-secondary-nav="row"][data-stuck="true"]
+    > :is(.research-tabs, .segmented-control, .players-search) {
+    box-shadow:
+      inset 0 0 0 1px var(--pill-quiet-hover),
+      0 10px 24px -12px rgb(11 13 15 / 0.18);
   }
 }

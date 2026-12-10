@@ -1,14 +1,18 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height, className = "") => (
   <span className={`skeleton-line ${className}`.trim()} aria-hidden="true" style={{ width, height }} />
 );
 
 /** The day's part of the calendar while its week is read: the day's title, then one 22 px card of rows. */
-export function CalendarBodySkeleton({ label = "Chargement des matchs…" }) {
+export function CalendarBodySkeleton({ label }) {
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.matches");
   return (
     <div className="calendar-skeleton calendar-skeleton-body" role="status" aria-busy="true" data-page-loading="">
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       <div className="calendar-skeleton-dayhead" aria-hidden="true">
         {line("min(230px, 55vw)", "1.1em")}
         {line("min(210px, 40vw)", "0.7em")}
@@ -38,10 +42,12 @@ export function CalendarBodySkeleton({ label = "Chargement des matchs…" }) {
  * The calendar before its code arrives (§ 88, LoadingPage): the title and the bar Saison · Compétition · search, the
  * strip of the week's seven days between its arrows, then the day's card.
  */
-export default function CalendarSkeleton({ label = "Chargement du calendrier…" }) {
+export default function CalendarSkeleton({ label }) {
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.calendar");
   return (
     <div className="calendar-skeleton" role="status" aria-busy="true" data-page-loading="">
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       <div className="calendar-skeleton-head" aria-hidden="true">
         {line("min(190px, 50vw)", "1.6em")}
         <span className="skeleton-line skeleton-pill calendar-skeleton-bar" />

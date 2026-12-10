@@ -90,7 +90,14 @@ test("W1 next.config freezes the flags, never a secret", async () => {
 
 test("W5 the home page, the layout and the providers read no session", () => {
   const read = (file) => readFileSync(new URL(`../dashboard/frontend/${file}`, import.meta.url), "utf8");
-  for (const file of ["app/page.jsx", "app/layout.jsx", "app/providers.jsx", "src/components/Layout.jsx", "src/components/SiteHeader.jsx"]) {
+  for (const file of [
+    "app/(locale)/loc/[lang]/home/[country]/page.jsx",
+    "app/(locale)/loc/[lang]/home-dynamic/page.jsx",
+    "app/(locale)/loc/[lang]/layout.jsx",
+    "app/providers.jsx",
+    "src/components/Layout.jsx",
+    "src/components/SiteHeader.jsx",
+  ]) {
     const source = read(file);
     assert.doesNotMatch(source, /neon-auth|@neon\/auth|getSession/, file);
   }
@@ -99,7 +106,10 @@ test("W5 the home page, the layout and the providers read no session", () => {
   assert.match(client, /import\(\s*["']@neon\/auth\/next["']\s*\)/);
   assert.doesNotMatch(client, /^import .*@neon\/auth/m);
   // The pages behind the switch are static: they call notFound() when it is off and read no cookie.
-  for (const file of ["app/connexion/page.jsx", "app/compte/page.jsx"]) {
+  for (const file of [
+    "app/(locale)/loc/[lang]/connexion/page.jsx",
+    "app/(locale)/loc/[lang]/compte/page.jsx",
+  ]) {
     const source = read(file);
     assert.match(source, /notFound\(\)/, file);
     assert.doesNotMatch(source, /cookies\(|headers\(|getSession/, file);

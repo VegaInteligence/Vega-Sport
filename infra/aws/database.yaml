@@ -11,11 +11,11 @@ Parameters:
   # (infra/aws/README.md), then kept by every later deploy (previous value).
   InstanceClass:
     Type: String
-    Default: db.t4g.micro
-    AllowedValues: [db.t4g.micro, db.t4g.small, db.t4g.medium]
-    Description: The doc's size is db.t4g.medium (4 GB), measured on 2026-11-09.
-  AllocatedStorage: {Type: Number, Default: 20, MinValue: 20, MaxValue: 200}
-  MaxAllocatedStorage: {Type: Number, Default: 100, MinValue: 20, MaxValue: 1000}
+    Default: db.t4g.medium
+    AllowedValues: [db.t4g.micro, db.t4g.small, db.t4g.medium, db.t4g.large, db.m7g.large, db.r7g.large]
+    Description: The doc's size is db.t4g.medium (4 GB), measured on 2026-11-09; larger classes unlocked for launch (#172, #186).
+  AllocatedStorage: {Type: Number, Default: 120, MinValue: 20, MaxValue: 500}
+  MaxAllocatedStorage: {Type: Number, Default: 300, MinValue: 20, MaxValue: 2000}
   EngineVersion: {Type: String, Default: '18', AllowedPattern: '1[78](\.\d+)?'}
   # The account API (VI-38): deploy.sh passes true once SSM /vega/v2/account-deploy is on, and
   # nothing otherwise, so the stack keeps its previous value: the security group the account
@@ -113,6 +113,11 @@ Resources:
         log_error_verbosity: terse
         log_lock_waits: '1'
         log_temp_files: '10240'
+        # GH #181: gp3 SSD planner & async prefetch tuning (both dynamic, zero restart).
+        random_page_cost: '1.1'
+        effective_io_concurrency: '200'
+        # Lot 3B: cap autovacuum worker memory at 64 MB (dynamic, zero restart) vs RDS 128 MB default on 4 GB db.t4g.medium.
+        autovacuum_work_mem: '65536'
       Tags: [{Key: project, Value: vega-v2}]
   # The log the instance exports (GH171), created first with a retention: an export creates its group without one.
   PostgresqlLog:
@@ -143,7 +148,10 @@ Resources:
       DBParameterGroupName: !Ref Parameters
       MasterUsername: vega_owner
       ManageMasterUserPassword: true
-      BackupRetentionPeriod: 7
+      BackupRetentionPeriod: 2
+      # GH #182: off-peak UTC windows outside European/South American match nights (zero-downtime dynamic update).
+      PreferredBackupWindow: '04:00-04:30'
+      PreferredMaintenanceWindow: 'tue:05:00-tue:05:30'
       CopyTagsToSnapshot: true
       DeletionProtection: true
       AutoMinorVersionUpgrade: true

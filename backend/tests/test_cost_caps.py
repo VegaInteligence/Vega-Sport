@@ -53,7 +53,7 @@ README = (AWS / "README.md").read_text()
 # ("You can reserve up to the Unreserved account concurrency value minus 100").
 ACCOUNT_CONCURRENCY = 1000
 UNRESERVED_MINIMUM = 100
-CURRENT_MONTHLY_CEILING = 81
+CURRENT_MONTHLY_CEILING = 105
 
 
 def one(pattern, text, what):
@@ -172,6 +172,26 @@ class ConcurrencyTest(unittest.TestCase):
         copies = int(one(r"ReservedConcurrentExecutions: (\d+)\n", read, "live reserved concurrency"))
         self.assertGreaterEqual(copies, 1)
         self.assertLessEqual(copies, 20)
+        self.assertEqual(int(one(r"MemorySize: (\d+)\n", read, "live Read MemorySize")), 1024)
+
+    def test_the_live_ingestor_parameters_are_bounded(self):
+        live = TEMPLATES["live.yaml"]
+        self.assertIn("AllowedValues: ['', 'pitchapi']", live)
+        self.assertIn("AllowedValues: ['off', 'public']", live)
+        for name, lo, hi in (
+            ("LivePollInterval", 10, 300),
+            ("LiveMaxRpm", 1, 550),
+            ("LiveDailyBudget", 0, 15000),
+            ("LiveQuotaReserve", 500, 12000),
+        ):
+            m = re.search(rf"  {name}:.*?AllowedPattern:\s*'([^']+)'", live)
+            self.assertIsNotNone(m, f"{name} must enforce whole-integer AllowedPattern")
+            rx = re.compile(m.group(1))
+            self.assertIsNotNone(rx.fullmatch(str(lo)), f"{name} must allow lower bound {lo}")
+            self.assertIsNotNone(rx.fullmatch(str(hi)), f"{name} must allow upper bound {hi}")
+            self.assertIsNone(rx.fullmatch(str(lo - 1)), f"{name} must reject below {lo}")
+            self.assertIsNone(rx.fullmatch(str(hi + 1)), f"{name} must reject above {hi}")
+            self.assertIsNone(rx.fullmatch(f"{lo}.5"), f"{name} must reject fractional values")
 
     def test_the_reservations_leave_the_account_its_unreserved_minimum(self):
         api_max = int(one(r"\n  ReservedConcurrency:\n    Type: Number\n    Default: \d+\n    MinValue: \d+\n    MaxValue: (\d+)\n",

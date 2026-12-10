@@ -8,10 +8,14 @@ import {
   bestWinStreak,
   biggestWin,
   finishedMatch,
+  isMatchWorthShowing,
+  isPlayerWorthShowing,
   leagueProgress,
   inWindow,
+  matchOfTheWeekScore,
   matchdayWindow,
   playerOfTheWeek,
+  previousMatchdayWindow,
   seasonLeaders,
   seasonTotals,
   selectMatchOfTheWeek,
@@ -91,21 +95,73 @@ test("a live home keeps the latest played week until the current one has a resul
     ),
     current,
   );
-  // A result more than 14 days old no longer anchors the home.
-  assert.equal(
-    matchdayWindow([match("d", L1, "2026-10-21", "x", "y", 1, 1)], now).start,
-    "2026-10-19",
+  // Even beyond 14 days (e.g. UCL multi-week gaps, domestic cups, international breaks),
+  // the latest played week of the season stays visible until a new week has results.
+  assert.deepEqual(
+    matchdayWindow([match("d", L1, "2026-10-21", "x", "y", 1, 1)], now),
+    { ...current, start: "2026-10-19", end: "2026-10-25", latest: true },
   );
   assert.deepEqual(
     matchdayWindow([match("e", L1, "2026-10-20", "x", "y", 1, 1)], now),
-    current,
+    { ...current, start: "2026-10-19", end: "2026-10-25", latest: true },
   );
   const past = matchdayWindow(
     [match("c", L1, "2026-05-24", "x", "y", 2, 2)],
     now,
   );
-  assert.deepEqual(past, current);
+  assert.deepEqual(past, {
+    ...current,
+    start: "2026-05-18",
+    end: "2026-05-24",
+    latest: true,
+  });
   assert.deepEqual(matchdayWindow([], now), current);
+  // Previous played week lookup prefers Top 5 / UEFA when requested, falling back to any league.
+  const prevPrestige = previousMatchdayWindow(
+    [
+      match("old-l1", L1, "2026-10-18", "x", "y", 2, 1),
+      match("break-cup", "l_v0000292", "2026-10-28", "x", "y", 1, 0),
+      match("this-week", L1, "2026-11-02", "x", "y", 0, 0),
+    ],
+    "2026-11-02",
+    now,
+    { prestigeOnly: true },
+  );
+  assert.equal(prevPrestige.start, "2026-10-12");
+  assert.equal(prevPrestige.latest, true);
+  // Independent worth-showing guards for Match of the Week and Player of the Week.
+  assert.equal(
+    isMatchWorthShowing(match("bare", L1, "2026-11-02", "x", "y", 1, 0), { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isMatchWorthShowing({ ...match("rich", L1, "2026-11-02", "x", "y", 1, 0), shots: [{ xg: 0.2 }] }, { hasPrestigeScope: true }),
+    true,
+  );
+  assert.equal(
+    isMatchWorthShowing({ ...match("minor", "l_1xXulJ", "2026-11-02", "x", "y", 1, 0), shots: [{ xg: 0.2 }] }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isMatchWorthShowing({ ...match("minor", "l_1xXulJ", "2026-11-02", "x", "y", 1, 0), shots: [{ xg: 0.2 }] }, { hasPrestigeScope: false }),
+    true,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: L1, gradeZ: 1.0 }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: L1, gradeZ: 1.6 }, { hasPrestigeScope: true }),
+    true,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: "l_1xXulJ", gradeZ: 2.2 }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.equal(
+    isPlayerWorthShowing({ leagueId: "l_1xXulJ", gradeZ: 2.2 }, { hasPrestigeScope: false }),
+    true,
+  );
   const results = weekResults(
     [
       match("in", L1, "2026-11-02", "x", "y", 0, 0),
@@ -257,6 +313,150 @@ test("the match of the week prefers two big clubs near the top of the table", ()
   );
   assert.equal(selectMatchOfTheWeek([ordinary], ranks).id, "ordinary");
   assert.equal(biggestWin([ordinary, klassiker]).margin, 9);
+});
+
+test("match of the week balances stakes/prestige with on-pitch spectacle without letting lower-tier shootouts hijack it", () => {
+  const LALIGA = "l_0ErfuF",
+    PL = "l_4WFCIZ",
+    BL2 = "l_3hvsne";
+  const ranks = new Map([
+    ["t_32jSEF", { rank: 1 }], // Barcelona
+    ["t_3NIiXl", { rank: 3 }], // Atlético Madrid
+    ["t_betis", { rank: 4 }], // Real Betis
+    ["t_4NZcri", { rank: 1 }], // Real Madrid
+    ["t_1cpjqO", { rank: 1 }], // Bayern
+    ["t_1gkhxH", { rank: 1 }], // Arsenal
+    ["t_0BrMnM", { rank: 2 }], // Liverpool
+    ["t_2bl_a", { rank: 1 }], // 2. Bundesliga 1st
+    ["t_2bl_b", { rank: 2 }], // 2. Bundesliga 2nd
+    ["t_2bl_c", { rank: 9 }],
+    ["t_2bl_d", { rank: 12 }],
+    ["t_mid_a", { rank: 10 }],
+    ["t_mid_b", { rank: 12 }],
+  ]);
+
+  const atletiBetis56 = match(
+    "atleti-betis-5-6",
+    LALIGA,
+    "2026-12-06",
+    "t_3NIiXl",
+    "t_betis",
+    5,
+    6,
+  );
+  const barcaAtleti21 = match(
+    "barca-atleti-2-1",
+    LALIGA,
+    "2026-12-02",
+    "t_32jSEF",
+    "t_3NIiXl",
+    2,
+    1,
+  );
+  const barcaCelta60 = match(
+    "barca-celta-6-0",
+    LALIGA,
+    "2026-12-05",
+    "t_32jSEF",
+    "t_celta",
+    6,
+    0,
+  );
+  const arsenalLiv00 = match(
+    "arsenal-liv-0-0",
+    PL,
+    "2026-12-06",
+    "t_1gkhxH",
+    "t_0BrMnM",
+    0,
+    0,
+  );
+  const uclRealBayern32 = match(
+    "ucl-real-bayern-3-2",
+    UCL,
+    "2026-12-03",
+    "t_4NZcri",
+    "t_1cpjqO",
+    3,
+    2,
+  );
+  const uclRealBayern10 = match(
+    "ucl-real-bayern-1-0",
+    UCL,
+    "2026-12-03",
+    "t_4NZcri",
+    "t_1cpjqO",
+    1,
+    0,
+  );
+  const plMid43 = match(
+    "pl-mid-4-3",
+    PL,
+    "2026-12-06",
+    "t_mid_a",
+    "t_mid_b",
+    4,
+    3,
+  );
+  const bl2Top66 = match(
+    "bl2-top-6-6",
+    BL2,
+    "2026-12-06",
+    "t_2bl_a",
+    "t_2bl_b",
+    6,
+    6,
+  );
+  const bl2Mid66 = match(
+    "bl2-mid-6-6",
+    BL2,
+    "2026-12-06",
+    "t_2bl_c",
+    "t_2bl_d",
+    6,
+    6,
+  );
+
+  // Top-4 LaLiga 5-6 thriller beats a tight 2-1 big-club clash and a 6-0 blowout
+  assert.equal(
+    selectMatchOfTheWeek([barcaAtleti21, barcaCelta60, atletiBetis56], ranks)
+      .id,
+    "atleti-betis-5-6",
+  );
+  // High-stakes LaLiga 1v3 2-1 still beats a mid-table Top-5 4-3 and any 2. Bundesliga 6-6
+  assert.equal(
+    selectMatchOfTheWeek([bl2Top66, bl2Mid66, plMid43, barcaAtleti21], ranks)
+      .id,
+    "barca-atleti-2-1",
+  );
+  // Even a tight 1-0 UCL clash of giants beats a 2. Bundesliga 1st vs 2nd 6-6
+  assert.ok(
+    matchOfTheWeekScore(uclRealBayern10, ranks) >
+      matchOfTheWeekScore(bl2Top66, ranks),
+  );
+  // A UCL 3-2 clash of giants edges a Top-4 domestic 5-6 thriller
+  assert.ok(
+    matchOfTheWeekScore(uclRealBayern32, ranks) >
+      matchOfTheWeekScore(atletiBetis56, ranks),
+  );
+  // A 0-0 stalemate loses to genuine Top-5 goal fests, and a 6-0 blowout scores below a tight clash
+  assert.ok(
+    matchOfTheWeekScore(plMid43, ranks) >
+      matchOfTheWeekScore(arsenalLiv00, ranks),
+  );
+  assert.ok(
+    matchOfTheWeekScore(barcaAtleti21, ranks) >
+      matchOfTheWeekScore(barcaCelta60, ranks),
+  );
+  // Mid-table 2. Bundesliga 6-6 is ineligible on prestige scopes and scores below Top-5 clashes
+  assert.equal(
+    isMatchWorthShowing({ ...bl2Mid66, shots: [{ teamId: "t_2bl_c" }] }, { hasPrestigeScope: true }),
+    false,
+  );
+  assert.ok(
+    matchOfTheWeekScore(arsenalLiv00, ranks) >
+      matchOfTheWeekScore(bl2Mid66, ranks),
+  );
 });
 
 test("expected goals accumulate per team and an own goal counts for the other side", () => {
@@ -614,4 +814,35 @@ test("the week strip puts the national teams first, then the clubs, 8 a day over
     ["Friendly", "UEFA Nations League", "CONCACAF Nations League", "African Cup of Nations qualification", "FIFA World Cup qualification", "King's Cup"].map(internationalLabel),
     ["Amical", "LN UEFA", "LN CONCACAF", "Qualif. CAN", "Qualif. CM", "King's Cup"],
   );
+});
+
+// FAILURE_MODES § 90 (P2): shots whose raw coordinates overflow the 105×68 m pitch (e.g. y = 72.2 flipped to -4.2)
+// are clamped onto the pitch rectangle without dropping the shot or altering its xG.
+test("shotMapPoints and onPitch clamp out-of-pitch coordinates without dropping shots", async () => {
+  const { onPitch, shotMapPoints } = await import("../dashboard/frontend/src/services/home-insights.js");
+  assert.deepEqual(onPitch(18, -4.2), [18, 0]);
+  assert.deepEqual(onPitch(-3, 75), [0, 68]);
+  assert.deepEqual(onPitch(110, 34), [105, 34]);
+  assert.deepEqual(onPitch(40, 25), [40, 25]);
+  const match = {
+    home: { id: "t_home", name: "PSG" },
+    away: { id: "t_away", name: "Roma" },
+    shots: [
+      { id: "s1", teamId: "t_home", x: 87, y: 72.2, xg: 0.019, goalCrossedY: 71, minute: 22, playerName: "Ousmane Dembélé" },
+      { id: "s2", teamId: "t_home", x: 92, y: 34, xg: 0.35, isBlocked: true, blockedX: 98, blockedY: -2, minute: 41, playerName: "Player B" },
+      { id: "s3", teamId: "t_away", x: 95, y: 30, xg: 0.21, isGoal: true, goalCrossedY: 35, minute: 67, playerName: "Player C" },
+    ],
+  };
+  const points = shotMapPoints(match);
+  assert.equal(points.length, 3);
+  assert.equal(points[0].x, 18);
+  assert.equal(points[0].y, 0);
+  assert.deepEqual(points[0].end, [0, 0]);
+  assert.equal(points[0].xg, 0.019);
+  assert.equal(points[1].x, 13);
+  assert.equal(points[1].y, 34);
+  assert.deepEqual(points[1].end, [7, 68]);
+  assert.equal(points[2].x, 95);
+  assert.equal(points[2].y, 30);
+  assert.deepEqual(points[2].end, [105, 35]);
 });

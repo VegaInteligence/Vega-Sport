@@ -1,13 +1,16 @@
 "use client";
+import "../home.css";
+import "../home-pills.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { useResourceBootstrap } from "../services/resource-bootstrap.js";
 import { mirrorHomeState } from "../services/home-bootstrap-preferences.js";
 import { AsyncState, Empty } from "../components/UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 import HomeSkeleton from "../components/HomeSkeleton.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import {
@@ -18,15 +21,23 @@ import {
 import {
   resolveHomeCountry,
 } from "../services/home-country.js";
+import { isExplicitPublication } from "../services/publication-change.js";
+import {
+  fetchVisitorCountry,
+  readCachedVisitorCountry,
+  writeCachedVisitorCountry,
+} from "../services/visitor-country.js";
 import {
   HOME_PRIORITY,
   localLeagues,
   localMatches,
+  priorityOf,
 } from "../services/home-priority.js";
 import { chooseUpcoming } from "../services/home-upcoming.js";
 import { favouriteSets, titleRaceOpening } from "../services/preference-effects.js";
 import { fixtureWeek, parisDay } from "../services/fixtures.js";
-import HomeSettings from "../components/HomeSettings.jsx";
+const HomeSettings = lazy(() => import("../components/HomeSettings.jsx"));
+import PageFeedback from "../components/PageFeedback.jsx";
 import {
   HomeTicker,
   MatchOfTheWeek,
@@ -58,12 +69,16 @@ import {
   bestDefences,
   bestWinStreak,
   biggestWin,
+  isMatchWorthShowing,
+  isPlayerWorthShowing,
   leagueOf,
   leagueProgress,
   matchdayWindow,
   playerOfTheWeek,
   personalClubIds,
+  previousMatchdayWindow,
   recentGrades,
+  scopeHasPrestige,
   seasonLeaders,
   seasonProgress,
   seasonTotals,
@@ -75,18 +90,18 @@ import {
   weekResults,
 } from "../services/home-insights.js";
 
-function useClock() {
+function useClock(active = true) {
   const bootstrap = useResourceBootstrap();
   const [now, setNow] = useState(() => bootstrap?.now || Date.now());
   useEffect(() => {
     const update = () => setNow(Date.now());
-    const timer = window.setInterval(update, 60_000);
+    const timer = active ? window.setInterval(update, 60_000) : null;
     document.addEventListener("visibilitychange", update);
     return () => {
-      window.clearInterval(timer);
+      if (timer != null) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, []);
+  }, [active]);
   return now;
 }
 
@@ -100,16 +115,21 @@ function useHomeCountry(f) {
   // undefined: not asked yet; null: asked, nothing detected.
   const [detected, setDetected] = useState(bootstrap?.visitorCountry);
   useEffect(() => {
+    if (bootstrap?.visitorCountry)
+      writeCachedVisitorCountry(bootstrap.visitorCountry);
+  }, [bootstrap?.visitorCountry]);
+  useEffect(() => {
     if (choice || detected !== undefined) return undefined;
-    const controller = new AbortController(),
-      timer = setTimeout(() => controller.abort(), 2500);
-    fetch("/api/visitor-country", { cache: "no-store", signal: controller.signal })
-      .then((response) => (response.ok ? response.json() : {}))
-      .then((body) => setDetected(body.country || null))
-      .catch(() => !controller.signal.aborted && setDetected(null))
-      .finally(() => clearTimeout(timer));
+    const cached = readCachedVisitorCountry();
+    if (cached.country && cached.fresh) {
+      setDetected(cached.country);
+      return undefined;
+    }
+    const controller = new AbortController();
+    fetchVisitorCountry({ signal: controller.signal }).then((country) => {
+      if (!controller.signal.aborted) setDetected(country);
+    });
     return () => {
-      clearTimeout(timer);
       controller.abort();
     };
   }, [choice, detected]);
@@ -180,19 +200,97 @@ function LegacyOverview() {
     [fixtures, scopeKey],
   );
   const ranks = useMemo(() => teamRanks(progress), [progress]);
-  const featured = useMemo(
-    () => selectMatchOfTheWeek(results, ranks),
-    [results, ranks],
-  );
+  const hasPrestigeScope = useMemo(() => scopeHasPrestige(scope.ids), [scopeKey]);
   const matchIndex = useMemo(
     () => new Map(scopedMatches.map((m) => [m.id, m])),
     [scopedMatches],
   );
-  const performances = useMemo(
+  const currentFeaturedRaw = useMemo(
+    () => selectMatchOfTheWeek(results, ranks),
+    [results, ranks],
+  );
+  const currentFeaturedWorth = useMemo(
+    () =>
+      archived
+        ? null
+        : selectMatchOfTheWeek(
+            results.filter((m) => isMatchWorthShowing(m, { hasPrestigeScope })),
+            ranks,
+          ),
+    [archived, results, hasPrestigeScope, ranks],
+  );
+  const currentPerformances = useMemo(
     () => weekPerformances(scopedRows, matchWeek, 60, matchIndex),
     [scopedRows, matchWeek, matchIndex],
   );
-  const potw = playerOfTheWeek(performances);
+  const currentPotw = playerOfTheWeek(currentPerformances);
+  const currentPotwWorth =
+    !archived && isPlayerWorthShowing(currentPotw, { hasPrestigeScope })
+      ? currentPotw
+      : null;
+  const prevWeek = useMemo(
+    () =>
+      !archived &&
+      matchWeek?.start &&
+      (!currentFeaturedWorth || !currentPotwWorth)
+        ? previousMatchdayWindow(scopedMatches, matchWeek.start, now, {
+            prestigeOnly: hasPrestigeScope,
+          })
+        : null,
+    [
+      archived,
+      matchWeek,
+      currentFeaturedWorth,
+      currentPotwWorth,
+      scopedMatches,
+      now,
+      hasPrestigeScope,
+    ],
+  );
+  const prevResults = useMemo(
+    () => (prevWeek ? weekResults(scopedMatches, prevWeek) : []),
+    [scopedMatches, prevWeek],
+  );
+  const prevFeaturedWorth = useMemo(
+    () =>
+      !archived && !currentFeaturedWorth && prevResults.length
+        ? selectMatchOfTheWeek(
+            prevResults.filter((m) =>
+              isMatchWorthShowing(m, { hasPrestigeScope }),
+            ),
+            ranks,
+          ) ||
+          (!currentFeaturedRaw ? selectMatchOfTheWeek(prevResults, ranks) : null)
+        : null,
+    [
+      archived,
+      currentFeaturedWorth,
+      prevResults,
+      hasPrestigeScope,
+      ranks,
+      currentFeaturedRaw,
+    ],
+  );
+  const featured = archived
+    ? currentFeaturedRaw
+    : currentFeaturedWorth || prevFeaturedWorth || currentFeaturedRaw;
+  const prevPerformances = useMemo(
+    () =>
+      !archived && !currentPotwWorth && prevWeek
+        ? weekPerformances(scopedRows, prevWeek, 60, matchIndex)
+        : [],
+    [archived, currentPotwWorth, prevWeek, scopedRows, matchIndex],
+  );
+  const prevPotw = playerOfTheWeek(prevPerformances);
+  const usePrevPotw =
+    !archived &&
+    !currentPotwWorth &&
+    Boolean(prevPotw) &&
+    (!currentPotw ||
+      isPlayerWorthShowing(prevPotw, { hasPrestigeScope }) ||
+      prevPotw.gradeZ > currentPotw.gradeZ);
+  const performances = usePrevPotw ? prevPerformances : currentPerformances;
+  const potw = usePrevPotw ? prevPotw : currentPotw;
   const totals = useMemo(
     () => seasonTotals(scopedRows, f.season),
     [scopedRows, f.season],
@@ -260,7 +358,11 @@ function LegacyOverview() {
             rounds: rounds.value || {},
           });
 
-  const win = biggestWin(results);
+  const win =
+    biggestWin(results) ||
+    (!archived && !currentFeaturedWorth && prevFeaturedWorth
+      ? biggestWin(prevResults)
+      : null);
   const streakNext =
     streak &&
     highlights
@@ -327,9 +429,13 @@ export default function OverviewPage() {
 
 function CompactOverview() {
   const f = useFootball(),
+    { t } = useI18n(),
     research = useResearch(),
-    params = useSearchParams(),
-    now = useClock();
+    params = useSearchParams();
+  const isArchivedSeason =
+    (f.manifest?.defaultSeason && f.season && f.season < f.manifest.defaultSeason) ||
+    Boolean(params.get("v"));
+  const now = useClock(!isArchivedSeason);
   const scope = homeScope(f, europeFocusIds(f.manifest)),
     scopeKey = compactScope(scope.ids ? [...scope.ids] : null),
     archived =
@@ -349,10 +455,17 @@ function CompactOverview() {
         .sort()
         .slice(0, 100)
         .join(","),
+    generation = compactGeneration(f.manifest),
+    versionedHome =
+      !isExplicitPublication(generation) &&
+      f.manifest.capabilities?.versionedReads?.home === true,
+    versionedLocal =
+      !isExplicitPublication(generation) &&
+      f.manifest.capabilities?.versionedReads?.["home-local"] === true,
     common = {
       season: f.season,
       leagues: scopeKey,
-      generation: compactGeneration(f.manifest),
+      generation,
       archive: archived ? 1 : undefined,
     },
     favourites = { personalTeams: saved("clubs"), personalPlayers: saved("players") },
@@ -361,8 +474,11 @@ function CompactOverview() {
     // scope and cached as such; the favourites are a small personal read of their own.
     summary = useCompactRead(
       "home",
-      common,
-      { clock: Math.floor(now / 300_000), refreshManifest: f.refreshManifest },
+      versionedHome ? { ...common, versioned: 1 } : common,
+      {
+        clock: versionedHome ? parisDay(now) : Math.floor(now / 300_000),
+        refreshManifest: f.refreshManifest,
+      },
     ),
     personal = useCompactRead(
       "home-favourites",
@@ -373,15 +489,30 @@ function CompactOverview() {
         refreshManifest: f.refreshManifest,
       },
     );
+  // Keep SSR hydration key stable on parisDay(now), while letting an open visible tab
+  // revalidate via cheap conditional 304s at intraday kickoff / horizon boundaries.
+  const revalidateHome = summary.revalidate;
+  useEffect(() => {
+    if (!versionedHome || archived || !revalidateHome) return undefined;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") revalidateHome().catch(() => {});
+    }, 300_000);
+    return () => window.clearInterval(timer);
+  }, [versionedHome, archived, revalidateHome]);
   // The visitor's country: a common read per country (same for every visitor of it), today's window
   // only. Its matches enter the existing cards (home-priority.js); no card of its own.
   const local = useCompactRead(
     "home-local",
-    { season: f.season, country, generation: compactGeneration(f.manifest) },
+    {
+      season: f.season,
+      country,
+      generation,
+      ...(versionedLocal ? { versioned: 1 } : {}),
+    },
     {
       enabled:
         Boolean(country) && !archived && supportsCompactRead(f.manifest, "home-local"),
-      clock: Math.floor(now / 300_000),
+      clock: versionedLocal ? parisDay(now) : Math.floor(now / 300_000),
       refreshManifest: f.refreshManifest,
     },
   );
@@ -415,160 +546,174 @@ function CompactOverview() {
     if ((summary.value && !summary.loading) || summary.error)
       delete document.documentElement.dataset.homeBootstrapMismatch;
   }, [f.preferencesReady, research?.ready, f.preferences, f.season, scopeKey, summary.value, summary.loading, summary.error]);
-  // While the week is read (another season, other competitions): the home's own skeleton under its toolbar, which
-  // stays usable (§ 84).
-  if (summary.loading || summary.error)
+  const override = params.get("ballondor");
+  const compactRaceOpen =
+    override === "ouvert"
+      ? true
+      : override === "ferme"
+        ? false
+        : Boolean(summary.value?.data?.raceOpen);
+  const compactRanking = useBallonDorRanking(f.season, compactRaceOpen);
+  // Keep a single <Layout> mounted across season/filter loading, error, and ready states
+  // so header, navigation, and HomeSettings never unmount on scope changes.
+  const renderReady = (value) => {
+    const data = value.data,
+      currentWeek = fixtureWeek(parisDay(now)),
+      hasPeriodContent = Boolean(
+        data.results?.length ||
+          data.featured ||
+          data.potw ||
+          data.internationals?.length,
+      ),
+      pastPeriod = Boolean(
+        data.period?.end && data.period.end < currentWeek.start,
+      ),
+      validPeriod =
+        archived ||
+        data.period?.start === currentWeek.start ||
+        (pastPeriod && (Boolean(data.period?.latest) || hasPeriodContent)),
+      matchWeek = !validPeriod
+        ? { ...currentWeek, current: true }
+        : !archived && pastPeriod && !data.period.latest
+          ? { ...data.period, latest: true }
+          : data.period,
+      results = validPeriod ? data.results || [] : [],
+      ranks = new Map(data.ranks || []),
+      potw = validPeriod ? data.potw : null,
+      others = validPeriod ? data.others || [] : [],
+      competitions = competitionIndex(
+        f.allCompetitions,
+        f.competitions,
+        data.competitions || [],
+      ),
+      mine = personal.value?.data,
+      tickerLeagues = localLeagues(
+        country,
+        competitions.values(),
+        answered?.competitions,
+      ),
+      cardLeagues = localLeagues(
+        shownLocal?.country,
+        competitions.values(),
+        shownLocal?.competitions,
+      ),
+      localPool = localMatches({
+        billboard: data.billboard,
+        local: shownLocal,
+        window: data.billboardWindow,
+        scopeIds: scope.chosen ? scope.ids : null,
+        leagues: cardLeagues,
+      }),
+      highlights = chooseUpcoming({
+        editorial: data.highlights || [],
+        billboard: data.billboard,
+        favourites: mine?.favourites,
+        matches: mine?.upcoming,
+        rules: data.rules,
+        now,
+        local: localPool,
+        priority: priorityOf(f.preferences?.homePriority),
+      }),
+      tickerUpcoming = archived
+        ? null
+        : { billboard: data.billboard, matches: mine?.upcoming, local: localPool, window: data.billboardWindow };
     return (
-      <Layout
-        path="/"
-        title="Vue d’ensemble"
-        hideHeading
-        className="home-page"
-        loader={<HomeSkeleton />}
-      >
-        <h1 className="sr-only">Vue d’ensemble</h1>
-        <div className="home-toolbar">
-          <div className="home-section-head" aria-hidden="true">
-            {summary.loading && (
-              <span
-                className="skeleton-line"
-                style={{ width: "min(250px, 60vw)", height: "1.2em" }}
-              />
-            )}
+      <OverviewContent
+        bare
+        f={f}
+        scope={scope}
+        scopeKey={scopeKey}
+        competitions={competitions}
+        archived={archived}
+        now={now}
+        country={country}
+        countryLeagues={tickerLeagues}
+        model={{
+          ...data,
+          matchWeek,
+          results,
+          internationals: validPeriod ? data.internationals || [] : [],
+          ranks,
+          featured: validPeriod ? data.featured : null,
+          bestOfFeatured: validPeriod ? data.bestOfFeatured : null,
+          potw,
+          others,
+          performances: [potw, ...others].filter(Boolean),
+          matchIndex: new Map(
+            [...results, ...(data.otherMatches || [])].map((match) => [
+              match.id,
+              match,
+            ]),
+          ),
+          win: validPeriod ? data.win : null,
+          tables: data.tables || [],
+          highlights,
+          tickerUpcoming,
+          yourPlayers: mine?.yourPlayers || [],
+          streakNext:
+            data.streakNext?.time >= now ? data.streakNext : null,
+          leaders: data.leaders || {
+            goals: [],
+            assists: [],
+            clinical: [],
+            wasteful: [],
+          },
+          defences: data.defences || [],
+          defence: data.defences?.[0],
+          progressValue: data.seasonProgress,
+          ranking: compactRanking,
+          raceOpen: compactRaceOpen,
+        }}
+      />
+    );
+  };
+  return (
+    <Layout
+      path="/"
+      title={t("nav.home")}
+      hideHeading
+      className="home-page"
+      loader={<HomeSkeleton />}
+    >
+      {summary.loading || summary.error ? (
+        <>
+          <h1 className="sr-only">{t("nav.home")}</h1>
+          <div className="home-toolbar">
+            <div className="home-section-head" aria-hidden="true">
+              {summary.loading && (
+                <span
+                  className="skeleton-line"
+                  style={{ width: "min(250px, 60vw)", height: "1.2em" }}
+                />
+              )}
+            </div>
+            <div className="home-toolbar-filters">
+              <Suspense fallback={null}>
+                <HomeSettings f={f} />
+              </Suspense>
+            </div>
           </div>
-          <div className="home-toolbar-filters">
-            <HomeSettings f={f} />
-          </div>
-        </div>
+          <AsyncState
+            resource={summary}
+            loading={<HomeSkeleton toolbar={false} />}
+          >
+            {() => null}
+          </AsyncState>
+        </>
+      ) : (
         <AsyncState
           resource={summary}
-          loading={<HomeSkeleton toolbar={false} />}
+          loading={<HomeSkeleton />}
         >
-          {() => null}
+          {renderReady}
         </AsyncState>
-      </Layout>
-    );
-  return (
-    <AsyncState
-      resource={summary}
-      loading={
-        <Layout path="/" title="Vue d’ensemble" hideHeading className="home-page">
-          <HomeSkeleton />
-        </Layout>
-      }
-    >
-      {(value) => {
-        const data = value.data,
-          currentWeek = fixtureWeek(parisDay(now)),
-          // The server keeps the latest played week while the current one has no result.
-          validPeriod =
-            archived ||
-            data.period?.start === currentWeek.start ||
-            Boolean(data.period?.latest && data.period.end < currentWeek.start),
-          results = validPeriod ? data.results || [] : [],
-          ranks = new Map(data.ranks || []),
-          potw = validPeriod ? data.potw : null,
-          others = validPeriod ? data.others || [] : [],
-          competitions = competitionIndex(
-            f.allCompetitions,
-            f.competitions,
-            data.competitions || [],
-          ),
-          mine = personal.value?.data,
-          // The country's competitions: the results strip's now, « À l'affiche »'s once its
-          // home-local read has answered (home-priority.js).
-          tickerLeagues = localLeagues(
-            country,
-            competitions.values(),
-            answered?.competitions,
-          ),
-          cardLeagues = localLeagues(
-            shownLocal?.country,
-            competitions.values(),
-            shownLocal?.competitions,
-          ),
-          // The country's candidates among the matches to come (home-priority.js).
-          local = localMatches({
-            billboard: data.billboard,
-            local: shownLocal,
-            window: data.billboardWindow,
-            scopeIds: scope.chosen ? scope.ids : null,
-            leagues: cardLeagues,
-          }),
-          // The five upcoming matches, chosen from the big matches, the favourites' and the
-          // country's (home-upcoming.js), under the priority fixed in home-priority.js.
-          highlights = chooseUpcoming({
-            editorial: data.highlights || [],
-            billboard: data.billboard,
-            favourites: mine?.favourites,
-            matches: mine?.upcoming,
-            rules: data.rules,
-            now,
-            local,
-            priority: HOME_PRIORITY,
-          }),
-          // The strip's matches in play and to come (home-insights.js, scoreboardTicker); none in the archives.
-          tickerUpcoming = archived
-            ? null
-            : { billboard: data.billboard, matches: mine?.upcoming, local, window: data.billboardWindow };
-        return (
-          <>
-            <OverviewContent
-              f={f}
-              scope={scope}
-              scopeKey={scopeKey}
-              competitions={competitions}
-              archived={archived}
-              now={now}
-              country={country}
-              countryLeagues={tickerLeagues}
-              model={{
-                ...data,
-                matchWeek: validPeriod
-                  ? data.period
-                  : { ...currentWeek, current: true },
-                results,
-                internationals: validPeriod ? data.internationals || [] : [],
-                ranks,
-                featured: validPeriod ? data.featured : null,
-                bestOfFeatured: validPeriod ? data.bestOfFeatured : null,
-                potw,
-                others,
-                performances: [potw, ...others].filter(Boolean),
-                matchIndex: new Map(
-                  [...results, ...(data.otherMatches || [])].map((match) => [
-                    match.id,
-                    match,
-                  ]),
-                ),
-                win: validPeriod ? data.win : null,
-                tables: data.tables || [],
-                highlights,
-                tickerUpcoming,
-                yourPlayers: mine?.yourPlayers || [],
-                streakNext:
-                  data.streakNext?.time >= now ? data.streakNext : null,
-                leaders: data.leaders || {
-                  goals: [],
-                  assists: [],
-                  clinical: [],
-                  wasteful: [],
-                },
-                defences: data.defences || [],
-                defence: data.defences?.[0],
-                progressValue: data.seasonProgress,
-                ranking: null,
-                raceOpen: Boolean(data.raceOpen),
-              }}
-            />
-          </>
-        );
-      }}
-    </AsyncState>
+      )}
+    </Layout>
   );
 }
 
 function OverviewContent({
+  bare = false,
   f,
   scope,
   scopeKey,
@@ -579,6 +724,7 @@ function OverviewContent({
   country = null,
   countryLeagues = null,
 }) {
+  const { lang, t } = useI18n();
   // The visitor's favourites (every list; on the server, the home cookie's): effects 1, 2, 5.
   const research = useResearch();
   const favourites = useMemo(() => favouriteSets(research?.data.lists), [research?.data.lists]);
@@ -613,24 +759,28 @@ function OverviewContent({
   } = model;
   if (
     !results.length &&
+    !featured &&
+    !potw &&
     !tables.length &&
     !highlights.length &&
     !hasSeasonPlayers
-  )
-    return (
-      <Layout
-        path="/"
-        title="Vue d’ensemble"
-        actions={
-          <>
-            <HomeSettings f={f} />
-          </>
-        }
-      >
+  ) {
+    const emptyBody = (
+      <>
+        {bare && (
+          <div className="home-toolbar">
+            <h1 className="page-title">{t("nav.home")}</h1>
+            <div className="home-toolbar-filters">
+              <Suspense fallback={null}>
+                <HomeSettings f={f} />
+              </Suspense>
+            </div>
+          </div>
+        )}
         <Empty>
           {archived
-            ? "Aucun match terminé pour cette sélection."
-            : "Aucun match terminé disponible cette semaine pour cette sélection."}{" "}
+            ? t("home.emptyArchived")
+            : t("home.emptyCurrent")}{" "}
           {f.season !== f.manifest.defaultSeason && (
             <Link
               className="inline-link"
@@ -638,13 +788,31 @@ function OverviewContent({
                 season: f.manifest.defaultSeason,
                 league: "",
               })}
+              prefetch={false}
             >
-              Voir la saison en cours
+              {t("home.viewCurrentSeason")}
             </Link>
           )}
         </Empty>
+        <PageFeedback entityType="overview" fallbackPath="/" />
+      </>
+    );
+    return bare ? (
+      emptyBody
+    ) : (
+      <Layout
+        path="/"
+        title={t("nav.home")}
+        actions={
+          <Suspense fallback={null}>
+            <HomeSettings f={f} />
+          </Suspense>
+        }
+      >
+        {emptyBody}
       </Layout>
     );
+  }
   // « Course au titre » (effect 2): the first favourite club's league, else the country's, else Ligue 1.
   const initialTable = titleRaceOpening(tables, competitions, {
     favouriteClubs: favourites.order.clubs,
@@ -667,43 +835,43 @@ function OverviewContent({
         ? "home-span-6"
         : usual;
 
-  return (
-    <Layout
-      path="/"
-      title="Vue d’ensemble"
-      hideHeading
-      className="home-page"
-      loader={<HomeSkeleton />}
-    >
-      <h1 className="sr-only">Vue d’ensemble</h1>
+  const content = (
+    <>
+      <h1 className="sr-only">{t("nav.home")}</h1>
       {/* The week's title and the season/competition filters share one row. */}
       <div className="home-toolbar">
         {matchWeek && (
           <div className="home-section-head">
             <h2>
               {archived
-                ? `Archives · ${f.season}`
+                ? t("home.archivesSeason", { season: f.season })
                 : matchWeek.latest
-                  ? "Dernière semaine jouée"
-                  : "Semaine en cours"}
+                  ? t("home.latestWeek")
+                  : t("home.currentWeek")}
               <span>
-                {weekPeriodLabel(matchWeek)}
+                {weekPeriodLabel(matchWeek, lang)}
               </span>
             </h2>
           </div>
         )}
         <div className="home-toolbar-filters">
-          <HomeSettings f={f} />
+          <Suspense fallback={null}>
+            <HomeSettings f={f} />
+          </Suspense>
         </div>
       </div>
-      {!results.length && !internationals.length && !archived && (
+      {!results.length &&
+        !internationals.length &&
+        !featured &&
+        !potw &&
+        !archived && (
         <p className="home-meta" role="status">
-          Aucun match terminé disponible pour cette semaine.
+          {t("home.noMatchesWeek")}
         </p>
       )}
       {results.length > 0 && !performances.length && (
         <p className="home-meta" role="status">
-          Aucune note éligible disponible pour cette période (60 min minimum).
+          {t("home.noEligibleGrade")}
         </p>
       )}
       <HomeTicker
@@ -713,7 +881,7 @@ function OverviewContent({
         competitions={competitions}
         period={matchWeek}
         localLeagues={countryLeagues}
-        priority={HOME_PRIORITY}
+        priority={priorityOf(f.preferences?.homePriority)}
         favourites={favourites.clubs}
         upcoming={tickerUpcoming}
         now={now}
@@ -815,13 +983,35 @@ function OverviewContent({
             />
           </div>
         )}
+        {yourPlayers?.length > 0 && (
+          <div className={others.length > 0 ? "home-span-6" : "home-span-12"}>
+            <YourPlayers players={yourPlayers} period={matchWeek} now={now} />
+          </div>
+        )}
+        {others.length > 0 && (
+          <div className={yourPlayers?.length > 0 ? "home-span-6" : "home-span-12"}>
+            <AlsoShone
+              performances={others}
+              matches={matchIndex}
+              period={matchWeek}
+            />
+          </div>
+        )}
       </div>
-      <YourPlayers players={yourPlayers} period={matchWeek} now={now} />
-      <AlsoShone
-        performances={others}
-        matches={matchIndex}
-        period={matchWeek}
-      />
+      <PageFeedback entityType="overview" fallbackPath="/" />
+    </>
+  );
+  return bare ? (
+    content
+  ) : (
+    <Layout
+      path="/"
+      title={t("nav.home")}
+      hideHeading
+      className="home-page"
+      loader={<HomeSkeleton />}
+    >
+      {content}
     </Layout>
   );
 }

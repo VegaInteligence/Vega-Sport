@@ -5,7 +5,11 @@
  */
 import { useResource, json } from "./resources.js";
 
-const text = (value, decimals) => value.toLocaleString("fr-FR", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+const text = (value, decimals) =>
+  value.toLocaleString(globalThis.__vegaActiveLocale?.() || "fr-FR", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
 const signed = (value, decimals) => `${value > 0 ? "+" : ""}${text(value, decimals)}`;
 const plural = (count, one, many) => `${text(count, 0)} ${count < 2 ? one : many}`;
 const ordinal = (rank) => (rank === 1 ? "1er" : `${rank}e`);

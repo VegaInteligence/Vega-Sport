@@ -25,8 +25,8 @@ test("the profiles are the list's, without what a list adds to them", { skip }, 
   assert.deepEqual(body.data.players, full.data.players.map((p) => ({ id: p.id, profile: p.profile })));
   assert.deepEqual(body.data.teams, full.data.teams);
   assert.deepEqual(body.pagination, full.pagination);
-  // The editions, the version, the selection: no power ranking is read for it.
-  assert.equal(queries(response), 3);
+  // The version and the selection (the editions were cached by #142): no power ranking is read for it.
+  assert.equal(queries(response), 2);
   assert.match(body.meta.version, /^[a-f0-9]{16}$/);
   assert.match(response.headers.get("etag"), /^W\/"players-profile-[a-f0-9]{64}"$/);
   // The same when the appearances are read (a venue is asked), and for a role group.
@@ -45,8 +45,9 @@ test("whoever holds the answer is told it is unchanged, without working it out",
   const again = await get(profiles, { "if-none-match": etag });
   assert.equal(again.response.status, 304);
   assert.equal(again.response.headers.get("etag"), etag);
-  assert.equal(queries(again.response), 2);
-  assert.match(again.response.headers.get("cache-control"), /s-maxage=30/);
+  // The version alone (the editions stay cached for 60 s per #142).
+  assert.equal(queries(again.response), 1);
+  assert.match(again.response.headers.get("cache-control"), /s-maxage=300/);
   // Another selection of the same scope is another answer.
   assert.equal((await get(profiles + "&group=O", { "if-none-match": etag })).response.status, 200);
 });
@@ -58,7 +59,10 @@ test("it is fenced by its version, never by the publication", { skip }, async ()
   assert.equal(stale.response.status, 409);
   assert.equal(stale.body.error.code, "PUBLICATION_CHANGED");
   for (const bad of ["&generation=7", "&v=xyz", "&detail=full"]) assert.equal((await get(profiles + bad)).response.status, 400, bad);
-  assert.equal((await get(list + "&v=" + body.meta.version)).response.status, 400);
+  // Directory reads are now also versioned (GH #394 SP-7): a profile version mismatches the directory shape -> 409,
+  // while combining generation= and v= stays 400.
+  assert.equal((await get(list + "&v=" + body.meta.version)).response.status, 409);
+  assert.equal((await get(list + "&generation=7&v=" + body.meta.version)).response.status, 400);
 });
 
 test("the version changes with an edition, with its rows and with the day", { skip }, async () => {

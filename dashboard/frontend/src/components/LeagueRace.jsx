@@ -3,16 +3,20 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { Empty, Grade, Media, Pager } from "./UI.jsx";
 import { RoundSelect } from "./LeagueRoundCards.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { racePage, roundLabel, useLeagueRace, useLeagueRounds } from "../services/league-rounds.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { localizeRoundLabel } from "../i18n/details-client.js";
 
 /**
  * A league's « Joueurs » view (VI-44): the whole Player of the Season race after a closed
  * round, by the card's rule and with its grade, 20 a page.
  */
 export default function LeagueRace({ competition, season }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t, td, locale } = useI18n();
   const rounds = useLeagueRounds(competition, season);
   const [picked, setPicked] = useState("");
   const [page, setPage] = useState(1);
@@ -26,11 +30,13 @@ export default function LeagueRace({ competition, season }) {
     <div className="league-race-view">
       <div className="league-race-view-head">
         <div className="league-race-title">
-          <h3 className="league-race-heading">{body ? `Après la ${roundLabel(body.round).toLowerCase()}` : "Joueur de la saison"}</h3>
+          <h3 className="league-race-heading">
+            {body ? td("comp.race.afterRound", { round: localizeRoundLabel(roundLabel(body.round), td, locale) }) : td("comp.round.porsTitle")}
+          </h3>
           <p className="card-note">
             {body
-              ? `${number(body.raceTotal ?? body.race?.length ?? 0)} joueurs classés · note Vega moyenne de ses matchs, resserrée vers 50 tant qu’il a peu joué`
-              : " "}
+              ? td("comp.race.rankedNote", { count: number(body.raceTotal ?? body.race?.length ?? 0) })
+              : "\u00a0"}
           </p>
         </div>
         <RoundSelect
@@ -50,23 +56,23 @@ export default function LeagueRace({ competition, season }) {
         </div>
       ) : race.error ? (
         <div className="notice" role="alert">
-          Course indisponible.{" "}
+          {td("comp.race.unavailable")}{" "}
           <button className="button button-secondary" onClick={race.retry}>
-            Réessayer
+            {t("errors.retry")}
           </button>
         </div>
       ) : !body?.race?.length ? (
-        <Empty>Pas encore assez de matchs joués pour départager les joueurs.</Empty>
+        <Empty>{td("comp.round.notEnoughMatches")}</Empty>
       ) : (
         <>
-          <div className="table-scroll" role="region" aria-label="Course au joueur de la saison" tabIndex={0}>
-            <table className="data-table league-race-table" aria-label="Course au joueur de la saison">
+          <div className="table-scroll" role="region" aria-label={td("comp.race.tableAria")} tabIndex={0}>
+            <table className="data-table league-race-table" aria-label={td("comp.race.tableAria")}>
               <thead>
                 <tr>
                   <th scope="col">#</th>
-                  <th scope="col">Joueur</th>
-                  <th scope="col" className="league-race-minutes">Minutes</th>
-                  <th scope="col">Note</th>
+                  <th scope="col">{t("home.colPlayer")}</th>
+                  <th scope="col" className="league-race-minutes">{t("report.minutes")}</th>
+                  <th scope="col">{t("report.gradeCol")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -79,21 +85,21 @@ export default function LeagueRace({ competition, season }) {
                         <span>
                           <strong>{p.name}</strong>
                           <small>
-                            {p.team} · {number(p.matches)} matchs
+                            {p.team} · {t(pluralKey("common.match", p.matches), { count: number(p.matches) })}
                           </small>
                         </span>
                       </Link>
                     </th>
                     <td className="league-race-minutes">{number(p.minutes)}</td>
                     <td>
-                      <Grade value={p.grade} title="Note Vega de la saison dans ce championnat, sur 100" />
+                      <Grade value={p.grade} scale={10} title={td("comp.round.seasonGradeTitle")} />
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <Pager page={shown.page} total={shown.pages} onChange={setPage} label="Pages de la course" />
+          <Pager page={shown.page} total={shown.pages} onChange={setPage} label={td("comp.race.pagesAria")} />
         </>
       )}
     </div>

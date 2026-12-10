@@ -34,12 +34,14 @@ from math import exp, sqrt
 from . import forecast
 from .power import LAMBDA, award_year
 
-MODEL_VERSION = "lineup-v1"
+MODEL_VERSION = "lineup-v2"
 STARTERS = 11  # a side's line-up is read only when it lists them all
 MIN_HISTORY = 5  # earlier line-ups of the year a club needs before one is compared with them
 MIN_FIT = 2000  # matches with two comparable line-ups, below which nothing is fitted
 REFIT_GROWTH = 1.25  # the base rates this many times the matches of the last fit: fit again
-EXCLUDED_ROLES = ("goalkeeper",)
+EXCLUDED_ROLES = ()
+GK_WEIGHT = 0.5  # measured goalkeeper rate weight relative to outfield players
+EWMA_DECAY = 0.85  # exponential decay across a club's earlier line-ups (evaluated at current player rates)
 # A match's confirmed line-ups are looked for from this long before its kick-off to this
 # long after it (a line-up confirmed late still corrects the forecast the match page shows).
 LOOK_BEFORE = timedelta(hours=3)
@@ -56,51 +58,73 @@ def rate(total, minutes):
     return 90.0 * total / (minutes + LAMBDA)
 
 
-def deviations(matches, appearances, starters, previous):
-    """One award year's matches as the fit reads them.
+def _player_rate(player, role, running, previous, measured_gks=None):
+    now, past = running.get(player), previous.get(player)
+    resolved = role or (max(sorted(now[2]), key=now[2].get) if now else None) or (past[2] if past else None)
+    if resolved == "goalkeeper":
+        if measured_gks is None or player not in measured_gks:
+            return 0.0
+        return GK_WEIGHT * rate((now[0] if now else 0.0) + (past[0] if past else 0.0), (now[1] if now else 0.0) + (past[1] if past else 0.0))
+    return rate((now[0] if now else 0.0) + (past[0] if past else 0.0), (now[1] if now else 0.0) + (past[1] if past else 0.0))
 
-    matches: [(match, home, away, Δ, home goals, away goals)] in kick-off order;
-    appearances: {match: [(player, role, minutes, own contribution)]}, the ranking's
-    player-matches; starters: {(match, team): [player]}; previous: {player: (own
-    contribution, minutes, main role)} of the award year before.
 
+def _ewma_usual(past_lineups, running, previous, measured_gks=None, decay=EWMA_DECAY):
+    """Evaluate a club's usual line-up using EWMA over its earlier starting XIs scored at CURRENT
+    pre-match player rates (eliminating fit/inference drift when an unchanged XI's rates evolve)."""
+    weighted_sum = 0.0
+    weight_total = 0.0
+    w = 1.0
+    for xi in reversed(past_lineups):
+        xi_sum = sum(_player_rate(p, r, running, previous, measured_gks) for p, r in xi)
+        weighted_sum += w * xi_sum
+        weight_total += w
+        w *= decay
+    return weighted_sum / weight_total if weight_total > 0.0 else 0.0
+
+
+def deviations(matches, appearances, starters, previous, *, measured_gks=None):
+    """One award year's matches as the fit reads them (lineup-v2).
+
+    Evaluates both the current XI and the EWMA of the club's earlier XIs using the same
+    pre-match player rates so an unchanged XI always has zero deviation.
     Returns ([(Δ, D_home − D_away, home goals, away goals)], the year's totals in the
-    shape of `previous`, {club: (its line-ups of the year, their sums added up)}). A match
-    is kept when both sides list STARTERS starters and have MIN_HISTORY earlier line-ups
-    to be compared with. Nothing of a match enters its own line-ups: its appearances are
-    counted after it.
-    """
+    shape of `previous`, {club: (its line-ups of the year, count * current EWMA usual)})."""
     running = {}  # player: [own contribution, minutes, {role: minutes}]
-    history = defaultdict(lambda: [0, 0.0])  # club: [line-ups so far, their sums added up]
+    past_xis = defaultdict(list)  # club: [[(player, role)]]
     kept = []
     for match, home, away, delta, home_goals, away_goals in matches:
         played = appearances.get(match, ())
         role_here = {player: role for player, role, _, _ in played}
-        sums = []
+        sums, current_xis = [], []
         for team in (home, away):
             players = starters.get((match, team), ())
-            total = 0.0
-            for player in players:
-                now, past = running.get(player), previous.get(player)
-                role = role_here.get(player) or (max(sorted(now[2]), key=now[2].get) if now else None) or (past[2] if past else None)
-                if role in EXCLUDED_ROLES:
-                    continue
-                total += rate((now[0] if now else 0.0) + (past[0] if past else 0.0), (now[1] if now else 0.0) + (past[1] if past else 0.0))
-            sums.append(total if len(players) == STARTERS else None)
-        if None not in sums and history[home][0] >= MIN_HISTORY and history[away][0] >= MIN_HISTORY:
-            usual_home, usual_away = history[home][1] / history[home][0], history[away][1] / history[away][0]
+            if len(players) == STARTERS:
+                xi = [(p, role_here.get(p)) for p in players]
+                total = sum(_player_rate(p, r, running, previous, measured_gks) for p, r in xi)
+                sums.append(total)
+                current_xis.append(xi)
+            else:
+                sums.append(None)
+                current_xis.append(None)
+        if None not in sums and len(past_xis[home]) >= MIN_HISTORY and len(past_xis[away]) >= MIN_HISTORY:
+            usual_home = _ewma_usual(past_xis[home], running, previous, measured_gks)
+            usual_away = _ewma_usual(past_xis[away], running, previous, measured_gks)
             kept.append((delta, (sums[0] - usual_home) - (sums[1] - usual_away), home_goals, away_goals))
-        for team, total in zip((home, away), sums):
-            if total is not None:
-                history[team][0] += 1
-                history[team][1] += total
+        for team, xi in zip((home, away), current_xis):
+            if xi is not None:
+                past_xis[team].append(xi)
         for player, role, minutes, contribution in played:
             entry = running.setdefault(player, [0.0, 0.0, defaultdict(float)])
             entry[0] += contribution
             entry[1] += minutes
             entry[2][role] += minutes
     totals = {player: (entry[0], entry[1], max(sorted(entry[2]), key=entry[2].get)) for player, entry in running.items()}
-    return kept, totals, {club: (count, total) for club, (count, total) in history.items() if count}
+    usual = {}
+    for club, xis in past_xis.items():
+        if xis:
+            u = _ewma_usual(xis, running, previous, measured_gks)
+            usual[club] = (len(xis), len(xis) * u)
+    return kept, totals, usual
 
 
 def likelihood(rows, coefficients, weight):
@@ -147,11 +171,22 @@ def points(model, elo, opponents, shift=0.0):
     return 0.5 * (3 * home["home"] + home["draw"]) + 0.5 * (3 * away["away"] + away["draw"])
 
 
+def points_against_league(model, elo, opponent_elos, shift=0.0):
+    """Exact expected points per league match averaged across all N-1 real league opponents
+    (eliminating Jensen's inequality from evaluating at the mean opponent Elo)."""
+    if not isinstance(opponent_elos, (list, tuple)):
+        return points(model, elo, opponent_elos, shift)
+    if not opponent_elos:
+        return 0.0
+    return sum(points(model, elo, float(opp), shift) for opp in opponent_elos) / len(opponent_elos)
+
+
 def replace(model, elo_per_unit, elo, opponents, rate_in, rate_out):
     """(Elo points, expected points per league match) a club gains when a player of own
-    rate `rate_in` plays in the place of one of rate `rate_out`. model: the forecast's."""
+    rate `rate_in` plays in the place of one of rate `rate_out`. `opponents` may be a
+    sequence of actual league opponent Elos (exact N-1 average) or a scalar opponent Elo."""
     shift = elo_per_unit * (rate_in - rate_out)
-    return shift, points(model, elo, opponents, shift) - points(model, elo, opponents)
+    return shift, points_against_league(model, elo, opponents, shift) - points_against_league(model, elo, opponents)
 
 
 # Database -----------------------------------------------------------------
@@ -199,7 +234,13 @@ def read(conn, year, previous):
     starters = defaultdict(list)
     for match, team, player in conn.execute(STARTING, args).fetchall():
         starters[(match, team)].append(player)
-    return deviations(matches, appearances, starters, previous)
+    measured_gks = {
+        player
+        for (player,) in conn.execute(
+            "SELECT player_id FROM agg.player_level WHERE season_id = %s AND measured IS TRUE", (year,)
+        ).fetchall()
+    }
+    return deviations(matches, appearances, starters, previous, measured_gks=measured_gks)
 
 
 def refresh(conn):
@@ -253,9 +294,10 @@ WHERE r.kind = 'players' AND r.status = 'published' AND r.season_id = %(year)s A
 # written).
 MATCHES_DUE = """
 SELECT m.id, m.season_id, m.match_date, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false),
-  f.home_elo + f.home_form, f.away_elo + f.away_form, f.model_id, l.written
+  f.home_elo + f.home_form, f.away_elo + f.away_form, f.model_id, l.written, t.rho, t.home_scale, t.away_scale
 FROM core.matches m
 JOIN agg.match_forecasts f ON f.match_id = m.id
+LEFT JOIN agg.match_forecast_terms t ON t.match_id = f.match_id AND t.model_id = f.model_id
 JOIN LATERAL (SELECT count(*) FILTER (WHERE s.confirmed) AS confirmed, max(s.updated_at) AS written
               FROM core.lineups s WHERE s.season_id = m.season_id AND s.match_id = m.id) l ON l.confirmed = 2
 WHERE m.status IN ('not_started', 'in_play') AND m.kickoff_at > %(now)s - %(after)s AND m.kickoff_at < %(now)s + %(before)s
@@ -265,12 +307,14 @@ ORDER BY m.kickoff_at, m.id"""
 # A match's starters, each with his role and his own totals of the award year and of the
 # year before (the ranking's, as it last computed them: nothing of the match is in them).
 MATCH_STARTERS = """
-SELECT l.team_id, coalesce(cur.role, prev.role),
+SELECT l.team_id, coalesce(lv.position, cur.role, prev.role),
   coalesce(cur.own_total, 0) + coalesce(prev.own_total, 0),
-  CASE WHEN cur.own_total IS NULL THEN 0 ELSE cur.minutes END + CASE WHEN prev.own_total IS NULL THEN 0 ELSE prev.minutes END
+  CASE WHEN cur.own_total IS NULL THEN 0 ELSE cur.minutes END + CASE WHEN prev.own_total IS NULL THEN 0 ELSE prev.minutes END,
+  coalesce(lv.measured, false)
 FROM core.lineup_players l
 LEFT JOIN agg.player_power cur ON cur.season_id = %(year)s AND cur.player_id = l.player_id
 LEFT JOIN agg.player_power prev ON prev.season_id = %(year)s - 1 AND prev.player_id = l.player_id
+LEFT JOIN agg.player_level lv ON lv.season_id = %(year)s AND lv.player_id = l.player_id
 WHERE l.season_id = %(season)s AND l.match_id = %(match)s AND l.is_starter AND l.team_id IS NOT NULL"""
 
 
@@ -304,12 +348,21 @@ def refresh_usuals(conn, year):
 
 
 def side_sums(starters):
-    """{club: the sum of its outfield starters' rates}, for the clubs listing STARTERS
-    starters. starters: [(club, role, own contribution, minutes)]."""
+    """{club: the sum of its starters' rates}, for the clubs listing STARTERS starters.
+    starters: [(club, role, own contribution, minutes)] or 5-tuples with trailing `measured` bool.
+    Measured goalkeepers contribute at GK_WEIGHT; unmeasured goalkeepers contribute 0."""
     count, total = defaultdict(int), defaultdict(float)
-    for team, role, own, minutes in starters:
+    for item in starters:
+        if len(item) == 5:
+            team, role, own, minutes, measured = item
+        else:
+            team, role, own, minutes = item
+            measured = False
         count[team] += 1
-        if role not in EXCLUDED_ROLES:
+        if role == "goalkeeper":
+            if measured:
+                total[team] += GK_WEIGHT * rate(float(own), float(minutes))
+        elif role not in EXCLUDED_ROLES:
             total[team] += rate(float(own), float(minutes))
     return {team: total[team] for team, n in count.items() if n == STARTERS}
 
@@ -317,7 +370,7 @@ def side_sums(starters):
 def forecast_matches(conn, now, seen=None):
     """Forecast again the matches about to start whose two confirmed line-ups the forecast
     has not read: each side's strength moved by what its eleven is worth against its usual
-    one. Returns the matches written. `seen`: {match: when its line-ups were written}, the
+    one, the forecast's own terms kept (forecast.forecast_with). Returns the matches written. `seen`: {match: when its line-ups were written}, the
     matches already looked at for which nothing can be said (a club without enough
     earlier line-ups); they are not looked at again until their line-ups change."""
     seen = {} if seen is None else seen
@@ -329,7 +382,7 @@ def forecast_matches(conn, now, seen=None):
         return 0
     worth = conn.execute("SELECT elo_per_unit FROM agg.lineup_models WHERE version = %s ORDER BY fitted_at DESC, id DESC LIMIT 1", (MODEL_VERSION,)).fetchone()
     written = 0
-    for match, season, day, home, away, neutral, home_elo, away_elo, model_id, lineups_written in due:
+    for match, season, day, home, away, neutral, home_elo, away_elo, model_id, lineups_written, *terms in due:
         seen[match] = lineups_written
         coefficients = conn.execute("SELECT home_base, home_slope, away_base, away_slope, rho FROM agg.forecast_models WHERE id = %s", (model_id,)).fetchone()
         if worth is None or coefficients is None:
@@ -343,7 +396,10 @@ def forecast_matches(conn, now, seen=None):
             continue
         deviation_home, deviation_away = sums[home] - usual[home], sums[away] - usual[away]
         model = {"home": (coefficients[0], coefficients[1]), "away": (coefficients[2], coefficients[3]), "rho": coefficients[4]}
-        f = forecast.forecast(model, home_elo + worth[0] * deviation_home, away_elo + worth[0] * deviation_away, neutral)
+        # From what the forecast was published with (231, FAILURE_MODES §92.2): the hybrid's scales and its rho, so two
+        # usual elevens give the published forecast back; the Elo's alone for a forecast written without terms.
+        f = forecast.forecast_with(model, tuple(terms) if terms and terms[0] is not None else None,
+                                   home_elo + worth[0] * deviation_home, away_elo + worth[0] * deviation_away, neutral)
         with conn.transaction():
             conn.execute(
                 """INSERT INTO agg.match_lineup_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,

@@ -61,15 +61,22 @@ class ApiCapacityTest(unittest.TestCase):
 
     def test_the_logins_fit_the_instance(self):
         self.assertEqual(set(migrate.CONNECTION_LIMITS), set(migrate.LOGINS))
+        # Option A (GH #348): worker(4) + backfill(1) + panna(1) + live(1) = peak 7; collect=10 leaves 3-slot headroom.
+        self.assertEqual(migrate.CONNECTION_LIMITS["collect"], 10)
         self.assertLessEqual(sum(migrate.CONNECTION_LIMITS.values()), 200)
 
     def test_a_sleeping_copy_gives_its_connection_back(self):
         pool_idle_ms = int(one(r"idleTimeoutMillis: ([\d_]+),", READER, "pool idle limit").replace("_", ""))
         # Sooner than the pool (which cannot close anything while the copy is frozen), and
-        # not so soon that a copy asked every few seconds reconnects each time.
+        # long enough (GH #140: 5 minutes) that warm copies do not reconnect between browsing bursts.
         self.assertLess(self.idle_ms, pool_idle_ms)
+        self.assertEqual(self.idle_ms, 300_000)
         self.assertGreaterEqual(self.idle_ms, 30_000)
-        self.assertLessEqual(self.idle_ms, 120_000)
+        self.assertLessEqual(self.idle_ms, 300_000)
+
+    def test_backend_memory_is_one_full_vcpu(self):
+        backend = one(r"\n  Backend:\n    Type: AWS::Lambda::Function\n((?:    [^\n]*\n)+)", TEMPLATE, "Backend function")
+        self.assertEqual(int(one(r"\n      MemorySize: (\d+)\n", backend, "Backend MemorySize")), 1769)
 
 
 if __name__ == "__main__":

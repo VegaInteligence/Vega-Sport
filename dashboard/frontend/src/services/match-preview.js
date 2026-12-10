@@ -4,9 +4,9 @@
  * Pure functions, and the table's read.
  */
 import { json, useResource } from "./resources.js";
-import { gradeOf } from "./grades.js";
+import { gradeOf, weightedMeanGrade } from "./grades.js";
 import { isNumber } from "./format.js";
-import { plainLeagueTable, resultDerived } from "./competition-standings.js";
+import { plainLeagueTable, preferredOverallTables, resultDerived } from "./competition-standings.js";
 
 /**
  * The competition's table as the API serves it, if the page may show it: the season in play, and a table computed from
@@ -32,7 +32,7 @@ export function useCompetitionTable(match, enabled = true) {
 
 /** A club's row of the table (its place, points…), or null. */
 export function tableRow(table, clubId) {
-  for (const t of table?.tables || []) {
+  for (const t of preferredOverallTables(table?.tables)) {
     const row = t.rows?.find((r) => r.id === clubId);
     if (row && Number.isFinite(row.position)) return { ...row, table: t };
   }
@@ -109,7 +109,8 @@ export function inForm(data, club) {
   for (const [playerId, rows] of byPlayer) {
     const last = rows.sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))).slice(0, 5);
     if (last.length < 3) continue;
-    const grade = mean(last.map(rowGrade));
+    const grade = weightedMeanGrade(last, { minMinutes: 30, weighted: true });
+    if (grade === null) continue;
     const minutes = last.reduce((t, r) => t + r.minutes, 0);
     if (!best || grade > best.grade || (grade === best.grade && minutes > best.minutes))
       best = { id: playerId, name: last[0].name || "Joueur", imageUrl: last[0].imageUrl, grade, minutes, matches: last.length };

@@ -28,6 +28,8 @@ def required(ready, reason):
         if not in_ci():
             return unittest.skip(reason)(target)
         if isinstance(target, type):
+            if "setUpClass" in target.__dict__:
+                target._unwrapped_setUpClass = target.__dict__["setUpClass"]
             def setUpClass(cls):
                 raise AssertionError(missing(reason))
             target.setUpClass = classmethod(setUpClass)

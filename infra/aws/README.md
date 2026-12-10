@@ -27,13 +27,14 @@ Account 361769570630, region us-east-2, AWS CLI profile `statarena`, default VPC
 `deploy.sh` is the whole deployment: the same script runs from the **Deploy** workflow (`.github/workflows/deploy.yml`, manual, role `vega-v2-deploy`) and from a workstation. Every step only creates or changes `vega-v2-*` resources and the base `vega-football-db-postgres`. It deploys the commit it is given (`IMAGE_TAG`, by default `HEAD`) from a clean export of that commit: uncommitted changes in the checkout are not deployed, and editing the checkout while it runs changes nothing:
 
 0. the account API's preflight (VI-38): without SSM `/vega/v2/account-deploy` set to `on`, one line and nothing of the account below; with it, every prerequisite is checked before anything changes, the account steps run (`Account=true` on the database, worker and alerts stacks, the account secrets at step 2, `backend/account/sql` and the login at step 4) and the stack `vega-v2-account` comes last, after the alerts (`backend/account/DEPLOYMENT.md`); then the roles' grants (`DeployGrants` of `vega-v2-deploy-roles`, below) and the Deploy's own state (`s3://vega-v2-deploy-state-<account>-us-east-2/state.json`, the roles stack's bucket, `deploy_state.py`: the run that deploys, the counts it saved when it stopped the services or a first install's target, the migrate task it asked for; another run's state stops this one before anything changes, whatever its age, unless that run is known dead: below, Takeover and first install), then each stack's operation in progress awaited and that migrate task settled;
+0b. PannaData's login (GH278, `backend/panna/README.md`; operator identity & Reep CLI runbook on `vega-v2-panna-sync` Fargate in [docs/IDENTITY_CLI.md](../../docs/IDENTITY_CLI.md)): without SSM `/vega/v2/panna-deploy`, one line and nothing of it below; set to `off`, `Panna=false` on the worker and alerts stacks (the migrate task no longer gets the login's password, so a rollback stays done; the secrets stay in SSM); set to `on`, `ci/secrets.sh` creates `/vega/v2/password-panna` and `/vega/v2/panna-database-url` at step 2, the migrate task gets `V2_PANNA_PASSWORD` (`Panna=true` on the worker stack) and so applies `backend/panna/sql` and sets the login `vega_v2_panna` (4 connections) at step 4, and the connections alarm counts them (`Panna=true` on the alerts stack). Nothing of the loader is deployed: it runs outside AWS. Another value than `on` or `off` stops the Deploy before anything changes;
 1. database stack (about 10 minutes the first time);
-2. secrets, created once in SSM SecureStrings (`ci/secrets.sh`): three random login passwords, the status page's key, the PitchAPI key, and the connection URLs built from the database endpoint. Values go through mode-0600 files, never the command line or the log;
+2. secrets, created once in SSM SecureStrings (`ci/secrets.sh`): three random login passwords, the status page's key, the PitchAPI key, and the connection URLs built from the database endpoint. Values go through mode-0600 files, never the command line or the log. Step 2 reads parameter metadata in one session (`ssm:GetParameter`, falling back to parallel `aws ssm get-parameter` calls when `boto3` or its credentials are unavailable);
 3. the worker image, before anything stops (FAILURE_MODES_OPTIMISATIONS.md, GH157/GH158): its tag is its identity (`image_identity.py`: the platform, the Dockerfile, its `.dockerignore` and every file of the build context as BuildKit exports it), not the commit; reused when the registry holds it (no build, no push), built and pushed when it answers `ImageNotFoundException`; any other answer stops the Deploy with nothing stopped. A first install creates the worker stack with both services at 0 first (the repository and the buckets);
 4. migrations and logins, the candidate image's `vega-v2-migrate` task: when the worker stack's template is the candidate's (`TemplateDigest`), the tasks take the candidate's image alone (`TaskImageTag`, the previous template: the services untouched) and `python -m vega.migrate --online` applies every pending migration marked `-- vega:online` while the worker and the backfill collect; a pending unmarked one (exit 3), another template, or services an earlier Deploy left stopped: the counts are saved, both services stopped by the previous template, the candidate's template and image applied at 0, then the full migrate. A base holding a migration the image does not know (an older commit) stops the Deploy with nothing changed (exit 4). On a failure, services stopped whose template and image had not changed are restored at once; after a migration started, they stay stopped and the next Deploy restores the saved counts once its migrations succeed;
 5. the worker (`WORKER_DESIRED_COUNT` 0 or 1; `keep`, the workflow's default, or unset: the count a Deploy saved when it stopped it, else the stack's, else 1 on a first install) and the backfill on the image, its secrets' revision (`SecretsRevision`, the versions of the SSM parameters they read: a rotation replaces their tasks once) and its template, one update: no replacement when nothing of them changed;
 6. live stack (`live.yaml`, the worker's image for the ingestor): the live tables, the AppSync Events API and its browser key (renewed for 360 days on each deploy), the `GET /live/matches/{id}` function and the EventBridge schedule that starts the ingestor every 15 minutes (`--until-idle`: it exits at once without a match within 30 minutes, follows the day's matches to the last otherwise, and a second start finds the lease taken), off unless `LIVE_PROVIDER` names an adapter;
-7. read API package, uploaded under `releases/v2-api/` of the release bucket;
+7. read API package, uploaded under `releases/v2-api/` of the release bucket. When `PREBUILT_PACKAGES_DIR` holds a verified CI `lambda-packages` bundle for the commit (`manifest.json` + deterministic ZIPs for `api`, `live`, `account-front`, `account-store`, checked with `package_api.py verify`, GH #203 / D10), steps 6, 7 and 11 reuse those archives directly without running `npm ci` or rebuilding; missing, expired, mismatched or corrupted archives fall back cleanly to local packaging;
 8. read API stack; on the first deployment a second pass sets `MediaBaseUrl` once the distribution's domain is known; 8b. the distribution's access logs (us-east-1, GH149);
 9. with `IMPORT_ARCHIVES=true`, the historical archive import (`vega-v2-archives`), which reads the pinned sources under `data/sources/` of the release bucket (`openfootball/`, `engsoccerdata/`, `worldclub/`; another bucket with `ARCHIVE_SOURCES_BUCKET`), read only: whole seasons up to 2020/2021, then only the competitions PitchAPI has no edition of that season. A re-import writes only what differs.
 
@@ -75,7 +76,7 @@ A run is checked on what it deployed, not on its colour: its log ends with `done
 
 #### Spend alerts (`budget.yaml`, stack `vega-v2-budget`)
 
-The owner deploys it once with his own credentials (the workflow's roles have no billing permission, and `deploy.sh` never touches it): a monthly cost budget of $120 (the estimate below is $76–81) that mails at 50, 80 and 100 % of the actual spend and when the forecast passes 100 %, and Cost Anomaly Detection that mails once a day an anomaly of $10 or more. Budgets without actions and anomaly detection are free. The address is a parameter, never in the repository. The account allows one services anomaly monitor, and Cost Explorer may have created one already: list it first, and pass its ARN if there is one.
+The owner deploys it once with his own credentials (the workflow's roles have no billing permission, and `deploy.sh` never touches it): a monthly cost budget of $150 (the steady-state estimate below is $90–105, backfill off) that mails at 50, 80 and 100 % of the actual spend and when the forecast passes 100 %, and Cost Anomaly Detection that mails once a day an anomaly of $10 or more. Changing `MonthlyBudget` alone updates in place (only recipient changes require raising `Revision`). Budgets without actions and anomaly detection are free. The address is a parameter, never in the repository. The account allows one services anomaly monitor, and Cost Explorer may have created one already: list it first, and pass its ARN if there is one.
 
 ```sh
 aws ce get-anomaly-monitors --profile statarena --query "AnomalyMonitors[?MonitorDimension=='SERVICE'].MonitorArn" --output text
@@ -105,7 +106,7 @@ A deploy stops the worker and the backfill only for a migration that is not mark
 
 The worker image keeps what its build resolved by itself (Debian's `nodejs`, pip's unpinned dependencies of `boto3`) until one of its inputs changes. To take newer ones, change `ARG VEGA_DEPS_REFRESH` in `backend/Dockerfile` (or its base image's digest): the next Deploy builds a new image and replaces the worker's and the backfill's tasks once. apt's and pip's layers read that argument, so a builder that holds them in its cache runs them again; a comment would not (a comment is in no layer's cache key).
 
-At the end (step 11b, `verify-deploy.mjs`, GH202), before step 12: the release the distribution serves through `/api/health` (its `release`, the package's SHA-256, at most 24 tries 5 s apart), the worker and the backfill on the task definitions just deployed (desired, running, one deployment, `COMPLETED`; 30 tries 10 s apart). It asks nothing else: the home's personal read is step 12's probe's alone (`smoke-favourites.mjs`). A failure ends the run without `done` once step 12 has run.
+At the end, the three read-only verification checks run in parallel with deterministic output replay (`11b` → `11c` → `12`; every check finishes even if one fails, and `SIGTERM` terminates all probe subshells before releasing `state.json`): step 11b (`verify-deploy.mjs`, GH202) checks the release the distribution serves through `/api/health` (its `release`, the package's SHA-256, at most 24 tries 5 s apart) and the worker and the backfill on the task definitions just deployed (desired, running, one deployment, `COMPLETED`; 30 tries 10 s apart). It asks nothing else: the home's personal read is step 12's probe's alone (`smoke-favourites.mjs`). Any failure ends the run without `done`.
 
 Step 11c (`smoke-public-reads.mjs`, GH257) checks the same release directly on the read function. A synchronous
 Invoke sends a Function URL GET event without a validator. It checks health, the 2026/2027 substitutions of Lille and
@@ -129,6 +130,26 @@ CI exercises more public readers through the real handler and the disposable Pos
 `public-reads-evidence` artifact holds the scenario outcomes, captured SQL and actual plans before and after adding
 unrelated populations, and the paths, status codes and timings exercised by the shared contract tests. The origin
 probes cover a small sample after release. A direct Invoke does not flush PostgreSQL buffers.
+
+### Targeted deploys: `api`, `worker`, `alerts`, `auto` (VI-135)
+
+The Deploy workflow's `components` choice (environment `DEPLOY_COMPONENTS`, default `all`) accepts five values:
+
+- `all`: the full backend Deploy above; records the deployed commits and SQL migration digest in `state.json`.
+- `api`: deploys only the read API (`vega-v2-waf`, `vega-v2-api`, `vega-v2-edge-logs`) and runs the read API checks (`verify-deploy.mjs --release`, `smoke-public-reads.mjs`, `smoke-favourites.mjs`), without setting up Docker Buildx, building the worker image, touching ECS, or running migrations. Refuses first install, unfinished full-Deploy state, non-API inputs (`IMPORT_ARCHIVES`, `WORKER_DESIRED_COUNT`, `BACKFILL_DESIRED_COUNT`), or a commit whose SQL migration files differ from the last full Deploy. Accepts `WAF_MODE`, `WAF_PROBES`, and `DeployGrants` 2 or 3.
+- `worker`: updates the worker and the backfill in their shared CloudFormation stack (`vega-v2-worker`). From a workstation, use `DEPLOY_COMPONENTS=worker AWS_PROFILE=statarena bash infra/aws/deploy.sh`. Worker mode uses the deployed worker and backfill counts. Full Deploy applies count changes together with the worker alarms.
+- `alerts`: deploys only `vega-v2-alerts` and `vega-v2-alerts-edge` (skipping Docker Buildx and Bun setup), preserving the deployed worker, backfill, live, account, and Panna switches from the existing stacks. Refuses first install, unfinished full-Deploy state, and non-alert inputs (`WAF_MODE`, `WAF_PROBES`, `IMPORT_ARCHIVES`, `WORKER_DESIRED_COUNT`, `BACKFILL_DESIRED_COUNT`). Accepts `DeployGrants` 2 or 3.
+- `auto`: reads the per-component deployed commits from `state.json` and classifies the git diff (`infra/aws/deploy_components.py`). If only `api`, `worker`, or `alerts` changed, it runs that component alone; if no backend component changed, it exits cleanly without touching AWS; if migrations, shared infrastructure, multiple components, missing history, or an unfinished full Deploy are detected, it falls back safely to `all`.
+
+Worker mode needs the existing `vega-v2-worker` stack on the commit's worker template, a pinned `TaskImageTag`, and `DeployGrants` 3 (see [The Deploy's grants](#the-deploys-grants-owner-once-before-the-next-deploy)). It takes the shared Deploy lock and verifies the SSM versions for the secrets referenced by the services. The full Deploy handles first installation, template or migration changes, secret rotation, and the recovery of an interrupted migration.
+
+The workflow builds or reuses the commit's immutable image. It compares the core, account, and Panna migrations and the `vega/migrate.py` entry point with the images named by both `ImageTag` and `TaskImageTag`. An interrupted full deploy can advance the latter before updating the services. The comparison establishes equivalence between the image artifacts. The full Deploy validates the live migration journal.
+
+The CloudFormation update uses the deployed template and sets `ImageTag`. The final check verifies the stack parameters and the two ECS deployments, including their counts and the primary task definitions. A run with the same image still checks ECS. If the API response is lost during an update, rerun the same commit to reconcile the CloudFormation result and verify the services.
+
+When specifying a commit from a workstation, select one that includes the requested component mode. Secret versions use UTC timestamps. A worker run also accepts a matching legacy digest from the current workstation time zone.
+
+The shared ECR repository keeps twenty images. Periodic full deployments refresh the migration, archive, and live image references. Use full Deploy to refresh a pin whose image has expired.
 
 ### Takeover and first install (FAILURE_MODES_OPTIMISATIONS.md GH157.3)
 
@@ -155,12 +176,17 @@ A first install is one where the worker stack and the repository are both missin
 ### The Deploy's grants (owner, once, before the next Deploy)
 
 The batch of 26 November 2026 needs new grants and a bucket: the roles stack creates `vega-v2-deploy-state-<account>-<region>` (the Deploy's state); the deploy role reads and writes its `state.json` alone, deploys `vega-v2-edge-logs` (us-east-1), asks whether the repository and the release bucket exist (`ecr:DescribeRepositories`, `s3:ListBucket` on that bucket) and lists the cluster's tasks; the CloudFormation role creates the edge logs' delivery and saved queries (us-east-1), the RDS log group, the dashboard, the Contributor Insights rule and the EventBridge rules of the alarms as their handlers do (their tags, the rules' targets), and may do to the two buckets what AWS's handlers do (the managed policy `vega-v2-cloudformation-buckets`). `backend/tests/test_deploy_grants.py` checks each call of the Deploy against the deploy role, and the buckets' grants against AWS's handler schemas (not against AWS itself). GH257 adds only `lambda:InvokeFunction` on the unqualified ARN of `vega-v2-api` to the Deploy role. The owner applies
-`infra/aws/deploy-roles.yaml` using the One-time setup command before the next Deploy. The workflow's preflight
-requires `DeployGrants` to read `2` before making changes.
+`infra/aws/deploy-roles.yaml` using the One-time setup command before the next Deploy.
+
+VI-135 grants `ecr:GetDownloadUrlForLayer` on `vega-v2-worker` so the worker mode can compare the image artifacts.
+After the change reaches `main`, apply the roles stack with the One-time setup command to publish `DeployGrants` 3
+before using worker mode. Full mode accepts grants versions 2 and 3.
 
 The worker collects whatever fails around the collection: the planner, the calculator, the image copies and the daily pass log their error and the loop goes on (`planner error=…`, `calculator error=…`, `media error=…`, `daily step=<step> error=… retry_at=…`). A step of the daily pass that failed (`analyze`, `archives`, `due`, `sources`, `elo`, `season <id>`) is tried again an hour later, not at the next round. An error of ours shows as `WORKER_<CLASS>@<file>:<line>`, a database error as `DATABASE_<sqlstate>`.
 
-The deployed worker runs its side work in a child process (`--side-work process`): the daily pass (statistics of the partitioned tables, archive counts, sources, the Elo of every match, each due season's models) and the image copies. The collection never waits for it, and a child that ends, whatever ends it, is started again an hour later: `side process started pid=…`, `side process exit=<code> restart_in=3600` (a negative code is the signal that killed it; `-9` with the task at its memory limit is the kernel, which kills the child first: it logs `side work oom_victim=True` when it starts). The player ranking holds a season's appearances in memory: the worker task has 2 GB for it, the most a quarter vCPU takes. A season that does not fit shows as a child killed at each hourly attempt, with the collection untouched. Without the option (`--side-work inline`, the default: tests, the pilot, a local run) the side work runs in the loop, and no job is taken while a daily pass runs.
+The deployed worker runs its heavy daily work on demand in `DailyTask` (`--side-work ecs` on `WorkerTask`, `--side-work once` on `DailyTask`), gated by regional night windows (`VEGA_SCHEDULE_WINDOWS=1`, `vega/schedule.py`) so `db.t4g.medium` never saturates during European daytime (`11:00–17:00 UTC`) or European match evenings (`20:00–22:00 UTC`): global daily models (`due_seasons`, Elo, Score Vega rankings, xG, embeddings, sources, `DAILY_ONCE_STEPS`, `award`) run during `01:00–05:00 UTC` (`02:00–06:00` CET / `03:00–07:00` CEST), while per-edition round closures (`rounds.refresh`) and season projections (`forecast.refresh(..., editions=...)`) are staggered across five non-overlapping ~03:00 local night windows (`europe_africa` `01–05 UTC`, `americas_east` `05–08 UTC`, `americas_west` `08–11 UTC`, `asia_oceania` `17–20 UTC`, `middle_east` `22–01 UTC`). Live score/details collection, incremental match grades/rollups (`calc_loop`), lineup forecasts, and `probable_lineups` remain active 24/7. Override a manual `DailyTask` run immediately with `--no-schedule-windows` or `VEGA_SCHEDULE_WINDOWS=0`.
+
+The legacy single-container mode (`--side-work process`) still runs the side work in a child process: the daily pass (statistics of the partitioned tables, archive counts, sources, the Elo of every match, each due season's models) and the image copies. The collection never waits for it, and a child that ends, whatever ends it, is started again an hour later: `side process started pid=…`, `side process exit=<code> restart_in=3600` (a negative code is the signal that killed it; `-9` with the task at its memory limit is the kernel, which kills the child first: it logs `side work oom_victim=True` when it starts). Without the option (`--side-work inline`, the default: tests, the pilot, a local run) the side work runs in the loop, and no job is taken while a daily pass runs.
 
 The backfill's planner keeps its lane short: each minute it adds at most 2,000 jobs (the most recent finished matches that lack a family), and none while the lane still holds 2,000 pending ones (`planner.plan_backfill`). The lane's size says nothing about what is left: `ops.collection_progress` does (expected, done, empty and failed per edition and family). Until 10 November 2026 the planner added 2,000 jobs a minute whatever the lane held: 949,000 jobs were queued, each claim sorted them all (0.4 s before every request) and each planning round read every match (up to 35 s a minute), so the task fetched about 1,200 jobs an hour instead of the 7,200 its pace allows. Migration 054 gives the claim an index in its own order (`fetch_jobs_claim`).
 
@@ -171,8 +197,8 @@ The worker and the backfill share the provider key and its pace (one call every 
 Three numbers go together, and `backend/tests/test_api_capacity.py` fails when they part:
 
 - the function runs at most 32 copies at once (`ReservedConcurrency` in `api.yaml`, passed by `deploy.sh` as `API_COPIES`); a request beyond them is refused by Lambda (429) and the site asks again;
-- each copy keeps one connection (`api-index.mjs`, pool size 1), and asks the base to close its session after two minutes idle (`idle_session_timeout`): a copy that sleeps is frozen, so the pool's own idle limit never runs;
-- the login `vega_v2_read` allows 68 connections (`vega/migrate.py`): two generations of copies, since a deploy leaves the old ones beside the new ones for those two minutes, plus four.
+- each copy keeps one connection (`api-index.mjs`, pool size 1), and asks the base to close its session after five minutes idle (`idle_session_timeout`, GH #140): a copy that sleeps is frozen, so the pool's own idle limit (six minutes) never runs;
+- the login `vega_v2_read` allows 68 connections (`vega/migrate.py`): two generations of copies, since a deploy leaves the old ones beside the new ones for those five minutes, plus four.
 
 To let more copies run, change the three together, in that order of deploy steps (the migrations set the login before the API stack changes). The instance (db.t4g.medium) gives about 400 connections; its two processors are what the copies share. If the function is throttled (`Throttles` of `vega-v2-api` in CloudWatch) while the base's processors are idle, raise the numbers; if the base is the limit, the answer is fewer calls (longer cache) or RDS Proxy, not more copies.
 
@@ -194,7 +220,10 @@ An invalidation never reaches a browser's own copy. Most answers say `max-age=0`
 
 The function answers the revalidations of `/api/league-history` with the digest of its four reads, in one statement, without building the answer. The share of requests the distribution answers by itself is measured on its access logs (GH149, `edge-cache-report.mjs`), not set by these ceilings.
 
-The function logs one line per request it receives (`{"request":"read","path":…,"status":…,"ms":…,"db":…,"queries":…,"conditional":…}`, the path without its query). Reads the distribution answers by itself leave none: the lines are the calls that reached the function. In CloudWatch Logs Insights, on `/aws/lambda/vega-v2-api`:
+The function logs one JSON record per request it receives. `path` omits query parameters. Only requests that reach the
+function appear here. `connect` marks any successful connection opening. `reconnect` marks an opening after the pool's first.
+`dbOpens` and `dbReopens` count individual openings, including those on retries. The `db` duration includes connection
+setup, waiting and query execution. Run these queries in CloudWatch Logs Insights on `/aws/lambda/vega-v2-api`.
 
 ```
 filter request = "read" | stats count(*) as calls, sum(conditional) as revalidations, avg(ms), avg(db) by path | sort calls desc
@@ -210,6 +239,16 @@ filter request = "read"
 | sort errors desc, over_sql_budget desc
 ```
 
+After deploying GH140, run the following query over a busy and a quiet period. For each route, divide the number of
+successful requests with `reconnect=true` by all successful requests that ran SQL. A failed parallel read can log its
+response while a sibling is still waiting for a connection, so the query uses completed 2xx and 3xx responses.
+
+```
+filter request = "read" and ispresent(connect) and queries > 0 and status >= 200 and status < 400
+| stats count(*) as requests, sum(dbOpens) as opens, sum(dbReopens) as reopens by route, connect, reconnect
+| sort route asc
+```
+
 <!-- BEGIN VI-35 web ACL -->
 ### Countries refused
 
@@ -221,12 +260,18 @@ Until VI-35 the distribution had no web ACL: one address asking reads the cache 
 
 | Rule | Counts | Limit | Action |
 |---|---|---|---|
-| `vega-v2-api-probe-500` | every path but `/data/` | 500 | count, always |
-| `vega-v2-api-probe-3000` | every path but `/data/` | 3000 | count, always |
+| `vega-v2-api-probe-500` | every path but `/data/` (present when `ProbeRules=on`, or `ProbeRules=auto` and `Mode=Count`) | 500 | count, always |
+| `vega-v2-api-probe-3000` | every path but `/data/` (present when `ProbeRules=on`, or `ProbeRules=auto` and `Mode=Count`) | 3000 | count, always |
 | `vega-v2-api-per-ip` | every path but `/data/` | `ApiLimit` (1500) | `Mode` |
 | `vega-v2-all-per-ip` | every path, image copies included | `AllLimit` (6000) | `Mode` |
 
 `Mode=Count` (the default, and the first week) only counts the requests over a limit; `Mode=Block` answers them `429` (JSON `RATE_LIMITED`, `Retry-After: 60`, open CORS, `no-store`) until the address's rate falls back under the limit (usually within 30 s of that). The site's clients do not retry an answer that asks for more than 2 s.
+
+**Probe rules (GH #191 / C7).** `ProbeRules` (`auto`, `on`, `off`; default `auto`) controls whether `vega-v2-api-probe-500` and `vega-v2-api-probe-3000` ($1/mo each) exist in the Web ACL. Under `ProbeRules=auto`, they are kept in `Mode=Count` and removed automatically as soon as `Mode=Block` is enabled (-$2/mo). Observed 7-day counts in `Mode=Count` (24 November – 1 December 2026, ~325k allowed): `probe-500` 22,630, `api-per-ip` (1500) 6,229, `all-per-ip` (6000) 5,418, `probe-3000` 0. To remove the probe rules immediately while staying in `Mode=Count` (or via `WAF_PROBES=off` in `deploy.sh`):
+
+```sh
+aws cloudformation deploy --region us-east-1 --stack-name vega-v2-waf --template-file infra/aws/waf.yaml --no-fail-on-empty-changeset --parameter-overrides ProbeRules=off
+```
 
 **The site's server is exempt.** Its own reads (the home's initial reads, the reports) leave from Vercel's few shared addresses for every visitor; it sends `X-Vega-Edge-Key`, and a request whose header equals the key exactly is left out of every count. The key is the SSM SecureString `/vega/v2/edge-key` (created once by `ci/secrets.sh`, passed as `SiteKey`); the Vercel project holds it as `VEGA_API_EDGE_KEY` (Production, sensitive, never `NEXT_PUBLIC_`). Without it on either side there is no exemption, and nothing else changes. The site's `/api` proxy never sends it. The status page (`/api/ops/*`, a few reads a minute) and search engines are counted like any address, far under the limits. Whoever holds the key escapes the limit (as everyone did before VI-35): rotate it.
 
@@ -278,7 +323,7 @@ aws cloudformation update-stack --stack-name vega-v2-api --use-previous-template
 
 The end-to-end check, once blocking is on (from a workstation: it gets that address limited for a few minutes): `CONFIRM_RATE_LIMIT_E2E=1 VEGA_API_EDGE_KEY=<SSM value> node tests/e2e/rate-limit.e2e.mjs https://dngp6kh9jx2bl.cloudfront.net <evidence dir>`.
 
-Cost: $5 a month for the web ACL, $1 per rule (4), $0.60 per million requests inspected, cache hits included.
+Cost: $5 a month for the web ACL, $1 per active rule (4 in `Mode=Count` with probes, 2 once `Mode=Block` or `ProbeRules=off`), $0.60 per million requests inspected, cache hits included.
 <!-- END VI-35 web ACL -->
 
 ### Import test: one full season and one archive season
@@ -318,33 +363,44 @@ It runs the saved queries `vega-v2/api-cache-by-family`, `vega-v2/api-latency-by
 
 ## Alerts
 
-On 20 November 2026 the API refused every read for hours (VI-33) and no one was told: the database's three alarms notified no one. Since 23 November every alarm notifies the topic `vega-v2-alerts` of its region, of the alarm and of the return to normal (OK), by e-mail. `backend/tests/test_alerts.py` fails when an alarm loses its action, a threshold leaves the number it comes from, a name no longer matches the stack that creates it, or a filter pattern no longer recognises the line the handler writes.
+On 20 November 2026 the API refused every read for hours (VI-33) and no one was told: the database's three alarms notified no one. Since GH #459, alarms are split into two fail-closed tiers enforced by `backend/tests/test_alerts.py`:
+
+- **Critical (email `ALARM` + `OK`)**: 27 outage, hard-error, storage/memory/CPU/connection, and heartbeat alarms across `alerts.yaml` (25) and `alerts-edge.yaml` (2) notify the region's `vega-v2-alerts` SNS topic on both `ALARM` and return to `OK`. Every newly added alarm defaults to Critical so an outage alarm can never silently notify no one.
+- **Warning (CloudWatch dashboard only, zero email)**: 9 non-critical performance, capacity, and diagnostic alarms in `alerts.yaml` (`vega-v2-api-p95`, `vega-v2-api-route-5xx`, `vega-v2-api-copies`, `vega-v2-db-high-swap`, `vega-v2-db-cpu-credits`, `vega-v2-db-cpu-surplus`, `vega-v2-worker-score-lag`, `vega-v2-worker-provider-deferrals`, `vega-v2-live-stale-feed`) omit SNS actions and appear in the dedicated **Warning alarms (dashboard only)** widget on the `vega-v2` CloudWatch Dashboard.
+
+`backend/tests/test_alerts.py` fails when a critical alarm loses its SNS action, a warning alarm sends email or leaves the dashboard, a threshold leaves the number it comes from, a name no longer matches the stack that creates it, or a filter pattern no longer recognises the line the handler writes.
 
 Two stacks, deployed by `deploy.sh` (step 10, after the read API stack):
 
 - `vega-v2-alerts` (`alerts.yaml`, us-east-2): the topic (export `vega-v2-alerts-topic`), the function's, the base's and the worker's alarms, and two metric filters on `/aws/lambda/vega-v2-api` (namespace `Vega/Api`). The base's alarms were in `database.yaml` until then: the first deploy removes them there (step 1) and creates them here (step 10), the same names.
 - `vega-v2-alerts-edge` (`alerts-edge.yaml`, us-east-1): CloudFront and Route 53 metrics exist only there, and an alarm notifies only a topic of its own region, so it has its own `vega-v2-alerts` topic and subscription. It watches the distribution and probes `/api/health` from outside.
 
-| Alarm | Rings when | Do |
-|---|---|---|
-| `vega-v2-api-unreachable` (us-east-1) | `/api/health` failed 3 minutes in a row from outside (Route 53 health check `vega-v2-api-health`, 3 regions, every 30 s); it reads `api.publication`, so a base that refuses is a failure too | `curl -i https://<ApiOrigin>/api/health`; a 503 `DATA_UNAVAILABLE`: the function's log (`read failed <code>`), then the base; no answer: the distribution and the function |
-| `vega-v2-api-db-refused` | 5 reads or more in five minutes the base refused or could not take (`read failed` 53xxx, 57P01–03, 08xxx, 28xxx, ECONNREFUSED, ETIMEDOUT, ENOTFOUND) | 53300: the read login is full (The read API's connections; `SELECT count(*) FROM pg_stat_activity WHERE usename = 'vega_v2_read'`); 57P03: the base is restarting (RDS events); 28xxx: the login's password and `/vega/v2/read-database-url` differ |
-| `vega-v2-api-5xx` | the function answered 10 errors or more in each of two five-minute periods | Logs Insights on the function's log: `filter status >= 500 \| stats count(*) by path` |
-| `vega-v2-api-edge-5xx` (us-east-1) | 5 % or more of the distribution's answers were 5xx, two five-minute periods in a row of at least 100 requests each | the same; errors the distribution covered with its copy (`stale-if-error`) are not counted here |
-| `vega-v2-api-errors` | the function failed (crash, timeout, memory) 5 times or more in 2 of 3 five-minute periods; a 503 is not one | the function's log, `Task timed out` or the error's stack |
-| `vega-v2-api-throttles` | Lambda refused 20 requests or more, two periods in a row: all 32 copies busy | The read API's connections: raise the copies only while the base's processors are idle |
-| `vega-v2-api-copies` | 29 of the 32 copies (90 %) ran at once for 15 minutes | the same, before the refusals |
-| `vega-v2-api-slow` | the slowest tenth of the answers took 20 s or more (80 % of the 25 s limit) for 15 minutes; a statement stops at 8 s, so they wait on something else | the base's CPU and connections, the `ms` and `db` of the request lines |
-| `vega-v2-db-low-memory`, `vega-v2-db-low-storage`, `vega-v2-db-high-cpu` | as before (under 300 MB freeable for 15 minutes, under 3 GB free, over 90 % CPU for 30 minutes) | memory: the backfill and the archives (9 November 2026); storage grows by itself up to `MaxAllocatedStorage` |
-| `vega-v2-db-connections` | more than 88 connections for 15 minutes: the three logins' 78 (`vega/migrate.py`) plus 10 for the owner | `SELECT usename, count(*) FROM pg_stat_activity GROUP BY 1`: a session of the owner left open |
-| `vega-v2-worker-down` | no task of `vega-v2-worker` ran for 15 minutes (its CPU metric stops when no task runs; no Container Insights needed) | `aws ecs describe-services --cluster vega-v2 --services vega-v2-worker` (events, stopped reason) and `/ecs/vega-v2-worker`. Absent when the deploy sets `WORKER_DESIRED_COUNT=0` |
-| `vega-v2-api-p95` (GH204) | the slowest twentieth of the function's answers took 3 s or more for 30 minutes | a slowing long before `vega-v2-api-slow`: the dashboard's p95 by route, then `ops.statement_stats` (GH171) |
-| `vega-v2-api-route-5xx` (GH204) | one route answered 2 errors (5xx) or more in each of 3 five-minute periods (Contributor Insights rule `vega-v2-api-route-5xx` over the request lines' `route`) | the rule names the route (CloudWatch, Contributor Insights): a route failing for its visitors while the function's total stays low (GH #220) |
-| `vega-v2-worker-restarts`, `vega-v2-backfill-restarts` (GH204) | a task of the service stopped by its container or failed to start 3 times or more in 30 minutes (EventBridge rules `vega-v2-*-stops`); a deploy, a lowered count, a hand stop are not counted | `aws ecs describe-services --cluster vega-v2 --services <service>` (events, stopped reason), its log; absent while the service is meant to be off |
-| `vega-v2-backfill-down` (GH204) | no task of `vega-v2-backfill` for 15 minutes while the Deploy set it to 1 | as the worker's; absent once `BACKFILL_DESIRED_COUNT=0` |
-| `vega-v2-live-read-errors` | `vega-v2-live-read` failed 5 times or more in 2 of 3 periods | only once `LIVE_PROVIDER` is set: until then the live circuit has no alarm and costs nothing |
+| Alarm | Tier | Rings when | Do |
+|---|---|---|---|
+| `vega-v2-api-unreachable` (us-east-1) | Critical (email) | `/api/health` failed 3 minutes in a row from outside (Route 53 health check `vega-v2-api-health`, 3 regions, every 30 s); it reads `api.publication`, so a base that refuses is a failure too | `curl -i https://<ApiOrigin>/api/health`; a 503 `DATA_UNAVAILABLE`: the function's log (`read failed <code>`), then the base; no answer: the distribution and the function |
+| `vega-v2-api-db-refused` | Critical (email) | 5 reads or more in five minutes the base refused or could not take (`read failed` 53xxx, 57P01–03, 08xxx, 28xxx, ECONNREFUSED, ETIMEDOUT, ENOTFOUND) | 53300: the read login is full (The read API's connections; `SELECT count(*) FROM pg_stat_activity WHERE usename = 'vega_v2_read'`); 57P03: the base is restarting (RDS events); 28xxx: the login's password and `/vega/v2/read-database-url` differ |
+| `vega-v2-api-5xx` | Critical (email) | the function answered 25 errors or more over a trailing 15-minute window (`1/1 × 900 s`, GH #450) | Logs Insights on the function's log: `filter status >= 500 \| stats count(*) by path` |
+| `vega-v2-api-edge-5xx` (us-east-1) | Critical (email) | 5 % or more of the distribution's answers were 5xx over a trailing 10-minute window of at least 200 requests (`1/1 × 600 s`, GH #450) | the same; errors the distribution covered with its copy (`stale-if-error`) are not counted here |
+| `vega-v2-api-errors` | Critical (email) | the function failed (crash, timeout, memory) 10 times or more over a trailing 15-minute window (`1/1 × 900 s`, GH #450); a 503 is not one | the function's log, `Task timed out` or the error's stack |
+| `vega-v2-api-throttles` | Critical (email) | Lambda refused 40 requests or more over a trailing 10-minute window (`1/1 × 600 s`, GH #450): all 32 copies busy | The read API's connections: raise the copies only while the base's processors are idle |
+| `vega-v2-api-copies` | Warning (dashboard only) | 29 of the 32 copies (90 %) ran on average over a trailing 15-minute window (`1/1 × 900 s`, GH #450) | early capacity indicator before `vega-v2-api-throttles` |
+| `vega-v2-api-slow` | Critical (email) | the slowest tenth of the answers took 20 s or more (80 % of the 25 s limit) over a trailing 15-minute window (`1/1 × 900 s`, GH #450); a statement stops at 8 s, so they wait on something else | the base's CPU and connections, the `ms` and `db` of the request lines |
+| `vega-v2-db-low-memory`, `vega-v2-db-low-storage`, `vega-v2-db-high-cpu` | Critical (email) | under 300 MB 15-minute average freeable (`1/1 × 900 s`), under 3 GB free (`1/1 × 300 s`), over 90 % 30-minute average CPU (`1/1 × 1800 s`, GH #450) | memory: the backfill and the archives (9 November 2026); storage grows by itself up to `MaxAllocatedStorage` |
+| `vega-v2-db-high-swap` | Warning (dashboard only) | Average RDS swap exceeds 512 MiB over a trailing 60-minute window (`Period: 3600`, `1/1`, evaluated every minute; eliminates routine `db.t4g.medium` page-cache swapping and modulo-5 phase flapping) | Compare `SwapUsage` with `FreeableMemory`, `ReadLatency` and `DiskQueueDepth` on the `vega-v2` dashboard |
+| `vega-v2-db-cpu-credits`, `vega-v2-db-cpu-surplus` | Warning (dashboard only) | 15-minute average RDS CPU credit balance drops below 40 (`1/1 × 900 s`, GH #188 / #450) or surplus burst credits charged (`> 0` in 5 min) | Inspect sustained RDS CPU consumers (`pg_stat_activity`, `ops.statement_stats`); budget alarms cover real spend anomalies |
+| `vega-v2-db-connections` | Critical (email) | more than the logins' cap plus 10 owner margin (92–114 depending on Account/Panna) on average over a trailing 15-minute window (`1/1 × 900 s`, GH #450) | `SELECT usename, count(*) FROM pg_stat_activity GROUP BY 1`: a session of the owner left open |
+| `vega-v2-worker-down` | Critical (email) | no task of `vega-v2-worker` ran for 15 minutes (its CPU metric stops when no task runs; no Container Insights needed) | `aws ecs describe-services --cluster vega-v2 --services vega-v2-worker` (events, stopped reason) and `/ecs/vega-v2-worker`. Absent when the deploy sets `WORKER_DESIRED_COUNT=0` |
+| `vega-v2-worker-score-lag` | Warning (dashboard only) | score-lane job lag p95 reached 300 s or more over a trailing 15-minute window (`1/1 × 900 s`, GH #168 / #450) | Check `/ecs/vega-v2-worker` and RDS load / lock waits blocking the score calculation lane |
+| `vega-v2-worker-provider-deferrals` | Warning (dashboard only) | `vega-v2-worker` deferred jobs on provider daily quota exhaustion or suspended subscription (`provider_paused=true`) | Check `/ecs/vega-v2-worker` quota pause state; prolonged breakage pages via `vega-v2-daily-missing-success` / `vega-v2-live-critical-errors` |
+| `vega-v2-api-p95` (GH204) | Warning (dashboard only) | the slowest twentieth of the function's answers took 3 s or more over a trailing 30-minute window (`1/1 × 1800 s`, GH #450) | early slowing before `vega-v2-api-slow`: check the dashboard's p95 by route, then `ops.statement_stats` (GH171) |
+| `vega-v2-api-route-5xx` (GH204) | Warning (dashboard only) | one route answered 10 errors (5xx) or more over a trailing 15-minute window (`1/1 × 900 s`, Contributor Insights rule `vega-v2-api-route-5xx`, GH #450) | diagnostic per-route Contributor Insights view on the dashboard; global 5xx outages page via `vega-v2-api-5xx` and `vega-v2-api-edge-5xx` |
+| `vega-v2-worker-restarts`, `vega-v2-backfill-restarts` (GH204) | Critical (email) | a task of the service stopped by its container or failed to start 3 times or more in 30 minutes (EventBridge rules `vega-v2-*-stops`); a deploy, a lowered count, a hand stop are not counted | `aws ecs describe-services --cluster vega-v2 --services <service>` (events, stopped reason), its log; absent while the service is meant to be off |
+| `vega-v2-backfill-down` (GH204) | Critical (email) | no task of `vega-v2-backfill` for 15 minutes while the Deploy set it to 1 | as the worker's; absent once `BACKFILL_DESIRED_COUNT=0` |
+| `vega-v2-daily-*`, `vega-v2-panna-sync-*` | Critical (email) | standalone daily or PannaData sync task failed to start, exited non-zero, or completed no clean run in 28 hours | inspect `/ecs/vega-v2-worker` and ECS stopped task reasons |
+| `vega-v2-live-read-errors`, `vega-v2-live-launch-stops`, `vega-v2-live-crash-stops`, `vega-v2-live-critical-errors`, `vega-v2-live-scheduler-*` | Critical (email) | live read Lambda errors (`>= 10` in 15 min), live ingestor launch/crash failures, critical live log outcomes, or EventBridge Scheduler errors/drops | only once `LIVE_PROVIDER` is set: check `/ecs/vega-v2-live`, `/aws/lambda/vega-v2-live-read`, and EventBridge Scheduler |
+| `vega-v2-live-stale-feed` | Warning (dashboard only) | active in-play match freshness exceeded 300 s for 5 consecutive minutes (`5/5 × 60 s`, GH #348 / #450) | check `/ecs/vega-v2-live` and live provider latency/quota on the `vega-v2` dashboard; hard live failures still page by email |
 
-Missing data counts as normal (no request, no alarm), except for the probe, the worker and the backfill meant to run, whose silence is the failure. The dashboard `vega-v2` (CloudWatch, us-east-2) shows what they watch on one page: the function, the routes in 5xx and each route's p95, the services and their abnormal stops, the base, the distribution (us-east-1) and the alarms. Counts, not rates, on the function: a single error at night among three requests rings nothing; the probe sees an outage without traffic.
+Missing data counts as normal (no request, no alarm), except for the probe, the worker, the backfill, and the scheduled daily/Panna sync heartbeats meant to run, whose silence is the failure. The dashboard `vega-v2` (CloudWatch, us-east-2) shows what they watch on one page: the function, the routes in 5xx and each route's p95, the services and their abnormal stops, the base, the distribution (us-east-1), and two alarm status widgets (**Critical alarms (email)** and **Warning alarms (dashboard only)**). Counts, not rates, on the function: a single error at night among three requests rings nothing; the probe sees an outage without traffic.
 
 ### The address
 
@@ -386,9 +442,9 @@ The private status page (repository VegaInteligence/Vega-Status, its own Vercel 
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` (CI) | every change to `backend`, `infra/aws`, the site or its tests; a pull request or a branch push runs only the jobs its files can break (`backend/ci/changed_suites.py`), main and a manual run run everything | every Python and API suite (seven parts side by side: python-1/2 and deploy-1..4 balanced by measured time, `backend/ci/durations.json`, and api) on a disposable PostgreSQL 18 with pgvector (the engine of `vega-football-db-postgres`), `cfn-lint` of the stacks, the worker image built natively on linux/arm64 and its tools started, the read API package, the site's tests and its build; no secret, no AWS access |
+| `ci.yml` (CI) | every change to `backend`, `infra/aws`, the site or its tests; pull requests, branch pushes, and non-forced pushes to `main` (diffed against the newest verified-green `main` ancestor via `backend/ci/main_base.py`) run only the jobs their files can break (`backend/ci/changed_suites.py`); `workflow_dispatch`, forced pushes, and missing bases run everything | every Python, PannaData/REEP, Deploy and API suite (thirteen parts side by side: `python-1..3`, `panna-1..4`, `deploy-1..4`, `api-1..2`, balanced by measured time in `backend/ci/durations.json`) on a disposable PostgreSQL 18 with pgvector (the engine of `vega-football-db-postgres`), `cfn-lint` of the stacks, the worker image built natively on linux/arm64 and its tools started, the four deterministic Lambda packages (`api`, `live`, `account-front`, `account-store` uploaded as `lambda-packages` for Deploy reuse, GH #203), the site's tests and its build; no secret, no AWS access |
 | `pilot.yml` (Isolated pilot) | by hand only, from `main` | real PitchAPI data into a throwaway PostgreSQL 18: the pilot collection (1 to 306 matches, 1 by default; the four old regression fixtures on request), then 0 to 700 worker jobs on the real J−1..J+7 calendars and the other sources, at 0.5 s and within a budget of attempts per command; its own key `/vega/v2/pitchapi-pilot-key` (role `vega-v2-pilot`, never the worker's key); only measurements leave the runner |
-| `deploy.yml` (Deploy) | by hand, environment `v2-production` | `deploy.sh` with the `vega-v2-deploy` role |
+| `deploy.yml` (Deploy) | by hand, environment `v2-production` | verifies `main` CI is green (`infra/aws/ci/check_deploy_ci.py`, GH #196) before assuming AWS credentials — automatically falling back to the newest CI-green first-parent ancestor on `main` when `HEAD`'s CI is still running (or verifying an explicit `commit_sha` / `'head'` strictly) — reuses that run's `lambda-packages` artifact when available (skipping Bun/`npm ci`, with local-build fallback), skips Docker Buildx for `api`/`alerts` deploys, and runs `deploy.sh` with `IMAGE_TAG=<deploy_sha>` and the `vega-v2-deploy` role |
 
 ## History: the move from the previous backend
 
@@ -418,17 +474,23 @@ The base (`vega-football-db-postgres`) was filled from the sources themselves; t
 
 | Item | Approx. per month |
 |---|---|
-| RDS `db.t4g.medium` single-AZ | ~$47 |
-| gp3 20 GB, backups within the free allocation | ~$2.5 |
+| RDS `db.t4g.medium` single-AZ (`us-east-2a`, `subnet-0233a9567335f56ce`) | ~$47 |
+| gp3 120 GB (`MaxAllocatedStorage` 300 GB), automated backups (7 d) & Performance Insights (7 d free) | ~$14 |
 | Secrets Manager (managed master secret) | $0.40 |
 | Fargate ARM 0.5 vCPU / 4 GB, always on (the worker; 0.25 vCPU / 2 GB and ~$11 until 2026-11-13) | ~$22 |
 | Public IPv4 of the worker task | ~$3.6 |
-| ECR, CloudWatch Logs (30 days), Lambda, CloudFront, S3 image copies (a few GB) | usage-based, a few dollars |
+| AWS WAF (`vega-v2-waf` in `us-east-1`, Web ACL + rules) | ~$9.5 |
+| Route 53 external health check (`vega-v2-alerts-edge`) | ~$1.5–2.75 |
+| ECR (~150 MB arm64 image), CloudWatch Logs (JSON `SystemLogLevel: WARN`), Lambda, CloudFront, S3 | usage-based, ~$3–6 |
 | Live: DynamoDB on demand, AppSync Events, the live read function | nothing without a live provider; per match and viewer once one runs |
 | Live ingestor (Fargate ARM, like the worker) | ~$7 once started, 0 until a provider is chosen |
-| **Total** | **≈ $76–81** |
+| **Total (steady state, backfill off)** | **≈ $90–105** |
 
-The backfill task (1 vCPU / 2 GB) costs about $1 a day while it runs. No NAT gateway, load balancer, provisioned concurrency or reserved instance.
+Notes (GH #167, #185–#189, #191, #193):
+- The backfill service (`vega-v2-backfill`, 1 vCPU / 2 GB, ~$1/day + public IPv4 while running) stays at `BackfillDesiredCount=0` once history is collected; Fargate Spot supports ARM64 (since September 2024) for interruptible burst/backfill/scheduled tasks (note for W11 / `#167`: splitting heavy daily compute out of the always-on worker lowers steady-state memory, and attaching `FARGATE_SPOT` capacity providers to the `vega-v2` ECS cluster requires adding `ecs:PutClusterCapacityProviders` to `deploy-roles.yaml` from the owner's Mac first).
+- AWS WAF (`#191`) drops `vega-v2-api-probe-500` and `vega-v2-api-probe-3000` automatically once `Mode=Block` (`ProbeRules=auto`) or immediately with `ProbeRules=off`, reducing fixed WAF rules cost from ~$9.5 to ~$7.5/month.
+- `db.t4g` instances run in Unlimited burst mode ($0.075/vCPU-h above baseline, watched by `vega-v2-db-cpu-credits` and `vega-v2-db-cpu-surplus`) and are **not eligible** for AWS Database Savings Plans: once launch sizing (`#186`, e.g. `db.t4g.medium`, `db.t4g.large`, or `db.m7g.large`) is settled, use a 1-year RDS Reserved Instance (`#189`, −30 to −40 %) for `t4g` or evaluate Compute Savings Plans for Fargate/Lambda.
+- No NAT gateway, load balancer, or provisioned concurrency. No orphaned `statarena-*` snapshots, ECR repos, or Lambda log groups remain.
 
 ## Rollback
 

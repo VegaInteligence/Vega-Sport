@@ -1,6 +1,6 @@
 # Pronostics de match et projections de fin de saison
 
-Code : [forecast.py](../../../backend/vega/forecast.py) ; lectures `/api/forecasts/match` et `/api/forecasts/season` ; sur le site, la carte « Probabilités » de l'avant-match et la vue « Projection » d'un championnat ou d'une coupe européenne. Version du modèle : `forecast-v2` (14 novembre 2026 ; la version 1, du 12 novembre, ne lisait que l'Elo).
+Code : [forecast.py](../../../backend/vega/forecast.py) ; lectures `/api/forecasts/match` et `/api/forecasts/season` ; sur le site, la carte « Probabilités » de l'avant-match et la vue « Projection » d'un championnat ou d'une coupe européenne. Version du modèle en service : `forecast-v4` (8 décembre 2026, voir « L'Elo et le modèle attaque/défense »). Les versions décrites ici d'abord sont celles de ce document, numérotées avant ce changement : la troisième est du 25 novembre 2026. La version 1, du 12 novembre, ne lisait que l'Elo ; la version 2, du 14 novembre, y ajoute la forme récente ; la version 3 ne change pas le pronostic d'un match mais la façon de rejouer une saison (plus bas, « Ce que la version 3 change »).
 
 ## Le pronostic d'un match
 
@@ -25,7 +25,48 @@ Modèle ajusté sur les 63 560 matchs de clubs des saisons jusqu'à 2025/2026, j
 
 Le « taux de base » est la fréquence des trois résultats dans l'historique, la même pour tous les matchs. Calibration de la victoire à domicile : parmi les matchs annoncés entre 50 et 60 % (2 196 matchs, 54,5 % en moyenne), 54,6 % ont été gagnés ; entre 30 et 40 %, 36,0 % pour 35,3 % annoncés ; entre 70 et 80 %, 75,3 % pour 74,0 %. Les nuls sont un peu sous-estimés (24,6 % annoncés, 25,5 % observés). La correction des petits scores change peu (1,0207 contre 1,0212 sans elle).
 
-Aucune comparaison avec les cotes de clôture n'a été faite : la base n'en contient pas.
+### Face aux cotes de clôture (28 novembre 2026)
+
+Mesuré en lecture seule avec [evaluate_forecast.py](../../../backend/tools/evaluate_forecast.py) (`from-api`, `add-odds`, `report`) : le point du coup d'envoi de chaque match joué (`/api/forecasts/live` : l'Elo seul avec les coefficients en service, sans la forme) contre la moyenne des cotes de clôture de football-data.co.uk, marge retirée. Sept championnats (Premier League, LaLiga, Bundesliga, Serie A, Ligue 1, Liga Portugal, Eredivisie), 2025/2026 et 2026/2027 jusqu'au 22 novembre. Sur 3 129 matchs joués, 38 n'ont pas de point (leurs événements de but ne donnent pas leur score) et 61 partent du pronostic relu avec les compositions, un autre pronostic, laissé de côté : 3 030 matchs lus, 3 027 avec une cote.
+
+| | Perte logarithmique, 1-N-2 | Brier | Plus de 2,5 buts |
+|---|---:|---:|---:|
+| Fréquences des matchs lus, les mêmes pour tous | 1,0722 | 0,6488 | 0,6878 |
+| Vega | 0,9790 | 0,5819 | 0,6824 |
+| Cotes de clôture | 0,9622 | 0,5714 | 0,6667 |
+
+- **Écart** : +0,0169 pour Vega, intervalle à 95 % de +0,0109 à +0,0242 (rééchantillonnage des matchs). La forme, absente de ce point, vaut environ 0,005 sur les matchs non vus (plus bas).
+- **Nuls** : 23,1 % annoncés, 25,0 % joués (24,7 % pour le marché). Là où le marché donne 27 % ou plus (1 104 matchs), Vega annonce 25,6 %, le marché 29,3 %, et 30,6 % se sont joués.
+- **Nombre de buts** : sur « plus de 2,5 buts », Vega fait à peine mieux que la fréquence (0,6824 contre 0,6878) ; le marché, 0,6667. Le modèle attend 2,8 à 2,9 buts par match dans les sept championnats ; il s'en est joué de 2,58 (Serie A) à 3,33 (Eredivisie). Un facteur par championnat mesuré sur une saison et appliqué à l'autre dégrade pourtant le pronostic (+0,004 et +0,003, mesuré le 27 novembre sur le premier relevé) : ce n'est pas la correction.
+- **Désaccords** : quand Vega et le marché diffèrent de plus de 10 points sur la victoire à domicile (519 matchs, 17 %), 1,0649 pour Vega contre 1,0128 ; à moins de 3 points (1 029 matchs), 0,9535 contre 0,9494.
+- **Favori** : calibré (annoncé entre 70 et 80 %, 74,5 % en moyenne : 74,8 % de victoires ; au-dessus de 80 %, 85,2 % annoncés, 84,1 % joués).
+
+Limites : sept premières divisions seulement ; les cinq coefficients sont ceux d'aujourd'hui, ajustés sur une base qui contient ces matchs, et les niveaux de départ de l'Elo sont ceux de tout l'historique (les deux favorisent Vega) ; la cote de clôture est la référence la plus dure ; les 38 matchs sans point ne sont pas tirés au hasard. Les fichiers de football-data.co.uk des saisons en cours ne sont pas dans la base : l'outil les lit, donnés à la main. Un premier relevé, le 27 novembre, mêlait les 61 matchs partis des compositions : 0,9801 contre 0,9631 sur 3 081 matchs, le même écart.
+
+## L'Elo et le modèle attaque/défense (`forecast-v4`, 8 décembre 2026)
+
+Depuis le 5 décembre 2026 (PR #415) puis le 8 décembre (PR #485), les buts attendus d'un match ne viennent plus de l'Elo seul. La passe ajuste un second modèle sur les mêmes matchs de clubs (`fit_attack_defense`) :
+
+- chaque club a une force d'attaque et une force de défense, chaque championnat sa moyenne de buts, et le terrain un avantage commun ; buts à domicile ~ exp(moyenne du championnat + attaque du club + défense de l'adversaire + avantage du terrain), sans avantage en terrain neutre ;
+- les matchs récents pèsent plus (demi-vie d'un an) et les forces sont ramenées vers zéro (pénalité `AD_CLUB_RIDGE` = 1,50) ;
+- la cible d'un match est 0,45 × ses buts + 0,55 × ses xG quand la base a ses xG, ses buts sinon ;
+- ce modèle a son propre ρ pour les petits scores, ajusté sur les buts réels.
+
+Le pronostic publié est le **mélange géométrique à parts égales** des deux : buts attendus = (ceux de l'Elo)^0,5 × (ceux du modèle attaque/défense)^0,5, bornés entre 0,05 et 6, et la grille des scores est tracée avec le ρ du modèle attaque/défense. Un club qui a moins de cinq matchs dans l'ajustement garde le pronostic de l'Elo seul, avec le ρ de l'Elo. Les sélections passent par le même mélange, avec un modèle attaque/défense ajusté sur les matchs de sélections, sans xG. La forme (plus bas) et la composition probable déplacent ensuite ces buts attendus comme elles déplaçaient ceux de l'Elo : × exp(pente × écart).
+
+Mesures de la PR #485, non refaites ici : sur 5 519 matchs de clubs non vus (trois fenêtres de trente jours, octobre 2025, janvier et mars 2026), la perte logarithmique du résultat passe de 1,0108 à 1,0062 et le RPS de 0,20826 à 0,20750 face à la version du 5 décembre.
+
+### Ce avec quoi un pronostic est publié (migration 231, 10 décembre 2026)
+
+`agg.forecast_models` ne garde que les quatre coefficients de l'Elo et le ρ de l'Elo. Tout ce qui relisait un pronostic après la passe le refaisait avec eux, donc sans le modèle attaque/défense. Mesuré en production le 10 décembre 2026 sur 39 matchs à venir : le point du coup d'envoi de la courbe « Probabilité de victoire » s'écartait du pronostic publié de 3,4 points en moyenne sur la victoire à domicile, de plus de 5 points sur 10 matchs, de 15,3 points au plus (52,0 % publiés, 67,3 % sur la courbe).
+
+La passe écrit maintenant, pour chaque pronostic, ce avec quoi il est publié (`agg.match_forecast_terms`) : le ρ de sa grille, ce que ses buts attendus valent de ceux de l'Elo aux deux forces seules (1 et 1 pour un pronostic de l'Elo seul), et le modèle du pronostic : des termes ne sont lus qu'à côté du pronostic de leur modèle. Le pronostic est : buts attendus de l'Elo aux forces du moment (forme et composition comprises) × ces deux rapports, grille tracée avec ce ρ (`forecast.forecast_with`). Hors terrain neutre, les nombres publiés ne changent pas ; en terrain neutre, l'ordre des deux équipes ne change plus rien (un écart de 0,2 % sur les buts attendus pour 40 points de forme, avant). Tous les lecteurs partent de là :
+
+- le pronostic relu avec les compositions confirmées (plus bas) : deux onze habituels redonnent le pronostic publié, au lieu de celui de l'Elo seul (3,4 points d'écart sur la victoire à domicile dans l'exemple de la vérification) ;
+- la courbe minute par minute : buts attendus et ρ du pronostic publié — celui des compositions confirmées, sinon le pronostic, sinon le pronostic gardé une fois le match joué ; un match qui n'a aucun des trois (joué avant que les pronostics soient gardés, fin novembre 2026) est lu comme avant, avec les coefficients de l'Elo. Calculé avec le modèle minute par minute en service sur les mêmes 39 matchs : le point du coup d'envoi est alors à 0,37 point du pronostic publié en moyenne, 0,43 au plus (ce modèle trace ses points sans la correction des petits scores) ;
+- la grille des scores de `/api/forecasts/match` et le pronostic gardé (`agg.match_forecast_log.rho`) : le ρ du pronostic. Le 10 décembre les deux ρ valaient −0,03 : les grilles servies étaient justes, par coïncidence des deux ajustements.
+
+Ce qui lit encore l'Elo seul, connu et laissé tel quel : l'ajustement du modèle minute par minute (ses buts attendus d'apprentissage), l'estimation « Et si un joueur en remplaçait un autre ? », le tableau d'une coupe européenne, les coupes nationales et la Ligue des nations (une saison de championnat et une phase de ligue utilisent le mélange), et le rejeu `backtest` de `evaluate_forecast.py`.
 
 ## La forme récente (version 2)
 
@@ -62,7 +103,7 @@ Quand la base détient le onze **confirmé** des deux clubs, le pronostic du mat
 
 - composition d'un côté : la somme des rendements propres de ses titulaires de champ, tels que le classement les connaît avant le match (l'année du trophée en cours et la précédente) ;
 - écart : cette somme moins la moyenne des compositions précédentes du club dans l'année (`agg.lineup_usuals`, réécrite après chaque classement de l'année ; au moins cinq compositions) ;
-- la force de chaque équipe (son Elo et sa forme) est déplacée de E × son écart, E étant les points Elo que vaut une unité de rendement (environ 45), puis le pronostic est recalculé comme plus haut.
+- la force de chaque équipe (son Elo et sa forme) est déplacée de E × son écart, E étant les points Elo que vaut une unité de rendement (environ 45), puis le pronostic est recalculé comme plus haut, avec ce avec quoi le pronostic du match a été publié (ses deux rapports et son ρ, migration 231) : deux onze habituels redonnent le pronostic publié.
 
 La carte « Probabilités » affiche alors ce pronostic, dit ce que vaut chaque onze face à l'habituel de son club (proche en dessous de 0,15 d'écart, « nettement » à partir de 0,6) et rappelle les probabilités sans les compositions. La courbe du match part elle aussi de ce pronostic.
 
@@ -83,13 +124,78 @@ Ces matchs ne jugent rien de la justesse : elle se lira sur `agg.match_lineup_fo
 
 Seules les compositions confirmées sont lues : le « dernier onze » ou le onze « probable » du fournisseur ne déplace pas le pronostic.
 
+## Les pronostics gardés (migration 194, 28 novembre 2026)
+
+`forecast.refresh` vide `agg.match_forecasts` de la saison et y écrit les matchs encore à jouer : une fois un match joué, rien ne disait ce qui avait été annoncé pour lui. Depuis la migration 194, la même passe tient `agg.match_forecast_log`, une ligne par match : **le dernier pronostic écrit avant le coup d'envoi** (forme comprise, avant les compositions, qui gardent leur table), avec de quoi refaire sa grille de scores (les buts attendus des deux côtés, ρ), les deux forces, les deux formes, la version du modèle, l'heure de sa première et de sa dernière écriture et le coup d'envoi pour lequel il a été écrit.
+
+- Une ligne n'est écrite que si le match commence après l'écriture et dans les quatorze jours (l'horizon de la forme). Un match en cours, que la base dit encore « à jouer » jusqu'à la lecture du score, est pronostiqué de nouveau mais sa ligne ne bouge plus. Un match qui n'a qu'un jour, sans heure, est écrit pour la dernière fois la veille.
+- Une passe sans modèle laisse le journal tel quel ; un match supprimé emporte sa ligne, et une ligne ne retient pas un match que sa source retire.
+- Un match reporté après l'écriture de sa ligne la garde jusqu'à ce qu'il revienne dans les quatorze jours ; l'outil écarte et compte une ligne écrite plus de quinze jours avant le match joué.
+- Lecture : `api.match_forecast_log` (la ligne, l'état du match, son score à la 90ᵉ minute, sa compétition, ses deux équipes). Aucune route ne la sert et aucune page ne change.
+
+Le journal part vide : il se jugera quand quelques centaines de matchs y seront joués (`evaluate_forecast.py from-log`).
+
+## Rejouer ces vérifications
+
+[evaluate_forecast.py](../../../backend/tools/evaluate_forecast.py) écrit une entrée versionnée (`vega-forecast-evaluation-input/1`) puis un rapport en JSON canonique, les mêmes octets pour la même entrée, son sha256 dedans. Quatre origines, que le rapport rappelle :
+
+| Commande | Ce qu'elle juge | Lit |
+|---|---|---|
+| `from-log` | les pronostics gardés : ce qui a été publié | la base (`VEGA_EVALUATE_DSN`, rôle de lecture) |
+| `from-api --base … --from … --to …` | le point du coup d'envoi des matchs joués : l'Elo seul, coefficients d'aujourd'hui | l'API publique |
+| `backtest --cutoff AAAA-MM-JJ` (`--no-form` pour l'Elo seul) | un modèle ajusté strictement avant la date, sur les matchs d'après | la base (rôle de calcul), ou un fichier écrit par `--write-observed` |
+| `synthetic --seed N` | rien de réel : pour les tests | — |
+
+`add-odds --odds fichiers.csv` ajoute la moyenne des cotes de clôture aux matchs que les lignes désignent, par la règle du lecteur d'archives (`footballdata.pair` : aucune liste d'orthographes ; un nom se reconnaît à partir de trois de ses lignes, un fichier de quelques lignes ne relie donc rien) ; un match que les fichiers ne désignent pas garde la cote qu'il avait. `report` écrit le rapport. Toute comparaison avec le marché ne lit que les matchs qui ont les deux, et dit combien. Les tableaux des 12 et 14 novembre de cette page ont été calculés hors du dépôt, avant l'outil ; `backtest` les refait. L'outil n'est pas dans l'image du worker : `from-log` et `backtest` se lancent d'un poste ou d'une tâche qui a le dépôt et l'accès à la base ; une lecture qui échoue arrête la commande (code 4) sans rien écrire.
+
 ## La projection d'un championnat
 
-Pour chaque championnat national en cours (au moins 8 clubs, tours réguliers seulement) : le classement actuel, puis les matchs restants **rejoués 1 000 fois** avec les lois ci-dessus. Chaque simulation classe les clubs aux points, à la différence de buts puis aux buts marqués ; la projection donne à chaque club ses points moyens en fin de saison et la part des simulations où il finit à chaque place (titre = première place).
+Pour chaque championnat national en cours (au moins 8 clubs, tours réguliers seulement) : le classement actuel, puis les matchs restants **rejoués 10 000 fois** avec les lois ci-dessus. Chaque simulation classe les clubs aux points, à la différence de buts puis aux buts marqués ; la projection donne à chaque club ses points moyens en fin de saison et la part des simulations où il finit à chaque place (titre = première place).
 
 La force d'un club n'est pas connue exactement et bougera d'ici la fin de saison : chaque simulation décale chaque force d'un tirage d'une loi normale d'écart-type **90 points Elo × √(part de ses matchs restant à jouer)**. Sans ce décalage, un leader de novembre était champion à 99,9 %.
 
+### Ce que la version 3 change (25 novembre 2026)
+
+Issue [#217](https://github.com/VegaInteligence/Vega-Sport/issues/217) ; cas d'échec et résultats attendus dans [FAILURE_MODES.md, § 91](../09-audit-2026-11/FAILURE_MODES.md) ; mesures dans `docs/calculs/09-audit-2026-11/evidence/projection-lot-1/`.
+
+**Chaque match compte une fois.** Chaque match régulier d'un championnat est exactement l'un de (`league_ledger` en donne le décompte par édition) :
+
+| Le match | Compte comme |
+|---|---|
+| Terminé ou gagné sur tapis vert (`awarded`), avec son score | un résultat du classement |
+| Pas commencé, ou résultat d'une journée encore ouverte | un match à jouer |
+| Reporté, suspendu, en cours, ou terminé sans score dans la base | un match à jouer, sauf si c'est une copie |
+| Copie : la même édition liste déjà le même club à domicile et le même à l'extérieur, comme résultat ou match à jouer | rien (la source a gardé l'ancienne ligne d'un match qu'elle a récrit) |
+| Annulé | rien |
+
+Jusque-là, un match reporté disparaissait de la saison une fois sa journée close, et un match gagné sur tapis vert ne rapportait aucun point.
+
+**Pas de projection sans Elo.** Un championnat dont un club qui a encore un match n'a pas d'Elo n'est pas projeté, comme une coupe. Jusque-là, les matchs de ce club étaient retirés sans le dire.
+
+**La loi du pronostic.** Un match rejoué est tiré dans la grille de scores de son pronostic : correction des petits scores comprise (ρ), buts arrêtés à 10. Jusque-là, deux lois de Poisson indépendantes, qui donnent trop peu de nuls. Cela vaut pour tout match entier rejoué, coupes et Ligue des nations comprises ; une prolongation reste tirée de deux lois de Poisson indépendantes, la correction étant ajustée sur des scores à la 90ᵉ minute.
+
+**Des tirages attachés à chaque match.** Chaque club a son propre générateur (son décalage de force, son départage), chaque match restant le sien (son score). Un changement ailleurs ne les déplace pas : une projection bouge avec ce qui a changé, plus avec tous les tirages qui suivaient. Mesuré sur un championnat fictif de 20 clubs à mi-saison, 1 000 simulations, 30 graines :
+
+| Changement d'entrée | Part déplacée | Version 2 | Version 3 |
+|---|---|---:|---:|
+| +1 point Elo au dernier | titre du leader | −2,9 à +2,9 points | −0,1 à +0,2 |
+| | trois dernières places, 16ᵉ | −5,4 à +4,4 | −0,1 à +0,3 |
+| Un match joué entre le 10ᵉ et le 11ᵉ | titre du leader | −3,9 à +6,0 | −0,1 à +0,2 |
+| | trois dernières places, 16ᵉ | −5,0 à +3,9 | −0,2 à +0,3 |
+
+L'écart à la valeur qu'on lirait sur un nombre infini de simulations reste le même (environ ±1,5 point à 1 000 simulations pour une part de 50 %) : il ne change plus d'un jour à l'autre. Un championnat de 190 matchs restants se rejoue en 0,20 s au lieu de 0,16 s, soit un quart de plus.
+
+Vaut pour un championnat et pour la phase de ligue d'une coupe européenne. Le tableau d'une coupe, une coupe nationale et la Ligue des nations gardent un générateur commun : leurs parts bougent encore de cette façon.
+
+### Dix mille rejeux (PR #248, 2 décembre 2026)
+
+Chaque projection (championnat, coupe européenne, coupe nationale, Ligue des nations) est rejouée **10 000 fois** au lieu de 1 000. Les rejeux seuls déplacent alors une part de 50 % d'environ 0,5 point (un écart-type), un peu plus de trois fois moins qu'à 1 000. Le nombre publié avec la projection (`agg.forecast_models.simulations`, `model.replays` de l'API) est celui des rejeux faits ; la carte « La fin de saison » du rapport de club l'écrit dans la langue du rapport.
+
+Un championnat se rejoue d'un bloc (`_league_replays`, avec numpy) : mêmes générateurs que la version 3, lus dans le même ordre, et mêmes scores tirés (`_draw_scores` refait `draw_score` sur des tableaux). À nombre de rejeux égal, la projection est donc la même, nombre pour nombre ; seul le temps de calcul change. La phase de ligue et le tableau d'une coupe européenne, une coupe nationale et la Ligue des nations gardent leur code, avec dix fois plus de rejeux. Cas d'échec et tests : [FAILURE_MODES.md, « Projections à 10 000 rejeux au-dessus de forecast-v3 (PR #248) »](../09-audit-2026-11/FAILURE_MODES.md).
+
 ### Vérification sur des saisons passées
+
+Cette vérification date de la version 2 ; elle n'a pas été refaite avec la loi de la version 3.
 
 Les 55 saisons de championnat complètes de 2024/2025 et 2025/2026 (12 clubs ou plus), rejouées depuis leur mi-parcours avec un modèle ajusté sur les saisons précédentes ; perte logarithmique de trois événements par club :
 
@@ -109,7 +215,7 @@ Depuis 2024/2025, la Ligue des champions, la Ligue Europa et la Ligue Conférenc
 
 ### La phase de ligue
 
-Elle est rejouée comme un championnat (même modèle, mêmes 1 000 simulations, même décalage des forces), avec deux règles propres :
+Elle est rejouée comme un championnat (même modèle, mêmes 10 000 simulations, même décalage des forces), avec deux règles propres :
 
 - **huit matchs par club** : un match à élimination directe peut apparaître dans la base avant que son tour soit nommé ; une fois qu'un club a ses huit matchs (joués, puis à jouer par date), tout match suivant n'est pas de la phase de ligue ;
 - **classement** aux points, puis à la différence de buts, puis aux buts marqués, puis au hasard (les critères suivants du règlement, buts à l'extérieur, victoires, coefficient, ne sont pas lus).
@@ -132,7 +238,7 @@ Chaque simulation joue ensuite le tableau, selon le règlement UEFA :
 - **Tirs au but** : à égalité après la prolongation, chaque club passe **une fois sur deux** (50/50). Ces deux règles ont été choisies le 16 novembre 2026.
 - **Tours déjà tirés ou joués** : un tirage connu remplace le tirage au sort ; un match déjà joué compte avec son score réel (tirs au but compris) et seuls les matchs restants sont rejoués. Un tirage partiel des barrages garde les rencontres tirées et tire les clubs restants dans leurs paires.
 
-Chaque club reçoit la part des simulations où il finit dans les huit premiers, de la 9ᵉ à la 24ᵉ place, au-delà de la 24ᵉ, puis où il joue les huitièmes, les quarts, les demies, la finale, et où il gagne. Sur 1 000 simulations, les parts d'un tour font toujours le nombre de clubs du tour : 16 en huitièmes, 8 en quarts, 4 en demies, 2 en finale, 1 vainqueur.
+Chaque club reçoit la part des simulations où il finit dans les huit premiers, de la 9ᵉ à la 24ᵉ place, au-delà de la 24ᵉ, puis où il joue les huitièmes, les quarts, les demies, la finale, et où il gagne. Sur 10 000 simulations, les parts d'un tour font toujours le nombre de clubs du tour : 16 en huitièmes, 8 en quarts, 4 en demies, 2 en finale, 1 vainqueur.
 
 La route `/api/forecasts/season` rend alors `format: "league-phase"` et, pour chaque club, `stages` (`top8`, `playoff`, `out`, `r16`, `qf`, `sf`, `final`, `win`) ; sur le site, la vue « Projection » de la coupe en fait une colonne chacune, ombrée selon la part, et colore les huit premières places et les places 9 à 24 du classement projeté.
 
@@ -142,7 +248,7 @@ Cette projection n'a pas encore été rejouée sur des saisons passées (2024/20
 
 ## Les coupes nationales et les clubs sans Elo
 
-Il n'y a qu'**un seul Elo de club** : tous les matchs d'un club, coupes comprises, le corrigent (§ 1 et 3 des [formules](../08-notes-vega/01-formules-et-raisons.md)). Il n'y a pas d'Elo à part pour les coupes ; la décision du 16 novembre 2026 a écarté la proposition d'un « Elo de coupe » rangé à part.
+Il n'y a qu'**un seul Elo de club** : tous les matchs d'un club, coupes comprises, le corrigent ([Elo des clubs et des sélections](../08-modeles-vega/05-elo-clubs-et-selections.md)). Il n'y a pas d'Elo à part pour les coupes ; la décision du 16 novembre 2026 a écarté la proposition d'un « Elo de coupe » rangé à part.
 
 ### Ce qui a été fait le 17 novembre 2026 (VI-21)
 
@@ -152,7 +258,7 @@ Il n'y a qu'**un seul Elo de club** : tous les matchs d'un club, coupes comprise
    - du niveau de son championnat (pays et division lus dans le nom du dossier),
    - sinon du niveau des « clubs de coupe » de son pays, une division sous le plus bas championnat connu.
    
-   Ensuite, chaque résultat corrige sa force comme pour tout club ([formules § 3](../08-notes-vega/01-formules-et-raisons.md)).
+   Ensuite, chaque résultat corrige sa force comme pour tout club ([Elo des clubs et des sélections](../08-modeles-vega/05-elo-clubs-et-selections.md)).
 
 ### Niveaux mesurés (Elo ± erreur, 17 novembre 2026, en mémoire)
 
@@ -220,7 +326,7 @@ Code : `knockout_projections` et `simulate_knockout` dans [forecast.py](../../..
 - **Tous les clubs ont un Elo.** Sinon la coupe attend, comme une coupe européenne.
 - **La Coupe d'Allemagne** est lue chez OpenLigaDB, qui donne ses tours et ses tirs au but. La copie d'open-matchday n'est pas projetée.
 
-**Le calcul.** Les tours restants sont rejoués 1 000 fois :
+**Le calcul.** Les tours restants sont rejoués 10 000 fois :
 
 - les rencontres déjà tirées sont jouées telles quelles, et les matchs déjà joués comptent avec leur score ;
 - chaque tour suivant est tiré au hasard, en un match, chez le premier tiré ;
@@ -282,7 +388,7 @@ Code : `nations_projections`, `simulate_nations` et `uefa_order` dans [forecast.
 
 **Quelles éditions.** La Ligue A (lue chez OpenLigaDB) et les Ligues B à D (lues chez International Results), à partir de 2026/2027. Chaque groupe se joue en aller-retour : une manche ni jouée ni annoncée est un match qui reste à jouer (International Results ne donne pas les matchs à venir). Une édition dont une sélection n'a pas d'Elo attend, comme une coupe.
 
-**Le calcul.** Les matchs restants sont rejoués 1 000 fois d'après l'Elo de chaque sélection ; sa force peut bouger jusqu'au 30 juin (90 points × √(part de l'année qui reste)). Chaque groupe est classé comme l'UEFA le fait, et comme le classement du site :
+**Le calcul.** Les matchs restants sont rejoués 10 000 fois d'après l'Elo de chaque sélection ; sa force peut bouger jusqu'au 30 juin (90 points × √(part de l'année qui reste)). Chaque groupe est classé comme l'UEFA le fait, et comme le classement du site :
 
 1. les points ;
 2. entre sélections à égalité : points, différence de buts et buts de leurs matchs entre elles, repris entre celles qui restent à égalité ;
@@ -328,13 +434,13 @@ La fiche d'un match joué trace « Probabilité de victoire » : les chances de 
 
 À une minute donnée, avec le score et les expulsions du moment :
 
-- les buts encore à venir de chaque équipe suivent une loi de Poisson de moyenne `λ × R(minute) × facteur d'expulsion`, où `λ` est le nombre de buts attendus du pronostic d'avant-match (les deux Elo d'avant le match) ;
+- les buts encore à venir de chaque équipe suivent une loi de Poisson de moyenne `λ × R(minute) × facteur d'expulsion`, où `λ` est le nombre de buts attendus du pronostic d'avant-match (le pronostic publié, voir la fin de cette liste) ;
 - `R(minute)` est la part des buts d'un match marqués après cette minute, lue sur les buts de la base par quart d'heure, les buts d'après la 90e minute comptés à part et étalés sur 8 minutes de temps additionnel ;
 - une équipe réduite à dix marque `down` fois son rythme et son adversaire `up` fois, les deux mesurés sur ce que les équipes marquent après un carton rouge, rapportés à ce qu'elles marquent à onze contre onze ;
 - **à partir de la 60ᵉ minute** (version 2, 14 novembre 2026), une équipe qui mène marque `ahead` = 1 − t fois son rythme et une équipe menée `behind` = 1 + t fois ; t est le nombre, de 0 à 0,4 par pas de 0,025, qui rend les résultats des matchs de la base les plus probables, lus aux 60ᵉ, 75ᵉ et 85ᵉ minutes sur 5 000 matchs. Un score à égalité ne change aucun rythme ;
 - le score final est le score du moment plus ces buts ; les petits scores finaux gardent la correction du pronostic, si bien qu'au coup d'envoi les trois probabilités sont celles du pronostic.
 
-Les forces de départ sont les deux Elo d'avant le match ; quand le match a un pronostic relu avec ses compositions confirmées, ce sont celles de ce pronostic (Elo, forme et écart du onze).
+Les buts attendus de départ et le ρ sont ceux du pronostic publié (depuis le 10 décembre 2026) : celui relu avec les compositions confirmées quand il existe, sinon le pronostic du match, sinon le pronostic gardé une fois le match joué. Un match qui n'a aucun des trois part comme avant des deux Elo d'avant le match et des coefficients de l'Elo.
 
 Les buts sont comptés pour l'équipe à qui la source les attribue. Le score que la source écrit sur un événement de but n'est pas lu : c'est celui d'avant le but dans certains matchs, d'après dans d'autres. Un match n'entre dans l'ajustement, et n'a de courbe, que si ses événements de but donnent son score final. Le dernier point d'un match terminé est son résultat. À côté du graphique, chaque but est suivi de ce qu'il a changé : les chances de victoire de l'équipe qui marque, la minute d'avant et à la minute du but. Pour un match lu avant sa fin (une lecture à la 105ᵉ minute d'un match qui joue encore), l'heure est la dernière minute que la source a mesurée (momentum ou événement).
 
@@ -386,6 +492,9 @@ Le niveau des adversaires ne dit rien du club lui-même : deux clubs au même ca
 
 - Les colonnes « 4 premiers » et « 3 derniers » sont des places, pas les zones du règlement de chaque championnat (qualifications européennes, barrages, nombre de relégués).
 - Un championnat à phases (tournois d'ouverture et de clôture, play-offs) est projeté sur ses seuls tours réguliers.
+- Dans un championnat où deux clubs se rencontrent plus d'une fois sur le même terrain, un match reporté reste hors de la saison rejouée dès que l'autre rencontre est listée : rien ne distingue alors un match encore dû d'une copie sans connaître le format de l'édition.
+- Un match stocké deux fois comme terminé compte deux fois ([FAILURE_MODES.md, § 43.3](../09-audit-2026-11/FAILURE_MODES.md)).
+- Une projection attend encore la fin de la journée tout en lisant les forces du jour (constat 7 de l'audit du 17 novembre).
 - Les coupes nationales et les compétitions internationales autres que les trois coupes européennes ne sont pas projetées (voir « Les coupes nationales et les clubs sans Elo »).
 - Les forces de deux championnats hors de l'échelle commune ne se comparent pas ; cela ne gêne pas un championnat national, dont tous les clubs sont sur la même échelle.
 - La forme récente et les compositions ne déplacent que le pronostic d'un match ; la projection d'un championnat et les points attendus de la colonne « Adv. à venir » au-delà de quatorze jours lisent les forces seules.

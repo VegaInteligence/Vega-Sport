@@ -136,9 +136,11 @@ def _clear(calc, table, where, params, depth=0):
 
 
 def _scope(conn, competition):
-    editions = [r[0] for r in conn.execute("SELECT id FROM core.competition_seasons WHERE competition_id = %s", (competition,))]
+    edition_rows = conn.execute("SELECT id, season_id FROM core.competition_seasons WHERE competition_id = %s", (competition,)).fetchall()
+    editions = [r[0] for r in edition_rows]
+    seasons = sorted({r[1] for r in edition_rows if r[1] is not None})
     matches = [r[0] for r in conn.execute("SELECT id FROM core.matches WHERE competition_season_id = ANY(%s)", (editions,))]
-    return editions, matches
+    return editions, matches, seasons
 
 
 def _lock(conn):
@@ -174,7 +176,7 @@ def purge(conn, calc):
     counts = {}
     for competition in competitions:
         with conn.transaction():
-            editions, matches = _scope(conn, competition)
+            editions, matches, _ = _scope(conn, competition)
             protected = sorted(set(
                 _protected(conn, "core.matches", "id = ANY(%s)", (matches,), ("agg",))
                 + _protected(conn, "core.rounds", "competition_season_id = ANY(%s)", (editions,), ("agg",))
@@ -187,7 +189,7 @@ def purge(conn, calc):
         with calc.transaction():
             if not _lock(calc):
                 break  # another task purges now
-            editions, matches = _scope(calc, competition)
+            editions, matches, _ = _scope(calc, competition)
             # Each season these matches were played in is ranked again (power.stale_rankings):
             # a past season's player ranking is otherwise never computed again, and its
             # players from these leagues would stay in it. The club Elo is rebuilt every run.
@@ -203,15 +205,15 @@ def purge(conn, calc):
         with conn.transaction():
             if not _lock(conn):
                 break
-            editions, matches = _scope(conn, competition)
+            editions, matches, seasons = _scope(conn, competition)
             teams = [r[0] for r in conn.execute(
                 "SELECT home_team_id FROM core.matches WHERE id = ANY(%s) UNION SELECT away_team_id FROM core.matches WHERE id = ANY(%s)",
                 (matches, matches),
             ) if r[0] is not None]
             players = [r[0] for r in conn.execute(
-                """SELECT player_id FROM core.player_match_stats WHERE match_id = ANY(%s)
-                   UNION SELECT player_id FROM core.lineup_players WHERE match_id = ANY(%s)""",
-                (matches, matches),
+                """SELECT player_id FROM core.player_match_stats WHERE season_id = ANY(%s) AND match_id = ANY(%s)
+                   UNION SELECT player_id FROM core.lineup_players WHERE season_id = ANY(%s) AND match_id = ANY(%s)""",
+                (seasons, matches, seasons, matches),
             ) if r[0] is not None]
             # Ids held without a foreign key.
             conn.execute(

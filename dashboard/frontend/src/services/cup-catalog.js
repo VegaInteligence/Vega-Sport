@@ -2,13 +2,16 @@ import { normalizeText } from "../model.js";
 import { NATIONAL_CUP_ARCHIVES, GERMAN_CUP_FOLDER, GERMAN_CUP_SEASONS } from "./cup-archives.js";
 import cupLogos from "../../../shared/cup-logos.json" with { type: "json" };
 import { familyArtworkUrl, WORLD_CUP_ARCHIVE_ID, WORLD_CUP_ID } from "./competition-artwork.js";
+import { acceptedImageSource } from "./image-source.js";
 
 export { WORLD_CUP_ARCHIVE_ID, WORLD_CUP_ID } from "./competition-artwork.js";
 
 /** Cup logos refreshed by the previous pipeline's refresh_cup_logos.mjs. */
 const CUP_LOGOS = cupLogos.logos || {};
 function withLogo(competition) {
-  const imageUrl = familyArtworkUrl(competition.id, competition.imageUrl || CUP_LOGOS[competition.id]?.imageUrl);
+  const imageUrl =
+    familyArtworkUrl(competition.id, competition.imageUrl) ||
+    familyArtworkUrl(competition.id, CUP_LOGOS[competition.id]?.imageUrl);
   return imageUrl === competition.imageUrl ? competition : { ...competition, imageUrl };
 }
 
@@ -31,7 +34,7 @@ export const OPEN_CUP_CATALOG = [
   { id: "nations-results:gold-cup", name: "Gold Cup", country: "CONCACAF", source: "nations-results", sourceKey: "gold-cup", seasons: ["2025", "2023"], defaultSeason: "2025", aliases: ["CONCACAF Gold Cup"], coverage: "Résultats" },
   { id: WORLD_CUP_ARCHIVE_ID, name: "Coupe du monde — archives", country: "INT", source: "openfootball", sourceKey: "world-cup-history", seasons: ["2026", "2022", "2018", "2014", "2010", "2006", "2002", "1998", "1994", "1990", "1986", "1982", "1978", "1974", "1970", "1966", "1962", "1958", "1954", "1950", "1938", "1934", "1930"], defaultSeason: "2018", aliases: ["World Cup", "Mondial"] },
 ];
-const CUP_LABELS = {
+export const CUP_LABELS = {
   "ESP_CUP_copa-del-rey": ["Coupe du Roi", "Copa del Rey"],
   "ENG_CUP_efl-cup": ["Coupe de la Ligue anglaise", "EFL Cup", "Carabao Cup"],
   "ENG_CUP_fa-cup": ["FA Cup", "Coupe d’Angleterre"],
@@ -135,8 +138,15 @@ export function supplementalLeagueCatalog(index, native = []) {
   });
 }
 
+/** Cup format emitted by /api/cups/index for each static OPEN_CUP_CATALOG source. */
+const OPEN_CUP_FORMATS = {
+  openfootball: "matches-v1",
+  openligadb: "rounds-v1",
+  "nations-results": "results-v1",
+};
+
 /** Native provider IDs remain authoritative; no two sources are merged by name. */
-export function mergeCupCatalog(nativeCompetitions, supplementalIndex, workerNative = []) {
+export function mergeCupCatalog(nativeCompetitions, supplementalIndex, workerNative = [], cupsIndex = null) {
   const pending = new Map((workerNative || []).filter((item) => /^l_[A-Za-z0-9]{6}$/.test(item.id || "")).map((item) => [item.id, item]));
   const native = nativeCompetitions.map((competition) => {
     const saved = pending.get(competition.id); pending.delete(competition.id);
@@ -146,9 +156,28 @@ export function mergeCupCatalog(nativeCompetitions, supplementalIndex, workerNat
   native.push(...[...pending.values()].map((competition) => ({ ...competition, cupWorker: true })));
   const ids = new Set(native.map((competition) => competition.id));
   const world = ids.has(WORLD_CUP_ID) ? [] : [WORLD_CUP_FALLBACK];
+  const cupLogosByKey = new Map();
+  for (const item of Array.isArray(cupsIndex?.cups) ? cupsIndex.cups : []) {
+    if (
+      typeof item?.key !== "string" ||
+      typeof item?.format !== "string" ||
+      typeof item?.imageUrl !== "string" ||
+      !acceptedImageSource(item.imageUrl)
+    )
+      continue;
+    const mapKey = `${item.format}|${item.key}`;
+    if (!cupLogosByKey.has(mapKey)) cupLogosByKey.set(mapKey, []);
+    cupLogosByKey.get(mapKey).push(item.imageUrl);
+  }
+  const openCups = OPEN_CUP_CATALOG.map((item) => {
+    const fmt = OPEN_CUP_FORMATS[item.source];
+    const candidates = fmt ? cupLogosByKey.get(`${fmt}|${item.sourceKey}`) || [] : [];
+    const apiLogo = candidates.map((url) => familyArtworkUrl(item.id, url)).find(Boolean);
+    return apiLogo ? { ...item, imageUrl: apiLogo } : item;
+  });
   const extras = [...supplementalCupCatalog(supplementalIndex), ...supplementalLeagueCatalog(supplementalIndex, nativeCompetitions)];
   // An entry whose canonical id is a native competition's is that competition: listed once, as the native one.
-  return [...native, ...world, ...OPEN_CUP_CATALOG, ...extras.filter((cup) => !ids.has(cup.id) && !ids.has(cup.canonicalId))].map(withLogo);
+  return [...native, ...world, ...openCups, ...extras.filter((cup) => !ids.has(cup.id) && !ids.has(cup.canonicalId))].map(withLogo);
 }
 
 // The cup key the nations' API gives a major tournament, when the catalogue names it otherwise.

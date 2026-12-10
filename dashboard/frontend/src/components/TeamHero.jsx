@@ -7,9 +7,20 @@ import React from "react";
 import useCrestColours from "../hooks/useCrestColours.js";
 
 /** `figures`: [{ key, label, value, note, tone, lead }]; `value` may be a node (the form's marks). */
-export default function TeamHero({ mark, name, sub = [], segments, actions, figures = [], tintOf, label }) {
+export default function TeamHero({
+  mark,
+  name,
+  sub = [],
+  segments,
+  actions,
+  figures = [],
+  tintOf,
+  label,
+}) {
   const colours = useCrestColours(tintOf || null, null, { charts: false });
-  const style = colours["--home"] ? { "--team-tint": colours["--home"] } : undefined;
+  const style = colours["--home"]
+    ? { "--team-tint": colours["--home"] }
+    : undefined;
   return (
     <header className="team-hero" style={style} aria-label={label}>
       <div className="team-hero-top">
@@ -27,17 +38,28 @@ export default function TeamHero({ mark, name, sub = [], segments, actions, figu
           </div>
         </div>
         <div className="team-hero-bar">
-          {segments && <div className="home-settings team-hero-track">{segments}</div>}
-          {actions}
+          {segments && (
+            <div className="home-settings team-hero-track">{segments}</div>
+          )}
+          {actions && <div className="team-hero-actions">{actions}</div>}
         </div>
       </div>
       {figures.length > 0 && (
         <dl className="team-hero-figs">
           {figures.map((fig) => (
-            <div key={fig.key || fig.label} className={`team-fig${fig.lead ? " team-fig-lead" : ""}${fig.form ? " team-fig-form" : ""}`}>
+            <div
+              key={fig.key || fig.label}
+              className={`team-fig${fig.lead ? " team-fig-lead" : ""}${fig.form ? " team-fig-form" : ""}`}
+            >
               <dt>{fig.label}</dt>
               <dd>{fig.value}</dd>
-              {fig.note && <small className={fig.tone ? `team-fig-${fig.tone}` : undefined}>{fig.note}</small>}
+              {fig.note && (
+                <small
+                  className={fig.tone ? `team-fig-${fig.tone}` : undefined}
+                >
+                  {fig.note}
+                </small>
+              )}
             </div>
           ))}
         </dl>

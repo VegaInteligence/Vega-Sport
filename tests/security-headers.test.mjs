@@ -129,7 +129,16 @@ test("C2 every origin the site needs is allowed", () => {
     assert.ok(csp["connect-src"].includes(origin), `connect-src ${origin}`);
     assert.ok(csp["img-src"].includes(origin), `img-src ${origin}`);
   }
-  for (const value of ["'self'", "data:", "blob:"]) assert.ok(csp["img-src"].includes(value));
+  for (const value of [
+    "'self'",
+    "data:",
+    "blob:",
+    "https://i.ytimg.com",
+    "https://*.userapi.com",
+    "https://i.mycdn.me",
+    "https://*.hdslb.com",
+  ])
+    assert.ok(csp["img-src"].includes(value));
   assert.ok(csp["connect-src"].includes("'self'"));
   assert.ok(csp["connect-src"].some((v) => /^wss:\/\/\*\.appsync-realtime-api\.[a-z0-9-]+\.amazonaws\.com$/.test(v)));
   assert.ok(csp["connect-src"].includes("https://tiles.openfreemap.org"));
@@ -138,13 +147,16 @@ test("C2 every origin the site needs is allowed", () => {
   assert.ok(csp["worker-src"].includes("blob:"));
   assert.ok(csp["script-src"].includes("'self'"));
   const embedded = [
-    ...new Set(
-      allStadiumPlans()
+    ...new Set([
+      ...allStadiumPlans()
         .filter((plan) => plan.embedded && !plan.imageUrl)
         .map((plan) => new URL(plan.url).origin),
-    ),
+      "https://www.youtube-nocookie.com",
+      "https://vkvideo.ru",
+      "https://player.bilibili.com",
+    ]),
   ];
-  assert.ok(embedded.length >= 1);
+  assert.ok(embedded.length >= 2);
   assert.deepEqual([...csp["frame-src"]].sort(), embedded.sort());
 });
 

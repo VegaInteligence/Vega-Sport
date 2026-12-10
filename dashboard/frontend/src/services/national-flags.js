@@ -1,5 +1,6 @@
-import countries from "flag-icons/country.json" with { type: "json" };
+import { COUNTRY_CODES } from "./country-codes.js";
 import { normalizeText } from "../model.js";
+import { regionName } from "../i18n/region-names.js";
 
 const key = (value) =>
   normalizeText(value)
@@ -11,25 +12,13 @@ const add = (name, code) => {
   if (value) names.set(value, code);
 };
 
-// The source uses English names; also accept the browser's French and English
-// country names without confusing a club with a national team.
-const displays =
-  typeof Intl.DisplayNames === "function"
-    ? [
-        new Intl.DisplayNames(["en"], { type: "region" }),
-        new Intl.DisplayNames(["fr"], { type: "region" }),
-      ]
-    : [];
-for (const country of countries) {
-  if (
-    !country.iso &&
-    !["gb-eng", "gb-sct", "gb-wls", "gb-nir", "xk"].includes(country.code)
-  )
-    continue;
-  add(country.name, country.code);
-  if (/^[a-z]{2}$/.test(country.code)) {
-    for (const display of displays)
-      add(display.of(country.code.toUpperCase()), country.code);
+// The source uses English names; also accept the site's French and English country names (its own table, the same
+// on the server and in the browser: GH #443) without confusing a club with a national team.
+for (const [code, name] of COUNTRY_CODES) {
+  add(name, code);
+  if (/^[a-z]{2}$/.test(code)) {
+    add(regionName(code, "en"), code);
+    add(regionName(code, "fr"), code);
   }
 }
 for (const [name, code] of Object.entries({
@@ -52,6 +41,16 @@ for (const [name, code] of Object.entries({
   "Korea Republic": "kr",
   "Korea DPR": "kp",
   "North Macedonia": "mk",
+  // The names the runtime's Intl data gave before the site's table (GH #443).
+  "Hong Kong SAR China": "hk",
+  "R.A.S. chinoise de Hong Kong": "hk",
+  "Macao SAR China": "mo",
+  "R.A.S. chinoise de Macao": "mo",
+  "Palestinian Territories": "ps",
+  "Territoires palestiniens": "ps",
+  "U.S. Outlying Islands": "um",
+  "U.S. Virgin Islands": "vi",
+  "St. Vincent & Grenadines": "vc",
   // The home nations by their French names (the Nations League's lists).
   Angleterre: "gb-eng",
   "Écosse": "gb-sct",
@@ -96,12 +95,10 @@ export function nationalTeamName(name, season) {
   // A team of the past keeps its own name: its flag's code is its successor's (West Germany's is Germany's).
   if (PAST_TEAMS[key(name)]) return PAST_TEAMS[key(name)];
   const code = nationalFlagCode(name, season);
-  return code?.length === 2
-    ? displays[1]?.of(code.toUpperCase()) || name
-    : name;
+  return code?.length === 2 ? regionName(code, "fr") || name : name;
 }
 
-// The home nations have no country code of their own; two countries the browser names by their capital.
+// The home nations have no country code of their own; two countries the region table names by their capital.
 const LABELS = { "gb-eng": "Angleterre", "gb-sct": "Écosse", "gb-wls": "Pays de Galles", "gb-nir": "Irlande du Nord", cd: "RD Congo", cg: "Congo" };
 // The teams of the past (the World Cup's archives): a name, no flag.
 const PAST_TEAMS = Object.fromEntries(
@@ -127,7 +124,7 @@ export function nationalTeamLabel(name) {
   if (PAST_TEAMS[normalized]) return PAST_TEAMS[normalized];
   const code = names.get(normalized);
   if (!code) return name;
-  return LABELS[code] || (code.length === 2 ? displays[1]?.of(code.toUpperCase()) : null) || name;
+  return LABELS[code] || (code.length === 2 ? regionName(code, "fr") : null) || name;
 }
 
 /** The same national team under two spellings (« Italy », « Italie »); two names no country answers to, as text. */

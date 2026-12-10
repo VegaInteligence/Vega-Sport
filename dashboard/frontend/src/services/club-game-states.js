@@ -7,6 +7,14 @@ const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 const pointsOf = (diff) => (diff > 0 ? 3 : diff === 0 ? 1 : 0);
 
+const SHOOTOUT_PERIODS = new Set(["penalties", "Penalties"]);
+
+const PERIOD_RANK = {
+  first_half: 1,
+  second_half: 2,
+  other: 3,
+};
+
 /**
  * Goal timeline per match, kept only when it reproduces the final score and gives every goal
  * its minute: a goal without one is not minute 0, its match's chronology is unknown and the
@@ -35,29 +43,63 @@ export function gameStates(rows, clubId) {
     collapses: [],
   };
   for (const row of rows) {
-    const goals = (row.match.shots || [])
-      .filter((s) => s.isGoal || s.isOwnGoal)
-      .map((s) => ({
-        minute:
-          num(s.minute) == null
-            ? null
-            : num(s.minute) + (num(s.minuteAdded) || 0) / 100,
-        mine: s.isOwnGoal ? s.teamId !== clubId : s.teamId === clubId,
-        // The source's period when it gives one, else the minute (45+3 is still the first half).
-        // The source's period when it gives one ("extra_time" belongs to neither half), else
-        // the minute (45+3 is still the first half); after 90 without a period, unknown.
-        half:
+    const rawGoals = (row.match.shots || [])
+      .filter((s) => (s.isGoal || s.isOwnGoal) && !SHOOTOUT_PERIODS.has(s.period))
+      .map((s) => {
+        const rawMinute = num(s.minute);
+        const added = Math.max(0, num(s.minuteAdded) || 0);
+        const half =
           s.period === "first_half" || s.period === "second_half"
             ? s.period
             : s.period
               ? "other"
-              : num(s.minute) == null || num(s.minute) > 90
+              : rawMinute == null || rawMinute > 90
                 ? null
-                : num(s.minute) <= 45
+                : rawMinute <= 45
                   ? "first_half"
-                  : "second_half",
-      }))
-      .sort((a, b) => a.minute - b.minute);
+                  : "second_half";
+        return {
+          rawMinute,
+          added,
+          period: s.period || null,
+          mine: s.isOwnGoal ? s.teamId !== clubId : s.teamId === clubId,
+          half,
+        };
+      });
+    const wentEt =
+      row.match?.extraTime === true ||
+      rawGoals.some((g) => g.period === "extra_time");
+    const goals = rawGoals
+      .map((g) => {
+        const periodRank = g.half
+          ? PERIOD_RANK[g.half]
+          : wentEt && g.rawMinute != null && g.rawMinute > 90
+            ? PERIOD_RANK.other
+            : 2.5;
+        let clock = null;
+        if (g.rawMinute != null) {
+          if (g.half === "first_half") {
+            clock = Math.min(45, g.rawMinute);
+          } else if (g.half === "second_half") {
+            const m2 = g.rawMinute > 90 ? g.rawMinute : g.rawMinute + g.added;
+            clock = wentEt ? Math.min(90, m2) : m2;
+          } else if (g.half === "other") {
+            clock =
+              g.rawMinute >= 120
+                ? g.rawMinute + g.added
+                : Math.min(120, Math.max(90, g.rawMinute));
+          } else {
+            clock = g.rawMinute + g.added;
+          }
+        }
+        return { ...g, periodRank, minute: clock };
+      })
+      .sort(
+        (a, b) =>
+          a.periodRank - b.periodRank ||
+          (a.rawMinute ?? -1) - (b.rawMinute ?? -1) ||
+          a.added - b.added,
+      );
     if (
       goals.filter((g) => g.mine).length !== row.gf ||
       goals.filter((g) => !g.mine).length !== row.ga ||
@@ -80,17 +122,17 @@ export function gameStates(rows, clubId) {
       last = 0,
       led = false,
       trailed = false;
-    const end = Math.max(93, ...goals.map((g) => g.minute + 1));
+    const end = Math.max(wentEt ? 120 : 93, ...goals.map((g) => g.minute + 1));
     for (const goal of goals) {
-      const span = goal.minute - last;
+      const span = Math.max(0, goal.minute - last);
       out.minutes[diff > 0 ? "lead" : diff < 0 ? "behind" : "level"] += span;
-      last = goal.minute;
+      last = Math.max(last, goal.minute);
       diff += goal.mine ? 1 : -1;
       if (diff > 0) led = true;
       if (diff < 0) trailed = true;
     }
     out.minutes[diff > 0 ? "lead" : diff < 0 ? "behind" : "level"] +=
-      end - last;
+      Math.max(0, end - last);
     if (!goals.length) out.goalless++;
     else {
       const bucket = goals[0].mine ? out.scoredFirst : out.concededFirst;

@@ -95,12 +95,14 @@ async function withResourceHook(run, bootstrap = null) {
           await import("../dashboard/frontend/src/services/public-api-fetch.js"),
         "./resource-bootstrap.js": { useResourceBootstrap: () => bootstrap },
         "./media-registry.js": { acceptMediaPayload: () => {} },
-        "./navigation-acceptance.js":
-          await import("../dashboard/frontend/src/services/navigation-acceptance.js"),
+        "./acceptance-bridge.js":
+          await import("../dashboard/frontend/src/services/acceptance-bridge.js"),
         "./resource-cache.js": {
           createResourceCache: (options) =>
             (cache = createResourceCache(options)),
         },
+        "./bootstrap-manifest.js":
+          await import("../dashboard/frontend/src/services/bootstrap-manifest.js"),
       };
     vm.runInThisContext("(function(require,module,exports){" + code + "\n})", {
       filename,

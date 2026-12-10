@@ -37,17 +37,20 @@ test("a centile counts ties half; a role too small gives way to its line", () =>
 test("a competition's physical block places the player once he is tracked 450 minutes", () => {
   const peers = Array.from({ length: 12 }, (_, i) => ({
     player_id: i + 1, role: "winger", minutes: 900, distance_m: 9000 + 100 * i, running_m: 1500, sprinting_m: 200 + 10 * i,
-    sprints: 10, top_speed_kmh: 30 + i / 2, tracked: 93, finished: 100,
+    walking_m: 3800 + 50 * i, sprints: 10, top_speed_kmh: 30 + i / 2, tracked: 93, finished: 100,
   }));
   const games = Array.from({ length: 6 }, (_, i) => ({ date: `2026-09-0${i + 1}`, opponent: "X", minutes: 90, distance: 10000,
-    running: 1600, sprinting: 300, sprints: 12, topSpeed: i === 5 ? null : 33 + i / 10 }));
+    running: 1600, sprinting: 300, walking: 4100, sprints: 12, topSpeed: i === 5 ? null : 33 + i / 10 }));
   const block = physicalBlock({ name: "Premier League", games, peers, role: "winger" });
   assert.deepEqual([block.matches, block.minutes, block.tracked, block.finished, block.maxSpeed], [6, 540, 93, 100, 33.4]);
   assert.deepEqual(block.cohort, { scope: "line", key: "A", label: "attaquants", players: 12 });
   const distance = block.metrics.find((m) => m.key === "distance");
   assert.deepEqual([distance.value, distance.percentile, distance.median], [10000, 88, 9550]);
+  const walking = block.metrics.find((m) => m.key === "walking");
+  assert.deepEqual([walking.value, walking.percentile, walking.median], [4100, 54, 4075]);
   assert.equal(block.metrics.find((m) => m.key === "topSpeed").value, 33.2);
   assert.equal(block.games[5].topSpeed, null);
+  assert.equal(block.games[0].walking, 4100);
   // Under 450 minutes: his figures, no place.
   const short = physicalBlock({ name: "Premier League", games: games.slice(0, 4), peers, role: "winger" });
   assert.equal(short.cohort, null);
@@ -92,7 +95,7 @@ test("a club's squad: its record's figures, and a place once three quarters of i
 test("a player's tracked matches: per competition, an aberrant top speed left out", { skip }, async () => {
   assert.equal((await get("/api/players/p_aaaab1/physical?season=2025/2026")).response.status, 404);
   for (const [match, distance, speed] of [[1, 10500, 33.5], [3, 9800, 120], [5, 8800, 31.9]])
-    await owner.query(`UPDATE core.player_match_stats SET distance_m = $2, running_m = 1500, sprinting_m = 250, sprints = 11, top_speed_kmh = $3
+    await owner.query(`UPDATE core.player_match_stats SET distance_m = $2, running_m = 1500, sprinting_m = 250, walking_m = 3900, sprints = 11, top_speed_kmh = $3
                        WHERE season_id = 2025 AND player_id = 101 AND match_id = $1`, [match, distance, speed]);
   const { response, body } = await get("/api/players/p_aaaab1/physical?season=2025/2026");
   assert.equal(response.status, 200);
@@ -100,6 +103,7 @@ test("a player's tracked matches: per competition, an aberrant top speed left ou
   assert.deepEqual([block.name, block.matches, block.minutes, block.tracked, block.finished, block.maxSpeed, block.cohort], ["Ligue 1", 3, 260, 3, 5, 33.5, null]);
   assert.deepEqual(block.games.map((g) => [g.date, g.opponent, g.topSpeed]), [["2025-09-01", "Racing Club", 33.5], ["2025-09-03", "Stade Nord", null], ["2025-09-05", "Union Sud", 31.9]]);
   assert.equal(block.metrics.find((m) => m.key === "distance").value, Math.round((10 * 90 * (10500 + 9800 + 8800)) / 260) / 10);
+  assert.equal(block.metrics.find((m) => m.key === "walking").value, Math.round((10 * 90 * 3 * 3900) / 260) / 10);
   assert.equal((await get("/api/players/p_aaaab1/physical")).response.status, 400);
 });
 

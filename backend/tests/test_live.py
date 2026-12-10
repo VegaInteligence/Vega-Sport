@@ -17,6 +17,7 @@ from vega.live.broadcast import AppSyncPublisher, MemoryPublisher
 from vega.live.ingestor import Ingestor, main
 from vega.live.model import Event, LiveError, TeamStats
 from vega.live.store import DynamoStore, MemoryStore
+from template_base import fresh
 
 DSN = os.environ.get("VEGA_V2_LIVE_TEST_DSN")
 KICKOFF = datetime(2025, 9, 20, 19, 0, tzinfo=timezone.utc)
@@ -78,6 +79,9 @@ class PureTest(unittest.TestCase):
         class Response:
             status = 200
 
+            def read(self):
+                return b'{"failed":[]}'
+
             def __enter__(self):
                 return self
 
@@ -128,14 +132,16 @@ class PureTest(unittest.TestCase):
 class IngestorTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from vega.store import Store, connect_local, migrate
+        from vega.store import Store
 
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_live_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not (
+            target.path == "/vega_v2_live_test"
+            or target.path.startswith("/vega_v2_ta_")
+            or target.path.startswith("/vega_v2_td_")
+        ):
             raise RuntimeError("dedicated local live DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        cls.db = fresh(DSN)
         x = cls.db.execute
         with cls.db.transaction():
             Store(cls.db).season("2025/2026")
@@ -191,8 +197,11 @@ class IngestorTest(unittest.TestCase):
         self.assertEqual(message["events"][0]["player_id"], "p_aaaaa1")  # the core player, through core.provider_ids
         self.assertEqual(message["events"][0]["team_id"], "t_lyon01")
         self.assertEqual(sorted(s["team_id"] for s in message["stats"]), ["t_lyon01", "t_psg001"])
-        at(75)  # revision 2: a goal and a card
-        self.assertEqual([e["provider_event_id"] for e in publisher.sent[-1][1][0]["events"]], ["e2", "e3"])
+        at(75)  # revision 2: a goal and a card (public broadcast allowlist: never leaks provider_event_id)
+        rev2_events = publisher.sent[-1][1][0]["events"]
+        self.assertEqual([(e["seq"], e["event_type"], e["minute"]) for e in rev2_events], [(2, "goal", 70), (3, "yellow_card", 40)])
+        self.assertTrue(all("provider_event_id" not in e for e in rev2_events))
+        self.assertEqual([e["provider_event_id"] for e in store.events("m_live01") if e["seq"] in (2, 3)], ["e2", "e3"])
         at(80)  # revision 3: VAR cancels e2 — the same event (seq 2), not a new one
         message = publisher.sent[-1][1][0]
         self.assertEqual((message["revision"], [(e["seq"], e["is_cancelled"]) for e in message["events"]]), (3, [(2, True)]))

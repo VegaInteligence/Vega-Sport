@@ -3,9 +3,12 @@ import Icon from "./Icon.jsx";
 import { Term } from "./Hint.jsx";
 import { isNumber } from "../services/format.js";
 import { statPercentage, statValue } from "../services/match-data.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMatchStatLabel } from "../i18n/details-client.js";
 /** Two-team comparison rows shared by the match overview and its context. */
 const SHARE_KEYS = new Set(["BallPossesion"]);
 export function StatRow({ match, stat: s }) {
+  const { t, td } = useI18n();
   const home = s.home ?? s.homeValue,
     away = s.away ?? s.awayValue;
   const valid =
@@ -42,9 +45,9 @@ export function StatRow({ match, stat: s }) {
   return (
     <div className={`stat-row${share ? " is-share" : ""}`}>
       <dt>
-        <Term>{s.label}</Term>
+        <Term label={s.label}>{localizeMatchStatLabel(s.label, t, td)}</Term>
         {s.reliable === false && (
-          <span title="Valeur signalée comme non fiable">
+          <span title={td("match.unreliableValue")}>
             <Icon name="info" />
           </span>
         )}
@@ -83,9 +86,35 @@ export function StatRow({ match, stat: s }) {
     </div>
   );
 }
-export function StatRows({ match, stats }) {
+export function StatRows({ match, stats, possession = null, groups = null, wide = false }) {
+  const { td } = useI18n();
+  if (!groups) {
+    return (
+      <div className="comparison-stats">
+        <div className="comparison-teams">
+          <span>
+            <i className="team-dot home" />
+            {match.home.name}
+          </span>
+          <span>
+            <i className="team-dot away" />
+            {match.away.name}
+          </span>
+        </div>
+        <dl className="stat-rows">
+          {stats.map((s, i) => (
+            <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
+          ))}
+        </dl>
+      </div>
+    );
+  }
+  const multiCol = wide && groups.length > 1;
   return (
-    <div className="comparison-stats">
+    <div
+      className={`comparison-stats${multiCol ? " is-wide" : ""}`}
+      data-stats-layout={multiCol ? "two-col" : "single"}
+    >
       <div className="comparison-teams">
         <span>
           <i className="team-dot home" />
@@ -96,11 +125,27 @@ export function StatRows({ match, stats }) {
           {match.away.name}
         </span>
       </div>
-      <dl className="stat-rows">
-        {stats.map((s, i) => (
-          <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
-        ))}
-      </dl>
+      {possession && (
+        <dl className="stat-rows live-stats-possession">
+          <StatRow match={match} stat={possession} />
+        </dl>
+      )}
+      {groups.length > 0 && (
+        <div className={`live-stats-groups${multiCol ? " is-two-col" : ""}`}>
+          {groups.map((group) => (
+            <section className="live-stats-group" key={group.key}>
+              {groups.length > 1 && (
+                <h3 className="live-stats-group-title">{td(group.titleKey)}</h3>
+              )}
+              <dl className="stat-rows">
+                {group.rows.map((s, i) => (
+                  <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
+                ))}
+              </dl>
+            </section>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -36,12 +36,13 @@ html[data-theme="light"] {
   --pill-focus: #1c5fa6;
 }
 @media (max-width: 640px) {
+  /* The phone's pills: 30px, 13px text (GH #422, phone-density.css). */
   html {
-    --pill-h: 36px;
-    --pill-h-sm: 36px;
-    --pill-pad: 14px;
-    --pill-text: 14px;
-    --pill-text-sm: 14px;
+    --pill-h: 30px;
+    --pill-h-sm: 30px;
+    --pill-pad: 12px;
+    --pill-text: 13px;
+    --pill-text-sm: 13px;
   }
 }
 
@@ -189,7 +190,11 @@ html[data-theme="light"] {
   background: var(--pill-quiet-hover);
 }
 /* The season between the arrows: a pill as tall as they are, as wide as its words, filled while its menu is open. */
-:root .match-detail .edition-stepper > .settings-picker > .home-settings-segment {
+:root
+  .match-detail
+  .edition-stepper
+  > .settings-picker
+  > .home-settings-segment {
   height: var(--pill-h);
   padding: 0 12px;
 }

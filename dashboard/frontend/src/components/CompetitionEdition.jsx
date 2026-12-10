@@ -1,6 +1,6 @@
 "use client";
-import React, { useState, useEffect, useCallback } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, Pager, AsyncState, Segments, Empty, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import MatchdaySchedule from "./MatchdaySchedule.jsx";
@@ -15,8 +15,9 @@ import {
   orderCompetitionMatches,
 } from "../services/competition-matches.js";
 import { editionArtworkUrl } from "../services/competition-artwork.js";
+import { hasDomesticPlayoffs } from "../services/knockout-bracket.js";
 import { seasonLabel } from "../services/format.js";
-import { useResource } from "../services/resources.js";
+import { json, useResource } from "../services/resources.js";
 import { competitionFixturePreview } from "../services/fixture-pages.js";
 import { compactGeneration } from "../services/compact-reads.js";
 import { parisDay } from "../services/fixtures.js";
@@ -42,6 +43,7 @@ import { nationalTeamLabel } from "../services/national-flags.js";
 import { trophyArt } from "../services/trophy-art.js";
 import { FEATURED_EUROPE_IDS } from "../services/competition-selector.js";
 import { seasonSnapshotFixtures } from "../services/season-snapshot-fixtures.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 /**
  * A collected competition's page. A cup's (`hasKnockout`) has the edition's head: the page that holds it may offer a
  * sister competition's editions in the same selector (`editions`, `onEdition`: the World Cup's archive), open a view
@@ -65,7 +67,8 @@ export default function CompetitionEdition({
   highlightTeams,
 }) {
   const titled = useEditionPage();
-  const f = useFootball();
+  const f = useFootballData();
+  const { t } = useI18n();
   // The five big leagues also offer their archived seasons, 2010/11–2020/21 (services/league-history.js).
   const seasons = withHistorySeasons(competition);
   const [season, setSeason] = useState(
@@ -80,6 +83,15 @@ export default function CompetitionEdition({
   const supported = !day;
   const archived =
     !day && isHistorySeason(competition?.id, seasonLabel(season));
+  // Any past collected season (e.g. 2025/2026 when defaultSeason is 2026/2027) has no active
+  // season forecast, no upcoming fixtures, and no live round race.
+  const pastSeason =
+    archived ||
+    Boolean(
+      f.manifest?.defaultSeason &&
+        /^\d{4}\/\d{4}$/.test(seasonLabel(season)) &&
+        seasonLabel(season) < f.manifest.defaultSeason,
+    );
   const history = useLeagueHistory(
     archived ? competition?.id : null,
     seasonLabel(season),
@@ -98,7 +110,7 @@ export default function CompetitionEdition({
       ? "matches"
       : asked === "standings" ||
           asked === "matches" ||
-          (asked === "bracket" && hasKnockout) ||
+          (asked === "bracket" && !archived) ||
           (asked === "players" && !hasKnockout) ||
           asked === "projection"
         ? asked
@@ -160,13 +172,14 @@ export default function CompetitionEdition({
   const needsFullCalendar =
     !previewEnabled || view !== "standings" || fallbackScope === fixtureScope;
   const preview = useResource(
-    `competition-preview:${fixtureScope}:${compactGeneration(f.manifest)}:${parisDay(Date.now())}`,
+    `competition-preview:${fixtureScope}:${compactGeneration(f.manifest)}:${parisDay(Date.now())}:${pastSeason ? "past" : "cur"}`,
     ({ signal }) =>
       competitionFixturePreview(
         {
           league: competition.id,
           season,
           generation: compactGeneration(f.manifest),
+          archived: pastSeason,
         },
         { signal },
       ).catch((error) => {
@@ -218,7 +231,7 @@ export default function CompetitionEdition({
     !embedded && supported && view === "standings" && !archived;
   // The league replayed to its end, where the base projects it (a domestic league in progress).
   const projectionState = useSeasonProjectionState(
-    supported && !archived ? competition?.id : null,
+    supported && !pastSeason ? competition?.id : null,
     seasonLabel(season),
   );
   const projection = projectionState.value;
@@ -229,9 +242,9 @@ export default function CompetitionEdition({
   useEffect(() => {
     if (noProjection) setViewState(worldCup ? "bracket" : "standings");
   }, [noProjection]);
-  // A league with a closed round has the whole Player of the Season race (VI-44); a cup has no rounds.
+  // A league with a closed round has the whole Player of the Season race (VI-44); a cup or archived season has no rounds.
   const leagueRounds = useLeagueRounds(
-    supported && !hasKnockout && !archived ? competition?.id : null,
+    supported && !hasKnockout && !pastSeason ? competition?.id : null,
     seasonLabel(season),
   );
   const hasRace = Boolean(leagueRounds.value?.latest);
@@ -241,28 +254,87 @@ export default function CompetitionEdition({
   useEffect(() => {
     if (noRace) setViewState("standings");
   }, [noRace]);
+  const [standingsSnapshot, setStandingsSnapshot] = useState(null);
+  const handleStandings = useCallback(
+    (value) => setStandingsSnapshot({ scope: fixtureScope, value }),
+    [fixtureScope],
+  );
+  const scopedStandings =
+    standingsSnapshot?.scope === fixtureScope ? standingsSnapshot.value : null;
+  const overviewFixtures = resource.value || preview.value;
+  const isCurrentSeason =
+    Boolean(competition?.seasons?.[0]) &&
+    String(competition.seasons[0]) === String(season);
+  const unlabelledFixtures =
+    Boolean(overviewFixtures?.matches?.length) &&
+    !overviewFixtures.matches.some((m) => m?.round_name) &&
+    !Object.keys(overviewFixtures.rounds || {}).length;
+  // On a direct ?view=bracket deep link (or ?view=matches for an entirely unlabelled league like MLS),
+  // CompetitionStandings is unmounted, so fetch /api/standings here before deciding whether a bracket exists.
+  const needBracketStandings =
+    supported &&
+    !hasKnockout &&
+    !archived &&
+    !scopedStandings &&
+    Boolean(competition?.id) &&
+    (view === "bracket" || (view !== "standings" && unlabelledFixtures));
+  const bracketStandings = useResource(
+    `bracket-standings:${competition?.id}:${season}:${f.manifest?.publicationVersion || f.manifest?.scouting?.sourceDigest || ""}`,
+    () =>
+      json(
+        "/api/standings?competition=" +
+          encodeURIComponent(competition.id) +
+          (isCurrentSeason ? "" : "&season=" + encodeURIComponent(season)),
+      ).catch(() => null),
+    needBracketStandings,
+  );
+  const effectiveStandings = scopedStandings || bracketStandings.value || null;
+  const bracketStandingsLoading = needBracketStandings && bracketStandings.loading;
+  const domesticPlayoffs = useMemo(
+    () =>
+      !hasKnockout &&
+      !archived &&
+      hasDomesticPlayoffs(overviewFixtures?.matches, overviewFixtures?.rounds, {
+        standings: effectiveStandings,
+        competitionId: competition?.id,
+      }),
+    [hasKnockout, archived, overviewFixtures?.matches, overviewFixtures?.rounds, effectiveStandings, competition?.id],
+  );
+  const hasBracket = hasKnockout || domesticPlayoffs;
+  const overviewFixturesLoading = needsFullCalendar
+    ? resource.loading
+    : preview.loading;
+  const noBracket =
+    view === "bracket" &&
+    (archived ||
+      (!hasBracket &&
+        !overviewFixturesLoading &&
+        !bracketStandingsLoading &&
+        Boolean(overviewFixtures)));
+  useEffect(() => {
+    if (noBracket) setView("standings");
+  }, [noBracket]);
   const views = archived
     ? [
-        ["standings", "Classement"],
-        ["matches", "Matchs"],
-        ["players", "Joueurs"],
+        ["standings", t("competitions.standingsTab")],
+        ["matches", t("ranking.matches")],
+        ["players", t("nav.players")],
       ]
     : worldCup
       ? [
-          ["bracket", "Tableau"],
-          ["standings", "Groupes"],
-          ["matches", "Matchs"],
+          ["bracket", t("competitions.bracketTab")],
+          ["standings", t("competitions.groupsTab")],
+          ["matches", t("ranking.matches")],
         ]
       : [
-          ["standings", "Classement"],
-          ["matches", "Matchs"],
-          ...(hasKnockout ? [["bracket", "Tableau"]] : []),
-          ...(projection ? [["projection", "Projection"]] : []),
-          ...(hasRace ? [["players", "Joueurs"]] : []),
+          ["standings", t("competitions.standingsTab")],
+          ["matches", t("ranking.matches")],
+          ...(hasBracket ? [["bracket", t("competitions.bracketTab")]] : []),
+          ...(projection ? [["projection", t("competitions.projectionTab")]] : []),
+          ...(hasRace ? [["players", t("nav.players")]] : []),
         ];
   // Every competition, league or cup, has the edition's head on one row (#61).
   const editionHead = !day;
-  const overviewFixtures = resource.value || preview.value;
   const artwork =
     resource.error || resource.refreshError
       ? null
@@ -278,7 +350,7 @@ export default function CompetitionEdition({
       imageUrl={imageUrl}
       name={competition.name}
       heading={heading}
-      label="Saison de compétition"
+      label={t("competitions.seasonAria")}
       season={String(season)}
       onSeason={pickSeason}
       editions={
@@ -300,7 +372,7 @@ export default function CompetitionEdition({
         <Segments
           value={view}
           onChange={changeView}
-          label="Vue de la compétition"
+          label={t("competitions.viewAria")}
           items={views}
         />
       )}
@@ -318,7 +390,7 @@ export default function CompetitionEdition({
         }
       >
         <Card
-          title={editionHead ? null : "Calendrier par date"}
+          title={editionHead ? null : t("competitions.calendarByDate")}
           className={
             "competition-detail" + (editionHead ? " edition-card" : "")
           }
@@ -336,6 +408,7 @@ export default function CompetitionEdition({
               fixturesError={resource.error}
               onRetry={resource.retry}
               onNeedFixtures={needFixtures}
+              onStandings={handleStandings}
               highlightTeams={highlightTeams}
               served
             />
@@ -349,7 +422,7 @@ export default function CompetitionEdition({
               season={seasonLabel(season)}
             />
           ) : supported && view === "projection" && !projectionState.settled ? (
-            <Skeleton label="Chargement de la projection…" lines={8} />
+            <Skeleton label={t("competitions.loadingProjection")} lines={8} />
           ) : supported && view === "projection" && projection ? (
             <SeasonProjection
               projection={projection}
@@ -372,13 +445,17 @@ export default function CompetitionEdition({
                   current = Math.min(page, pages);
                 return (
                   <>
-                    {supported && view === "bracket" && hasKnockout ? (
+                    {supported && view === "bracket" && !hasBracket && bracketStandingsLoading ? (
+                      <Skeleton label={t("competitions.loadingStandings")} lines={6} />
+                    ) : supported && view === "bracket" && hasBracket ? (
                       <NativeKnockoutBracket
                         competition={competition}
                         season={season}
                         matches={value.matches || []}
                         rounds={value.rounds}
+                        standings={effectiveStandings}
                         highlight={highlight}
+                        domesticPlayoff={!hasKnockout && domesticPlayoffs}
                         trophy={trophyArt({
                           title: competition.name,
                           trophyYear: Number(String(season).slice(0, 4)),
@@ -390,6 +467,7 @@ export default function CompetitionEdition({
                         competition={competition}
                         season={season}
                         initialStatus={status}
+                        initialRounds={value.rounds}
                         matches={(value.matches || []).filter(
                           (m) =>
                             f.focus !== "europe" ||
@@ -405,20 +483,20 @@ export default function CompetitionEdition({
                             setStatus(v);
                             setPage(1);
                           }}
-                          label="Statut des rencontres"
+                          label={t("competitions.matchStatusAria")}
                           items={[
-                            ["finished", "Résultats"],
-                            ["not_started", "À venir"],
-                            ["all", "Tous"],
+                            ["finished", t("calendar.results")],
+                            ["not_started", t("calendar.upcoming")],
+                            ["all", t("ui.allMasculine")],
                           ]}
                         />
                         {!day && (
                           <p className="competition-matches-order">
                             {status === "finished"
-                              ? "Les résultats les plus récents en premier"
+                              ? t("competitions.orderRecentFirst")
                               : status === "not_started"
-                                ? "Les prochaines rencontres en premier"
-                                : "Résultats récents, puis rencontres à venir"}
+                                ? t("competitions.orderUpcomingFirst")
+                                : t("competitions.orderMixed")}
                           </p>
                         )}
                         {rows
@@ -429,8 +507,8 @@ export default function CompetitionEdition({
                         {!rows.length && (
                           <Empty>
                             {status === "finished"
-                              ? "Aucun match terminé disponible pour cette saison."
-                              : "Aucune rencontre collectée."}
+                              ? t("competitions.noFinishedSeason")
+                              : t("competitions.noMatchesCollected")}
                           </Empty>
                         )}
                         <Pager
@@ -461,7 +539,7 @@ export default function CompetitionEdition({
             }}
           />
         )}
-        {showHighlights && !hasKnockout && (
+        {showHighlights && !hasKnockout && !pastSeason && (
           <LeagueRoundCards
             competition={competition?.id}
             season={seasonLabel(season)}

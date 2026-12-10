@@ -1,24 +1,35 @@
 "use client";
 import React from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
-import { swapBlock, usePlayerSwaps } from "../services/player-swap.js";
+import { useFootballData } from "../hooks/FootballContext.jsx";
+import { usePlayerSwaps } from "../services/player-swap.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeSwapLine } from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
 
 /** What the club's league results would become if a compared player played in the page's player's place. */
 export default function PlayerSwap({ player, others }) {
-  const f = useFootball();
-  const block = swapBlock(usePlayerSwaps(f.season, player.id, others.map((other) => other.id)));
-  if (!block) return null;
+  const f = useFootballData();
+  const { t, td, locale } = useI18n();
+  const answers = usePlayerSwaps(f.season, player.id, others.map((other) => other.id));
+  const lines = (answers || []).map((ans) => localizeSwapLine(ans, td, t, locale)).filter(Boolean);
+  if (!lines.length) return null;
+  const club = lines.find((line) => line.club)?.club || null;
+  const estimated = lines.some((line) => line.estimate);
   return (
     <section className={s.block}>
       <div className={s.sectionHead}>
         <div>
-          <h2>Et s’il jouait à sa place ?</h2>
-          <p>Estimation · les résultats{block.club ? ` de ${block.club}` : ""} en championnat avec le joueur comparé à la place de {player.name}</p>
+          <h2>{td("player.swap.title")}</h2>
+          <p>
+            {td("player.swap.sub", {
+              club: club ? td("player.swap.ofClub", { club }) : "",
+              player: player.name,
+            })}
+          </p>
         </div>
       </div>
       <div className={s.slots}>
-        {block.lines.map((line) => (
+        {lines.map((line) => (
           <div className={s.slot} key={line.key}>
             <div>
               <strong>{line.title}</strong>
@@ -30,10 +41,9 @@ export default function PlayerSwap({ player, others }) {
           </div>
         ))}
       </div>
-      {block.estimated && (
+      {estimated && (
         <p className={s.note} style={{ marginTop: 8 }}>
-          Estimation tirée de ce que les compositions de départ changent aux résultats, au-delà de la force du club. Elle ne dit rien de
-          l’adaptation d’un joueur à un autre club, à un autre championnat ou à un autre système de jeu.
+          {td("player.swap.footnote")}
         </p>
       )}
     </section>

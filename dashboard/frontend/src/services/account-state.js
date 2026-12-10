@@ -20,7 +20,9 @@ import { clearPreferences, setPreferencesSync } from "./user-preferences.js";
 const initial = () => ({
   status: accountsOn() ? "unknown" : "off",
   user: null,
+  session: null,
   level: null,
+  isOnboarded: null,
   sync: { state: accountSyncOn() ? "idle" : "unavailable" },
 });
 let state = initial();
@@ -77,7 +79,13 @@ function attach() {
   current = { accountId, adapter, api };
   setPreferencesSync(adapter);
   api.session().then(
-    (answer) => current?.adapter === adapter && Number.isInteger(answer?.level) && set({ level: answer.level }),
+    (answer) => {
+      if (current?.adapter !== adapter) return;
+      const patch = {};
+      if (Number.isInteger(answer?.level)) patch.level = answer.level;
+      if (typeof answer?.isOnboarded === "boolean") patch.isOnboarded = answer.isOnboarded;
+      if (Object.keys(patch).length) set(patch);
+    },
     () => {},
   );
 }
@@ -93,7 +101,14 @@ export function provideLocalPreferences(read) {
 
 function signedOut() {
   detach();
-  set({ status: "signed-out", user: null, level: null, sync: { state: accountSyncOn() ? "idle" : "unavailable" } });
+  set({
+    status: "signed-out",
+    user: null,
+    session: null,
+    level: null,
+    isOnboarded: null,
+    sync: { state: accountSyncOn() ? "idle" : "unavailable" },
+  });
 }
 
 /**
@@ -118,11 +133,19 @@ export function refreshSession({ force = false } = {}) {
       if (!(user && typeof user.id === "string") && returning) return failedReturn(here, error);
       if (user && typeof user.id === "string") {
         const same = state.user?.id === user.id;
+        const rawSession = data?.session && typeof data.session === "object" ? data.session : null;
+        const session = rawSession
+          ? {
+              id: typeof rawSession.id === "string" ? rawSession.id : "",
+              token: typeof rawSession.token === "string" ? rawSession.token : "",
+            }
+          : null;
         setHint(storage());
         set({
           status: "signed-in",
           user: { id: user.id, email: typeof user.email === "string" ? user.email : "", name: typeof user.name === "string" ? user.name : "" },
-          ...(same ? {} : { level: null }),
+          session,
+          ...(same ? {} : { level: null, isOnboarded: null }),
         });
       } else {
         clearHint(storage());
@@ -197,6 +220,55 @@ export async function signOut({ force = false } = {}) {
 
 /** « Exporter mes données »: the export's JSON, or a thrown AccountApiError. */
 export const exportAccount = () => (current?.api ?? createAccountApi()).exportData();
+
+/** Reads the account's live billing & grant status (GET /api/account/billing), or null when unavailable. */
+export async function fetchAccountBilling() {
+  if (!accountSyncOn() || state.status !== "signed-in") return null;
+  try {
+    return await (current?.api ?? createAccountApi()).getBilling();
+  } catch {
+    return null;
+  }
+}
+
+/** Updates the user's display name via Better Auth (POST /api/auth/update-user) and updates local state. */
+export async function updateAccountName(name) {
+  const cleaned = typeof name === "string" ? name.trim().slice(0, 80) : "";
+  try {
+    const client = await authClient();
+    if (!client?.updateUser) return { ok: false, error: null };
+    const { error } = await client.updateUser({ name: cleaned });
+    if (error) return { ok: false, error };
+    if (state.user) set({ user: { ...state.user, name: cleaned } });
+    return { ok: true, name: cleaned };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+/**
+ * Marks account onboarding completed in AWS RDS (VI-178, docs/COMPTES_SITE.md section 11).
+ * When `savePreferences` is true (user clicked « Terminer » with selections), flushes the current
+ * preference contract before marking `is_onboarded = true` so selections survive an immediate reload.
+ * Returns { ok: true } or { ok: false, error }. Never throws.
+ */
+export async function completeOnboarding({ savePreferences = false, contract = null } = {}) {
+  const active = current;
+  if (savePreferences && active) {
+    const payload = contract ?? readLocal?.();
+    if (payload) {
+      const saved = await active.adapter.flush(payload);
+      if (!saved.ok) return { ok: false, error: saved.error };
+    }
+  }
+  try {
+    await (active?.api ?? createAccountApi()).completeOnboarding();
+  } catch (error) {
+    return { ok: false, error };
+  }
+  if (!active || current?.adapter === active.adapter) set({ isOnboarded: true });
+  return { ok: true };
+}
 
 /** « Supprimer mon compte »: { ok } or { ok: false, error } (an AccountApiError). Success signs out. */
 export async function eraseAccount() {

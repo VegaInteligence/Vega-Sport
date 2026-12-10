@@ -1,25 +1,58 @@
 "use client";
-/* The page of a match to come, as the page of a match played (FAILURE_MODES § 81, piste A of the mock-up hugo chose on
- * 27 Nov 2026): the scoreboard's strip of figures, then in « Avant-match » four cards, the model's card in three views,
- * the form and the season's grades, the face-to-face and the stakes, the absents and the past meetings. Cards go by
- * pairs of the same height or alone on the row; a card without its data goes. */
-import React, { useMemo, useState } from "react";
+/* Pre-game « Avant-match » experience (validated Mix A + B + original Matchup tactique):
+ * - Top 5-tile PreviewStrip (untouched)
+ * - Bento Hero: Model Verdict (confidence, 3 views, honest missing-star caveat, feedback) + Projected xG & Spotlights
+ * - Pair 1 (wide): Form · 10 derniers matchs (+ last-6 clinical delta & multi-comp congestion) + Absents
+ * - Full-width flagship: Matchup tactique (unified half-pitch duel + corridor clash readout)
+ * - Full-width: Joueurs clés (Vega Score /100, last-5 sparkline, to-score/assist %, xGI/90, mins %, rotation, vs opp)
+ * - Pair 2: Style de jeu & Repères (8-axis sliders | Season face-to-face) + Face aux équipes au profil similaire
+ * - Pair 3: L'enjeu au classement (+ xPos column & Table vs xPos dumbbells + MC histograms) + Confrontations précédentes
+ * - Full-width: Cotes du marché (when bookmaker odds exist)
+ * Every optional card collapses gracefully when its backing data is unavailable (zero fabrication). */
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, ClubCrest, Grade, PlayerAvatar, Segments, Skeleton } from "./UI.jsx";
-import { useMatchContext, seasonStatRows } from "./MatchContext.jsx";
-import { StatRows } from "./StatRows.jsx";
-import { PreviewAbsences, useUpcomingAbsences } from "./Absences.jsx";
+import { useMatchContext } from "./MatchContext.jsx";
+import { AbsenceGlyph, useUpcomingAbsences } from "./Absences.jsx";
+import { absenceKind, absenceReason } from "../services/team-absences.js";
 import MatchOdds from "./MatchOdds.jsx";
+import MatchupTactique from "./MatchupTactique.jsx";
+import MatchKeyPlayers from "./MatchKeyPlayers.jsx";
+import { SimilarSidesCard, StyleAndFaceCard } from "./MatchStyleSection.jsx";
 import { matchForecastReading, projectionRows, share, useMatchForecast, useSeasonProjection } from "../services/forecasts.js";
 import { beforeMatch, clubMetric, clubSquad, clubSummary } from "../services/club-analysis.js";
 import { formMatches, formMeans, gridReading, inForm, place, profileCount, SEASON_MINUTES, tableRow, tableSlices, useCompetitionTable } from "../services/match-preview.js";
-import { date, isNumber, number } from "../services/format.js";
+import {
+  keyPlayerRows,
+  lastSixSummary,
+  useMatchPreviewInsights,
+  verdictSummary,
+} from "../services/match-preview-insights.js";
+import { loadVerdictFeedback, saveVerdictFeedback } from "../services/match-alerts.js";
+import { isNumber, number } from "../services/format.js";
+import { matchGrade10 } from "../services/grades.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal, pluralKey } from "../i18n/engine.js";
+import {
+  formatShortDate,
+  localizeAbsenceDate,
+  localizeAbsenceReason,
+  localizeElevenWords,
+  localizeResultLetter,
+  localizeResultWord,
+} from "../i18n/details-client.js";
 import s from "./MatchPreview.module.css";
 import k from "./MatchTabs.module.css";
 
 const decimals = (value, digits = 2) => (isNumber(value) ? number(value, digits) : "—");
-const RESULT = { V: "Victoire", N: "Nul", D: "Défaite" };
+const playerHref = (f, id, season) => f.href("/joueurs/", { id, season: season || "", league: "", q: "" });
+
+function shortTeamName(name) {
+  if (!name) return "";
+  const clean = String(name).trim();
+  return clean.length <= 12 ? clean : clean.slice(0, 11) + "…";
+}
 
 /** The two clubs' season before the kick-off, read once for the strip and the tab. */
 function useClubs(match) {
@@ -34,22 +67,23 @@ function useClubs(match) {
 }
 
 function Pills({ club }) {
+  const { t, lang } = useI18n();
   const last = (club?.forms || []).slice(0, 5).reverse();
   return (
     <span className={s.pills}>
       {last.map((form) => (
-        <i key={form.match.id} className={s.pill} data-result={form.result} title={`${RESULT[form.result]} ${form.scoreFor}–${form.scoreAgainst}`}>
-          {form.result}
+        <i key={form.match.id} className={s.pill} data-result={form.result} title={`${localizeResultWord(form.result, t)} ${form.scoreFor}–${form.scoreAgainst}`}>
+          {localizeResultLetter(form.result, lang)}
         </i>
       ))}
     </span>
   );
 }
 
-/** The scoreboard's strip (§ 81.2): the same look as the match played's. */
+/** The scoreboard's strip (§ 81.2): kept untouched per user decision. */
 export function PreviewStrip({ match }) {
-  // The forecast the model card shows: with the confirmed line-ups once both are in (§ 81.2).
-  const forecast = matchForecastReading(useMatchForecast(match.id), match.home?.name || "Domicile", match.away?.name || "Extérieur")?.forecast;
+  const { t, td } = useI18n();
+  const forecast = matchForecastReading(useMatchForecast(match.id), match.home?.name || t("filters.venue.home"), match.away?.name || t("filters.venue.away"))?.forecast;
   const clubs = useClubs(match);
   const tiles = [];
   const pair = (home, away) => (
@@ -60,10 +94,10 @@ export function PreviewStrip({ match }) {
     </strong>
   );
   if (forecast) {
-    tiles.push(["Victoire", pair(share(forecast.home), share(forecast.away))]);
-    tiles.push(["Buts attendus", pair(decimals(forecast.homeGoals), decimals(forecast.awayGoals))]);
+    tiles.push([td("match.preview.win"), pair(share(forecast.home), share(forecast.away))]);
+    tiles.push([td("match.preview.expectedGoals"), pair(decimals(forecast.homeGoals), decimals(forecast.awayGoals))]);
     tiles.push([
-      "Score le plus probable",
+      td("match.preview.mostLikelyScore"),
       <strong key="score">
         <b>{forecast.score[0]}</b>
         <i>–</i>
@@ -74,9 +108,9 @@ export function PreviewStrip({ match }) {
   if (clubs.home && (clubs.home.matches || clubs.away.matches)) {
     const xg = (club) => clubMetric(club, "xgFor").value;
     if (isNumber(xg(clubs.home)) || isNumber(xg(clubs.away)))
-      tiles.push(["xG / match sur la saison", pair(decimals(xg(clubs.home)), decimals(xg(clubs.away)))]);
+      tiles.push([td("match.preview.xgPerMatchSeason"), pair(decimals(xg(clubs.home)), decimals(xg(clubs.away)))]);
     tiles.push([
-      "5 derniers matchs",
+      td("match.preview.last5Matches"),
       <strong key="form" className={s.stripPills}>
         <Pills club={clubs.home} />
         <Pills club={clubs.away} />
@@ -96,98 +130,18 @@ export function PreviewStrip({ match }) {
   );
 }
 
-function Hero({ eyebrow, colour, picture, name, sub, figure, href, season, first = false }) {
-  const f = useFootball();
-  const body = (
-    <>
-      <small className={s.eyebrow}>{eyebrow}</small>
-      <span className={s.heroLine} data-hero-line="">
-        {picture}
-        <span className={s.heroWho}>
-          <b>{name}</b>
-          <small>{sub}</small>
-        </span>
-        <strong className={s.big}>{figure}</strong>
-      </span>
-    </>
-  );
-  const props = { className: `${s.hero}${first ? ` ${s.first}` : ""}`, style: { "--c": colour } };
-  return href ? (
-    <Link {...props} href={playerHref(f, href, season)} prefetch={false}>
-      {body}
-    </Link>
-  ) : (
-    <div {...props}>{body}</div>
-  );
-}
-
-/** A player's profile for the season the preview reads, whatever filter the page was opened with (as MatchContext did). */
-const playerHref = (f, id, season) => f.href("/joueurs/", { id, season: season || "", league: "", q: "" });
-
-/** The four cards of the top (§ 81.3). */
-function Heroes({ match, reading, clubs, absents }) {
-  const cards = [];
-  const colour = (side) => `var(--${side})`;
-  if (reading) {
-    const f = reading.forecast;
-    const side = f.home >= f.away ? "home" : "away";
-    const other = side === "home" ? "away" : "home";
-    cards.push(
-      <Hero
-        key="favourite"
-        first
-        eyebrow="Favori du modèle"
-        colour={colour(side)}
-        picture={<ClubCrest club={match[side]} size={40} />}
-        name={match[side].name}
-        sub={`Nul ${share(f.draw)} · ${match[other].name} ${share(f[other])}`}
-        figure={share(f[side])}
-      />,
-    );
-  }
-  if (clubs.value)
-    for (const side of ["home", "away"]) {
-      const player = inForm(clubs.value.data, clubs[side]);
-      if (player)
-        cards.push(
-          <Hero
-            key={side}
-            eyebrow={`En forme · ${match[side].name}`}
-            colour={colour(side)}
-            picture={<PlayerAvatar player={player} size={40} />}
-            name={player.name}
-            sub="5 derniers matchs"
-            figure={number(player.grade, 0)}
-            href={player.id}
-            season={clubs.value?.season}
-          />,
-        );
-    }
-  const missing = greatAbsent(match, clubs, absents);
-  if (missing)
-    cards.push(
-      <Hero
-        key="absent"
-        eyebrow="Grand absent"
-        colour={colour(missing.side)}
-        picture={<PlayerAvatar player={missing.player} size={40} />}
-        name={missing.player.name}
-        sub={missing.sub}
-        figure={missing.figure}
-        href={missing.player.id}
-        season={clubs.value?.season}
-      />,
-    );
-  if (!cards.length) return null;
+/** Best season Score Vega player of one club (>= 300 minutes), used as spotlight fallback (GH #441). */
+function bestClubVegaPlayer(clubs, side) {
+  if (!clubs?.value || !clubs[side]) return null;
   return (
-    <div className={`card ${s.heroes}`} data-preview-heroes="" style={{ "--cards": cards.length }}>
-      {cards}
-    </div>
+    clubSquad(clubs.value.data, clubs[side])
+      .profiles.filter((p) => p.minutes >= SEASON_MINUTES && isNumber(p.score))
+      .sort((a, b) => b.score - a.score)[0] || null
   );
 }
 
-/** Of the players the « Absents » card shows, the one with the best season grade over 300 minutes or more. */
-function greatAbsent(match, clubs, absents) {
+/** Of the players the « Absents » card shows, the one with the best season grade/Score Vega (>= 300 mins). */
+function greatAbsent(match, clubs, absents, t, td, locale) {
   if (!clubs.value) return null;
   let best = null;
   for (const side of ["home", "away"]) {
@@ -196,69 +150,102 @@ function greatAbsent(match, clubs, absents) {
     const profiles = new Map(clubSquad(clubs.value.data, clubs[side]).profiles.map((p) => [p.id, p]));
     for (const a of rows) {
       const p = profiles.get(a.player.id);
-      if (!p || !(p.minutes >= SEASON_MINUTES) || !isNumber(p.grade)) continue;
-      if (!best || p.grade > best.profile.grade) best = { side, profile: p, absence: a };
+      if (!p || !(p.minutes >= SEASON_MINUTES) || (!isNumber(p.score) && !isNumber(p.grade))) continue;
+      const metric = isNumber(p.score) ? p.score : p.grade * 10;
+      if (!best || metric > best.metric) best = { side, profile: p, absence: a, metric };
     }
   }
   if (!best) return null;
   const { profile, absence } = best;
   const goals = profileCount(profile, "goals"), assists = profileCount(profile, "assists");
-  const back = absence.expectedReturn ? `retour ${date(absence.expectedReturn)}` : absence.kind === "suspension" ? "suspendu" : "retour inconnu";
+  const back = absence.expectedReturn
+    ? td("match.preview.returnDate", { date: formatShortDate(absence.expectedReturn, locale) })
+    : absence.kind === "suspension"
+      ? td("match.preview.suspended")
+      : td("match.preview.returnUnknown");
   return {
     side: best.side,
     player: { id: absence.player.id, name: absence.player.name, imageUrl: absence.player.imageUrl || profile.imageUrl },
-    sub: [assists > 0 && `${assists} PD`, back].filter(Boolean).join(" · "),
-    figure: goals > 0 ? `${goals} but${goals > 1 ? "s" : ""}` : number(profile.grade, 0),
+    sub: [assists > 0 && `${assists} ${t("report.assistsShort")}`, back].filter(Boolean).join(" · "),
+    figure: goals > 0 ? t(pluralKey("common.goal", goals), { count: goals }) : isNumber(profile.score) ? <Grade value={profile.score} title={t("players.scoreTitle")} /> : number(matchGrade10(profile.grade), 1),
   };
 }
 
-/** « Le match selon le modèle » (§ 81.4). */
-function ModelCard({ match, answer, reading }) {
+/** Left side of Top Bento Hero: « Verdict du modèle » (confidence badge, 3 views, honest caveat, feedback). */
+function ModelVerdictCard({ match, answer, reading, clubs, absents }) {
+  const { t, td } = useI18n();
   const [view, setView] = useState("result");
+  const [vote, setVote] = useState(null);
+
+  useEffect(() => {
+    setVote(loadVerdictFeedback(match.id));
+  }, [match.id]);
+
   const f = reading.forecast;
   const grid = gridReading(f.grid);
   const home = match.home.name, away = match.away.name;
+  const summary = useMemo(
+    () => verdictSummary(reading, home, away, clubs, absents),
+    [reading, home, away, clubs, absents],
+  );
   const parts = [
     [home, f.home, "home"],
-    ["Nul", f.draw, "draw"],
+    [t("filters.result.draw"), f.draw, "draw"],
     [away, f.away, "away"],
   ];
   const columns = { gridTemplateColumns: parts.map(([, v]) => `minmax(var(--forecast-min), ${Math.max(v, 0.01)}fr)`).join(" ") };
-  const figures = [
-    ["Score le plus probable", <><b>{f.score[0]}</b><i>–</i><b>{f.score[1]}</b></>],
-    ["Buts attendus", <><b className={k.homeText}>{decimals(f.homeGoals, 1)}</b><i>–</i><b className={k.awayText}>{decimals(f.awayGoals, 1)}</b></>],
-    ...(grid
-      ? [
-          ["Plus de 2,5 buts", <b key="o">{share(grid.over)}</b>],
-          ["Les deux marquent", <b key="b">{share(grid.both)}</b>],
-        ]
-      : []),
-    [`${home} ne perd pas`, <b className={k.homeText}>{share(f.home + f.draw)}</b>],
-    [`${away} ne perd pas`, <b className={k.awayText}>{share(f.away + f.draw)}</b>],
-  ];
   const read = [
-    ["Force des deux équipes", true],
-    ...(answer.form ? [["10 derniers matchs (xG)", true]] : []),
-    reading.lineups ? ["Compositions confirmées", true] : ["Onze probable", false],
-    ["Absents", false],
+    [td("match.preview.teamStrength"), true],
+    ...(answer.form ? [[td("match.preview.last10Xg"), true]] : []),
+    reading.lineups ? [td("match.preview.confirmedLineups"), true] : [td("match.preview.probableEleven"), false],
+    [td("match.absents"), false],
   ];
   const shown = grid ? view : "result";
+
+  const handleVote = (next) => {
+    const saved = saveVerdictFeedback(match.id, vote === next ? null : next);
+    setVote(saved);
+  };
+
+  const headline = summary
+    ? td(`match.preview.verdictHeadline.${summary.verdictKey}`, { team: summary.favName, home, away })
+    : null;
+  const missingNames = summary?.missingStars?.map((p) => p.name).join(", ");
+
   return (
     <Card
-      title="Le match selon le modèle"
+      title={td("match.preview.verdictTitle")}
       className={s.model}
       data-preview="model"
       action={
-        grid && (
-          <Segments
-            label="Vue du pronostic"
-            value={shown}
-            onChange={setView}
-            items={[["result", "Résultat"], ["score", "Score exact"], ["goals", "Buts"]]}
-          />
-        )
+        <div className={s.verdictActions}>
+          {summary && (
+            <span className={s.confBadge} data-level={summary.confidence}>
+              <i className={s.confBars} aria-hidden="true">
+                <b />
+                <b />
+                <b />
+              </i>
+              {td(`match.preview.confidence.${summary.confidence}`)}
+            </span>
+          )}
+          {grid && (
+            <Segments
+              label={td("match.preview.viewAria")}
+              value={shown}
+              onChange={setView}
+              items={[
+                ["result", td("match.preview.resultTab")],
+                ["score", td("match.preview.exactScoreTab")],
+                ["goals", td("match.preview.goalsTab")],
+              ]}
+            />
+          )}
+        </div>
       }
     >
+      {headline && <p className={s.verdictHeadline}>{headline}</p>}
+
       {shown === "result" && (
         <div className={s.view}>
           <ul className={`match-forecast-shares ${s.shares}`} style={columns}>
@@ -278,23 +265,16 @@ function ModelCard({ match, answer, reading }) {
       )}
       {shown === "score" && grid && <ScoreGrid match={match} grid={f.grid} reading={grid} />}
       {shown === "goals" && grid && <GoalsView match={match} f={f} reading={grid} />}
-      <div className={s.figures} data-model-figures="">
-        {figures.map(([label, value]) => (
-          <div key={label}>
-            <small>{label}</small>
-            <strong>{value}</strong>
-          </div>
-        ))}
-      </div>
+
       {reading.elevens.length > 0 && (
         <ul className="match-forecast-elevens">
           {reading.elevens.map((eleven) => (
             <li key={eleven.side} data-side={eleven.side}>
               <span>
                 <i aria-hidden="true" />
-                Onze de {eleven.name}
+                {td("match.preview.elevenOf", { team: eleven.name })}
               </span>
-              <span data-tone={eleven.tone}>{eleven.words}</span>
+              <span data-tone={eleven.tone}>{localizeElevenWords(eleven.words, td)}</span>
             </li>
           ))}
         </ul>
@@ -304,17 +284,17 @@ function ModelCard({ match, answer, reading }) {
           <thead>
             <tr>
               <th scope="col">
-                <span className="sr-only">Pronostic</span>
+                <span className="sr-only">{td("match.preview.forecastSr")}</span>
               </th>
               <th scope="col">{home}</th>
-              <th scope="col">Nul</th>
+              <th scope="col">{t("filters.result.draw")}</th>
               <th scope="col">{away}</th>
             </tr>
           </thead>
           <tbody>
             {[
-              ["Avec les compositions", f],
-              ["Sans les compositions", reading.without],
+              [td("match.preview.withLineups"), f],
+              [td("match.preview.withoutLineups"), reading.without],
             ].map(([label, values]) => (
               <tr key={label}>
                 <th scope="row">{label}</th>
@@ -326,24 +306,196 @@ function ModelCard({ match, answer, reading }) {
           </tbody>
         </table>
       )}
-      <div className={s.read} data-model-read="">
-        <small>Lu par le modèle</small>
-        {read.map(([label, ok]) => (
-          <span key={label} className={s.chip} data-read="" data-ok={ok ? "" : undefined}>
-            {label}
-          </span>
-        ))}
+
+      <div className={s.caveat}>
+        <div className={s.read} data-model-read="">
+          <small>{td("match.preview.readByModel")}</small>
+          {read.map(([label, ok]) => (
+            <span key={label} className={s.chip} data-read="" data-ok={ok ? "" : undefined}>
+              {label}
+            </span>
+          ))}
+        </div>
+        {!reading.lineups && missingNames && (
+          <p className={s.missingCallout}>
+            {td("match.preview.caveatMissingStar", { names: missingNames })}
+          </p>
+        )}
+        <div className={s.caveatBottom}>
+          {summary?.sampleMatches > 0 && (
+            <span className={s.sampleNote}>
+              {td("match.preview.sampleMatches", { count: summary.sampleMatches })}
+            </span>
+          )}
+          <div className={s.feedback}>
+            <span>{td("match.preview.usefulPrompt")}</span>
+            <button
+              type="button"
+              aria-pressed={vote === "up"}
+              aria-label={td("match.preview.usefulYes")}
+              onClick={() => handleVote("up")}
+            >
+              👍
+            </button>
+            <button
+              type="button"
+              aria-pressed={vote === "down"}
+              aria-label={td("match.preview.usefulNo")}
+              onClick={() => handleVote("down")}
+            >
+              👎
+            </button>
+            {vote && <em className={s.thanks}>{td("match.preview.usefulThanks")}</em>}
+          </div>
+        </div>
       </div>
     </Card>
   );
 }
 
+/** Right side of Top Bento Hero: « xG projetés » + compact 3-spotlight « Dynamiques clés ». */
+function ProjectedXgAndSpotlightsCard({ match, reading, clubs, absents }) {
+  const f = useFootballData();
+  const { t, td, locale } = useI18n();
+  const fc = reading?.forecast || null;
+  const grid = fc ? gridReading(fc.grid) : null;
+  const home = match.home.name, away = match.away.name;
+  const totalXg = fc ? Math.max(0.01, (fc.homeGoals || 0) + (fc.awayGoals || 0)) : 0;
+  const xgEdge = fc ? Math.abs((fc.homeGoals || 0) - (fc.awayGoals || 0)) : 0;
+  const xgLeader = fc ? ((fc.homeGoals || 0) >= (fc.awayGoals || 0) ? home : away) : "";
+
+  const spotlights = [];
+  if (clubs.value) {
+    for (const side of ["home", "away"]) {
+      const formPlayer = inForm(clubs.value.data, clubs[side]);
+      if (formPlayer) {
+        spotlights.push({
+          key: side,
+          side,
+          eyebrow: td("match.preview.inForm", { team: shortTeamName(match[side].name) }),
+          player: formPlayer,
+          sub: td("match.preview.last5Matches"),
+          figure: number(matchGrade10(formPlayer.grade), 1),
+        });
+      } else {
+        const p = bestClubVegaPlayer(clubs, side);
+        if (p) {
+          spotlights.push({
+            key: side,
+            side,
+            eyebrow: td("match.preview.topClubPlayer", { team: shortTeamName(match[side].name) }),
+            player: p,
+            sub: `${number(p.minutes)}′`,
+            figure: <Grade value={p.score} title={t("players.scoreTitle")} />,
+          });
+        }
+      }
+    }
+  }
+  const missing = greatAbsent(match, clubs, absents, t, td, locale);
+  if (missing) {
+    spotlights.push({
+      key: "absent",
+      side: missing.side,
+      eyebrow: td("match.preview.bigAbsent"),
+      player: missing.player,
+      sub: missing.sub,
+      figure: missing.figure,
+    });
+  }
+
+  if (!fc && !spotlights.length) return null;
+
+  return (
+    <Card className={s.edgeCard} data-preview-heroes="">
+      {fc && (
+        <div className={s.edgeZone}>
+          <div className={s.edgeHead}>
+            <h3>{td("match.preview.projectedXgTitle")}</h3>
+          </div>
+          <div className={s.xgLine}>
+            <span>
+              <ClubCrest club={match.home} size={20} />
+              <span>{shortTeamName(home)}</span>
+              <b className={k.homeText}>{decimals(fc.homeGoals, 1)}</b>
+            </span>
+            <span>
+              <b className={k.awayText}>{decimals(fc.awayGoals, 1)}</b>
+              <span>{shortTeamName(away)}</span>
+              <ClubCrest club={match.away} size={20} />
+            </span>
+          </div>
+          <div
+            className={s.xgSplit}
+            role="img"
+            aria-label={`${home} ${decimals(fc.homeGoals, 1)} – ${decimals(fc.awayGoals, 1)} ${away}`}
+          >
+            <span style={{ flex: Math.max(0.05, fc.homeGoals / totalXg), background: "var(--home)" }} />
+            <span style={{ flex: Math.max(0.05, fc.awayGoals / totalXg), background: "var(--away)" }} />
+          </div>
+          <p className={s.xgTakeaway}>
+            {xgEdge < 0.15
+              ? td("match.preview.xgEdgeEven")
+              : td("match.preview.xgEdgeLead", { team: xgLeader, edge: number(xgEdge, 1) })}
+          </p>
+          <div className={s.inlineChips} data-model-figures="">
+            <span className={s.miniChip}>
+              {td("match.preview.mostLikelyScore")}{" "}
+              <b>
+                {fc.score[0]}–{fc.score[1]}
+              </b>
+            </span>
+            {grid && (
+              <>
+                <span className={s.miniChip}>
+                  {td("match.preview.over25")} <b>{share(grid.over)}</b>
+                </span>
+                <span className={s.miniChip}>
+                  {td("match.preview.bothScore")} <b>{share(grid.both)}</b>
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {spotlights.length > 0 && (
+        <div className={s.edgeZone}>
+          <small className={s.spotEyebrow}>{td("match.preview.keyDynamics")}</small>
+          <div className={s.spots} style={{ "--spots": spotlights.length }}>
+            {spotlights.map((sp) => (
+              <Link
+                key={sp.key}
+                className={s.spot}
+                style={{ "--c": `var(--${sp.side})` }}
+                href={playerHref(f, sp.player.id, clubs.value?.season)}
+                prefetch={false}
+              >
+                <small>{sp.eyebrow}</small>
+                <span className={s.spotWho} data-hero-line="">
+                  <PlayerAvatar player={sp.player} size={32} />
+                  <span>
+                    <b>{sp.player.name}</b>
+                    <em>{sp.sub}</em>
+                  </span>
+                </span>
+                <strong className={s.spotFig}>{sp.figure}</strong>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function ScoreGrid({ match, grid, reading }) {
+  const { td } = useI18n();
   const top = reading.top || 1;
   const label = (n) => (n === reading.last ? `${n}+` : String(n));
   return (
-    <div className={s.grid} role="table" aria-label="Probabilité de chaque score">
-      <span className={s.corner} role="presentation" title={`${match.home.name} en lignes, ${match.away.name} en colonnes`}>
+    <div className={s.grid} role="table" aria-label={td("match.preview.scoreGridAria")}>
+      <span className={s.corner} role="presentation" title={td("match.preview.scoreGridCorner", { home: match.home.name, away: match.away.name })}>
         <ClubCrest club={match.away} size={16} label />
         <ClubCrest club={match.home} size={16} label />
       </span>
@@ -376,6 +528,7 @@ function ScoreGrid({ match, grid, reading }) {
 }
 
 function GoalsView({ match, f, reading }) {
+  const { td } = useI18n();
   const sides = [
     ["home", reading.home, f.homeGoals],
     ["away", reading.away, f.awayGoals],
@@ -389,7 +542,7 @@ function GoalsView({ match, f, reading }) {
             <h3>
               <ClubCrest club={match[side]} size={20} />
               <span className={s.goalName}>{match[side].name}</span>
-              <span className={s.expected}>{decimals(expected)} attendus</span>
+              <span className={s.expected}>{td("match.preview.expectedShort", { value: decimals(expected) })}</span>
             </h3>
             <div className={s.goalCols}>
               {shares.map((v, n) => (
@@ -407,13 +560,31 @@ function GoalsView({ match, f, reading }) {
   );
 }
 
-/** « Forme · 10 derniers matchs » (§ 81.5). */
-function FormCard({ match, clubs }) {
-  const rows = ["home", "away"].map((side) => ({ side, club: clubs[side], matches: formMatches(clubs[side], 10) }));
+/** « Forme · 10 derniers matchs » enriched with Last-6 clinical delta & multi-comp schedule congestion. */
+function FormCard({ match, clubs, congestion = [] }) {
+  const { t, td, locale } = useI18n();
+  const rows = ["home", "away"].map((side) => ({
+    side,
+    club: clubs[side],
+    matches: formMatches(clubs[side], 10),
+    last6: lastSixSummary(clubs[side]),
+  }));
   const scale = Math.max(1.5, ...rows.flatMap((r) => r.matches.flatMap((m) => [m.xgFor, m.xgAgainst]).filter(isNumber)));
   return (
-    <Card title="Forme · 10 derniers matchs" className={s.form} data-preview="form" action={<span className={s.legend}><i data-up="" />xG pour<i data-down="" />xG contre</span>}>
-      {rows.map(({ side, matches }) => {
+    <Card
+      title={td("match.preview.formLast10")}
+      className={s.form}
+      data-preview="form"
+      action={
+        <span className={s.legend}>
+          <i data-up="" />
+          {t("report.xgForCol")}
+          <i data-down="" />
+          {t("report.xgAgainstCol")}
+        </span>
+      }
+    >
+      {rows.map(({ side, matches, last6 }) => {
         const means = formMeans(matches);
         return (
           <section key={side} className={s.formRow} style={{ "--c": `var(--${side})` }}>
@@ -422,7 +593,24 @@ function FormCard({ match, clubs }) {
               <b>{match[side].name}</b>
               {matches.length > 0 && (
                 <span className={s.formMeans}>
-                  <em>xG</em> {decimals(means.xgFor)} · {decimals(means.xgAgainst)} <em>Buts</em> {decimals(means.goalsFor)} · {decimals(means.goalsAgainst)}
+                  <em>xG</em> {decimals(means.xgFor)} · {decimals(means.xgAgainst)}{" "}
+                  <em>{t("home.goals")}</em> {decimals(means.goalsFor)} · {decimals(means.goalsAgainst)}
+                </span>
+              )}
+              {last6 && isNumber(last6.delta) && (
+                <span
+                  className={s.clinicalBadge}
+                  data-tone={last6.delta >= 0 ? "good" : "bad"}
+                  title={td("match.preview.last6Tooltip")}
+                >
+                  {td("match.preview.last6Short", {
+                    goals: last6.goals,
+                    xg: number(last6.xg, 1),
+                  })}{" "}
+                  <b>
+                    {last6.delta > 0 ? "+" : last6.delta < 0 ? "−" : "±"}
+                    {number(Math.abs(last6.delta), 1)}
+                  </b>
                 </span>
               )}
             </header>
@@ -432,7 +620,7 @@ function FormCard({ match, clubs }) {
                   <div
                     key={m.match.id}
                     className={s.formCol}
-                    title={`${date(m.match.date)} · ${m.side === "home" ? "Dom." : "Ext."} · ${m.opponent?.name || ""}${isNumber(m.xgFor) ? ` · xG ${decimals(m.xgFor)}–${decimals(m.xgAgainst)}` : ""}`}
+                    title={`${formatShortDate(m.match.date, locale)} · ${m.side === "home" ? td("match.homeShort") : td("match.awayShort")} · ${m.opponent?.name || ""}${isNumber(m.xgFor) ? ` · xG ${decimals(m.xgFor)}–${decimals(m.xgAgainst)}` : ""}`}
                   >
                     <span className={s.up}>{isNumber(m.xgFor) && <b style={{ height: `${(100 * m.xgFor) / scale}%` }} />}</span>
                     <span className={s.down}>{isNumber(m.xgAgainst) && <b style={{ height: `${(100 * m.xgAgainst) / scale}%` }} />}</span>
@@ -444,64 +632,124 @@ function FormCard({ match, clubs }) {
                 ))}
               </div>
             ) : (
-              <p className={s.none}>Aucun match collecté</p>
+              <p className={s.none}>{td("match.preview.noMatchCollected")}</p>
             )}
           </section>
         );
       })}
+
+      {congestion.length > 0 && (
+        <footer className={s.congestion}>
+          <span className={s.congLabel}>{td("match.preview.congestionLabel")}</span>
+          {congestion.map((ev, idx) => (
+            <span key={`${ev.side}:${ev.relation}:${idx}`} className={s.congChip}>
+              <ClubCrest club={match[ev.side]} size={16} />
+              <em>
+                {td(ev.relation === "before" ? "match.preview.daysBefore" : "match.preview.daysAfter", {
+                  days: ev.daysOffset,
+                })}
+              </em>
+              <span>
+                {[ev.competition, ev.opponent && `vs ${ev.opponent}`].filter(Boolean).join(" · ")}
+              </span>
+            </span>
+          ))}
+        </footer>
+      )}
     </Card>
   );
 }
 
-/** « Meilleures notes de la saison » (§ 81.5): the three best of each club, the six by grade. */
-/** The three best season grades of each club (300 minutes or more), best first (§ 81.5). */
-function bestNotes(clubs) {
-  return ["home", "away"]
-    .flatMap((side) =>
-      clubSquad(clubs.value.data, clubs[side])
-        .profiles.filter((p) => p.minutes >= SEASON_MINUTES && isNumber(p.grade))
-        .sort((a, b) => b.grade - a.grade)
-        .slice(0, 3)
-        .map((p) => ({ side, p })),
-    )
-    .sort((a, b) => b.p.grade - a.p.grade);
-}
+/** Right half of Pair 1: upgraded « Absents » card (both clubs, honest return dates, ZERO fake Chance%/LOA). */
+function CompactAbsencesCard({ match, absents }) {
+  const f = useFootballData();
+  const { td, lang, locale } = useI18n();
+  const sides = [
+    { key: "home", ...absents.home },
+    { key: "away", ...absents.away },
+  ];
+  if (!absents.loading && sides.every((x) => !x.state.value)) return null;
 
-function NotesCard({ match, rows, absents, season }) {
-  const f = useFootball();
-  const out = new Set(["home", "away"].flatMap((side) => (absents[side].view?.rows || []).map((a) => a.player.id)));
   return (
-    <Card title="Meilleures notes de la saison" className={s.notes} data-preview="notes">
-      <ol>
-        {rows.map(({ side, p }, i) => {
-          const goals = profileCount(p, "goals"), assists = profileCount(p, "assists");
+    <Card title={td("match.absents")} className={s.absentsCard} data-preview="absents">
+      <div className={s.absentsBody}>
+        {sides.map(({ key, team, state, view }) => {
+          const rows = view?.rows || [];
+          const countText =
+            state.loading && !state.value
+              ? "…"
+              : !view
+                ? td("absence.notSpecifiedLower")
+                : String(rows.length);
           return (
-            <li key={p.id} style={{ "--c": `var(--${side})` }}>
-              <span className={s.rank}>{String(i + 1).padStart(2, "0")}</span>
-              <Link className={s.player} href={playerHref(f, p.id, season)} prefetch={false}>
-                <PlayerAvatar player={p} size={32} />
-                <span>
-                  <b>
-                    {p.name}
-                    {out.has(p.id) && <em className={s.absent}>Absent</em>}
-                  </b>
-                  <small>
-                    {[match[side].name, goals > 0 && `${goals} but${goals > 1 ? "s" : ""}`, assists > 0 && `${assists} PD`].filter(Boolean).join(" · ")}
-                  </small>
-                </span>
-              </Link>
-              <span className={s.minutes}>{number(p.minutes)}′</span>
-              <Grade value={p.grade} />
-            </li>
+            <section key={key} className={s.absentGroup} style={{ "--c": `var(--${key})` }}>
+              <header>
+                <ClubCrest club={team} size={20} />
+                <b>{team?.name}</b>
+                <span className={s.countPill}>{countText}</span>
+              </header>
+              {rows.length > 0 ? (
+                <ul className={s.absentList}>
+                  {rows.map((a) => {
+                    const kind = absenceKind(a);
+                    const reason =
+                      localizeAbsenceReason(a, td, lang, absenceReason(a)) || absenceReason(a);
+                    const missed =
+                      a.matchesMissed > 0
+                        ? td(pluralKey("absence.matchesMissed", a.matchesMissed), { count: a.matchesMissed })
+                        : null;
+                    const retPrimary =
+                      kind === "suspension"
+                        ? a.matchesRemaining
+                          ? td(pluralKey("absence.matchesCount", a.matchesRemaining), { count: a.matchesRemaining })
+                          : td("match.preview.suspended")
+                        : a.expectedReturn
+                          ? localizeAbsenceDate(a.expectedReturn, view.asOf, locale)
+                          : td("absence.unknown");
+                    return (
+                      <li key={a.key} className={s.absentItem} data-kind={kind}>
+                        <Link
+                          className={s.absentLink}
+                          href={f.href("/joueurs/", { id: a.player.id, q: "" })}
+                          prefetch={false}
+                        >
+                          <PlayerAvatar player={a.player} size={28} />
+                          <span className={s.absentWho}>
+                            <b>{a.player.name}</b>
+                            <small>
+                              <AbsenceGlyph kind={kind} />
+                              {[reason, missed].filter(Boolean).join(" · ")}
+                            </small>
+                          </span>
+                        </Link>
+                        <span className={s.absentRet}>
+                          <b>{retPrimary}</b>
+                          <small>{td("absence.colReturn")}</small>
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className={s.none}>
+                  {state.loading
+                    ? "…"
+                    : view
+                      ? td("match.noAbsent")
+                      : td("match.notSpecifiedPlural")}
+                </p>
+              )}
+            </section>
           );
         })}
-      </ol>
+      </div>
     </Card>
   );
 }
 
-/** « L'enjeu au classement » (§ 81.6): the table around each club, and their projected places. */
-function StakesCard({ match, table }) {
+/** « L'enjeu au classement » enriched with xPos column & compact Table vs xPos dumbbells alongside MC histograms. */
+function StakesCard({ match, table, xpos }) {
+  const { t, td, lang } = useI18n();
   const ids = [match.home.id, match.away.id];
   const row = tableRow(table, match.home.id) || tableRow(table, match.away.id);
   const projection = useSeasonProjection(match.leagueId, match.season);
@@ -511,47 +759,115 @@ function StakesCard({ match, table }) {
   const projected = league ? new Map(projectionRows(projection).map((r) => [r.id, r])) : new Map();
   const places = league ? new Map((projection.teams || []).map((t) => [t.id, t.places || []])) : new Map();
   const sideOf = (id) => (id === match.home.id ? "home" : id === match.away.id ? "away" : null);
+  const ord = (n) => formatOrdinal(n, lang) || place(n);
+  const xposByTeam = xpos?.byTeam || {};
+  const hasXposCol = Object.keys(xposByTeam).length > 0;
+  const dumbbellSides = ["home", "away"]
+    .map((side) => (xpos?.[side] ? { side, team: match[side], ...xpos[side] } : null))
+    .filter(Boolean);
+
   return (
-    <Card title="L’enjeu au classement" className={s.stakes} data-preview="stakes">
+    <Card title={td("match.preview.stakesTitle")} className={s.stakes} data-preview="stakes">
       <div className={s.stakesBody} data-projection={projected.size ? "" : undefined}>
-        <table className={s.slice}>
-          <thead>
-            <tr>
-              <th scope="col">#</th>
-              <th scope="col">Club</th>
-              <th scope="col">J</th>
-              <th scope="col">Diff.</th>
-              <th scope="col">Pts</th>
-            </tr>
-          </thead>
-          <tbody>
-            {slices.map((rows, n) => (
-              <React.Fragment key={n}>
-                {n > 0 && (
-                  <tr className={s.gap} aria-hidden="true">
-                    <td colSpan={5}>⋯</td>
-                  </tr>
+        <div className={s.sliceColumn}>
+          <table className={s.slice}>
+            <thead>
+              <tr>
+                <th scope="col">#</th>
+                <th scope="col">{t("ranking.club")}</th>
+                <th scope="col">{t("competitions.colPlayed")}</th>
+                <th scope="col">{t("competitions.colGD")}</th>
+                <th scope="col">{t("competitions.colPts")}</th>
+                {hasXposCol && (
+                  <th scope="col" title={td("match.preview.xposTooltip")}>
+                    xPos
+                  </th>
                 )}
-                {rows.map((r) => (
-                  <tr key={r.id} data-side={sideOf(r.id) || undefined} style={sideOf(r.id) ? { "--c": `var(--${sideOf(r.id)})` } : undefined}>
-                    <td>{r.position}</td>
-                    <td>
-                      <span className={s.club}>
-                        <ClubCrest club={r} size={16} />
-                        {r.name}
-                      </span>
-                    </td>
-                    <td>{r.played ?? "—"}</td>
-                    <td>{isNumber(r.difference) ? (r.difference > 0 ? `+${r.difference}` : r.difference) : "—"}</td>
-                    <td>
-                      <b>{r.points}</b>
-                    </td>
-                  </tr>
-                ))}
-              </React.Fragment>
-            ))}
-          </tbody>
-        </table>
+              </tr>
+            </thead>
+            <tbody>
+              {slices.map((rows, n) => (
+                <React.Fragment key={n}>
+                  {n > 0 && (
+                    <tr className={s.gap} aria-hidden="true">
+                      <td colSpan={hasXposCol ? 6 : 5}>⋯</td>
+                    </tr>
+                  )}
+                  {rows.map((r) => (
+                    <tr key={r.id} data-side={sideOf(r.id) || undefined} style={sideOf(r.id) ? { "--c": `var(--${sideOf(r.id)})` } : undefined}>
+                      <td>{r.position}</td>
+                      <td>
+                        <span className={s.club}>
+                          <ClubCrest club={r} size={16} />
+                          {r.name}
+                        </span>
+                      </td>
+                      <td>{r.played ?? "—"}</td>
+                      <td>{isNumber(r.difference) ? (r.difference > 0 ? `+${r.difference}` : r.difference) : "—"}</td>
+                      <td>
+                        <b>{r.points}</b>
+                      </td>
+                      {hasXposCol && (
+                        <td className={s.xposCell}>
+                          {isNumber(xposByTeam[r.id]) ? ord(xposByTeam[r.id]) : "—"}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </React.Fragment>
+              ))}
+            </tbody>
+          </table>
+
+          {dumbbellSides.length > 0 && (
+            <div className={s.dumbbells}>
+              {dumbbellSides.map((d) => {
+                const denom = Math.max(1, d.leagueSize - 1);
+                const posPct = (rank) => ((rank - 1) / denom) * 100;
+                const tPos = posPct(d.tablePos);
+                const xPos = posPct(d.xpos);
+                const lo = Math.min(tPos, xPos);
+                const hi = Math.max(tPos, xPos);
+                const tip = td("match.preview.xposDumbbellTip", {
+                  team: d.team?.name || "",
+                  tablePos: ord(d.tablePos),
+                  xpos: ord(d.xpos),
+                });
+                return (
+                  <div key={d.side} className={s.dumbRow} title={tip}>
+                    <span className={s.dumbTeam}>
+                      <ClubCrest club={d.team} size={16} />
+                      <span>{shortTeamName(d.team?.name)}</span>
+                    </span>
+                    <div className={s.dumbTrack}>
+                      <span
+                        className={s.dumbConn}
+                        data-tone={d.delta > 0 ? "under" : "over"}
+                        style={{ left: `${lo}%`, width: `${Math.max(0, hi - lo)}%` }}
+                      />
+                      <span className={`${s.dumbDot} ${s.dumbTable}`} style={{ left: `${tPos}%` }} />
+                      <span className={`${s.dumbDot} ${s.dumbXpos}`} style={{ left: `${xPos}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+              <div className={s.dumbLegend}>
+                <span>
+                  <i className={s.dumbTable} />
+                  {td("match.preview.tablePosShort")}
+                </span>
+                <span>
+                  <i className={s.dumbXpos} />
+                  xPos
+                </span>
+                <span className={s.dumbRange}>
+                  {ord(1)} → {ord(dumbbellSides[0].leagueSize)}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
         {projected.size > 0 && (
           <div className={s.places}>
             {["home", "away"].map((side) => {
@@ -563,26 +879,26 @@ function StakesCard({ match, table }) {
                   <header>
                     <ClubCrest club={match[side]} size={16} />
                     <b>{match[side].name}</b>
-                    <span className={s.projected}>{number(p.projectedPoints, 0)} pts en fin de saison</span>
+                    <span className={s.projected}>{td("match.preview.projectedPtsEnd", { pts: number(p.projectedPoints, 0) })}</span>
                   </header>
-                  <div className={s.placeBars} style={{ "--n": n }} role="img" aria-label={`Places en fin de saison de ${match[side].name}`}>
+                  <div className={s.placeBars} style={{ "--n": n }} role="img" aria-label={td("match.preview.projectedPlacesAria", { team: match[side].name })}>
                     {shares.map((v, i) => (
-                      <b key={i} data-zone={i < 4 ? "top" : i >= n - 3 ? "bottom" : undefined} style={{ height: `${Math.max(2, (100 * v) / top)}%` }} title={`${place(i + 1)} : ${share(v)}`} />
+                      <b key={i} data-zone={i < 4 ? "top" : i >= n - 3 ? "bottom" : undefined} style={{ height: `${Math.max(2, (100 * v) / top)}%` }} title={`${ord(i + 1)} : ${share(v)}`} />
                     ))}
                   </div>
                   <div className={s.placeAxis} style={{ "--n": n }}>
-                    <span style={{ gridColumn: 1 }}>1er</span>
-                    <span style={{ gridColumn: 4 }}>4ᵉ</span>
-                    <span style={{ gridColumn: n - 2 }}>{place(n - 2)}</span>
-                    <span style={{ gridColumn: n }}>{place(n)}</span>
+                    <span style={{ gridColumn: 1 }}>{ord(1)}</span>
+                    <span style={{ gridColumn: 4 }}>{ord(4)}</span>
+                    <span style={{ gridColumn: n - 2 }}>{ord(n - 2)}</span>
+                    <span style={{ gridColumn: n }}>{ord(n)}</span>
                   </div>
                   <div className={s.placeKeys}>
                     <span>
-                      4 premiers <b>{share(p.topFour)}</b>
+                      {td("match.preview.top4")} <b>{share(p.topFour)}</b>
                     </span>
                     {p.bottomThree !== null && (
                       <span>
-                        3 derniers <b>{share(p.bottomThree)}</b>
+                        {td("match.preview.bottom3")} <b>{share(p.bottomThree)}</b>
                       </span>
                     )}
                   </div>
@@ -598,7 +914,8 @@ function StakesCard({ match, table }) {
 
 /** « Confrontations précédentes » (§ 81.8). */
 function MeetingsCard({ match, fixtures }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { t, td, locale } = useI18n();
   const ids = [match.home.id, match.away.id];
   const meetings = fixtures
     .filter((m) => m.status === "finished" && beforeMatch(m, match) && ids.includes(m.home.id) && ids.includes(m.away.id) && isNumber(m.home.score) && isNumber(m.away.score))
@@ -609,8 +926,8 @@ function MeetingsCard({ match, fixtures }) {
   for (const m of meetings) record[winner(m) === match.home.id ? "home" : winner(m) === match.away.id ? "away" : "draw"]++;
   const total = meetings.length;
   return (
-    <Card title="Confrontations précédentes" className={s.meetings} data-preview="h2h">
-      <div className={s.meetingsBody}>
+    <Card title={td("match.prevMeetings")} className={s.meetings} data-preview="h2h">
+      <div className={s.meetingsStack}>
         <div className={s.record}>
           <div data-record="">
             <span style={{ "--c": "var(--home)" }}>
@@ -619,7 +936,7 @@ function MeetingsCard({ match, fixtures }) {
             </span>
             <span>
               <b>{record.draw}</b>
-              <small>Nuls</small>
+              <small>{td("match.drawsPlural")}</small>
             </span>
             <span style={{ "--c": "var(--away)" }}>
               <b>{record.away}</b>
@@ -640,7 +957,7 @@ function MeetingsCard({ match, fixtures }) {
                   href={f.href("/matchs/", { tab: "results", id: m.id, competition: m.leagueId || "", sourceSeason: m.season || "" })}
                   prefetch={false}
                 >
-                  <small>{date(m.date)}</small>
+                  <small>{formatShortDate(m.date, locale)}</small>
                   <span className={s.tileScore}>
                     <ClubCrest club={m.home} size={20} label={m.home.name} />
                     <b>
@@ -648,7 +965,7 @@ function MeetingsCard({ match, fixtures }) {
                     </b>
                     <ClubCrest club={m.away} size={20} label={m.away.name} />
                   </span>
-                  <span className={s.tileWinner}>{side ? match[side].name : "Nul"}</span>
+                  <span className={s.tileWinner}>{side ? match[side].name : t("filters.result.draw")}</span>
                 </Link>
               </li>
             );
@@ -660,51 +977,99 @@ function MeetingsCard({ match, fixtures }) {
 }
 
 /** Two cards on a row, of the same height; one alone takes the row. */
-function Pair({ children, wide = false }) {
+function Pair({ children, wide = false, bento = false }) {
   const cards = React.Children.toArray(children).filter(Boolean);
   if (!cards.length) return null;
   return (
-    <div className={`${s.pair}${cards.length === 2 ? ` ${s.two}` : ""}${wide ? ` ${s.wide}` : ""}`} data-preview-pair="">
+    <div
+      className={`${s.pair}${cards.length === 2 ? ` ${s.two}` : ""}${wide ? ` ${s.wide}` : ""}${bento ? ` ${s.bento}` : ""}`}
+      data-preview-pair=""
+    >
       {cards}
     </div>
   );
 }
 
-/** « Avant-match » before the kick-off (§ 81.3 to 81.8). */
+/** « Avant-match » before the kick-off. */
 export default function MatchPreview({ match }) {
+  const { t, td } = useI18n();
   const answer = useMatchForecast(match.id);
-  const reading = matchForecastReading(answer, match.home?.name || "Domicile", match.away?.name || "Extérieur");
+  const reading = matchForecastReading(answer, match.home?.name || t("filters.venue.home"), match.away?.name || t("filters.venue.away"));
   const clubs = useClubs(match);
   const absents = useUpcomingAbsences(match);
   const table = useCompetitionTable(match);
+  const insightsRes = useMatchPreviewInsights(match.id);
+  const insights = insightsRes.value;
   const ready = Boolean(clubs.value);
-  // Known before the pair is laid out: without notes the form card takes the whole row (§ 81.5).
-  const notes = ready ? bestNotes(clubs) : [];
+
+  const playerRows = useMemo(
+    () => (ready ? keyPlayerRows(match, clubs, absents, insights) : []),
+    [ready, match, clubs, absents, insights],
+  );
+
+  const hasAbsentsCard = Boolean(absents.loading || absents.home.state.value || absents.away.state.value);
+  const hasStakes = Boolean(table && (tableRow(table, match.home.id) || tableRow(table, match.away.id)));
+
   return (
     <div className={s.preview}>
-      <Heroes match={match} reading={reading} clubs={clubs} absents={absents} />
-      {reading && <ModelCard match={match} answer={answer} reading={reading} />}
-      <MatchOdds match={match} />
+      {/* Top Bento Hero: Model Verdict (1.35fr) + Projected xG & Spotlights (1fr) */}
+      <Pair bento>
+        {reading && (
+          <ModelVerdictCard
+            match={match}
+            answer={answer}
+            reading={reading}
+            clubs={clubs}
+            absents={absents}
+          />
+        )}
+        <ProjectedXgAndSpotlightsCard
+          match={match}
+          reading={reading}
+          clubs={clubs}
+          absents={absents}
+        />
+      </Pair>
+
       {ready ? (
         <>
+          {/* Pair 1 (wide): Form 10 matches (+ last-6 delta & congestion) + Absents */}
           <Pair wide>
-            <FormCard match={match} clubs={clubs} />
-            {notes.length > 0 && <NotesCard match={match} rows={notes} absents={absents} season={clubs.value.season} />}
+            <FormCard match={match} clubs={clubs} congestion={insights?.congestion || []} />
+            {hasAbsentsCard && <CompactAbsencesCard match={match} absents={absents} />}
           </Pair>
+
+          {/* Full-width flagship: Original Vega Matchup tactique */}
+          {insights?.matchup && <MatchupTactique match={match} matchup={insights.matchup} />}
+
+          {/* Full-width: Enriched Key Players */}
+          {playerRows.length > 0 && (
+            <MatchKeyPlayers match={match} rows={playerRows} season={clubs.value.season} />
+          )}
+
+          {/* Pair 2: Style de jeu & Repères (8 axes | Face-à-face) + Similar Sides */}
           <Pair>
-            {(clubs.home.matches > 0 || clubs.away.matches > 0) && (
-              <Card title="Face-à-face sur la saison" className={s.face} data-preview="face">
-                <StatRows match={match} stats={seasonStatRows(clubs.home, clubs.away)} />
-              </Card>
+            <StyleAndFaceCard match={match} clubs={clubs} style={insights?.style} />
+            {insights?.similarSides && (
+              <SimilarSidesCard match={match} similarSides={insights.similarSides} />
             )}
-            {table && tableRow(table, match.home.id) && <StakesCard match={match} table={table} />}
           </Pair>
+
+          {/* Full-width: Confrontations précédentes (auto-hides if none) */}
+          <MeetingsCard match={match} fixtures={clubs.value.fixtures} />
+
+          {/* Full-width flagship: L'enjeu au classement (+ xPos & projections) */}
+          {hasStakes && <StakesCard match={match} table={table} xpos={insights?.xpos} />}
         </>
       ) : (
-        clubs.loading && <Skeleton data-page-loading="" label="Chargement de l’avant-match…" lines={6} />
+        <>
+          {clubs.loading && <Skeleton data-page-loading="" label={td("match.preview.loading")} lines={6} />}
+          {hasAbsentsCard && <CompactAbsencesCard match={match} absents={absents} />}
+        </>
       )}
-      <PreviewAbsences absents={absents} />
-      {ready && <MeetingsCard match={match} fixtures={clubs.value.fixtures} />}
+
+      {/* Full-width compact: Cotes du marché (auto-hides if no bookmaker odds) */}
+      <MatchOdds match={match} />
     </div>
   );
 }

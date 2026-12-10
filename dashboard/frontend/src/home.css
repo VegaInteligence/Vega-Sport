@@ -130,7 +130,7 @@ html[data-theme="light"] {
   overflow-x: auto;
   border: 0;
   border-top: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   background: none;
   scrollbar-width: none;
 }
@@ -151,14 +151,27 @@ html[data-theme="light"] {
   transform: rotate(180deg);
 }
 .home-tick {
+  position: relative;
   display: flex;
   flex: none;
   flex-direction: column;
   gap: 3px;
-  width: 182px;
+  width: 212px;
   padding: 9px 14px 8px;
   border-right: 1px solid var(--border);
   color: var(--ink);
+}
+.home-tick[data-tick] .home-tick-top::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.home-tick[data-tick]:has(.home-tick-top:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.home-tick[data-tick] .home-tick-top:focus-visible {
+  outline: none;
 }
 .home-tick:last-child {
   border-right: 0;
@@ -166,33 +179,106 @@ html[data-theme="light"] {
 .home-tick:hover {
   background: var(--surface-hover);
 }
-.home-tick-top,
-.home-tick-cap {
+.home-tick-top {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
   color: var(--muted-light);
   font-size: var(--text-2xs);
-}
-.home-tick-top {
-  gap: 8px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 /* A tournament's long name (« The Kallang Football Series ») stays on one line. */
-.home-tick-top span:first-child {
+.home-tick-top > span:first-child {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.home-tick-draw {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  white-space: nowrap;
+}
+.home-tick-live {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.home-tick-live[data-tone="live"] {
+  color: light-dark(var(--danger, #b53630), #ff6b61);
+}
+.home-tick-live[data-tone="pause"] {
+  color: light-dark(var(--warning-ink, #7a5512), var(--gold, #d9b45a));
+}
+.home-tick-live[data-tone="stale"] {
+  color: var(--muted);
+}
+.home-tick-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.home-tick-live[data-tone="live"] .home-tick-dot {
+  background: var(--live, light-dark(#d93025, #ff6b61));
+  animation: homeTickBeat 1.6s ease-in-out infinite;
+}
+.home-tick-live[data-tone="pause"] .home-tick-dot {
+  background: var(--gold);
+}
+.home-tick-live[data-tone="stale"] .home-tick-dot {
+  background: var(--muted);
+  animation: none;
+}
+@keyframes homeTickBeat {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 light-dark(rgb(217 48 37 / 45%), rgb(255 107 97 / 45%));
+  }
+  60% {
+    opacity: 0.5;
+    box-shadow: 0 0 0 5px transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-tick-live[data-tone="live"] .home-tick-dot {
+    animation: none;
+  }
+}
 .home-tick-team {
   display: flex;
   align-items: center;
   gap: 7px;
+  min-height: 25px;
   font-size: 12.5px;
 }
-.home-tick-team span:not(.crest, .national-flag) {
+.home-tick-club {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+}
+.home-tick-team span:not(.crest, .national-flag),
+.home-tick-club span:not(.crest, .national-flag) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -204,43 +290,31 @@ html[data-theme="light"] {
   width: 20px;
   height: 15px;
 }
+.home-tick-xg,
+.home-tick-prob {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+.home-tick-prob {
+  font-weight: 500;
+}
 .home-tick-team b {
+  flex: none;
+  min-width: 1ch;
+  margin-left: 2px;
   color: var(--ink-strong);
   font-size: 15px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 .home-tick-team.is-lost,
 .home-tick-team.is-lost b {
   color: var(--muted);
-}
-.home-tick-xg {
-  display: flex;
-  justify-content: space-between;
-  height: 3px;
-  margin-top: 3px;
-  overflow: hidden;
-  border-radius: 0;
-  background: var(--surface-subtle);
-}
-.home-tick-xg i:first-child {
-  background: var(--home);
-}
-.home-tick-xg i:last-child {
-  background: var(--away);
-}
-/* A match to come's pre-match forecast, in a result's xG place: home, draw, away (colours: styles.css, the matches
-   lists' forecast bar). */
-.home-tick-odds {
-  display: flex;
-  gap: 2px;
-  height: 3px;
-  margin-top: 3px;
-  overflow: hidden;
-}
-.home-tick-odds i {
-  flex-basis: 0;
-  min-width: 4px;
-  background: var(--muted);
 }
 
 /* The visitor's country (VI-48): its menu, a line of the home's preferences panel. */
@@ -701,6 +775,7 @@ html[data-theme="light"] {
   background: none;
   color: inherit;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
 }
 .home-potw-id .player-avatar {
@@ -912,6 +987,26 @@ html[data-theme="light"] {
   font-size: 20px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
+}
+.home-race-pts {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1;
+}
+.home-race-pts small {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.home-race-pts small.is-behind {
+  color: var(--ink);
+}
+.home-race-note {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
 }
 .home-progress {
   margin-top: auto;
@@ -1618,10 +1713,14 @@ html[data-theme="light"] {
 }
 .home-stack > * {
   min-width: 0;
+  max-width: 100%;
 }
 @media (max-width: 640px) {
+  /* One column, one line: wrapped, the column's line took its widest card's whole text width and ran
+     past the screen, widening the page under a phone's fixed bars (GH #422). */
   .home-stack {
     flex-direction: column;
+    flex-wrap: nowrap;
   }
   .home-number-value {
     font-size: 64px;
@@ -1629,32 +1728,30 @@ html[data-theme="light"] {
 }
 
 .home-tick-top,
-.home-tick-foot,
 .home-tick-team {
   color: inherit;
 }
-.home-tick-team {
+a.home-tick-team {
   margin: 0 -4px;
   padding: 1px 4px;
   border-radius: 0;
 }
-.home-tick-team:hover {
+a.home-tick-team:hover,
+.home-tick-club:hover {
   background: var(--surface-hover);
   color: var(--ink-strong);
 }
-.home-tick-team:hover span:not(.crest) {
+a.home-tick-team:hover span:not(.crest),
+.home-tick-club:hover span:not(.crest) {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 .home-tick:hover {
   background: none;
 }
-.home-tick-top:hover span:last-child,
-.home-tick-foot:hover .home-tick-cap {
+.home-tick-top:hover > span:last-child:not(.home-tick-live),
+.home-tick-top:hover .home-tick-live[data-tone="over"] {
   color: var(--accent);
-}
-.home-tick-foot {
-  display: block;
 }
 
 /* Interactive charts */
@@ -1902,6 +1999,20 @@ html[data-theme="light"] {
 .home-stack > .home-defence {
   flex: 1 0 auto;
 }
+/* Under 1180 px, .home-stack becomes a wrapping row (641–1180 px): override the
+   column-mode flex rules (higher specificity) so cards shrink and wrap cleanly
+   inside the viewport without horizontal overflow at 641–660 px. Keep .home-number
+   full-width on its own compact row rather than stretching beside tall .home-potw. */
+@media (min-width: 641px) and (max-width: 1180px) {
+  .home-stack > .home-potw,
+  .home-stack > .home-streak,
+  .home-stack > .home-defence {
+    flex: 1 1 320px;
+  }
+  .home-stack > .home-number {
+    flex: 1 1 100%;
+  }
+}
 
 /* Ballon d'Or teaser link */
 .home-bdo-teaser {
@@ -1936,6 +2047,13 @@ html[data-theme="light"] {
 }
 .home-scorers-list a {
   grid-template-columns: 16px 28px minmax(0, 1fr) auto;
+}
+.home-tip-row.is-pending {
+  opacity: 0.72;
+}
+.home-tip-row small {
+  color: var(--muted-light);
+  font-weight: 500;
 }
 .home-tip-row b {
   white-space: nowrap;
@@ -2006,23 +2124,12 @@ html[data-theme="light"] {
   white-space: nowrap;
 }
 @media (max-width: 640px) {
-  /* The results strip: a team's row is 44px, the match links above and
-     below it 32px. */
+  /* The results strip: compact rows, its sizes in phone-density.css (GH #422). */
   .home-tick {
     gap: 0;
   }
   .home-tick-top {
     align-items: center;
-    min-height: 32px;
-  }
-  .home-tick-team {
-    min-height: 44px;
-  }
-  .home-tick-foot {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-height: 32px;
   }
   .home-tabs button {
     min-height: 44px;
@@ -2056,4 +2163,10 @@ html[data-theme="light"] {
   .home-motw-content {
     grid-template-columns: 1fr;
   }
+}
+
+/* OPT-5D: defer off-screen layout/paint for below-the-fold home sections while keeping LCP cards eager. */
+.home-bento > :nth-child(n + 4) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
 }

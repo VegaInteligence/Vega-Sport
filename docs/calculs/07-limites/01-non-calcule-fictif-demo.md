@@ -12,7 +12,7 @@ Tout chiffre du site n'est pas un calcul de Vega. Cette page liste ce qui est fo
 | Palmarès | Wikipédia / Wikidata | voir [PLAYER_HONOURS.md](../../PLAYER_HONOURS.md) |
 | Archives de buts historiques | schochastics/football-data | voir [HISTORICAL_GOALS.md](../../HISTORICAL_GOALS.md) |
 
-La note de match du joueur est calculée par Vega sur 100. [Formule et provenance](../02-metriques-attendues/04-note-du-match.md)
+La note de match du joueur est calculée par Vega sur 100. [Formule et provenance](../08-modeles-vega/04-note-du-match.md)
 
 ## Pas encore calculé
 
@@ -22,7 +22,7 @@ La note de match du joueur est calculée par Vega sur 100. [Formule et provenanc
 
 ## Données fictives
 
-Plus aucune depuis le 16 novembre 2026. Les derniers blocs de maquette (effectif du club, physique, profil de jeu, contexte d'équipe, saison précédente des comparaisons) sont calculés sur les données collectées : voir [Formules et raisons, § 8](../08-notes-vega/01-formules-et-raisons.md). Les pages de maquettes (`/maquettes`) ont été retirées du site.
+Plus aucune depuis le 16 novembre 2026. Les derniers blocs de maquette (effectif du club, physique, profil de jeu, contexte d'équipe, saison précédente des comparaisons) sont calculés sur les données collectées : voir [Blocs du profil lus dans la base](../05-joueurs/14-blocs-du-profil.md). Les pages de maquettes (`/maquettes`) ont été retirées du site.
 
 ## Ancien code non utilisé
 

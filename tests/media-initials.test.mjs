@@ -11,8 +11,8 @@
 //  I4 No name, or a name without a letter or digit (« », « — », « ??? »), gives "" : Media then
 //     shows its neutral shell, never « — » or « ? ».
 //  I5 At most two characters, upper case (or a caseless letter), letters or digits only.
-//  S1 The size scale is a short ascending list, and the frontend rules (dashboard/frontend/
-//     AGENTS.md) state the same list, so an agent reads the scale where it reads the rules.
+//  S1 The size scale is a short ascending list, and theme.css defines the exact
+//     matching --media-<N>: <N>px custom properties (with no stray --media-* tokens).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -70,14 +70,22 @@ test("I5 never more than two upper-case letters or digits", () => {
     }
 });
 
-test("S1 the size scale is written in the frontend rules", async () => {
+test("S1 the size scale matches theme.css --media-* custom properties", async () => {
   assert.ok(MEDIA_SIZES.length >= 5 && MEDIA_SIZES.length <= 10);
   assert.deepEqual([...MEDIA_SIZES].sort((a, b) => a - b), [...MEDIA_SIZES]);
-  const rules = await readFile(
-    new URL("../dashboard/frontend/AGENTS.md", import.meta.url),
+  const themeCss = await readFile(
+    new URL("../dashboard/frontend/src/theme.css", import.meta.url),
     "utf8",
   );
-  const line = rules.match(/^(?:- )?Sizes: (.+) px\.$/m);
-  assert.ok(line, "dashboard/frontend/AGENTS.md has a « Sizes: … px. » line");
-  assert.deepEqual(line[1].split(" · ").map(Number), [...MEDIA_SIZES]);
+  const declared = new Map();
+  for (const match of themeCss.matchAll(/--media-([a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    const [, token, value] = match;
+    declared.set(token, value.trim());
+  }
+  const expected = new Map(MEDIA_SIZES.map((n) => [String(n), `${n}px`]));
+  assert.deepEqual(
+    [...declared.entries()].sort(([a], [b]) => Number(a) - Number(b)),
+    [...expected.entries()],
+    "theme.css --media-* tokens must match MEDIA_SIZES exactly with no missing or stray tokens",
+  );
 });

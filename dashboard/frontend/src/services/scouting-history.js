@@ -67,7 +67,7 @@ export function clubDataTeam(
   )
     return null;
   const id = params.get("id");
-  return /^t_[A-Za-z0-9]{6}$/.test(id || "") ? id : null;
+  return /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "") ? id : null;
 }
 
 export async function loadClubSeason(
@@ -110,7 +110,7 @@ export async function loadPlayerSeason(
   if (
     supportsCompactRead(manifest, "player") &&
     !routing &&
-    (competition === "all" || /^l_[A-Za-z0-9]{6}$/.test(competition))
+    (competition === "all" || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition))
   ) {
     if (!manifest.seasons?.some((entry) => entry.id === season))
       return { season, data: null, profile: aggregateSeason([], id) };
@@ -219,7 +219,7 @@ export async function loadPlayerHistory(
   const directSeason =
     requestedSeason &&
     supportsCompactRead(manifest, "player") &&
-    (competition === "all" || /^l_[A-Za-z0-9]{6}$/.test(competition));
+    (competition === "all" || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition));
   const index =
     routing ||
     (directSeason
@@ -269,11 +269,16 @@ export async function loadClubSeasonDetail(
   manifest,
   id,
   season,
-  { signal, fetcher = fetch } = {},
+  { signal, fetcher = fetch, preview = false } = {},
 ) {
   const result = await readCompactPages(
     "club",
-    actorReadParams(manifest, "club", { id, season, include: "appearances" }),
+    actorReadParams(manifest, "club", {
+      id,
+      season,
+      include: "appearances",
+      preview,
+    }),
     { signal, fetcher, parallelPages: true },
   );
   return mergeActorPages(result, manifest, season);
@@ -289,8 +294,13 @@ export function mergeSeasonData(parts) {
     "competitions",
     "metrics",
   ];
+  const playerScores = Object.assign(
+    {},
+    ...parts.map((part) => part?.playerScores || {}),
+  );
   return {
     ...parts[0],
+    ...(Object.keys(playerScores).length ? { playerScores } : {}),
     ...Object.fromEntries(
       names.map((name) => [
         name,

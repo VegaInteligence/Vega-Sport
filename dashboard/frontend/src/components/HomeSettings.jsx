@@ -8,6 +8,7 @@ import {
 } from "./HomePreferences.jsx";
 import { CompetitionsPane } from "./CompetitionPicker.jsx";
 import { SeasonChoices } from "./SeasonSelect.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 // The home page's settings bar (FAILURE_MODES § 77, piste B of https://claude.ai/artifact/DPfYC6jW2ooKwPGzmaGsdD):
 // the season and the competitions in one track, and one panel under it that slides from one to the other, as the
@@ -30,6 +31,7 @@ function SeasonPane({ f, close }) {
 }
 
 export default function HomeSettings({ f }) {
+  const { t } = useI18n();
   const { competitions, ids, label } = useHomeCompetitions(f);
   const [open, setOpen] = useState(null);
   const [from, setFrom] = useState(null);
@@ -65,7 +67,7 @@ export default function HomeSettings({ f }) {
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  });
+  }, [open]);
 
   // The panel takes its pane's height, so moving from one setting to the other glides (home-pills.css).
   useLayoutEffect(() => {
@@ -91,7 +93,7 @@ export default function HomeSettings({ f }) {
       <div
         className="home-settings"
         role="group"
-        aria-label="Réglages de la page"
+        aria-label={t("home.settingsAria")}
       >
         <button
           type="button"
@@ -100,7 +102,7 @@ export default function HomeSettings({ f }) {
           data-key="season"
           aria-haspopup="dialog"
           aria-expanded={open === "season"}
-          aria-label={`Saison : ${f.season}`}
+          aria-label={t("home.seasonAria", { season: f.season })}
           onClick={() => toggle("season")}
         >
           <Icon name="calendar" />
@@ -114,7 +116,7 @@ export default function HomeSettings({ f }) {
           data-key="competitions"
           aria-haspopup="dialog"
           aria-expanded={open === "competitions"}
-          aria-label={`Compétitions : ${label}`}
+          aria-label={t("home.competitionsAria", { label })}
           title={label}
           onClick={() => toggle("competitions")}
         >
@@ -135,7 +137,7 @@ export default function HomeSettings({ f }) {
             className="home-settings-panel"
             data-pane={open}
             role="dialog"
-            aria-label={open === "season" ? "Saison" : "Compétitions"}
+            aria-label={open === "season" ? t("home.seasonLabel") : t("nav.competitions")}
           >
             <div ref={pane} key={open} className={`home-settings-pane${slide}`}>
               {open === "season" ? (

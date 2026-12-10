@@ -1,0 +1,422 @@
+/* The phone's own sizes (640px and under), GH #422. The owner, on the phone build of 6 Dec 2026: « c'est
+   beaucoup trop gros [...] on est sur mobile, le fonctionnement change et l'écran aussi, on ne peut pas garder
+   les mêmes tailles et mêmes boutons ». Validated on docs/maquettes/mobile-densite-avant-apres.png (« Valide,
+   applique »), after the detail pages of docs/maquettes/mobile-app-a-b.html.
+
+   The scale itself is in theme.css (text), filter-bar.css and match-pills.css (pills). Here: the parts whose
+   desktop or « 44px everywhere » sizes the pages set themselves: titles 22px, key figures 20px, cards with 14px
+   corners, the home's strip of matches, page tabs underlined (not pills), the players' table as a list, the
+   match's scoreboard. Loaded after the pages' sheets; each rule starts with `:root main.workspace` so it
+   outweighs the pages' own `:root .<page> …` rules whatever the order they load in. */
+@media (max-width: 640px) {
+  /* ---------- Titles and figures ---------- */
+  :root main.workspace h1:not(.sr-only) {
+    font-size: 22px;
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+  }
+  :root main.workspace .team-hero-figs .team-fig dd {
+    font-size: 19px;
+    line-height: 1.2;
+  }
+  :root main.workspace .team-hero-figs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+    margin: 8px calc(-1 * var(--page-gutter)) 0;
+    padding: 0;
+    border-top: 1px solid var(--veil-line);
+  }
+  :root main.workspace .team-hero-figs .team-fig {
+    gap: 1px;
+    padding: 6px 8px;
+    border-left: 1px solid var(--veil-line);
+    border-bottom: 1px solid var(--veil-line);
+  }
+  :root main.workspace .team-hero-figs .team-fig:nth-child(3n + 1) {
+    padding-left: var(--page-gutter);
+    border-left: 0;
+  }
+  :root main.workspace .team-hero-figs .team-fig:nth-child(3n) {
+    padding-right: var(--page-gutter);
+  }
+  :root main.workspace .team-hero-figs .team-fig:nth-child(n + 4) {
+    border-bottom: 0;
+  }
+  :root main.workspace .team-hero-figs .team-fig dt {
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root main.workspace .team-hero-figs .team-fig small {
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root main.workspace .team-hero-figs .team-fig-form dd {
+    padding-top: 4px;
+  }
+
+  /* ---------- Cards & full-bleed grand team hero (GH #457: keeps team-color radial tint) ---------- */
+  /* Flat hairline-divided .card blocks keep border-radius: 0 so top borders never curve into corner arcs;
+     filled veil cards (.players-page, .team-page, .competitions-page) set their own radius. */
+  :root main.workspace .match-detail .card {
+    border-radius: 0;
+  }
+  :root main.workspace.team-page .team-hero {
+    margin: calc(-1 * (var(--header-h) + 22px)) calc(-1 * var(--page-gutter)) 0;
+    padding: calc(var(--header-h) + 2px) var(--page-gutter) 0;
+    border-radius: 0;
+    background:
+      radial-gradient(
+        95% 130% at 0% 0%,
+        color-mix(in srgb, var(--team-tint) 28%, transparent),
+        transparent 64%
+      ),
+      var(--bg);
+  }
+  :root[data-theme="light"] main.workspace.team-page .team-hero {
+    background:
+      radial-gradient(
+        95% 130% at 0% 0%,
+        color-mix(in srgb, var(--team-tint) 15%, transparent),
+        transparent 64%
+      ),
+      var(--bg);
+  }
+  :root main.workspace.team-page .team-hero-top {
+    gap: 8px 12px;
+  }
+  :root main.workspace.team-page .team-hero-who {
+    gap: 12px;
+  }
+  :root main.workspace.team-page .team-hero-sub {
+    margin-top: 2px;
+    font-size: 12px;
+  }
+  :root main.workspace.players-page .player-head {
+    margin: -22px calc(-1 * var(--page-gutter)) 0;
+    padding: 14px var(--page-gutter) 12px;
+    border-radius: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  /* ---------- Pills that set their own height ---------- */
+  :root main.workspace :is(.home-settings-search, .players-search) {
+    height: 32px;
+    min-height: 0;
+  }
+
+  /* ---------- Page tabs: underlined on all pages, sticky opaque full-bleed strip on detail pages (GH #457) ---------- */
+  :root main.workspace .research-tabs.research-tabs,
+  :root main.workspace .match-view-tabs.match-view-tabs {
+    display: flex;
+    gap: 4px;
+    width: auto;
+    margin: 12px 0;
+    padding: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: inset 0 -1px 0 var(--border);
+  }
+  :root main.workspace.team-page .research-tabs.research-tabs,
+  :root main.workspace.players-page .player-main > .research-tabs.research-tabs,
+  :root main.workspace .match-view-tabs.match-view-tabs {
+    position: sticky;
+    top: var(--header-h);
+    z-index: 25;
+    max-width: none;
+    margin: 0 calc(-1 * var(--page-gutter)) 12px;
+    padding: 0 var(--page-gutter);
+    background: var(--bg);
+    box-shadow:
+      inset 0 1px 0 var(--border),
+      inset 0 -1px 0 var(--border);
+  }
+  :root main.workspace .research-tabs.research-tabs button,
+  :root main.workspace .match-view-tabs.match-view-tabs button {
+    flex: none;
+    height: 36px;
+    min-height: 0;
+    padding: 0 8px;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  :root
+    main.workspace
+    .research-tabs.research-tabs
+    button[aria-selected="true"],
+  :root
+    main.workspace
+    .match-view-tabs.match-view-tabs
+    button[aria-selected="true"] {
+    background: none;
+    color: var(--ink-strong);
+    box-shadow: inset 0 -2px 0 var(--accent-dark);
+  }
+  :root main.workspace .research-tabs.research-tabs .research-tabs-indicator,
+  :root main.workspace .match-view-tabs.match-view-tabs button .icon {
+    display: none;
+  }
+
+  /* ---------- Home: the week's matches, 172 × ~73px three-line cards ---------- */
+  :root main.home-page .home-ticker-day {
+    padding: 5px 3px;
+    font-size: 9px;
+    letter-spacing: 0.04em;
+  }
+  :root main.home-page .home-tick {
+    gap: 0;
+    width: 172px;
+    padding: 8px 10px 8px;
+    border-radius: 14px;
+  }
+  :root main.home-page .home-tick-top {
+    gap: 5px;
+    min-height: 0;
+    margin-bottom: 3px;
+    font-size: 11px;
+  }
+  :root main.home-page .home-tick-draw {
+    font-size: 9.5px;
+  }
+  :root main.home-page .home-tick-team {
+    gap: 5px;
+    min-height: 20px;
+    padding-block: 0;
+    font-size: 13px;
+  }
+  :root main.home-page .home-tick-club {
+    gap: 5px;
+    padding-block: 0;
+  }
+  :root main.home-page .home-tick-xg,
+  :root main.home-page .home-tick-prob {
+    font-size: 10px;
+  }
+  :root main.home-page .home-tick-team b {
+    margin-left: 1px;
+    font-size: 13px;
+  }
+
+  /* The match of the week: its heading on one line, a 36px score. */
+  :root main.home-page .home-motw-top {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 8px;
+  }
+  :root main.home-page .home-motw-top .home-kicker {
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  :root main.home-page .home-motw-top .home-meta {
+    min-width: 0;
+    overflow: hidden;
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :root main.home-page .home-score-value {
+    font-size: 36px;
+  }
+  :root main.home-page .home-score-value i {
+    font-size: 22px;
+  }
+  :root main.home-page .home-crest-lg {
+    width: var(--media-40);
+    height: var(--media-40);
+  }
+  :root main.home-page .home-match-side strong {
+    font-size: 13px;
+  }
+  /* Its verdict and « Détail du match » inside the card's 14px gutters, like the rest of it, apart from
+     each other (they ran edge to edge, the button glued under a square slab). */
+  :root main.home-page .home-motw > .home-verdict {
+    margin: 2px 14px 0;
+    padding: 10px 12px;
+    border-radius: 12px;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  :root main.home-page .home-motw > .phone-fold-toggle {
+    width: auto;
+    margin: 10px 14px 0;
+  }
+  :root main.home-page .phone-fold-toggle {
+    height: 36px;
+  }
+
+  /* ---------- The players' table, as a list: the player and the chosen metric ---------- */
+  /* Comparing and saving a player move to the player's page (its top bar). */
+  :root main.workspace .player-directory-table {
+    width: 100%;
+    min-width: 0;
+  }
+  :root
+    main.workspace
+    .player-directory-table
+    :is(th, td):not([data-phone-col]) {
+    display: none;
+  }
+  :root main.workspace .player-directory-table :is(th, td) {
+    padding: 7px 4px;
+  }
+  :root main.workspace .player-directory-table th {
+    height: 28px;
+    font-size: 11px;
+  }
+  /* The active sorted metric is a number: its column as narrow as its heading, the player's takes the rest. */
+  :root
+    main.workspace
+    .player-directory-table
+    :is(th, td)[data-phone-col="metric"] {
+    width: 1%;
+    text-align: right;
+    white-space: nowrap;
+  }
+  :root main.workspace .player-directory-table .table-player {
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+  }
+  :root main.workspace .player-directory-table .player-avatar {
+    flex: 0 0 var(--media-32);
+    width: var(--media-32);
+    height: var(--media-32);
+  }
+  :root main.workspace .player-directory-table .player-copy {
+    min-width: 0;
+  }
+  :root main.workspace .player-directory-table .player-name {
+    display: block;
+    overflow: hidden;
+    font-size: 14px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* Position · club, on one line. */
+  :root main.workspace .player-directory-table .performance-context {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 4px;
+    overflow: hidden;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  :root
+    main.workspace
+    .player-directory-table
+    .performance-context
+    > *
+    + *::before {
+    content: "· ";
+  }
+  :root main.workspace .player-directory-table .performance-context-item {
+    display: inline;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root
+    main.workspace
+    .player-directory-table
+    .performance-context
+    :is(img, .performance-context-logo, .crest, .national-flag) {
+    display: none;
+  }
+
+  /* ---------- The match's scoreboard: full-bleed grand header with subtle team tint + 1-row KPIs (GH #457) ---------- */
+  :root main.workspace .match-scoreboard {
+    margin: 0 calc(-1 * var(--page-gutter));
+    border-radius: 0;
+    background:
+      radial-gradient(
+        62% 95% at 0% 0%,
+        color-mix(in srgb, var(--home) 18%, transparent),
+        transparent 68%
+      ),
+      radial-gradient(
+        62% 95% at 100% 0%,
+        color-mix(in srgb, var(--away) 18%, transparent),
+        transparent 68%
+      );
+  }
+  :root[data-theme="light"] main.workspace .match-scoreboard {
+    background:
+      radial-gradient(
+        62% 95% at 0% 0%,
+        color-mix(in srgb, var(--home) 11%, transparent),
+        transparent 68%
+      ),
+      radial-gradient(
+        62% 95% at 100% 0%,
+        color-mix(in srgb, var(--away) 11%, transparent),
+        transparent 68%
+      );
+  }
+  :root main.workspace .scoreboard-main {
+    padding: 10px 10px 12px;
+  }
+  :root main.workspace .scoreboard-team strong {
+    display: -webkit-box;
+    overflow: hidden;
+    font-size: 13px;
+    line-height: 1.25;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+  :root main.workspace .scoreboard-team > .crest {
+    flex: 0 0 var(--media-40);
+    width: var(--media-40);
+    height: var(--media-40);
+  }
+  :root main.workspace .scoreboard-team span:not(.crest):not(.image-fallback) {
+    font-size: 11px;
+  }
+  :root main.workspace .scoreboard-venue,
+  :root main.workspace .scoreboard-venue-sep {
+    display: none;
+  }
+  :root main.workspace .match-kpis {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-top: 1px solid var(--border);
+  }
+  :root main.workspace .match-kpis::-webkit-scrollbar {
+    display: none;
+  }
+  :root main.workspace .match-kpis > div {
+    flex: 1 0 auto;
+    min-width: 72px;
+    grid-column: auto;
+    padding: 7px 6px;
+    border-right: 1px solid var(--border);
+    border-bottom: 0;
+  }
+  :root main.workspace .match-kpis > div:last-child {
+    border-right: 0;
+  }
+  :root main.workspace .match-kpis > div > span {
+    margin-bottom: 2px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  :root main.workspace .match-kpis strong {
+    gap: 3px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  :root main.workspace .match-kpis i {
+    font-size: 11px;
+  }
+}

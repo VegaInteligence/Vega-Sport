@@ -10,6 +10,7 @@
  *   of both sides minus what either side deleted since the base.
  */
 import { LIMITS, validateContract } from "./user-preferences.js";
+import { cleanFantasyLinks } from "./fantasy-leagues.js";
 
 const freeze = (value) => {
   if (value && typeof value === "object") {
@@ -21,7 +22,7 @@ const freeze = (value) => {
 /** The contract with nothing chosen. */
 export const NOT_CHOSEN = freeze(validateContract({ v: 1 }));
 
-const COLLECTIONS = new Set(["lists", "activeList", "views", "templates", "onboarded"]);
+const COLLECTIONS = new Set(["lists", "activeList", "views", "templates", "onboarded", "fantasy"]);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const entryKey = (entry) => `${entry.kind}:${entry.id}`;
 const byId = (item) => item.id;
@@ -61,6 +62,7 @@ export function mergeFirstSignIn(account, browser, { check = validateContract } 
     else merged[key] = same(a[key], NOT_CHOSEN[key]) ? b[key] : a[key];
   }
   merged.onboarded = a.onboarded || b.onboarded;
+  merged.fantasy = cleanFantasyLinks({ ...(b.fantasy || {}), ...(a.fantasy || {}) });
   const chosen = (lists) => lists.filter((list) => !untouchedDefault(list));
   let lists = unite(
     chosen(a.lists),
@@ -124,5 +126,23 @@ export function mergeThreeWay(base, local, remote) {
   merged.activeList = fallbackActive(lists, merged.activeList);
   merged.views = mergeSet(o.views, l.views, r.views, byId, pickValue).slice(0, LIMITS.views);
   merged.templates = mergeSet(o.templates, l.templates, r.templates, byId, pickValue).slice(0, LIMITS.templates);
+  const fantasyKeys = new Set([
+    ...Object.keys(o.fantasy || {}),
+    ...Object.keys(l.fantasy || {}),
+    ...Object.keys(r.fantasy || {}),
+  ]);
+  if (fantasyKeys.size) {
+    const nextFantasy = {};
+    for (const provider of fantasyKeys) {
+      const bv = o.fantasy?.[provider];
+      const lv = l.fantasy?.[provider];
+      const rv = r.fantasy?.[provider];
+      const chosen = lv !== bv ? lv : rv;
+      if (chosen) nextFantasy[provider] = chosen;
+    }
+    merged.fantasy = cleanFantasyLinks(nextFantasy);
+  } else {
+    merged.fantasy = null;
+  }
   return validateContract(merged);
 }

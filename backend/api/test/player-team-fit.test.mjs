@@ -83,9 +83,9 @@ const read = async (query = "limit=40") => (await get(`/api/players/p_aaaab1/sim
 test("candidates are ranked by compatibility with the replaced player's team", { skip }, async () => {
   const data = await read();
   assert.deepEqual(data.similar.map((p) => [p.id, p.fit.score]), [
-    ["p_aaaab5", 83], // (40×74 + 20×90 + 15×90 + 10×90 + 5×100) / 90
-    ["p_aaab13", 64], // (40×69 + 20×100 + 15×100 + 10×100 + 5×100) / 90 − (200 − 50) × 0.15
-    ["p_aaaab9", 59], // (40×48 + 10×100 + 5×70) / 55: no role (3 shares), no style
+    ["p_aaaab5", 80], // core (40×74 + 20×90 + 15×90) / 75 = 81.47 − defense deficit 1.0
+    ["p_aaab13", 61], // core (40×69 + 20×100 + 15×100) / 75 = 83.47 − league gap (200 − 50) × 0.15
+    ["p_aaaab9", 47], // core 48 − discipline deficit 0.05×30 (no artificial +11 inflation from defense=100)
     ["p_aaaab7", 35], // no row: the profile alone
     ["p_aaaab6", 30],
   ]);
@@ -99,8 +99,8 @@ test("a team-mate of the replaced player is never proposed", { skip }, async () 
 
 test("each component, null when unknown, and the league gap", { skip }, async () => {
   const by = Object.fromEntries((await read()).similar.map((p) => [p.id, p]));
-  assert.deepEqual(by.p_aaaab5.fit, { score: 83, profile: 74, role: 90, style: 90, defense: 90, effort: null, discipline: 100 });
-  assert.deepEqual(by.p_aaaab9.fit, { score: 59, profile: 48, role: null, style: null, defense: 100, effort: null, discipline: 70 });
+  assert.deepEqual(by.p_aaaab5.fit, { score: 80, profile: 74, role: 90, style: 90, defense: 90, effort: null, discipline: 100 });
+  assert.deepEqual(by.p_aaaab9.fit, { score: 47, profile: 48, role: null, style: null, defense: 100, effort: null, discipline: 70 });
   assert.equal(by.p_aaab13.levelGap, 200);
   assert.equal(by.p_aaaab5.levelGap, undefined);
   assert.deepEqual(by.p_aaaab7.fit, { score: 35, profile: 35, role: null, style: null, defense: null, effort: null, discipline: null });

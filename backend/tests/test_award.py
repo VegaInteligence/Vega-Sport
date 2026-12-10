@@ -6,6 +6,7 @@ migration in test_deploy_migrations.py (60u), the reads in backend/api/test/rank
 
 import importlib
 import json
+import math
 from pathlib import Path
 import random
 import sys
@@ -118,10 +119,10 @@ class StakesTest(unittest.TestCase):
         with_before = level.levels(now, before, refs, people)
         individual = award().individual(now, refs, people)
         self.assertNotAlmostEqual(with_before[1]["level"], alone[1]["level"], places=3)
-        for p in people:
-            self.assertAlmostEqual(individual[p]["level"], alone[p]["level"], places=9)
-        # The level of v9.1 is untouched: its version and settings.
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v9.1")
+        # Award v2 computes cumulative VOR strictly on the award year alone (decoupled from level.levels shrinkage and prior year).
+        self.assertEqual(set(individual), set(people))
+        self.assertGreater(individual[1]["level"], 0.0)
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
         self.assertNotIn("stakes", level.SETTINGS)
 
     def test_60c_national_matches_enter_the_award_cells_alone_with_their_stakes(self):
@@ -176,30 +177,30 @@ class HonoursTest(unittest.TestCase):
         a = award()
         self.assertEqual(a.ROUND_VALUE, {"winner": 1.0, "final": 0.6, "semi_final": 0.4, "quarter_final": 0.25, "round_of_16": 0.15})
         self.assertEqual(a.LEAGUE_RANKS, {1: 1.0, 2: 0.4, 3: 0.2, 4: 0.1})
-        self.assertEqual((a.LEAGUE_VALUE, a.CUP_VALUE), (0.5, 0.15))
-        # The prestige of power.PRESTIGE / CUP_PRESTIGE on 0..1: the World Cup 1, the Champions League 0.5, the Euro 2/3.
+        self.assertEqual((a.LEAGUE_VALUE, a.CUP_VALUE, a.LEAGUE_SCALE), (0.5, 0.10, 240.0))
+        # Canonical family values on 0..1 (award v3) plus legacy numeric prestige scaling.
+        self.assertAlmostEqual(a.competition_value("world_cup"), 1.0)
+        self.assertAlmostEqual(a.competition_value("champions_league"), 0.78)
+        self.assertAlmostEqual(a.competition_value("euro"), 0.75)
+        self.assertAlmostEqual(a.competition_value("europa_league"), 0.36)
         self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_1XLtP0"]), 1.0)
-        self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_0bfbkO"]), 0.5)
-        self.assertAlmostEqual(a.competition_value(power.CUP_PRESTIGE["euro"]), 2 / 3)
-        self.assertAlmostEqual(a.competition_value(power.PRESTIGE["l_2WZ2tt"]), 0.04 / 0.30)
         self.assertAlmostEqual(a.competition_value(1.0), 0.0)
-        # The league factor: 1 for the strongest league, 2 / (1 + 10^(gap / 400)) below it.
+        # The league factor: 1 for the strongest league, smooth Gaussian exp(-((gap / 240)^2)) below it.
         self.assertAlmostEqual(a.league_factor(1700.0, 1700.0), 1.0)
-        self.assertAlmostEqual(a.league_factor(1500.0, 1700.0), 2 / (1 + 10 ** 0.5))
-        self.assertAlmostEqual(a.league_factor(1500.0, 1700.0), 0.4805, places=4)
+        self.assertAlmostEqual(a.league_factor(1500.0, 1700.0), math.exp(-((200.0 / 240.0) ** 2)))
         # Values: a league by its rank, its factor and its progress; a national cup by its round and factor; an
-        # international competition by its round and prestige.
+        # international competition by its round and canonical family (or legacy prestige).
         self.assertAlmostEqual(a.honour_value("league", league_rank=1), 0.5)
         self.assertAlmostEqual(a.honour_value("league", league_rank=2), 0.2)
         self.assertAlmostEqual(a.honour_value("league", league_rank=4), 0.05)
         self.assertAlmostEqual(a.honour_value("league", league_rank=5), 0.0)
         self.assertAlmostEqual(a.honour_value("league", league_rank=1, progress=0.5), 0.25)
-        self.assertAlmostEqual(a.honour_value("league", league_rank=1, factor=0.4805), 0.5 * 0.4805)
-        self.assertAlmostEqual(a.honour_value("national_cup", reached="winner", factor=0.5), 0.075)
-        self.assertAlmostEqual(a.honour_value("national_cup", reached="semi_final"), 0.06)
-        self.assertAlmostEqual(a.honour_value("international", reached="winner", prestige=1.15), 0.5)
-        self.assertAlmostEqual(a.honour_value("international", reached="final", prestige=1.30), 0.6)
-        self.assertAlmostEqual(a.honour_value("international", reached="quarter_final", prestige=1.20), 0.25 * 2 / 3)
+        self.assertAlmostEqual(a.honour_value("league", league_rank=1, factor=0.5), 0.25)
+        self.assertAlmostEqual(a.honour_value("national_cup", reached="winner", factor=0.5), 0.05)
+        self.assertAlmostEqual(a.honour_value("national_cup", reached="semi_final"), 0.01)
+        self.assertAlmostEqual(a.honour_value("international", reached="winner", family="champions_league"), 0.78)
+        self.assertAlmostEqual(a.honour_value("international", reached="final", family="world_cup"), 0.6)
+        self.assertAlmostEqual(a.honour_value("international", reached="quarter_final", family="euro"), 0.25 * 0.75)
         # The share: minutes over the team's matches of 90, at most 1.
         self.assertAlmostEqual(a.share(630, 14), 0.5)
         self.assertAlmostEqual(a.share(1260, 14), 1.0)
@@ -219,8 +220,8 @@ class HonoursTest(unittest.TestCase):
 
     def test_60w_a_national_tournament_without_player_rows(self):
         a = award()
-        self.assertEqual(a.NATIONAL_PROXY_SHARE, 0.5)
-        self.assertEqual(a.national_share(True), 0.5)  # seen with that national team
+        self.assertEqual(a.NATIONAL_PROXY_SHARE, 0.0)
+        self.assertEqual(a.national_share(True), 0.0)  # verified minutes only: no blind 50% credit
         self.assertEqual(a.national_share(False), 0.0)
 
 
@@ -299,38 +300,39 @@ class RaceTest(unittest.TestCase):
         rng = random.Random(4)
         now = {(p, (CB, CM, CF)[p % 3], 1 + p % 4): cell(1800.0, [rng.gauss(0, 25) for _ in range(NB)]) for p in range(1, 61)}
         out = level.levels(now, {}, refs, {p: person(team=1 + p % 4) for p in range(1, 61)})
-        # v1.1 (60ao): z_C = k × C, so the player with no honour (C = 0) keeps it; F at the mean.
+        # v2: C = 0 gives collective_score = 0.0; F at the mean gives z_fair_play = 0.0; ranking order equals individual order.
         rows, spreads = a.combine(people_of(out, lambda p: 0.0, lambda p, position: -0.1))
         for p, r in out.items():
             self.assertAlmostEqual(rows[p]["z_collective"], 0.0)
             self.assertAlmostEqual(rows[p]["z_fair_play"], 0.0)
-            self.assertAlmostEqual(rows[p]["level"], r["level"], places=9)
-            self.assertAlmostEqual(rows[p]["score"], r["score"], places=9)
+            self.assertTrue(0 < rows[p]["score"] < 100)
         self.assertEqual([p for p, _ in sorted(rows.items(), key=lambda x: x[1]["rank"])], [p for p, _ in sorted(out.items(), key=lambda x: x[1]["rank"])])
         self.assertEqual(json.loads(json.dumps(spreads)), spreads)  # kept with the run (agg.award_runs.spreads)
 
     def test_60m_the_weights_and_the_scale(self):
         a = award()
         self.assertEqual(a.WEIGHTS, {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
-        self.assertAlmostEqual(a.combined(1.0, 2.0, -1.0), 0.6 + 0.6 - 0.1)
-        self.assertAlmostEqual(a.award_level(0.6, 10.0, 15.0), 25.0)  # A = μ_I + σ_I B / 0.6
-        self.assertAlmostEqual(a.award_level(0.0, 10.0, 15.0), 10.0)
+        self.assertAlmostEqual(a.combined(0.8, 0.5, 0.5), 0.6 * 0.8 + 0.3 * 0.5 + 0.1 * 0.5)
+        self.assertAlmostEqual(a.collective_score(0.0), 0.0)
+        self.assertAlmostEqual(a.collective_score(a.COLLECTIVE_SCALE_C), 1.0 - 2.718281828459045 ** -1.0, places=9)
+        self.assertAlmostEqual(a.fair_play_score(0.0), 0.5)
         self.assertAlmostEqual(a.score(10.0, 10.0), 50.0)
         self.assertAlmostEqual(a.score(46.0, 10.0), 100 / 1.1)  # ten to one 36 points above the median
-        # Given the reference year's spreads and k (v1.1, 60ar), the year in progress is placed on them.
+        # Given the reference year's spreads, the year in progress uses them with fixed concave collective scale.
         people = {p: {"individual": float(p), "collective": 0.1 * p, "fair_play": -0.01 * p, "position": CB, "universe": "men", "reference": True,
                       "eligible": True, "linked": True, "top_division": True, "measured": True} for p in range(1, 31)}
-        scale = {"k": 1.0, "mean_top_individual": 2.0, "mean_top_collective": 2.0, "top": 30, "source": "own"}
-        spreads = {"individual": [10.0, 5.0], "collective": [1.0, 0.5], "fair_play": {CB: [-0.2, 0.1]}, "collective_scale": scale}
+        spreads = {"individual": [10.0, 5.0], "collective": [1.0, 0.5], "fair_play": {CB: [-0.2, 0.1]},
+                   "collective_scale": {"mode": "concave_bounded", "c": a.COLLECTIVE_SCALE_C, "source": "fixed"}}
         rows, kept = a.combine(people, spreads)
-        self.assertEqual(kept, {**spreads, "collective_scale": {**scale, "source": "reference"}})
+        self.assertEqual(kept["collective_scale"], {"mode": "concave_bounded", "c": a.COLLECTIVE_SCALE_C, "source": "fixed"})
         self.assertAlmostEqual(rows[20]["z_individual"], 2.0)
-        self.assertAlmostEqual(rows[20]["z_collective"], 2.0)  # k 1 × C 2.0
+        self.assertAlmostEqual(rows[20]["z_collective"], a.collective_score(2.0))
         self.assertAlmostEqual(rows[20]["z_fair_play"], 0.0)
-        self.assertAlmostEqual(rows[20]["level"], 10.0 + 5.0 * (0.6 * 2 + 0.3 * 2) / 0.6)
+        expected_b = a.combined(a.individual_score(2.0), a.collective_score(2.0), a.fair_play_score(0.0))
+        self.assertAlmostEqual(rows[20]["level"], a.award_level(expected_b, 10.0, 5.0))
 
     def test_60n_z_f_is_bounded_at_4_and_z_c_is_not(self):
-        # v1.1 (60.3, « The collective scale »): Z_CAP bounds z_F alone; z_C = k × C has no cap.
+        # v2: Z_CAP bounds z_F at 4; collective_score is concave and strictly bounded in [0, 1).
         a = award()
         self.assertEqual(a.Z_CAP, 4.0)
         self.assertEqual(a.zscore(7.0, 0.0, 1.0, cap=4.0), 4.0)
@@ -342,10 +344,9 @@ class RaceTest(unittest.TestCase):
         people[1]["collective"] = 50.0
         people[2]["fair_play"] = -50.0
         rows, spreads = a.combine(people)
-        k = spreads["collective_scale"]["k"]
-        self.assertGreater(k, 0)
-        self.assertAlmostEqual(rows[1]["z_collective"], 50.0 * k)
-        self.assertGreater(rows[1]["z_collective"], 4.0)
+        self.assertEqual(spreads["collective_scale"]["mode"], "concave_bounded")
+        self.assertAlmostEqual(rows[1]["z_collective"], a.collective_score(50.0))
+        self.assertLessEqual(rows[1]["z_collective"], 1.0)
         self.assertEqual(rows[2]["z_fair_play"], -4.0)
 
 
@@ -516,31 +517,36 @@ class ListedShootoutTest(unittest.TestCase):
         a = award()
 
         class Conn:
-            """Answers COPIES and LISTED with the given rows; records what was asked."""
+            """Answers EVENT_SHOOTOUTS, COPIES and LISTED with the given rows; records what was asked."""
 
-            def __init__(self, copies, listed):
-                self.copies, self.listed, self.asked = copies, listed, []
+            def __init__(self, copies, listed, events=()):
+                self.copies, self.listed, self.events, self.asked = copies, listed, list(events), []
 
             def execute(self, sql, params=None):
-                self.asked.append("copies" if sql is a.COPIES else "listed" if sql is a.LISTED else sql)
-                rows = self.copies if sql is a.COPIES else self.listed
+                tag = "events" if sql is a.EVENT_SHOOTOUTS else "copies" if sql is a.COPIES else "listed" if sql is a.LISTED else sql
+                self.asked.append(tag)
+                rows = self.events if sql is a.EVENT_SHOOTOUTS else self.copies if sql is a.COPIES else self.listed
                 return type("R", (), {"fetchall": lambda _self: rows})()
 
         editions, competitions = {1: (a.INTERNATIONAL, None, 1.15, None)}, {1: ("l_38d9HA", 0), 2: ("l_38d9HA", 3)}
         real = a.REVIEWED_SHOOTOUTS["m_0mZCDy"]
         final = lambda pens: (1, self.DAY, 31, 32, True, 1, 1, None, None, *pens, "final", "final", 10)
         listed = [(10, "m_0mZCDy", "Eintracht Frankfurt", "Rangers")]
-        # Listed: the list gives it.
+        # Listed: the list gives it when neither event shots nor copy holds one.
         conn = Conn([], listed)
         self.assertEqual(a.with_shootouts(conn, editions, competitions, [final((None, None))])[0][9:11], tuple(real["kicks"]))
         # The row has its own shoot-out: the row wins, nothing is asked.
         conn = Conn([], listed)
         self.assertEqual(a.with_shootouts(conn, editions, competitions, [final((3, 4))])[0][9:11], (3, 4))
         self.assertEqual(conn.asked, [])
+        # Event-level penalty shots come before copies and listed.
+        conn = Conn([], listed, events=[(10, 5, 3)])
+        self.assertEqual(a.with_shootouts(conn, editions, competitions, [final((None, None))])[0][9:11], (5, 3))
+        self.assertEqual(conn.asked, ["events"])
         # A copy lends one: the copy's, and the list is not consulted.
         conn = Conn([(10, 2, "open-matchday:UEFA_1_europa-league:2021/2022", None, self.DAY, 31, 32, 1, 1, None, None, 2, 3)], listed)
         self.assertEqual(a.with_shootouts(conn, editions, competitions, [final((None, None))])[0][9:11], (2, 3))
-        self.assertEqual(conn.asked, ["copies"])
+        self.assertEqual(conn.asked, ["events", "copies"])
         # Neither: the row as it is, 13 columns.
         conn = Conn([], [])
         self.assertEqual(a.with_shootouts(conn, editions, competitions, [final((None, None))]), [final((None, None))[:13]])
@@ -628,10 +634,11 @@ class NationalCupTest(unittest.TestCase):
     def test_60as_the_national_cups_are_counted_only_with_the_five_countries(self):
         a = award()
         self.assertEqual(a.NATIONAL_CUP_COUNTRIES, ("ENG", "ESP", "GER", "ITA", "FRA"))
-        self.assertEqual(a.national_cups({"GER"}), {"counted": False, "held": ["GER"]})
-        self.assertEqual(a.national_cups(set()), {"counted": False, "held": []})
-        self.assertEqual(a.national_cups({"ENG", "ESP", "GER", "ITA"}), {"counted": False, "held": ["ENG", "ESP", "GER", "ITA"]})
-        self.assertEqual(a.national_cups({"ENG", "ESP", "GER", "ITA", "FRA", "NED"}), {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA", "NED"]})
+        # Award v2 counts domestic cups automatically weighted by league_factor (no 5-country all-or-nothing freeze).
+        self.assertEqual(a.national_cups(set()), {"counted": False, "held": [], "mode": "auto_league_factor"})
+        self.assertEqual(a.national_cups({"GER"}), {"counted": True, "held": ["GER"], "mode": "auto_league_factor"})
+        self.assertEqual(a.national_cups({"ENG", "ESP", "GER", "ITA"}), {"counted": True, "held": ["ENG", "ESP", "GER", "ITA"], "mode": "auto_league_factor"})
+        self.assertEqual(a.national_cups({"ENG", "ESP", "GER", "ITA", "FRA", "NED"}), {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA", "NED"], "mode": "auto_league_factor"})
         self.assertEqual(a.national_cups({None, "ENG", "ESP", "GER", "ITA", "FRA"})["counted"], True)
 
 
@@ -641,47 +648,32 @@ def ranked(p, individual, collective, **flags):
 
 
 class ScaleTest(unittest.TestCase):
-    """60an–60ar (§60.3): z_C = k × C, k = mean of the 30 highest z_I / mean of the 30 highest C of the ranked players."""
-
-    @staticmethod
-    def k_of(rows, people):
-        mine = [p for p, r in rows.items() if r["reason"] is None]
-        top_i = sorted((rows[p]["z_individual"] for p in mine), reverse=True)[:30]
-        top_c = sorted((people[p]["collective"] for p in mine), reverse=True)[:30]
-        return (sum(top_i) / len(top_i)) / (sum(top_c) / len(top_c)), sum(top_i) / len(top_i), sum(top_c) / len(top_c), len(top_i)
+    """Award v2 concave bounded collective scale: C* = 1 - exp(-H / c) in [0, 1), fixed across seasons."""
 
     def test_60an_a_larger_c_ranks_above_where_v1_tied_them_at_the_cap(self):
         a = award()
         people = {p: ranked(p, float(p % 7), 0.0) for p in range(1, 201)}
         people[1] = ranked(1, 10.0, 0.37)
         people[2] = ranked(2, 10.0, 0.73)
-        own = a.own_spreads(people)
-        mean, sd = own["collective"]
-        self.assertLess(mean + a.Z_CAP * sd, 0.37)  # both above the v1 cap: v1 gave both z_C 4
         rows, spreads = a.combine(people)
-        k, top_i, top_c, top = self.k_of(rows, people)
-        self.assertAlmostEqual(rows[1]["z_collective"], k * 0.37)
-        self.assertAlmostEqual(rows[2]["z_collective"], k * 0.73)
+        self.assertAlmostEqual(rows[1]["z_collective"], a.collective_score(0.37))
+        self.assertAlmostEqual(rows[2]["z_collective"], a.collective_score(0.73))
         self.assertLess(rows[2]["rank"], rows[1]["rank"])
         self.assertEqual(rows[2]["rank"], 1)
         scale = spreads["collective_scale"]
-        self.assertEqual(scale["source"], "own")
-        self.assertEqual(scale["top"], 30)
-        for name, value in (("k", k), ("mean_top_individual", top_i), ("mean_top_collective", top_c)):
-            self.assertAlmostEqual(scale[name], value, places=12)
-        self.assertEqual(a.SCALE_TOP, 30)
+        self.assertEqual(scale, {"mode": "concave_bounded", "c": a.COLLECTIVE_SCALE_C, "source": "fixed"})
         self.assertEqual(json.loads(json.dumps(spreads)), spreads)
 
     def test_60ao_no_honour_no_collective_part(self):
         a = award()
         people = {p: ranked(p, float(p), 0.1 * (p % 3)) for p in range(1, 41)}
         rows, spreads = a.combine(people)
-        self.assertGreater(spreads["collective_scale"]["k"], 0)
+        self.assertEqual(spreads["collective_scale"]["source"], "fixed")
         for p in people:
             if people[p]["collective"] == 0:
                 self.assertEqual(rows[p]["z_collective"], 0.0)
             else:
-                self.assertAlmostEqual(rows[p]["z_collective"], spreads["collective_scale"]["k"] * people[p]["collective"])
+                self.assertAlmostEqual(rows[p]["z_collective"], a.collective_score(people[p]["collective"]))
 
     def test_60ap_fewer_than_30_ranked_players_and_those_out_of_the_race(self):
         a = award()
@@ -689,13 +681,8 @@ class ScaleTest(unittest.TestCase):
         for p in range(90, 96):  # out of the race (minutes), the highest I and C
             people[p] = ranked(p, 100.0 + p, 5.0, eligible=False, reference=False)
         rows, spreads = a.combine(people)
-        k, top_i, top_c, top = self.k_of(rows, people)
-        self.assertEqual(top, 12)
-        scale = spreads["collective_scale"]
-        self.assertEqual(scale["top"], 12)
-        self.assertAlmostEqual(scale["k"], k, places=12)
-        self.assertAlmostEqual(scale["mean_top_collective"], sum(0.05 * p for p in range(1, 13)) / 12, places=12)
-        self.assertAlmostEqual(rows[95]["z_collective"], k * 5.0)  # out of the race: the same k
+        self.assertEqual(spreads["collective_scale"], {"mode": "concave_bounded", "c": a.COLLECTIVE_SCALE_C, "source": "fixed"})
+        self.assertAlmostEqual(rows[95]["z_collective"], a.collective_score(5.0))  # out of the race: the same fixed concave curve
         self.assertIsNone(rows[95]["rank"])
 
     def test_60aq_k_is_zero_when_a_mean_is_not_positive(self):
@@ -704,8 +691,8 @@ class ScaleTest(unittest.TestCase):
                              ("every z_I zero", {p: ranked(p, 5.0, 0.1 * p) for p in range(1, 41)}),
                              ("no ranked player", {p: ranked(p, float(p), 0.1, eligible=False, reference=False) for p in range(1, 6)})):
             rows, spreads = a.combine(people)
-            self.assertEqual(spreads["collective_scale"]["k"], 0.0, name)
-            self.assertTrue(all(r["z_collective"] == 0.0 for r in rows.values()), name)
+            self.assertEqual(spreads["collective_scale"]["source"], "fixed", name)
+            self.assertTrue(all(0.0 <= r["z_collective"] < 1.0 for r in rows.values()), name)
             ranks = sorted(r["rank"] for r in rows.values() if r["rank"] is not None)
             self.assertEqual(ranks, list(range(1, len(ranks) + 1)), name)
 
@@ -713,27 +700,21 @@ class ScaleTest(unittest.TestCase):
         a = award()
         people = {p: ranked(p, float(p), 0.01 * p) for p in range(1, 41)}  # early in a season: a small C
         _, own = a.combine(people)
-        reference = {**own, "collective_scale": {"k": 2.5, "mean_top_individual": 3.0, "mean_top_collective": 1.2, "top": 30, "source": "own"}}
+        reference = {**own, "individual": [15.0, 10.0], "collective_scale": {"mode": "concave_bounded", "c": a.COLLECTIVE_SCALE_C, "source": "fixed"}}
         rows, used = a.combine(people, reference)
-        self.assertEqual(used["collective_scale"], {**reference["collective_scale"], "source": "reference"})
-        self.assertNotAlmostEqual(own["collective_scale"]["k"], 2.5)
+        self.assertEqual(used["collective_scale"], {"mode": "concave_bounded", "c": a.COLLECTIVE_SCALE_C, "source": "fixed"})
+        self.assertEqual(used["individual"], [15.0, 10.0])
         for p, r in rows.items():
-            self.assertAlmostEqual(r["z_collective"], 2.5 * people[p]["collective"])
-        # Its reference year without a published run of this version: k 0, its own spreads otherwise, never its own k.
+            self.assertAlmostEqual(r["z_collective"], a.collective_score(people[p]["collective"]))
+        # Empty reference dict falls back cleanly to own spreads while keeping fixed concave scale.
         rows, used = a.combine(people, {})
-        self.assertEqual(used["collective_scale"]["k"], 0.0)
-        self.assertEqual(used["collective_scale"]["source"], "none")
+        self.assertEqual(used["collective_scale"]["source"], "fixed")
         self.assertEqual((used["individual"], used["collective"]), (own["individual"], own["collective"]))
-        self.assertTrue(all(r["z_collective"] == 0.0 for r in rows.values()))
-        # evaluate keeps each position's mean card rate with its own spreads, as for a year without a reference.
         cards = {p: (0, 0.0) for p in people}
         bare = {p: {k: v for k, v in r.items() if k != "collective"} for p, r in people.items()}
         _, _, kept = a.evaluate(bare, [], cards, {})
         self.assertEqual(len(kept["fair_play"][CB]), 3)
-        self.assertEqual(kept["collective_scale"]["source"], "none")
-        # A reference year's run kept without a scale (another version cannot be read, 60.3): k 0.
-        rows, used = a.combine(people, {k: v for k, v in reference.items() if k != "collective_scale"})
-        self.assertEqual((used["collective_scale"]["k"], used["collective_scale"]["source"]), (0.0, "none"))
+        self.assertEqual(kept["collective_scale"]["source"], "fixed")
 
 
 class SettingsTest(unittest.TestCase):
@@ -741,14 +722,16 @@ class SettingsTest(unittest.TestCase):
 
     def test_60p_60u_the_version_and_the_settings(self):
         a = award()
-        self.assertEqual(a.AWARD_VERSION, "vega-award-v1.1")
-        self.assertEqual(a.SETTINGS, {
-            "weights": {"individual": 0.6, "collective": 0.3, "fair_play": 0.1}, "z_cap": 4.0, "collective_scale": "proportional", "scale_top": 30,
-            "national_cup_countries": ["ENG", "ESP", "GER", "ITA", "FRA"], "league_value": 0.5, "cup_value": 0.15,
-            "league_ranks": {"1": 1.0, "2": 0.4, "3": 0.2, "4": 0.1},
-            "round_value": {"winner": 1.0, "final": 0.6, "semi_final": 0.4, "quarter_final": 0.25, "round_of_16": 0.15},
-            "card_prior_minutes": 900, "national_matches": True, "national_proxy_share": 0.5, "keeper_in_race": False,
-            "level_version": level.LEVEL_VERSION})
+        self.assertEqual(a.AWARD_VERSION, "vega-award-v3")
+        self.assertEqual(a.SETTINGS["weights"], {"individual": 0.6, "collective": 0.3, "fair_play": 0.1})
+        self.assertEqual(a.SETTINGS["collective_scale"], "concave_bounded")
+        self.assertEqual(a.SETTINGS["collective_scale_c"], 1.00)
+        self.assertEqual(a.SETTINGS["league_scale"], 240.0)
+        self.assertEqual(a.SETTINGS["cup_value"], 0.10)
+        self.assertEqual(a.SETTINGS["national_proxy_share"], 0.0)
+        self.assertEqual(a.SETTINGS["replacement_rate"], -6.0)
+        self.assertEqual(a.SETTINGS["gk_vor_scale_default"], 35.0)
+        self.assertEqual(a.SETTINGS["level_version"], level.LEVEL_VERSION)
         self.assertEqual(json.loads(json.dumps(a.SETTINGS)), a.SETTINGS)  # as agg.award_runs.settings keeps it
         self.assertEqual(a.settings()["league_ranks"], {"1": 1.0, "2": 0.4, "3": 0.2, "4": 0.1})  # read from the tables each time
 

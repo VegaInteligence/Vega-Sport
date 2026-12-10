@@ -1,15 +1,19 @@
 "use client";
+import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import React, { useState } from "react";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
+import React, { lazy, Suspense, useEffect, useState } from "react";
 import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Card, Empty, Pager, AsyncState } from "../components/UI.jsx";
 import { MatchLink } from "../components/MatchLink.jsx";
-import MatchDetail from "../components/MatchDetail.jsx";
+const loadMatchDetail = () => import("../components/MatchDetail.jsx");
+const MatchDetail = lazy(loadMatchDetail);
 import MatchSkeleton from "../components/MatchSkeleton.jsx";
-import UpcomingMatches from "../components/UpcomingMatches.jsx";
-import { useResource, json } from "../services/resources.js";
+const UpcomingMatches = lazy(() => import("../components/UpcomingMatches.jsx"));
+import { useResource, primeResource, json } from "../services/resources.js";
+import { loadMatchNav } from "../services/match-nav.js";
 import { loadRemoteMatch } from "../services/remote-match.js";
 import {
   matchResourceKey,
@@ -19,11 +23,18 @@ import { ResearchLists, useHasSaved } from "../components/ResearchUI.jsx";
 import useFavourites from "../hooks/useFavourites.js";
 import { favouritesFirstWithinDay, involvesFavourite, matchesLeague } from "../services/preference-effects.js";
 import usePreselect from "../hooks/usePreselect.js";
-import WorldCupArchiveMatch from "../components/WorldCupArchiveMatch.jsx";
+const WorldCupArchiveMatch = lazy(
+  () => import("../components/WorldCupArchiveMatch.jsx"),
+);
 import CalendarPage from "../components/CalendarPage.jsx";
 import CalendarSkeleton from "../components/CalendarSkeleton.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 function RemoteDetail({ id }) {
   const f = useFootball(),
+    search = useSearchParams(),
+    competition = search.get("competition") || "",
+    sourceSeason = search.get("sourceSeason") || "",
+    pubVersion = f.manifest?.publicationVersion || "",
     resource = useResource(
       matchResourceKey(f.manifest || f.client, "summary", id),
       async ({ signal }) => {
@@ -31,19 +42,36 @@ function RemoteDetail({ id }) {
         return loadRemoteMatch(id, f.client, json, { signal });
       },
     );
+  // GH #394 SP-5: start MatchDetail chunk + MatchNav fetch in parallel with summary when
+  // URL already names competition & sourceSeason (eliminates serial waterfall to MatchNav).
+  useEffect(() => {
+    void loadMatchDetail().catch(() => {});
+    if (competition && sourceSeason && f.statusKnown && f.manifest) {
+      void primeResource(
+        `match-nav:${competition}:${sourceSeason}:${pubVersion}`,
+        ({ signal }) => loadMatchNav(f, { league: competition, season: sourceSeason }, { signal }),
+      ).catch(() => {});
+    }
+  }, [competition, sourceSeason, pubVersion, f.statusKnown, f.manifest, f]);
   return (
     <AsyncState resource={resource} loading={<MatchSkeleton />}>
-      {(match) => <MatchDetail key={match.id} match={match} />}
+      {(match) => (
+        <Suspense fallback={<MatchSkeleton />}>
+          <MatchDetail key={match.id} match={match} />
+        </Suspense>
+      )}
     </AsyncState>
   );
 }
 export default function MatchesPage() {
   const f = useFootball(),
+    { t } = useI18n(),
     [page, setPage] = useState(1),
-    search = useSearchParams(),
+    // The static page's HTML had no query: none while it hydrates, then the real one (GH #439).
+    search = useStaticQuery(useSearchParams()),
     // An archived World Cup match (its key in the Fjelstul World Cup Database): its own page.
     archived = search.get("cdm"),
-    id = search.get("id") || archived,
+    id = search.get("id") || archived || f.entityId || null,
     hasSaved = useHasSaved("matches"),
     tab = search.get("tab"),
     // The calendar (§ 88, the matches read by pages) opens on its day; « Mes matchs » only when asked for.
@@ -68,14 +96,14 @@ export default function MatchesPage() {
   });
   if (calendar)
     return (
-      <Layout path="/matchs/" title="Calendrier" hideHeading className="calendar-page" loader={<CalendarSkeleton />}>
+      <Layout path="/matchs/" title={t("nav.calendar")} hideHeading className="calendar-page" loader={<CalendarSkeleton />}>
         <CalendarPage saved={saved} />
       </Layout>
     );
   return (
     <Layout
       path={archived ? "/competitions/" : "/matchs/"}
-      title="Calendrier"
+      title={t("nav.calendar")}
       filters={!id && !saved}
       filterKind={upcoming ? "fixtures" : "performances"}
       hideHeading={!!id}
@@ -83,14 +111,14 @@ export default function MatchesPage() {
       loader={id && !archived ? <MatchSkeleton /> : undefined}
       subnav={
         !id && (
-          <nav className="matches-view-switch" aria-label="Vue des matchs">
+          <nav className="matches-view-switch" data-secondary-nav="" aria-label={t("calendar.matchesViewAria")}>
             {[
-              ...(hasSaved ? [["saved", "Mes matchs"]] : []),
-              ["upcoming", "À venir"],
-              ["results", "Résultats"],
-              ...(hasSaved ? [] : [["saved", "Mes matchs"]]),
+              ...(hasSaved ? [["saved", t("calendar.myMatches")]] : []),
+              ["upcoming", t("calendar.upcoming")],
+              ["results", t("calendar.results")],
+              ...(hasSaved ? [] : [["saved", t("calendar.myMatches")]]),
             ].map(([tab, label]) => (
-              <Link
+              <Link prefetch={false}
                 key={tab}
                 href={f.href("/matchs/", {
                   tab,
@@ -110,16 +138,22 @@ export default function MatchesPage() {
       }
     >
       {archived ? (
-        <WorldCupArchiveMatch matchKey={archived} />
+        <Suspense fallback={<MatchSkeleton />}>
+          <WorldCupArchiveMatch matchKey={archived} />
+        </Suspense>
       ) : id ? (
         <>
           {selected ? (
-            <MatchDetail key={selected.id} match={selected} />
+            <Suspense fallback={<MatchSkeleton />}>
+              <MatchDetail key={selected.id} match={selected} />
+            </Suspense>
           ) : fixture ? (
-            <MatchDetail
-              key={fixture.id}
-              match={f.client.normalizedRemote(fixture)}
-            />
+            <Suspense fallback={<MatchSkeleton />}>
+              <MatchDetail
+                key={fixture.id}
+                match={f.client.normalizedRemote(fixture)}
+              />
+            </Suspense>
           ) : (
             <RemoteDetail id={id} />
           )}
@@ -127,14 +161,16 @@ export default function MatchesPage() {
       ) : saved ? (
         <ResearchLists kind="matches" />
       ) : upcoming ? (
-        <UpcomingMatches />
+        <Suspense fallback={null}>
+          <UpcomingMatches />
+        </Suspense>
       ) : (
-        <Card title="Résultats">
+        <Card title={t("calendar.results")}>
           {results.slice((current - 1) * 30, current * 30).map((m) => (
             <MatchLink key={m.id} match={m} week={search.get("week")} />
           ))}
           {!f.matches.length && (
-            <Empty>Aucun match pour cette recherche.</Empty>
+            <Empty>{t("calendar.noSearchMatches")}</Empty>
           )}
           <Pager page={current} total={pages} onChange={setPage} />
         </Card>

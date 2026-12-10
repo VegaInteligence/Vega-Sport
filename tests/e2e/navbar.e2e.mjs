@@ -20,9 +20,8 @@
 //  N8  No theme button in the header (it moved to the account's settings, § 76.2); the account button a pill.
 //  N9  1000 px: the track follows the logo (no overlap with the logo nor the actions).
 //  N10 Light theme: the current section is night on ivory.
-//  N11 Phone (393 px): the tab bar is a floating pill; the current tab is filled; the other tabs show their icon only
-//      but keep their name for a screen reader; a tap on « Compétitions » opens a sheet with 22 px corners, the two
-//      pages and the six league tiles.
+//  N11 (superseded, GH #422, 6 Dec 2026) The phone's tab bar is now the app shell's glass bar with five named tabs
+//      and no sheet: see mobile-app-shell.e2e.mjs.
 //  N12 No sideways scroll at 393 and 1440 px.
 //  N13 (hugo, 26 Nov 2026, 15 h 13 « when i click on search icon the cors of the navabr disapear … make the corp of
 //      navbar slide a bit to the left ») At 641, 760, 900, 1000, 1120, 1280 and 1440 px, a click on the search icon
@@ -220,7 +219,7 @@ try {
     await p.keyboard.press("Escape");
     await p.waitForTimeout(500);
     const after = await place();
-    const ok = during.opacity > 0.99 && during.visibility === "visible" && during.buttons.length === 5 && during.buttons.every((w) => w >= 30) && during.names.every(Boolean) &&
+    const ok = during.opacity > 0.99 && during.visibility === "visible" && during.buttons.length === 6 && during.buttons.every((w) => w >= 30) && during.names.every(Boolean) &&
       during.nav[0] >= during.brand + 8 && during.field[0] >= during.nav[1] + 8 && during.field[2] >= 220 && during.field[1] <= during.window && during.focused &&
       Math.abs(after.nav[0] - before.nav[0]) <= 1 && Math.abs(after.nav[1] - before.nav[1]) <= 1 && after.field[2] === 40;
     roomAt.push({ width, ok, before: before.nav, during: { nav: during.nav, field: during.field, buttons: during.buttons, opacity: during.opacity }, after: after.nav });
@@ -369,20 +368,8 @@ try {
     return { radius: c.borderTopLeftRadius, height: Math.round(t.getBoundingClientRect().height), items, sideways: document.documentElement.scrollWidth - innerWidth };
   });
   await phone.screenshot({ path: join(out, "telephone.png") });
-  const cur = tabs.items.find((i) => i.current);
-  check("N11a", "phone: the tab bar a floating pill, the current tab filled with its label, the others an icon with a name",
-    tabs, parseFloat(tabs.radius) >= tabs.height / 2 - 1 && cur && cur.bg === IVORY && cur.label &&
-      tabs.items.filter((i) => !i.current).every((i) => !i.label && i.name.length > 2));
-  await phone.locator(".tabbar").getByRole("button", { name: "Compétitions" }).click();
-  await phone.waitForTimeout(400);
-  const sheet = await phone.evaluate(() => {
-    const s = document.querySelector(".nav-sheet");
-    if (!s) return null;
-    const label = (e) => (e.querySelector(":scope > span:last-child") || e).innerText.trim(); return { radius: getComputedStyle(s).borderTopLeftRadius, entries: [...s.querySelectorAll(".nav-menu-item")].map(label), leagues: [...s.querySelectorAll(".nav-league")].map((l) => ({ name: label(l), logo: Boolean(l.querySelector("img, .crest")) })) };
-  });
-  await phone.screenshot({ path: join(out, "telephone-competitions.png") });
-  check("N11b", "phone: Compétitions opens a 22 px sheet with the two pages and the six league tiles", sheet,
-    sheet && sheet.radius === "22px" && ["Toutes les compétitions", "Archives"].every((n) => sheet.entries.includes(n)) && sheet.leagues.length === 6 && sheet.leagues.every((l) => l.logo));
+  // N11 (the floating pill whose sections opened in a sheet) is superseded by the phone's app shell of
+  // GH #422: its glass tab bar, segments and top bar are checked by mobile-app-shell.e2e.mjs (M1–M14).
   check("N12b", "393 px: no sideways scroll", tabs.sideways, tabs.sideways <= 0);
   await phone.context().close();
 

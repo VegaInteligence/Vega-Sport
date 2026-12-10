@@ -169,7 +169,8 @@ test("cold public read scenarios cover the club panels and cross-family reads", 
 });
 
 const EXPECTED = {
-  id: "t_v0008011", season, matches: 3, pointsThen: 4, points: 9, gained: 5, minute: 63,
+  id: "t_v0008011", season, framing: "descriptive_non_causal",
+  matches: 3, pointsThen: 4, points: 9, gained: 5, minute: 63,
   leading: { matches: 1, pointsThen: 3, points: 3 }, level: { matches: 1, pointsThen: 1, points: 3 },
   behind: { matches: 1, pointsThen: 0, points: 3 },
   substitutes: [
@@ -196,7 +197,7 @@ async function plansFromRequests(stage) {
       playerResults[family] = { data, pagination };
     }
     const selected = answer.statements.filter(({ sql }) => sqlOfInterest.test(sql));
-    assert.equal(selected.length, family === "substitutions" ? 2 : 1, family + " plan statements captured");
+    assert.equal(selected.length, 1, family + " plan statements captured");
     plans[family] = [];
     for (const statement of selected) {
       const result = { ...statement };

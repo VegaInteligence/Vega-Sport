@@ -1,3 +1,5 @@
+import { activeLocale } from "../i18n/engine.js";
+
 // Only fields explicitly named as such in an internal player payload are used.
 // A country code or national team is not evidence of citizenship.
 export function playerBio(profile) {
@@ -44,15 +46,15 @@ export function ageOn(birth, today = new Date()) {
   return age;
 }
 
-export function marketValueLabel(euros) {
+export function marketValueLabel(euros, locale = activeLocale()) {
   if (typeof euros !== "number" || !Number.isFinite(euros) || euros < 0)
     return null;
-  if (euros < 1e3) return `${euros.toLocaleString("fr-FR")} €`;
+  if (euros < 1e3) return `${euros.toLocaleString(locale)} €`;
   if (euros >= 1e6) {
     const millions = euros / 1e6;
-    return `${millions.toLocaleString("fr-FR", { maximumFractionDigits: millions < 10 ? 1 : 0 })} M€`;
+    return `${millions.toLocaleString(locale, { maximumFractionDigits: millions < 10 ? 1 : 0 })} M€`;
   }
-  return `${Math.round(euros / 1e3).toLocaleString("fr-FR")} k€`;
+  return `${Math.round(euros / 1e3).toLocaleString(locale)} k€`;
 }
 
 export function playerContractFact(record) {
@@ -117,7 +119,7 @@ export function playerFacts(record, today = new Date()) {
     },
     height && {
       label: "Taille",
-      value: `${(height / 100).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} m`,
+      value: `${(height / 100).toLocaleString(activeLocale(), { minimumFractionDigits: 2 })} m`,
     },
     foot && { label: "Pied fort", value: foot },
     text(record.nationality) && {

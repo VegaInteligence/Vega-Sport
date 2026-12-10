@@ -1,7 +1,46 @@
 import { pages } from "../../../shared/pages.js";
 import { accountsOn } from "./account-switch.js";
 
-const routePath = (pathname) => (pathname || "/").replace(/\/$/, "") || "/";
+/** Strips internal `/loc/<lang>` proxy rewrite prefixes back to the canonical public pathname. */
+export function publicPathname(pathname) {
+  let clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  const locMatch = /^\/loc\/[a-z]{2}(\/.*)?$/.exec(clean);
+  if (locMatch) {
+    clean = locMatch[1] || "/";
+    if (clean === "/home-dynamic" || clean === "/home-shell" || clean.startsWith("/home/")) return "/";
+    const entityMatch = /^(\/(?:joueurs|clubs|matchs))\/(?:e\/[^/]+|d|s)$/.exec(clean);
+    if (entityMatch) return entityMatch[1];
+  }
+  return clean;
+}
+/** Extracts `{ id, season }` from an internal `/loc/<lang>/{joueurs,clubs,matchs}/e/<id>[~<season>]` segment. */
+export function routeEntitySegment(pathname) {
+  const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  const match = /^\/loc\/[a-z]{2}\/(?:joueurs|clubs|matchs)\/e\/([^/]+)$/.exec(clean);
+  if (!match) return null;
+  let decoded = match[1];
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {}
+  const [id = "", rawSeason = ""] = decoded.split("~");
+  const season = /^\d{4}-\d{4}$/.test(rawSeason) ? rawSeason.replace("-", "/") : "";
+  return id ? { id, season } : null;
+}
+/** Extracts `{ focus, season }` from an internal `/loc/<lang>/home/<country>[~<focus>~<season>]` segment. */
+export function routeHomeSegment(pathname) {
+  const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  const match = /^\/loc\/[a-z]{2}\/home\/([^/]+)$/.exec(clean);
+  if (!match) return null;
+  let decoded = match[1];
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {}
+  const [, rawFocus = "", rawSeason = ""] = decoded.split("~");
+  const focus = rawFocus === "europe" || rawFocus === "all" ? rawFocus : "";
+  const season = /^\d{4}-\d{4}$/.test(rawSeason) ? rawSeason.replace("-", "/") : "";
+  return { focus, season };
+}
+const routePath = (pathname) => publicPathname(pathname);
 const pageRoutes = new Set([
   ...pages.map((page) => routePath(page.path)),
   "/joueurs/matchs",
@@ -17,13 +56,15 @@ export function routeExists(pathname) {
 }
 const ACCOUNT_ROUTES = new Set(["/connexion", "/compte"]);
 /**
- * Static pages: the legal texts (src/views/LegalPage.jsx). They render outside the data providers,
- * so the server's HTML carries the whole page and nothing waits for the API or the account switch.
+ * Static pages: the legal texts (src/views/LegalPage.jsx) and the Wiki (src/views/WikiPage.jsx).
+ * They render outside the data providers, so the server's HTML carries the whole page and nothing
+ * waits for the API or the account switch.
  */
 export const STATIC_PAGES = new Set([
   "/confidentialite",
   "/conditions-utilisation",
   "/conditions-generales-de-vente",
+  "/wiki",
 ]);
 
 /** Pages with their own readers must not download a season before mounting. */

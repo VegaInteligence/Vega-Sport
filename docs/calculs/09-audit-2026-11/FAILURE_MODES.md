@@ -2298,6 +2298,47 @@ the public report handler. The recorded football witness is replayed with the ca
 grades as inputs. The database fixture also models a new publication within the same
 tenth. Changes to the match tabs, images and share text are outside this transport step.
 
+### Display of the whole-number match grade
+
+| Situation | Expected |
+|---|---|
+| The match family supplies 36.4741562650442, then the ranking supplies 36.5 and the same exact value | The compositions and player table show 36 throughout, with the same ranking order |
+| The raw and display match families serve different observations before the ranking | The pitch and table read the same display family. A deployment without that family can still use the raw family |
+| An older ranking supplies just 36.5 while the same player's match family still supplies 36.4741562650442 | Use the match family's value if it rounds to the same tenth |
+| The exact field is invalid and the match family has no compatible value | Display the ranking's historical value |
+| The ranking has a measured zero or a missing grade | Zero remains visible. Precision alone adds no visible grade |
+| The match report displays a row with an exact grade | Use the same exact value in technical rows, image cards and the share text. Ranking, JSON and selection keep their existing contract |
+
+Replay Orenburg–CSKA with the ranking delayed in Chromium at desktop and iPhone
+sizes. Check the technical report based on the public report handler as well. A separate
+ranking value in the browser fixture confirms the response has reached the screen
+before checking the reference row. A synthetic score at the rounding boundary
+covers the match summary and shared report.
+
+The published tenth still drives sorting and selection. Two players tied at the
+tenth can display different whole numbers. The note's colour uses the same value
+as its label and the existing colour thresholds. The player report's season
+history and the Team of the Round use separate data paths in the coverage audit.
+
+### Raw match-player stats validator (VI-27)
+
+A grade recalculation can change the raw player stats response without changing
+the match revision. Exercise the public GET and HEAD routes on PostgreSQL after
+committing a grade change. Keep the fixture revision constant throughout.
+
+| Situation | Expected |
+|---|---|
+| A conditional GET holds the tag of an older grade and the match revision is identical | 200 with the new precise grade and its current tag |
+| A conditional HEAD holds the tag of an older grade | 200 with the current tag and no body |
+| The client already holds the tag of the unchanged response | GET and HEAD return 304 with the same tag and freshness as the 200 |
+| A client holds the former tag derived from the match revision | 200 with the current tag on the first revalidation |
+| The raw stats family is missing | 404 even with a conditional request |
+
+The response keeps its original statistics and shape. This checks revalidation
+when a cache contacts the API. The existing freshness duration still applies.
+The shared data versions are per source table. A write for another match can
+require a fresh response at its next revalidation, as for the display family.
+
 ## 33. Transfermarkt refreshes keep what was accepted (VI-31, written before the tests)
 
 Batch of [VI-31](https://linear.app/vegainteligence/issue/VI-31), 18 Nov 2026, baseline `1b28961a88`
@@ -6466,3 +6507,285 @@ Codex's second review (on f856ef3, two findings, both real, red before and green
 - **The addresses**: `day=YYYY-MM-DD` the chosen day; without it, today when today is in the season, else the season's nearest end (`chunks[].meta.startDate`/`endDate`). The former ones still open: `week=` (its Monday's week: today if in it, else its first day with matches), `tab=upcoming` / `tab=results` (the same thread), `tab=saved` (Mes matchs), `/calendrier` (redirects as before), `league=`, `q=`, `season=`, `focus=`. A match's link carries `from=calendar&day=`; the match page's way back says « Calendrier » and opens that day (before, « Matchs à venir » or « Résultats »).
 - Unchanged: a match's page (`?id=`), the archived World Cup match (`cdm`), the saved matches' list itself, the API (no Deploy), the home's preview of the week, a storage without paged fixtures (local files: the former lists).
 - Tests: `tests/e2e/calendar.e2e.mjs` K1 to K16 and X1 against the double `tests/e2e/support/calendar-api.mjs` (made-up matches, the clock at Friday 27 Nov 2026, 20 h 40 Paris); `tests/e2e/publication-changed.e2e.mjs` M0 to M4, U1, U2 rewritten for the week's pages; `tests/route-skeleton.test.mjs` (the calendar flagged).
+
+## 89. The forecasts kept once published, and their evaluator (the user, 27 Nov 2026, « Regarde les modèles en cours qu'est ce qu'on pourrait améliorer ? », then « Outils de mesure »; written before the tests)
+
+- **What was there.** `forecast.refresh` empties `agg.match_forecasts` of the season and writes the matches still to play: once a match is played, nothing says what Vega had published for it. Only the forecast read again with the confirmed line-ups is kept (`agg.match_lineup_forecasts`, 091). The verifications of `06-accueil-et-matchs/03-pronostics-et-projections.md` were computed outside the repository and cannot be rerun; that note said no comparison with the bookmakers' closing prices had been made. The xG is the only model with an evaluator (`backend/tools/evaluate_xg.py`).
+- **Measured before, read-only (27 Nov 2026).** The public API's kick-off point of each played match (`/api/forecasts/live`, the Elo-only forecast with the coefficients in service) against football-data.co.uk's closing average, 3,081 matches of seven first divisions, 2025/26 and 2026/27 to 22 November: three-outcome log loss 0.9801 against 0.9631 (+0.0170, bootstrap 95 % [+0.0105; +0.0237]); draws 23.1 % forecast, 24.9 % played, and 25.6 % against 30.5 % where the market gives 27 % or more; over 2.5 goals 0.6827 against 0.6663 (base rate 0.6878). Sixty-one of those matches started from the line-up forecast (89.2-f); without them, through the tool (28 Nov): 3,027 matches, 0.9790 against 0.9622 (+0.0169 [+0.0109; +0.0242]).
+
+### 89.1 The log (`agg.match_forecast_log`, migration 194, `forecast.refresh`)
+
+One row per match: the last forecast written **before its kick-off**, with what rebuilds its score grid (both expected goals, ρ), both strengths, both forms, the model's version, when it was first and last written, and the kick-off it was written for. The line-up forecast stays in its own table; the log is the forecast before the line-ups.
+
+- **89.1-a A match under way that the base still calls « to play »** (the score is first read 105 minutes after the kick-off): the pass forecasts it again, with the day's other results and a refit in it. Expected: the log does not take that forecast. A row is written only when the match's kick-off (`kickoff_at`, else its day at 00:00 UTC) is later than the write's `now()`; a match with a day and no hour is therefore last written the day before.
+- **89.1-b A match further ahead than the form's horizon** (`FORM_HORIZON`, 14 days): not written. Its forecast reads no form and is not the one read before the match; writing it would rewrite the whole season's rows at every pass.
+- **89.1-c A second pass**: still one row per match; `first_computed_at` unchanged, the values and `computed_at` replaced.
+- **89.1-d A pass without a model** (fewer than `MIN_FIT` matches): `agg.match_forecasts` is emptied as before; the log is untouched.
+- **89.1-e A match played**: its row is never written again (it is no longer « to play ») and never deleted by a pass.
+- **89.1-f A match postponed after its row was written**: the row stays, with the kick-off it was written for (`kickoff_at`), until the match is within the horizon again and written again. The evaluator's export leaves out, and counts as `stale`, a row written more than 15 days before the match was played, or not before it.
+- **89.1-g A match deleted** (a copy removed, a merge): its row goes with it (`ON DELETE CASCADE`); nothing is left to judge.
+- **89.1-h The read** `api.match_forecast_log` gives the row under the match's public id, to the read role; no route serves it yet and no page changes.
+- **89.1-i The migration** is additive (a table, a view, their grants): `-- vega:online`, no service stopped.
+- **89.1-j A match its source withdraws** (`snapshot._guard_dependents`): every table naming a match holds the withdrawal unless listed (`ops.archive_match_dependents` finds every `match_id` column). The kept forecast is the ordinary forecast, kept: listed in `snapshot.LAPSING`, it holds nothing and goes with the match. Without it, every match once forecast, and every competition is, would be held. The archives' reviewed copies (`archives.RELEASED_ON_REMOVAL`) are not concerned: an archived edition is never forecast. Found by the independent review (Opus) before the first commit.
+- **89.1-k Nothing in the log's writing can stop the pass.** Its only constraint, `computed_at < kickoff_at`, is what the statement itself selects on. No constraint orders `first_computed_at` and `computed_at`: a clock stepping back, or two passes of a season overlapping, must not cost the season its forecasts.
+- **89.1-l The horizon is the pass's own**: the bound is the `now` its forecasts read the form with, plus `FORM_HORIZON`, so a row never keeps a forecast made without the form for want of a few minutes; the kick-off test is the clock at the writing.
+
+### 89.2 The evaluator (`backend/tools/evaluate_forecast.py`)
+
+One input schema, `vega-forecast-evaluation-input/1`: matches with their result, a forecast (three chances, optionally both expected goals and ρ), optionally the market's three chances and its chance of more than 2.5 goals, and a provenance that says what the forecast is: `log` (what was published), `kickoff-point` (rebuilt from the strengths before the match with today's coefficients: no form, and coefficients fitted on a base that holds the matches judged), `backtest` (fitted strictly before a cutoff) or `synthetic`. One report: canonical JSON, the same input giving the same bytes, its sha256 inside.
+
+- **89.2-a An input that breaks the schema** is rejected: exit 2, a message naming the reason (`schema`, `date`, `duplicate`, `probability`, `score`, `partition`), no report written. `probability`: a chance outside ]0, 1[ or three chances more than 0.01 away from 1 (the API rounds to four decimals: within that, they are divided by their sum). `partition`: no match to judge.
+- **89.2-b The market is optional, match by match.** Every comparison with the market reads only the matches that have both, and says how many. A report without any market has no market section: never a zero, never the forecast compared with itself.
+- **89.2-c A bookmakers' file** (football-data.co.uk's columns): a price of 1 or less, or an incomplete triple, is no price; the margin is taken out by dividing each inverse by their sum. A row names a match by the archive reader's own rule (`footballdata.pair`, per division): a name stands for the team found on its side, among the matches of the same score a day apart at most, in at least three of its rows and half of them; a row then names the one match between its two teams within three days; two such matches, or a match named by two rows: no link for either. No list of spellings is kept. Rows read, linked, unlinked and priced are counted in the provenance.
+- **89.2-d The interval** of a difference is a bootstrap over matches from a fixed seed: the same input gives the same interval.
+- **89.2-e Over 2.5 goals** is judged only on matches whose forecast carries both expected goals; the grid is `forecast.score_grid`, never a second implementation.
+- **89.2-f Reading the public API** (`from-api`): the played matches of the leagues asked, then each one's kick-off point. A match without a kick-off point (404: a played match whose goal events do not give its score has none, so the missing ones are not drawn at random) is counted `missing` and not judged. A match whose point starts from the forecast read again with the confirmed line-ups (`lineups` in the answer: form and elevens) is another forecast: counted `with_lineups` and not judged, so that the input is one kind of forecast. Any other failure of a read, an answer of another shape included, stops the command (exit 4) and nothing is written. A played match without a score is left out.
+- **89.2-i Prices added in several runs** (one league's files, then another's): a match the files of a run do not name keeps the price it had; the rows read, linked and unlinked add up, `priced` is the matches that have a price after the run.
+- **89.2-j A read of the base that fails** (no `VEGA_EVALUATE_DSN`, a connection refused, a query refused): exit 4, nothing written, never a traceback.
+- **89.2-g A backtest** (`backtest`): the model and the form's two coefficients are fitted on the matches strictly before the cutoff, by `forecast.fit` and `forecast.fit_form`; each side's form before a match reads only earlier matches (`forecast.with_forms`); the matches from the cutoff are judged. Fewer than `MIN_FIT` matches before the cutoff, or none after: `partition`.
+- **89.2-h A synthetic input** says nothing of real performance: its provenance says so and the report repeats it.
+
+### 89.3 Tests (written before the code)
+
+- `backend/tests/test_forecast_evaluation.py`, without a database: E1 a synthetic input gives the same report bytes twice, with a valid sha256; E2 a forecast that is the truth beats a blurred one and the interval says so; E3 each rejection of 89.2-a, exit 2, no report; E4 the market section only where there is a market (89.2-b); E5 the bookmakers' file (89.2-c, 89.2-i): margin, incomplete triple, two candidates, a match named twice, a second run; E6 over 2.5 goals only with expected goals (89.2-e); E7 the API export against a stand-in reader: pages followed, a 404 counted missing, a line-up start counted apart, a failing or misshapen answer stops (89.2-f); E8 the backtest's partition, its rejections, and no result from the cutoff on in an earlier match's forecast (89.2-g); E9 the log's export leaves out and counts the stale rows (89.1-f); E10 the restore's review lists the table; E11 a read of the base that fails is exit 4 (89.2-j).
+- `backend/tests/test_models.py` (database, CI): `test_zzzz_the_forecasts_published_are_kept` for 89.1-a to 89.1-h. `backend/tests/test_snapshot_roles.py` (database, CI): 35p and 35r with a kept forecast on the fixture (89.1-f, 89.1-j).
+- `backend/tests/test_deploy_migrations.py` and `test_calculator.py`: 194 listed, one more read.
+- End to end, on real data: the public API and football-data.co.uk's files of 27 Nov 2026 through `from-api`, `add-odds` and `report`: the first run gave the figures measured above (0.980120 against 0.963097 on 3,081), the run after the review's corrections those without the line-up starts. Evidence: `~/Agents/scratch/vega-models-20261127/e2e-20261128/EVIDENCE.md`.
+
+## 90. Header account pill width, shot-map pitch bounds, player-of-the-week link and « Favoris » tabs (hugo, 1 Dec 2026; GitHub #332, VI-186; Phase A written before the tests)
+
+- **What was there.**
+  1. `.account-entry` fixed `width: 124px` at `>= 1024 px` so the header box stayed constant across states, leaving excess empty space around « Mon compte » (and failing to adapt across 8 languages).
+  2. `shotMapPoints` (`src/services/home-insights.js`) and `ShotPitch` (`src/components/MatchShotMap.jsx`) plotted raw provider coordinates without clamping to the `105 × 68 m` pitch; a slight coordinate overflow (e.g. `y = 72.2` flipped to `-4.2` on `m_36394c`) placed a shot circle outside the pitch over the caption.
+  3. `PlayerOfTheWeek` (`src/components/HomePlayers.jsx`) rendered `.home-potw-id` as a `<button>` calling `f.setPlayer(p.id)` (opening the match performance modal) instead of linking to the player's page `/joueurs/?id=<playerId>`.
+  4. The saved-entity tabs were inconsistently named « Mes clubs », « Mes listes » and « Mes sélections · N » instead of « Favoris » (and « Favoris · N »), and `ResearchLists` repeated `t("players.myLists")` as a Card title right below the tab.
+
+### 90.1 Failure modes and expected outcomes
+
+- **P1 (Header account pill width, 1440 px & responsive rounds).** From `1024 px` up, `.topbar .account-entry-in`, `.account-entry-out` and `.account-entry-pending` use `width: auto; padding: 0 14px` (40 px tall, 999 px radius), so the pill's width equals its label width + horizontal padding + border (±2 px), well below 124 px for « Se connecter » and « Mon compte ». While the session is pending (`.account-entry-pending`), the signed-out label is rendered with `visibility: hidden` so the pending box holds the signed-out width (`O6`, <= 0.5 px shift). Under `1024 px`, the existing rounds are untouched (`40 × 40 px` at 641–1023 px, `44 × 44 px` under 641 px). Signed-in is unverified in the default public-API harness when the dedicated PG16 auth stand-in is absent and must be recorded as such.
+- **P2 (Shot-map pitch clamping).** `onPitch(x, y)` clamps `x` to `[0, 105]` and `y` to `[0, 68]` after any home-side mirror in both `shotMapPoints` (including `end` coordinates) and `MatchShotMap` `ShotPitch`. Every plotted shot circle centre lies within the pitch rectangle (clamping the centre rather than insetting by the radius so a clamped shot sits on the touchline like any genuine edge shot without distorting in-bounds near-line shots); no shot is dropped and shot counts / xG totals are unchanged.
+- **P3 (Player of the week opens player page).** `.home-potw-id` renders as `<Link href={f.href("/joueurs/", { id: p.playerId, q: "" })} prefetch={false}>` (no underline, same layout; falls back to `<button>` only when `p.playerId` is absent). Clicking it navigates to `/joueurs/` with `id=<playerId>` and opens no modal.
+- **P4 (« Favoris » tabs across 8 languages, no duplicate Card title).** In all 8 message files (`fr`, `en`, `es`, `de`, `it`, `nl`, `pt`, `ru`), `clubs.myClubs` and `players.myLists` match that language's `research.favorites`, and `nations.myTeams` is `<research.favorites> · {count}`. `ResearchLists` renders its `<Card>` without `title`. On `/clubs`, `/joueurs` and `/nations`, the tab reads « Favoris » / « Favoris · N » in French (no « Mes clubs », « Mes listes », « Mes sélections ») and « Favourites » / « Favourites · N » in English.
+- **X1 (No page errors).** Zero uncaught page errors across every checked route and viewport.
+
+### 90.2 Tests (written before the code)
+
+- Unit: `tests/home-insights.test.mjs` — `onPitch` and `shotMapPoints` clamp out-of-pitch home shot `(87, 72.2)` to `(18, 0)` (and `end` points), leave in-bounds shots untouched, and preserve shot count and xG.
+- E2E: `tests/e2e/ui-polish.e2e.mjs` — P1, P2, P3, P4, X1 against `next start` built with `NEXT_PUBLIC_VEGA_ACCOUNTS=1`; updated assertions in `tests/e2e/header.e2e.mjs` (H2b), `tests/e2e/accounts/accounts.e2e.mjs` (S10), `tests/e2e/players-tabs.e2e.mjs` (T1), `tests/e2e/nation-page.e2e.mjs` (S2) and `tests/e2e/i18n.e2e.mjs`.
+
+### 90.3 Phase B — Home Variant A, Favoris editorial view and unified controls (hugo, 1 Dec 2026; approved mockup `ui-homogeneity-mockup.html`, GitHub #332, VI-186; written before the tests)
+
+- **Approved direction.** (1) Home « Vos joueurs cette semaine » and « Ils ont aussi brillé » adopt **Variant A**: full-width `article.card` hairline cards inside `.home-bento` with internal `<Kicker>` headers, 2-column rows on desktop, 32 px avatars, direct `<Link>` rows to `/joueurs/?id=<playerId>`, subtle pill grade badges (`999 px`), and 5-row phone fold (`40 px` pill). (2) Favoris (`ResearchLists`) follows the `Vue d'ensemble` editorial hairline surface (`border-top: 1px solid var(--border-strong)`, no box fill, kicker + 2-column rows with `Media` size 32 and round 32 px remove button) while keeping multiple lists as pills (`aria-pressed` + counts) + inline pill list creation + quiet delete pill, and empty state with a filled CTA pill; `.matches-view-switch` becomes a 40 px pill track. (3) Native `<select>` elements are replaced by `SelectPill` (built on `SettingsPicker`, 22 px borderless panel, built-in accent-insensitive filter for > 8 options, phone bottom sheet), search inputs use `home-settings-search` (and `.filter-input-wrap` fallback becomes a borderless pill), and base `.segmented-control`, `.match-view-tabs`, `.research-tabs` become 999 px pill tracks with ivory `#f4f1ea` active state. Files actively owned by i18n Lot B3b-3 (`PlayerAdvancedStats.jsx`, `PlayerScoutOverview.jsx`) are deferred until B3b-3 merges.
+- **Failure modes & expected outcomes (`tests/e2e/ui-homogeneity.e2e.mjs`):**
+  - **H1 (1440 px):** Both home sections render `<article class="card …">` with transparent background, `0 px` radius, `1 px` top border, internal `.home-kicker`, zero `.home-list-card`, 2 columns, `<a>` rows pointing to `/joueurs` with `id=`, and `999 px` grade pills.
+  - **H2 (390 px):** 1 column, 5 visible rows before clicking the `40 px` fold pill, all rows visible after.
+  - **F1 (`/clubs?clubsView=saved`):** 0 `<select>` in `main`; `.matches-view-switch` is a `999 px` pill track with `rgb(244, 241, 234)` active pill; list pills carry `aria-pressed` and counts; switching list updates rows; creating a new list via `+` inline pill selects it and persists to `statarena.research.v1`; rows render `Media` + link to `/clubs` with `id=`; remove button removes the entry in DOM and `localStorage`; hairline card with `.favorites-kicker`.
+  - **F2 (`/joueurs?playersView=lists`):** Same Favoris checks for players.
+  - **F3 (Empty list):** Empty message + filled ivory CTA pill link (`Explorer` / `Performances`).
+  - **C1:** Zero visible/attached `main select` across `/`, `/clubs?clubsView=explore`, `/joueurs`, `/nations`, `/competitions`, `/matchs?id=<featured>`, `/matchs`, `/archives`, `/power-ranking`, `/clubs?id=t_41iFW3`.
+  - **C2:** Every visible `main input[type="search"]` sits inside a borderless `999 px` pill container with transparent input background.
+  - **C3:** Every visible `.segmented-control`, `.matches-view-switch`, `.match-view-tabs`, `.research-tabs` has `999 px` radius and active item background `rgb(244, 241, 234)`.
+  - **C4:** Clubs « Pays » `SelectPill` opens a `22 px` borderless `<dialog>` with a search filter; picking « France » updates the trigger text and club count.
+  - **C5:** Competition page round `SelectPill` (`#matchday-choice`) opens its panel and switching option updates the displayed round.
+  - **X1:** Zero page errors.
+- **Pre-implementation test updates:** `tests/home-players-render.test.mjs`, `tests/e2e/home-buttons.e2e.mjs` (`H12` via `.home-finishing`, `H16`/`H17` hairline card), `tests/e2e/competition-page.e2e.mjs` (`#matchday-choice` `SelectPill`), `tests/e2e/league-race.e2e.mjs` (`E1` `SeasonSelect` dialog).
+
+## 91. The season projection: each match once, draws of its own for each match, the forecast's law (audit items 5 and 6, [#217](https://github.com/VegaInteligence/Vega-Sport/issues/217); 25 Nov 2026, written before the tests)
+
+Items 5 and 6 of the audit (`SOURCE_AUDIT.md` §5–6, handed off to VI-19 in §1) are still on main `de4d5cd32e`, and a
+third defect was measured on 25 Nov 2026. `backend/vega/forecast.py`:
+
+- **Matches leave the replayed season.** `league_state` keeps a `finished` match with its score and a `not_started`
+  one (or any match of an open round, `held`). Once its round is closed, a `postponed`, `suspended` or `in_play`
+  match, and a `finished` or `awarded` one without a score, is neither a result nor a match to play; an `awarded`
+  match with its score gives no point. `simulate` leaves out, silently, a fixture of a club without a strength.
+- **The published shares move for nothing.** One generator, seeded by the edition, gives every draw in turn, and a
+  score's draw (Knuth) takes a number of them that depends on the score. Any change of an input shifts every later
+  draw. Measured on a made-up league of 20 clubs at mid-season, 1 000 replays, 30 seeds: one Elo point more for the
+  last club moves the leader's title share by −2.9 to +2.9 points, the 16th's share of the last three places by −5.4
+  to +4.4 (the change's own effect, read on 2 × 200 000 replays, is below 0.3 point).
+- **A replayed match does not follow its forecast's law.** `forecast()` reads the score grid corrected by `rho`
+  (`score_grid`); the replays draw two independent Poisson counts and never read `rho`.
+
+Not read: how many matches of the production base each rule concerns (no base access from this session). The audit
+counts 46 pairs of one `finished` and one `postponed` row of the same match (§43.3).
+
+### 91.1 Rules
+
+- **Each regular match of a projected league is exactly one of four** (`league_ledger` gives the counts by edition):
+  - *played*: `finished` or `awarded`, both scores known, not in `held`. An `awarded` match counts with its score.
+  - *to play*: `not_started`; a result in `held` (as today); and an **unsettled** row — any other status
+    (`postponed`, `suspended`, `in_play`, none) or a `finished`/`awarded` row without a score — unless it is a
+    superseded copy.
+  - *superseded*: an unsettled row of an edition where another row with the same home club and the same away club
+    is played or to play (the source kept the old row when it wrote the match again under another id). Two unsettled
+    rows of the same home and away clubs with no other row: one is to play, the other superseded.
+  - *canceled*: `canceled`, in `held` or not. Never a result, never to play.
+  - A league phase adds a fifth, *outside*: a match beyond a club's eighth (unchanged rule, §« A league phase holds
+    eight matches a club »).
+- **Limit, kept as today.** Where two clubs meet more than once on the same ground in one edition, a postponed
+  meeting is superseded as soon as the other meeting is listed: it stays out, as on main. No rule tells the two apart
+  without the edition's format. Two `finished` rows of one match (§43.3) still count twice: their reviewed correction
+  is specified there, not here.
+- **No projection on a missing strength.** `simulate` and `simulate_cup` raise `ValueError`, naming the clubs, when a
+  club of a fixture has no strength. `refresh` does not project a league one of whose clubs still to play has none
+  (the rule a cup already has); the other leagues are projected.
+- **Draws of its own for each club and each fixture.** A club's generator (seed, club) gives its strength shift and
+  its tie-break of each replay; a fixture's generator (seed, home, away, the number of later fixtures of the same
+  home and away clubs in the list) gives the two probabilities its score is read at. A league and the league phase
+  of a UEFA cup are replayed so; a cup's bracket, a knockout cup and the Nations League keep one generator.
+- **The forecast's law.** A whole match replayed anywhere (league, league phase, brackets, Nations League) is drawn
+  from `score_grid(lh, la, rho)`: the home goals at the first probability in the grid's home marginal, the away goals
+  at the second in the grid's law given them. Goals stop at `MAX_GOALS` as in the grid. Extra time (a third of a
+  match) stays two independent Poisson counts: the correction is fitted on scores after ninety minutes.
+- **Unchanged:** `SIMULATIONS` (1 000), `STRENGTH_SPREAD` (90), the open-round rule (audit item 7), the tables'
+  shape (no migration). `MODEL_VERSION` becomes `forecast-v3`: the published projections change law.
+
+### 91.2 Failure modes and expected outcomes
+
+Pure functions, no base: `backend/tests/test_forecast.py`. Tolerances are fixed here, before the tests. « 4 SE » is
+four standard errors of the simulated frequency or mean at the stated number of replays. 91r–91s run on the models'
+disposable base (`test_models.py`). The 2 December integration run verified both cases locally on PostgreSQL 18.6.
+
+| # | Situation | Expected | On main `de4d5cd32e` (run before the code: `evidence/projection-lot-1/red-before-the-code.txt`) |
+|---|---|---|---|
+| 91a | One edition of 12 clubs holding, beside finished results: an `awarded` 3–0; an `awarded` row without a score; a `postponed` row alone; a `postponed` row whose match is also `finished`; a `postponed` row whose match is also `not_started`; a `suspended` row; an `in_play` row; a `finished` row without a score; two `postponed` rows of one match; a `canceled` row with a score | the awarded 3–0 in the table (3 points, 3 goals); the rows alone to play, once each; the copies superseded; the canceled row nowhere; the ledger's five counts sum to the edition's regular rows | red: the awarded match's clubs are not in the table (`KeyError: 7`), every unsettled row is lost; no ledger (NC) |
+| 91b | `held`: a finished match, an awarded 3–0, a canceled match, a postponed match alone | the first two to play, the canceled one canceled, the postponed one to play | red: the canceled match is to play |
+| 91c | A pairing met twice on the same ground: one meeting `postponed`, the other `not_started` | one match to play, one superseded (the limit, kept) | green for the fixtures (the postponed row is lost); no ledger (NC) |
+| 91d | A knockout round's rows and an international edition's | in no table, no ledger | no ledger (NC); the tables already leave them out |
+| 91e | A league phase: a club with seven played, one `postponed` alone and two `not_started` | the postponed match is its eighth; the two others outside | red: the postponed match lost, a ninth match replayed |
+| 91f | `simulate`, one fixture, one of its clubs without a strength | `ValueError` naming the club | red: both clubs projected at 0 point |
+| 91g | `simulate_cup`, the same | `ValueError` | red: the fixture left out |
+| 91h | A pairing listed twice; the earlier one then played | each fixture a key of its own; the later one keeps its key | NC |
+| 91i | The same inputs and seed twice | the same projection | green (BC) |
+| 91j | The fixtures in another order | the same projection, exactly | red: other draws |
+| 91k | A 20-club league at mid-season, 1 000 replays, seeds 0–4: the last club gains one Elo point | every other club's title share and last-three share move by at most 0.005 | red: 0.022 at seed 0 (up to 0.054 on the measure's league) |
+| 91l | The same league: a fixture between the 10th and the 11th is played 1–1 | the shares of the 18 other clubs move by at most 0.01 (the two clubs' strength spread shrinks: a real, small effect) | red: 0.038 at seed 0 |
+| 91m | 200 000 scores drawn at (1.3, 1.3, −0.2), (1.6, 1.1, −0.03), (2.4, 0.7, 0.1), (6, 0.5, −0.2: a correction below zero, held at zero) and (9, 0.3, 0: goals beyond `MAX_GOALS`) | home win, draw, away win, the four lowest scores and 2–1 each within 4 SE of `score_grid`; 0–1 never drawn in the fourth case; no score above `MAX_GOALS` | NC (no such function) |
+| 91n | `simulate`, two level clubs, one fixture, rates 1.3 and 1.3, `rho` −0.2 then −0.03, no spread, 200 000 replays | each club's mean points within 4 SE of the forecast's (3 × win + draw) | red at −0.2 (0.025 point off, the tolerance is 0.012); green at −0.03 (the gap is below the tolerance: 91m reads it) |
+| 91o | The same fixture and seed, `rho` −0.2 and 0 | two different projections; fewer points in all with −0.2 (more draws) | red: the same replays |
+| 91p | A bracket's match (`_knockout_play`): 100 000 whole matches on neutral ground, then 100 000 extra times | whole match: the draw's frequency within 4 SE of the forecast's; extra time: within 4 SE of two independent Poisson counts of a third of the rates | red for the whole match at `rho` −0.2 |
+| 91q | `simulate_cup`, 36 clubs, a league phase to play: one club gains one Elo point | every other club's share of the first eight moves by at most 0.005 | red: 0.011 at seed 5 |
+| 91r | Models' base, a league edition of 8 rated clubs: four finished 1–0, an awarded 3–0, a postponed match alone, a postponed copy of a finished match, a canceled match, a match to play; `refresh` | 8 rows; the awarded winner has its 3 points and 2 matches played; the clubs of the postponed match alone and of the match to play are projected above their points; the four others exactly at their points | red: the awarded match and the postponed one lost |
+| 91s | The same base, another league edition one of whose clubs still to play has no Elo; `refresh` | no projection row for that edition; 91r's edition still projected | red: 8 rows |
+
+### 91.3 After the code (25 Nov 2026)
+
+- `test_forecast.py`: the 16 tests of §91.2 red before the code, 41 of 41 green after it (`evidence/projection-lot-1/`,
+  `red-before-the-code.txt` and `green-after-the-code.txt`). The whole backend suite: 643 tests, the same 50 import
+  errors as main (no `psycopg` in this session), 273 skipped for want of a base (main: 626, 50 and 272).
+- **91r and 91s run in CI only** (`test_models.py`, the models' disposable base; no PostgreSQL in this session).
+  First run, on `c1e5ef4b3c` (Actions run 45652001852, 1 080 tests): the 16 cases of `test_forecast.py` green; 91r–91s
+  stopped at their set-up, `duplicate key value violates unique constraint "teams_pkey"`, `(id)=(1)`. The case
+  inserted its club without an id, and the identity of `core.teams` does not follow the ids the seed writes: a defect
+  of the case, not of the code. The club now has its id (62020) and the set-up is inside the guarded block, so a
+  failure leaves nothing behind. None of their assertions had run at that commit. The run on the merge of main
+  `492a13618a` (45653606318, `e43cb84733`) failed on the same line, alone among 1 094 tests. Third run, on
+  `5604429fe9` (45655753883): 1 094 tests green, 91r–91s among them, with the 16 cases of `test_forecast.py` and the
+  two earlier forecast cases of the models' base.
+- Measured (`measure.py`, main then the branch): a league of 190 matches left, 1 000 replays, 0.161 s on main, 0.202 s
+  after (a quarter more, on two runs); the shares' moves of §91's opening, −0.1 to +0.3 point after.
+- The home goals of `draw_score` are a Poisson count whenever no correction is held at zero: in the rows of 0 and 1
+  home goal, what one score loses the other gains, so each row of the grid weighs its Poisson term. Only the case held at zero (91m's fourth) goes
+  through the renormalised grid (`_draw_held`).
+
+
+## Projections à 10 000 rejeux au-dessus de forecast-v3 (PR #248)
+
+| Situation | Résultat attendu |
+|---|---|
+| Le worker passe de 1 000 à 10 000 rejeux | La publication expose le nombre exécuté, et toutes les places restent normalisées |
+| Le championnat utilise les tirages vectorisés | Aux mêmes deux uniformes, mêmes scores que la référence scalaire forecast-v3, y compris les petites cases corrigées par rho et les corrections écrêtées |
+| Les uniformes arrivent près du haut de la loi | Les scores conservent le plafond de la grille |
+| Un match est ajouté ou retiré | Les tirages des autres matchs et des clubs restent attachés à leur clé |
+| Le rapport club affiche une projection | Le nombre de rejeux vient de cette projection et s'affiche dans la langue du rapport |
+| Le nombre de rejeux manque dans une ancienne réponse | Le rapport peut afficher les autres données de projection avec un nombre inconnu |
+| La projection est rejouée sur la capture Premier League et un scénario UEFA | Mesurer sur un cœur la durée avant et après. Conserver les hypothèses, le nombre de clubs et de matchs et les résultats normalisés |
+
+La correction de la loi des scores, des calendriers et de l'Elo manquant relève de
+forecast-v3. Les règles de prolongation et le réglage de dispersion sont repris
+tels qu'ils fonctionnent sur cette base.
+
+Les rejeux groupés d'un championnat lisent les générateurs de forecast-v3 (un par club, un par match, mêmes noms),
+dans l'ordre où `_replays` les lit ; numpy ne fait que les calculs. À nombre de rejeux égal, un championnat donne donc
+la projection de forecast-v3, nombre pour nombre. 91k, 91l et 91q, réglés sur les 1 000 rejeux par défaut, les
+demandent désormais explicitement : leurs seuils gardent leur sens et leurs valeurs.
+
+Tests écrits avant le code (`backend/tests/test_forecast.py`, classe `ProjectionReplays248Test`, sauf mention) :
+
+| Test | Situation | Attendu | Avant le code |
+|---|---|---|---|
+| `test_p248_default_worker_replay_count` | Le nombre par défaut | 10 000 | rouge : 1 000 |
+| `test_p248_vector_scores_follow_the_scalar_v3_law` | Tirages groupés et `draw_score` aux mêmes uniformes | Mêmes scores, corrections écrêtées et plafond compris | rouge : pas de `_draw_scores` |
+| `test_p248_a_league_s_replays_are_the_v3_replays_of_the_same_seeded_inputs` | Six clubs (un sans match restant, deux à égalité, un match joué deux fois au même endroit), ρ −0,03 puis −0,2 avec une correction écrêtée, nombre par défaut | La projection de `_replays` (forecast-v3) à 10 000 rejeux, mêmes entrées et même graine ; chaque club et chaque place somment à 1 | rouge : 1 000 rejeux par défaut |
+| `test_p248_a_match_played_elsewhere_leaves_the_other_clubs_points` | Un match joué entre deux clubs qui n'ont plus d'autre match | Les points moyens des autres clubs, exactement les mêmes | vert (garde-fou : forecast-v3 a déjà des tirages par clé) ; rouge sur un mutant à générateur unique |
+| `test_p248_another_process_gives_the_same_answer` | Deux processus, `PYTHONHASHSEED` différents | La même projection | vert (garde-fou) ; rouge sur un mutant qui nomme les générateurs par `hash()` |
+| `test_p248_numpy_is_pinned_once_beside_the_worker_s_pins` | `backend/requirements.txt` | `numpy==` une fois ; psycopg, boto3, urllib3 et pyarrow toujours épinglés | rouge : pas de numpy |
+| `test_models.py`, projection du championnat de la base | L'API publie le nombre de rejeux | 10 000 ; chaque part publiée est un nombre entier de ces rejeux, pas toutes de 1 000 | rouge : 1 000 |
+| `tests/report-data.test.mjs` | `outlook.replays` | Lu dans `projection.model.replays` ; `null` sans lui | rouge : absent |
+| `tests/report-cards.test.mjs` | Sous-titre de la carte « La fin de saison » | Ce nombre au format de la langue du rapport (« 10 000 », « 10,000 », « 10.000 ») ; « — » quand il manque, jamais « 1 000 » | rouge : « 1 000 » écrit en dur |
+| `test_p248_probable_lineups_do_not_load_numpy` | Import de `vega.probable` dans un processus neuf | NumPy reste non chargé | rouge avant l’import dans les chemins vectorisés |
+
+## 92. A forecast read everywhere as it was published (the user, 10 Dec 2026, « tu peux continuer à travailler dessus si jamais tu vois des incohérences dans les nouveaux modèles »; written before the tests)
+
+- **What was there.** Since `forecast-v3` (5 Dec, #415) and `forecast-v4` (8 Dec, #485), a club match's forecast is no longer the Elo's alone: its expected goals are the Elo's times what the Attack/Defense fit adds (`hybrid_rates`), and its score grid is drawn with that fit's ρ. `agg.forecast_models` still stores the Elo's four coefficients and the Elo fit's ρ, and every reader after `forecast.refresh` rebuilds a forecast from them:
+  - the match minute by minute (`/api/forecasts/live`, `liveProbability`): expected goals from the coefficients, the two Elo and the forms;
+  - the forecast read again with the two confirmed line-ups (`lineup.forecast_matches`): `forecast.forecast(model, …)`, the Elo alone;
+  - the score grid of a match's page (`/api/forecasts/match`) and the kept forecast (`agg.match_forecast_log.rho`, §89): the stored ρ.
+- **Measured in production, read-only (10 Dec 2026, 00 h 23 UTC, 40 matches to come of `/api/fixtures`).** The kick-off point of `/api/forecasts/live` against the forecast published for the same match: the home win differs by 3.4 points on average, by more than 5 points on 10 matches of 39, by 15.3 points at most (52.0 % published, 67.3 % at the kick-off point; expected goals 1.52–0.87 published, 2.24–0.92 there). The ρ of the two fits are both −0.03 today: the grids agree, by coincidence of the two fits. Scripts and outputs: `evidence/forecast-terms/` (`prod_live_check.py`, `prod_grid_check.py`, `hybrid_checks.py`).
+- **Decision.** A forecast is written with what it was published with, and every reader starts from that. No model changes; on a ground that is not neutral the published numbers do not move.
+- **What is left after it, computed with production's in-play model (`inplay-v3`, read-only, 10 Dec 2026, the same 39 matches).** Started from the published expected goals, the kick-off point is 0.37 point from the published home win on average, 0.43 at most (3.42 and 15.30 before): `inplay-v3` draws its points without the low-score correction. `evidence/forecast-terms/after_fix_kickoff_point.mjs`.
+
+### 92.1 The terms (`agg.match_forecast_terms`, migration 231, `forecast.refresh`)
+
+One row per forecast written: `rho`, the ρ its grid was drawn with, `home_scale`, `away_scale`, what the published expected goals are of the Elo's at the two strengths alone (1 and 1 for a forecast from the Elo alone), and `model_id`, the model of the forecast they were written with. A new table, not columns of `agg.match_forecasts`: a column added to a table in service is no online migration (guard-rail M2). The read `api.match_forecast_terms` gives the ρ under the match's key.
+
+- **92a A forecast from the Elo alone** (no Attack/Defense fit, or a club under `AD_MIN_MATCHES`): terms (the Elo fit's ρ, 1, 1); `forecast.forecast_with(model, terms, …)` gives `forecast.forecast(model, …)` to the last digit, with no bound on the expected goals.
+- **92b A hybrid forecast**: terms (the Attack/Defense fit's ρ, hybrid ÷ Elo expected goals of each side at the two strengths alone). `forecast_with` at strengths moved by a form or a line-up gives, on a ground that is not neutral, what `refresh` published before (hybrid × exp(slope × Δ)), bounded to [0.05, 6] as before.
+- **92c Neutral ground**: the same two clubs listed the other way round, each with its shift, give the same expected goals for each club (the shift was applied with the home and the away slope: 0.2 % apart for 40 points). The hybrid without a shift does not move.
+- **92d `refresh` writes one terms row per forecast**, in the forecasts' transaction; a second pass replaces them; a forecast deleted (match played, merged, withdrawn) leaves no row after the next pass; a pass without a model empties them with the forecasts.
+- **92e The kept forecast** (`agg.match_forecast_log.rho`) takes the terms' ρ; a forecast without terms (written by the previous code while the migration applies) takes the model's as before.
+- **92e′ Terms of another model than their forecast's** (a pass of the previous code after one of this code — a worker rolled back, the migration kept — writes the forecast again with a new model and leaves the terms): read by nobody. Every reader takes the terms of the forecast's own model (`model_id`), so such a forecast is read as one without terms; the next pass of this code replaces them.
+- **92f Nothing here can stop the pass**: the table has no foreign key (a match deleted between the reading and the writing is already left out by the join on `core.matches`); `rho` and the scales are finite numbers by construction (the bounds of `hybrid_rates`, Elo expected goals above 0).
+- **92g A source's withdrawal of a match** is not held by its terms (`snapshot.LAPSING`, like the forecast itself); a restore of Open Matchday reads the schema as reviewed (`REVIEWED_SCHEMAS`, `ADDED_DEPENDENCIES`). The table names a match without a foreign key: it carries 141's guard (`archive_removed_match_id`), as `agg.player_grade_exclusions` does, and a reviewed archive removal locks it like the others.
+
+### 92.2 The confirmed line-ups (`lineup.forecast_matches`)
+
+- **92h Two usual elevens** (both deviations 0) on a hybrid forecast: the forecast written is the published one without its probable-line-up shift — same expected goals as `forecast_with(model, terms, Elo + form, …)`, same ρ. Before: the Elo's alone (3.4 points on the home win in `hybrid_checks.py`'s example).
+- **92i A stronger eleven** moves the expected goals by the Elo's slope, from the hybrid: `forecast_with(model, terms, Elo + form + worth × deviation, …)`.
+- **92j A forecast without terms**: as before (the Elo's, the model's ρ). `agg.match_lineup_forecasts` and its read keep their columns.
+
+### 92.3 The reads (`/api/forecasts/live`, `/api/forecasts/match`)
+
+- **92k A match to come or under way with its forecast**: `rates` are the published expected goals (`api.match_forecasts`), the kick-off point is drawn from them, `rho` is the terms'.
+- **92l A match whose two line-ups were read**: `rates` are the line-up forecast's own expected goals (not rebuilt from the latest model's coefficients); `rho` the terms', or the kept forecast's once the forecast is gone.
+- **92m A match played, its forecast emptied by the next pass**: `rates` and `rho` are the kept forecast's (`api.match_forecast_log`, §89).
+- **92n A match with none of them** (played before the forecasts were kept, end of November 2026, or never forecast within the horizon): as before, the Elo's from the coefficients and the forms, the model's ρ.
+- **92o Expected goals that are no rates** (null, 0, not finite) are not served: the next source, then the coefficients.
+- **92p `/api/forecasts/match`**: the grid is drawn with the terms' ρ, the model's without terms; its cells add up to the published win, draw and loss whatever the two fits' ρ.
+- **92q One statement still** for the live read (GH141), with the two reads added to its declared relations (`api.match_forecast_log`, `api.match_forecast_terms`).
+
+### 92.4 Not changed here, known
+
+- The in-play model is fitted on expected goals rebuilt from the Elo's coefficients (`inplay.py`), then served on the published ones.
+- `/api/forecasts/swap` and `lineup.mjs` price a player with the Elo's coefficients: a difference between two elevens, not a forecast.
+- A cup's bracket, the domestic cups and the Nations League are replayed with the Elo alone (`_knockout_play`, `knockout_projections`, `nations_projections`), while a league and a league phase use the hybrid.
+- `/api/fixtures` gives the published win, draw and loss beside the line-up forecast's expected goals once the line-ups are read (GH #399's contract).
+- The manifest's `inplay_model.rho` is the Elo fit's, one for every match: the site's live cards read it for an in-play model older than `inplay-v3` only (`services/forecasts.js`); `inplay-v3` draws them without a rho.
+- The leagues' levels are fitted with the Elo's former dynamics (`level_pass`: fixed home advantage, no margin) and used by `club-elo-v2`: at most 3.9 Elo points on a league's level over twelve made-up worlds (two settings of the home advantage, six draws each; six leagues of sixteen clubs, five seasons).
+- National matches use the hybrid at the weight measured on clubs (0.50); before #485 they used the Attack/Defense fit alone.
+- `evaluate_forecast.py backtest` replays the Elo-only model, not `forecast-v4`.
+
+### 92.5 Tests (written before the code)
+
+| Test | Case | Expected | Before the code |
+|---|---|---|---|
+| `test_forecast_terms.py` `PublishedTermsTest.test_92a…` | Terms (ρ, 1, 1) | `forecast_with` = `forecast` exactly; rates above 6 not bounded | red: no `forecast_with` |
+| `…test_92b…` | Hybrid terms, shifted strengths, home ground | = hybrid × exp(slope × Δ), bounded; grid with the terms' ρ | red |
+| `…test_92c…` | Neutral ground, sides swapped | each club's expected goals equal to 1e-12 | red |
+| `…test_92d_refresh…` (made-up connection) | One hybrid match, one Elo-only match | terms staged and written for both: (A/D ρ, scales ≠ 1) and (Elo ρ, 1, 1); the published numbers of the hybrid match unchanged | red: nothing staged |
+| `test_models.py` `test_zzzz_the_forecasts_published_are_kept` | A pass, then a second, then a match played | one terms row per forecast; the log's ρ = the terms'; none left for the match played | red: no table |
+| `test_models.py` line-up case (091) | Terms (−0.08, 1.2, 0.9) on match 9641 | the line-up forecast = `forecast_with` at the shifted strengths | red: the Elo's |
+| `backend/api/test/forecast-terms.test.mjs` | 92k–92p with a made-up read | `rates`, `rho`, the grid as above | red |
+| `forecast-terms.test.mjs` (seeded base) | The fixture, the live read and the grid of one match; terms of the forecast's model, then of another | the live read's expected goals are the fixture's; `rho` and the grid follow the terms, the model's without them or with another model's | red: the Elo's from the coefficients |
+| `rankings.test.mjs` (base) | The live read's statements | still one statement besides the version | — |

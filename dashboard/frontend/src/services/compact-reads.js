@@ -91,31 +91,55 @@ export function playerReadParams(
     page = 1,
     limit = 20,
     cohort = false,
+    minTotalMinutes = null,
+    teams = null,
   } = {},
 ) {
   const filters = f.filters,
     advanced = cohort
-      ? { ...filters.advanced, positions: [], grade: null, conditions: [] }
+      ? { ...filters.advanced, positions: [], grade: null, minScore: null, conditions: [] }
       : filters.advanced || EMPTY_ADVANCED;
+  const advQuery = advancedQuery(advanced);
+  // Zero-downtime progressive capability: only forward smin when advertised by the API (GH #441).
+  if (!cohort && f.manifest?.capabilities?.playerScoreMin !== true) {
+    delete advQuery.smin;
+  }
   // A cohort is its players' profiles. Where the API gives them alone, the request names
   // no publication: the API validates the answer by what it is made from, and whoever
   // holds it (this browser, the distribution) keeps it until that changes. Named by the
   // publication, it was read again every five minutes: 5 MB that had not changed.
+  const generation = compactGeneration(f.manifest);
   const profiles = cohort && f.manifest?.capabilities?.playerProfiles === true;
+  const versionedDirectory =
+    !cohort &&
+    !isExplicitPublication(generation) &&
+    f.manifest?.capabilities?.versionedReads?.players === true;
+  const supportsCohortFilters =
+    cohort && f.manifest?.capabilities?.playerCohortFilters === true;
+  const cleanTeams =
+    supportsCohortFilters && Array.isArray(teams) && teams.length > 0 && teams.length <= 60
+      ? [...new Set(teams)].sort().join(",")
+      : undefined;
+  const cleanMinTotalMinutes =
+    supportsCohortFilters && Number.isFinite(minTotalMinutes) && minTotalMinutes > 0
+      ? Math.floor(minTotalMinutes)
+      : undefined;
   return {
     season: f.season,
     leagues: compactScope(
       directoryScopeIds(f.manifest, f.season, f.focus, filters),
     ),
-    generation: profiles ? undefined : compactGeneration(f.manifest),
+    generation: profiles || versionedDirectory ? undefined : generation,
     ...(profiles ? { detail: "profile" } : {}),
     q: cohort ? "" : filters.query,
     minutes: cohort ? 0 : filters.minutes,
+    ...(cleanMinTotalMinutes ? { minTotalMinutes: cleanMinTotalMinutes } : {}),
+    ...(cleanTeams ? { teams: cleanTeams } : {}),
     basis: cohort ? "total" : filters.basis,
     match: filters.match !== "all" ? filters.match : "",
-    ...advancedQuery(advanced),
+    ...advQuery,
     ranking: cohort || ranking === "all" ? "" : ranking,
-    sort: cohort ? "name" : sort?.key || "grade",
+    sort: cohort ? "name" : sort?.key || "score",
     direction: cohort ? "asc" : sort?.direction || "desc",
     page,
     limit,
@@ -263,7 +287,7 @@ export async function readPlayerDiscipline(
   { signal, fetcher = fetch } = {},
 ) {
   const ids = [
-      ...new Set(matchIds.filter((id) => /^m_[A-Za-z0-9]{6}$/.test(id))),
+      ...new Set(matchIds.filter((id) => /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id))),
     ].sort(),
     totals = { yellow: 0, directRed: 0, secondYellow: 0, covered: 0, total: 0 };
   let generation = compactGeneration(manifest);
@@ -317,8 +341,12 @@ export async function readCompactPages(
     version,
     expectedPages,
     expectedTotal;
+  const isClubPreview =
+    kind === "club" &&
+    params.detail === "preview" &&
+    !/shots/.test(params.include || "");
   const limit =
-    /(?:appearances|shots)/.test(params.include || "") ||
+    (!isClubPreview && /(?:appearances|shots)/.test(params.include || "")) ||
     (kind === "player" && params.detail !== "summary")
       ? 25
       : params.limit || 100;
@@ -445,6 +473,10 @@ export function mergeActorPages(result, manifest, season) {
     "competitions",
     "metrics",
   ];
+  const playerScores = Object.assign(
+    {},
+    ...result.pages.map((page) => page?.playerScores || {}),
+  );
   return {
     meta: {
       storage: manifest.storage,
@@ -453,6 +485,7 @@ export function mergeActorPages(result, manifest, season) {
       ...result.meta,
       complete: true,
     },
+    ...(Object.keys(playerScores).length ? { playerScores } : {}),
     ...Object.fromEntries(
       names.map((name) => [
         name,

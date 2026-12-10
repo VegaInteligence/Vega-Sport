@@ -36,6 +36,7 @@ Totaux saison par joueur (matchs avec minutes > 0) : matchs, minutes, buts, pass
 3. tri par note ↓, puis buts ↓, puis nom ;
 4. le joueur de la semaine est le premier issu d'un **championnat du Top 5 ou d'une coupe UEFA** ; à défaut, le premier tout court.
 
-## Classement Ballon d'Or
+## Classement Ballon d'Or et Score Vega
 
-`useBallonDorRanking` ([ballon-dor.js](../../../dashboard/frontend/src/services/ballon-dor.js)) lit les 30 premiers de la **course** sur `/api/rankings/power?kind=players` : les joueurs classés d'un club de première division, dans l'ordre du **classement de puissance** de l'année du trophée (1ᵉʳ août au 31 juillet). Il est calculé chaque jour par le worker (`backend/vega/power.py`) selon [METHODE_CLASSEMENT_BALLON_D_OR.md](../../METHODE_CLASSEMENT_BALLON_D_OR.md), version 3 (chaque match compte pour son enjeu, prestige de la compétition × tour, et la Coupe du monde entre dans le classement : voir [l'audit](08-audit-classement-puissance.md)) : contribution par match relative au rôle (lu avec la formation), niveau du club sur une échelle commune aux championnats, indice standardisé entre rôles ; le score affiché est `100 / (1 + 10^(−indice / 4))`. Le détail et les mesures sont dans [l'audit du 12 novembre 2026](08-audit-classement-puissance.md). Une saison sans classement publié n'en affiche pas. L'ouverture de la « course » sur l'accueil est décrite dans [Accueil](../06-accueil-et-matchs/01-accueil.md).
+- **Course au Ballon d'Or** (`/api/rankings/award`) : voir la spécification unique **[Ballon d'Or](../08-modeles-vega/02-ballon-dor.md)**. L'ouverture de la course sur l'accueil est décrite dans [Accueil](../06-accueil-et-matchs/01-accueil.md).
+- **Score Vega** (`/api/rankings/level`) : voir la spécification unique **[Score Vega](../08-modeles-vega/01-score-vega.md)**.

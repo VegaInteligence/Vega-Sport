@@ -42,7 +42,14 @@ ENRICHMENT_COLUMNS = {"home_score_ht", "away_score_ht", "revision", "updated_at"
 # graded on arrival of their statistics (178_match_grades_on_arrival.sql). Each is still checked for occupancy.
 ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals", "core.worldcup_matches", "core.footballdata_matches",
                       "agg.player_grade_exclusions", "core.team_side_corrections", "core.international_goals",
-                      "agg.match_probable_lineups", "agg.match_probable_lineup_players", "agg.match_grade_arrivals"}
+                      "agg.match_probable_lineups", "agg.match_probable_lineup_players", "agg.match_grade_arrivals",
+                      "core.match_score_selections", "ops.family_provenance", "core.match_actions",
+                      "core.opta_player_match_extra", "core.opta_player_xmetrics", "core.opta_shot_aggregates",
+                      "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
+                      "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
+                      "agg.match_forecast_log", "core.match_redirects", "ops.reep_links",
+                      "ops.position_repair_212", "core.match_highlights", "core.match_ties",
+                      "agg.match_forecast_terms"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -102,8 +109,108 @@ REFS = {
 # 183 (GH137R) records additional season marks for the restored matches and events. It adds no match FK or column;
 # its receipt tables and the functions reading/writing them are independent of the restore. 184 (GH137R.3) removes what
 # 183 added (the season marks' triggers, the receipt tables and their functions) and keeps 182: an applied restore marks
-# the tables it writes whole, as after 182; no table, no column, nothing naming a match. A later migration needs its own
-# review here.
+# the tables it writes whole, as after 182; no table, no column, nothing naming a match. 185 (GH278 S1) adds the value
+# opta to core.provider: no relation. 186 (GH278 S1) adds core.observation_batches and core.match_score_observations
+# (keyed by a source's own match key, text: no column naming a Vega match, so independent of the restored ids) and
+# core.match_score_selections (match_id, integer, REFERENCES core.matches ON DELETE CASCADE), the pair another source's
+# observation governs, which names a match (ADDED_DEPENDENCIES, checked for occupancy like the others; S1 never selects
+# on a parent of Open Matchday, so none of the restored matches has a row there), and functions; no column of
+# core.matches or agg.power_runs. 187 (GH278, VI-177) adds the enum values fbref and understat to core.provider: no
+# relation. 188 adds native PannaData sync/identity/provenance tables and partitioned per-match facts
+# (ops.family_provenance, core.match_actions, core.opta_player_match_extra, core.opta_player_xmetrics,
+# core.opta_shot_aggregates, core.opta_lineup_details, core.fbref_player_match_stats, core.fbref_shots,
+# core.understat_match_stats, core.understat_player_match_stats, core.understat_shots — all naming match_id integer and
+# registered in ADDED_DEPENDENCIES, checked for occupancy like the others; none holds rows for the 35 restored Open
+# Matchday matches); no column of core.matches or agg.power_runs. 189 (PERF-API-BDD: #174, #175, #176, #177, #178,
+# #180, #184) adds search indexes, rewrites three api views, migrates non-partitioned archive removal triggers to
+# FOR EACH STATEMENT, adds ops.version_totals and ops.dirty_editions (no match_id column), ops.refresh_editions(integer[]),
+# ops.purge_old_fetch_log(integer), hot-table storage reloptions, and season_id <= 2020 pruning in
+# agg.refresh_archive_seasons(); no column of core.matches or agg.power_runs and no new table naming a match.
+# 190 (GH #305 / VI-182) adds four indexes (agg.player_grade_editions, ops.provider_links, core.player_market_values)
+# and two read-only api views (api.player_replacement_ages, api.player_replacement_values); no table, no column of
+# core.matches or agg.power_runs.
+# 191 (GH #304 / #179 / #153) adds three partial indexes on core.matches, statement triggers marking non-archive/non-cup
+# editions in ops.dirty_editions, two precomputed edition tables (agg.edition_table_form, agg.club_season_directory —
+# keyed by (competition_season_id, team_id), no match_id column), four api views (api.season_finished_matches,
+# api.dirty_editions, api.edition_table_form, api.club_season_directory) and incremental refresh functions; no column of
+# core.matches or agg.power_runs and no new table naming a match.
+# 192 (VAGUE2: #160, #162, #164, #169) adds ops.daily_steps, ops.rate_bucket + pacing functions, changes
+# ops.ensure_fetch_log_partition lock class to 92006, and adds agg.level_runs.prev_digest + agg.level_cells_digest;
+# no column of core.matches or agg.power_runs and no new table naming a match.
+# 193_player_merges.sql (GH #309) adds core.players.merged_into (mirroring 094/096 for teams) and filters merged rows
+# from player read views while resolving legacy public IDs in api.internal_id; no column of core.matches or
+# agg.power_runs and no new table naming a match.
+# 194 (§89) adds agg.match_forecast_log (match_id, integer, REFERENCES core.matches ON DELETE CASCADE), the last
+# forecast written before a match's kick-off, which names a match (ADDED_DEPENDENCIES, checked for occupancy like the
+# others; a row is written only for a match still to play within 14 days, from the day 194 is applied, so none of the
+# restored Open Matchday matches has one), and the view api.match_forecast_log; no column of core.matches or
+# agg.power_runs.
+# 231 (§92) adds agg.match_forecast_terms (match_id, integer, no foreign key: 141's archive_removed_match_id guard
+# on it), what a forecast of agg.match_forecasts was published with, which names a match (ADDED_DEPENDENCIES, checked
+# for occupancy like the others; a row exists only beside a forecast, of a match still to play, so none of the
+# restored Open Matchday matches has one), and the view api.match_forecast_terms; no column of core.matches or
+# agg.power_runs.
+# 195 (GH #330 / VI-185) adds core.match_redirects (old_match_id, match_id REFERENCES core.matches ON DELETE CASCADE,
+# both checked for occupancy in ADDED_DEPENDENCIES), updates api.internal_id('match', ...) for historical keys and
+# retired m_v* redirects, and filters merged entities on api.search; no column of core.matches or agg.power_runs.
+# 196 (GH #340 / VI-187) adds tx-local GUC caching to ops.reject_removed_archive_reference(), optimizes
+# ops.scoped_data_version (preserving pg_partition_tree), sets fillfactor/autovacuum reloptions on bulk-rewritten
+# agg.* tables, rewrites hot api views and api.nation_list/api.nation_summary to join core.provider_ids instead of
+# api.public_id(), adds composite ranking/Elo indexes, eliminates double scans in api.player_appearances, and adds
+# ops.elo_input_watermark()/ops.drain_dirty_editions()/ops.deferred_edition_rollups (FK to competition_seasons ON DELETE CASCADE);
+# no column of core.matches or agg.power_runs and no new table naming a match.
+# 197 (GH #341 / VI-188) adds nullable opta_player_key text on core.opta_lineup_details (no new index; player index is
+# from 195), player-only marker table core.player_native_aliases(player_id REFERENCES core.players ON DELETE RESTRICT —
+# no column naming a match), and updates api.internal_id for historical PitchAPI player/team keys; no column of
+# core.matches or agg.power_runs.
+# 198 (GH #347 / VI-190) adds online ledger ops.reep_links (entity_type, target_provider, target_key, entity_id —
+# polymorphic entity_id naming a match when entity_type = 'match', registered in ADDED_DEPENDENCIES and guarded by
+# archive_removed_entity_id trigger; PN-55 forbids writing any open_matchday/archive row there, so none of the 35
+# restored Open Matchday matches has a row); zero DDL on core.* and no column of core.matches or agg.power_runs.
+# 199 (GH #374 / VI-197) adds online covering expression index matches_season_utc_day on core.matches and three
+# read-only base-table views (api.home_match_meta, api.home_graded_appearances, api.home_player_names); no new
+# table, no column of core.matches or agg.power_runs.
+# 200 (GH #376 / VI-198) adds read-only api.match_detail_fixtures view, appends match_public_id & detail_collected
+# to api.cup_matches / api.cup_table_rows, and updates api.nation_matches(integer) to mark collected cup matches;
+# strictly online views/function, no new table, no column of core.matches or agg.power_runs.
+# 201 (GH #374 / VI-197, GH374-5) adds covering indexes on agg.player_season_stats, agg.player_grade_editions,
+# agg.player_match_grades, and core.player_match_stats plus five read-only base-table views (api.home_match_dates,
+# api.home_window_matches, api.home_team_names, api.home_team_profiles, api.home_weekly_grades); no new table,
+# no column of core.matches or agg.power_runs.
+# 202 (GH #394 / VI-207, SP-1) adds matches_revision_idx on core.matches(revision DESC) and grants ops.daily_steps
+# to vega_calc; no new table, no column of core.matches or agg.power_runs.
+# 203 (GH #401 / VI-209, P0-1) adds pure IMMUTABLE function core.opta_position_id() and updates agg.performance_values
+# view to apply agg.match_zeros consistently with api.player_appearances; no new table, no column of core.matches or agg.power_runs.
+# 204 (GH #402 / VI-210, P0-2) updates read views/functions (api.match_inplay_events, api.home_weight_v2,
+# api.club_squad, api.keeper_shot_totals, api.player_shot_profile, api.player_pass_share, api.player_pass_partners,
+# api.team_pass_edges, api.team_change_matches); no new table, no column of core.matches or agg.power_runs.
+# 205 (GH #125 / VI-66) adds additive Score Vega v10 / Award v2 columns on agg.player_level*, agg.player_award,
+# canonical core.competition_prestige(competition_id) table (no match_id column), and appends read columns to
+# api.player_levels and api.award_race; no column of core.matches or agg.power_runs.
+# 214 (GH #449 / VI-231) adds nullable family text on agg.player_award_honours, appends family to api.award_honours,
+# and seeds canonical supercup/open-cups families into core.competition_prestige; no column of core.matches or agg.power_runs.
+# 215 adds covering indexes on core.*/agg.*, lean key/metadata api views, and optimizes api.competitions, api.edition_keys,
+# api.home_internationals, and api.nation_list; no new table, no column of core.matches or agg.power_runs.
+# 216 adds matches_finished_season_kickoff on core.matches, lean api.home_forecast_log view, and partition-pruned
+# UTC-day-indexed api.home_internationals; no new table, no column of core.matches or agg.power_runs.
+# 217 adds covering indexes on core.lineup_players, core.player_match_stats, agg.player_list_teams, and
+# agg.player_list_positions, appends inline public-ID columns to api.match_shots, and adds lean read-only views
+# api.match_player_summary and api.club_directory_sides; no new table, no column of core.matches or agg.power_runs.
+# 218 adds covering/run indexes on agg.team_power, agg.player_level, agg.player_power, core.player_match_stats,
+# core.matches, and core.lineup_players, optimizes api.team_change_matches/player_identities/team_identities/home_graded_appearances,
+# adds lean read-only views api.home_leader_matches, api.home_finishing_stats, and api.home_player_played, and tunes
+# autovacuum reloptions on agg.player_season_stats/player_grade_editions/player_list_editions; no new table, no column of core.matches or agg.power_runs.
+# 219 adds core.highlight_channels (channel registry, no match FK), core.match_highlights (match_id integer REFERENCES
+# core.matches ON DELETE CASCADE, registered in ADDED_DEPENDENCIES; only populated for recent finished matches with
+# official YouTube highlights, so none of the 35 restored Open Matchday matches has a row), and api.match_highlights;
+# no column of core.matches or agg.power_runs.
+# 221 adds agg.team_attacking_zones and agg.team_conceded_by_position (keyed by competition_season_id and team_id,
+# no match_id column and no FKs on core.*), pure immutable core.tactical_slot(), and SECURITY DEFINER function
+# api.match_preview_bundle(integer); no column of core.matches or agg.power_runs.
+# 223 rewrites api.match_preview_bundle(integer) as PL/pgSQL with explicit season_id partition pruning (function-only,
+# no table or column changes).
+# 224 updates league detection inside api.match_preview_bundle(integer) when core.competitions.kind IS NULL (function-only).
+# A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
                     "168_nation_world_ranking.sql", "169_player_level_measured.sql",
@@ -112,7 +219,34 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "175_player_award.sql", "176_match_probable_lineups.sql", "177_league_history_lean_reads.sql",
                     "178_match_grades_on_arrival.sql", "179_statement_statistics.sql", "180_matchday_rounds.sql",
                     "181_match_absences.sql", "182_data_versions.sql", "183_read_receipts.sql",
-                    "184_retire_read_receipts.sql")
+                    "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql",
+                    "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
+                    "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
+                    "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
+                    "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
+                    "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql",
+                    "198_reep_link_ledger.sql", "199_home_read_performance.sql",
+                    "200_cup_match_details.sql", "201_home_read_ultra.sql", "202_speed_and_worker_fixes.sql",
+                    "203_p0_provider_contract.sql", "204_p0_match_engine_and_sql.sql",
+                    "205_score_v10_and_award_v2.sql", "206_phase1_consumers_v10_and_substitutions.sql",
+                    "207_phase2_rds_models.sql", "208_codex_p0_phase1_fixes.sql",
+                    "209_codex_phase2_wiring.sql", "210_audit_secondary_refinements.sql",
+                    "211_standings_playoff_authority.sql",
+                    "212_ranking_calibration_and_opta_positions.sql",
+                    "213_standings_phases.sql",
+                    "214_award_v22_trophy_families.sql",
+                    "215_perf_read_api_hotpaths.sql",
+                    "216_home_read_timeout_and_freshness.sql",
+                    "217_perf_players_and_clubs.sql",
+                    "218_perf_home_and_substitutions.sql",
+                    "219_match_highlights.sql",
+                    "220_physical_walking_read.sql",
+                    "221_match_preview_insights.sql",
+                    "222_perf_and_role_fixes.sql",
+                    "223_match_preview_bundle_perf.sql",
+                    "224_match_preview_league_detection.sql",
+                    "225_vega_models_v11_schema.sql",
+                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql")
 
 
 class Refusal(RuntimeError):

@@ -78,3 +78,27 @@ export function careerMoves(values, transfers) {
     : own && { key: "start", date: first, at: first, club: own, kind: "estimate", from: null, feeEur: null };
   return { curve: start ? [start, ...drawn] : drawn, list: moves.filter((move) => move.club) };
 }
+
+/**
+ * Only the club changes along a player's value curve: consecutive moves to the same club
+ * (e.g. a loan made permanent) collapse to the first arrival, and the initial club is
+ * omitted so one-club players show a clean curve without a redundant starting badge.
+ */
+export function clubChanges(curve = [], firstDate = "") {
+  const distinct = [];
+  let previous = null;
+  for (const move of curve) {
+    const id = move.club?.id || String(move.club?.name || "").trim().toLowerCase();
+    if (!id || id === previous) continue;
+    previous = id;
+    distinct.push(move);
+  }
+  return distinct.filter(
+    (move, index) =>
+      index > 0 ||
+      (Boolean(firstDate) &&
+        move.at > firstDate &&
+        move.kind !== "internal" &&
+        move.kind !== "estimate"),
+  );
+}

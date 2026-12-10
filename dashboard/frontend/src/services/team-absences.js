@@ -13,6 +13,7 @@
 import { useResource, primeResource, json } from "./resources.js";
 import { absenceLabel } from "./injury-labels.js";
 import { ROLE_LABEL } from "./power-ranking.js";
+import { activeLocale } from "../i18n/engine.js";
 
 const DAY = 86400000;
 const parse = (iso) => Date.parse(`${String(iso).slice(0, 10)}T00:00:00Z`);
@@ -60,8 +61,20 @@ export const absenceRole = (absence) => ROLE_LABEL[absence?.player?.role] || "Po
 /** A suspension's competition: its name, else its code while it is not linked; null without one. */
 export const absenceCompetition = (absence) => absence?.competition?.name || absence?.competition?.code || null;
 
-const dayMonth = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", timeZone: "UTC" });
-const dayMonthYear = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const dayMonthFormats = new Map();
+const dayMonthYearFormats = new Map();
+const shortMonthFormats = new Map();
+const cachedFmt = (map, opts) => {
+  const loc = activeLocale();
+  let fmt = map.get(loc);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(loc, opts);
+    map.set(loc, fmt);
+  }
+  return fmt;
+};
+const dayMonth = { format: (d) => cachedFmt(dayMonthFormats, { day: "numeric", month: "short", timeZone: "UTC" }).format(d) };
+const dayMonthYear = { format: (d) => cachedFmt(dayMonthYearFormats, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(d) };
 /** « 21 oct. », with its year when it is not the year of `asOf`. */
 export function absenceDate(iso, asOf) {
   if (!iso) return null;
@@ -144,7 +157,7 @@ export function absenceScale(rows, asOf) {
   for (let d = new Date(start); ; ) {
     const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
     if (next >= end) break;
-    ticks.push({ at: (next - start) / span, label: new Intl.DateTimeFormat("fr-FR", { month: "short", timeZone: "UTC" }).format(new Date(next)) });
+    ticks.push({ at: (next - start) / span, label: cachedFmt(shortMonthFormats, { month: "short", timeZone: "UTC" }).format(new Date(next)) });
     d = new Date(next);
   }
   return {

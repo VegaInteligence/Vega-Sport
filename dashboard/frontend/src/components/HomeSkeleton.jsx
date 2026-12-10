@@ -1,4 +1,6 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height, className = "") => (
   <span
@@ -33,9 +35,11 @@ const lines = (count, widths = [88, 74, 81, 66]) =>
  * (still usable to change the season or the competitions while the week loads) and the skeleton starts at the strip.
  */
 export default function HomeSkeleton({
-  label = "Chargement de la synthèse…",
+  label,
   toolbar = true,
 }) {
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.home");
   return (
     <div
       className="home-skeleton"
@@ -43,7 +47,7 @@ export default function HomeSkeleton({
       aria-busy="true"
       data-page-loading=""
     >
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       {toolbar && (
         <div className="home-skeleton-toolbar" aria-hidden="true">
           {line("min(250px, 60vw)", "1.2em")}
@@ -68,7 +72,6 @@ export default function HomeSkeleton({
                 {line(`${68 - ((i + j) % 3) * 10}%`, "0.75em")}
               </span>
             ))}
-            {line("100%", "0.25em")}
           </div>
         ))}
       </div>

@@ -3,10 +3,9 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatShortIsoDate } from "../i18n/formatters.js";
 import styles from "./PlayerProfileFilters.module.css";
-
-const dateFr = (value) =>
-  value ? value.split("-").reverse().join("/") : "…";
 
 /** The player's one bar of choices: season, period (a button that opens the two
  *  dates), then what the tab adds (`after`: competitions, comparison groups), with
@@ -19,6 +18,8 @@ export default function PlayerProfileFilters({
   status,
 }) {
   const f = useFootball();
+  const { td, locale } = useI18n();
+  const fmtDate = (value) => (value ? formatShortIsoDate(value, locale) : "…");
   const [open, setOpen] = useState(false);
   const [left, setLeft] = useState(0);
   const barRef = useRef(null),
@@ -73,7 +74,7 @@ export default function PlayerProfileFilters({
       <div
         className={track ? `home-settings player-bar ${styles.track}` : styles.filters}
         role="group"
-        aria-label="Filtres du joueur"
+        aria-label={td("player.filter.aria")}
       >
         {period &&
           (children ?? (
@@ -94,8 +95,8 @@ export default function PlayerProfileFilters({
             data-active={Boolean(from || to) || undefined}
             onClick={toggle}
           >
-            <span>Période</span>
-            <b>{from || to ? `${dateFr(from)} – ${dateFr(to)}` : "Toute la saison"}</b>
+            <span>{td("player.filter.period")}</span>
+            <b>{from || to ? `${fmtDate(from)} – ${fmtDate(to)}` : td("player.filter.fullSeason")}</b>
             <Icon name="chevron" className="home-settings-chevron" />
           </button>
         )}
@@ -107,11 +108,11 @@ export default function PlayerProfileFilters({
           ref={panelRef}
           className={styles.panel}
           role="dialog"
-          aria-label="Période"
+          aria-label={td("player.filter.period")}
           style={{ "--panel-left": `${left}px` }}
         >
           <div className={styles.field}>
-            <label htmlFor={fromId}>Du</label>
+            <label htmlFor={fromId}>{td("player.filter.from")}</label>
             <input
               id={fromId}
               type="date"
@@ -121,7 +122,7 @@ export default function PlayerProfileFilters({
             />
           </div>
           <div className={styles.field}>
-            <label htmlFor={toId}>Au</label>
+            <label htmlFor={toId}>{td("player.filter.to")}</label>
             <input
               id={toId}
               type="date"
@@ -136,7 +137,7 @@ export default function PlayerProfileFilters({
               type="button"
               onClick={() => update({ from: "", to: "" })}
             >
-              Toute la saison
+              {td("player.filter.fullSeason")}
             </button>
           )}
         </div>

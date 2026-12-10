@@ -15,6 +15,21 @@ will move before the season ends: each replay shifts every strength by a draw of
 law of STRENGTH_SPREAD points × √(share of the club's matches still to play). Held at
 their present value, the strengths made a leader in November a champion at 99.9 %.
 
+Version 3 (25 November 2026, docs/calculs/09-audit-2026-11/FAILURE_MODES.md §91) changes
+the replays, not the forecast of a match:
+- each regular match of a league counts once (league_ledger): a result, a match to play,
+  a copy the source superseded, or a canceled match. A postponed match is still to play;
+- a replayed match is drawn from its forecast's law, the low-score correction included
+  (draw_score), where two independent Poisson laws gave too few draws;
+- each club and each fixture draws from a generator of its own: a projection moves with
+  what changed, not with every draw after it;
+- a league one of whose clubs still to play has no strength is not projected.
+
+Every projection is replayed SIMULATIONS = 10 000 times since PR #248 (2 December 2026; 1 000 before). A league's
+replays are drawn and ranked for all replays at once (_league_replays, numpy) from the generators _replays reads, in
+the order it reads them: the same replays, the same projection. A cup's league phase and bracket, a knockout cup and
+the Nations League keep their code.
+
 Version 2 adds a club's recent form to its strength for the matches about to be played:
   Δ' = Δ + F_xG × (x_home − x_away) + F_luck × (l_home − l_away)
 x is a club's mean xG difference over its last FORM_MATCHES matches, l the mean of its
@@ -37,18 +52,24 @@ the Elo.
 
 from collections import defaultdict, deque
 from datetime import date, timedelta
-from math import exp, log, sqrt
+from math import exp, isfinite, log, sqrt
 import random
+
 
 from .power import ELO_HOME, fit_poisson
 
-MODEL_VERSION = "forecast-v2"
+MODEL_VERSION = "forecast-v4"
+AD_CLUB_RIDGE = 1.50  # RDS OOS validated L2 regularization (eliminates 0.05 goal-rate/O2.5 overfit)
+AD_XG_WEIGHT = 0.55  # xG blend weight in club Attack/Defense targets (0.45 goals + 0.55 xG when valid)
+AD_HYBRID_WEIGHT = 0.50  # geometric blend weight of A/D-xG with Elo Poisson rates: lh_elo^(1-w) * lh_ad^w
+AD_MIN_MATCHES = 5  # minimum finished matches per club to activate A/D hybrid rates
+AD_XG_BOUNDS = (0.0, 10.0)
 FORM_MATCHES = 10  # a club's last matches its form is read on
 FORM_MIN = 5  # of them with an xG for both sides, below which a club has no form
 FORM_HORIZON = timedelta(days=14)  # a match further ahead is forecast from the strengths alone
 MAX_GOALS = 10  # the score grid: 0..MAX_GOALS for each side
 MIN_FIT = 500  # finished matches below which no model is fitted
-SIMULATIONS = 1000
+SIMULATIONS = 10_000  # replays of every projection (1 000 before PR #248): a share of 50 % moves by 0.5 point from the replays alone (one standard deviation)
 STRENGTH_SPREAD = 90.0  # Elo points over a whole season, backtested (docs/calculs/06-accueil-et-matchs/03-pronostics-et-projections.md)
 RHO_GRID = [x / 100 for x in range(-20, 21)]
 
@@ -81,9 +102,14 @@ def tau(i, j, lh, la, rho):
 
 
 def rates(model, elo_home, elo_away, neutral=False):
-    """The expected goals of each side."""
+    """The expected goals of each side. On neutral ground both sides share the symmetric
+    mean intercept and slope so swapping teams swaps expected goals identically."""
     d = delta(elo_home, elo_away, neutral)
-    return exp(model["home"][0] + model["home"][1] * d), exp(model["away"][0] - model["away"][1] * d)
+    (ah, bh), (aa, ba) = model["home"], model["away"]
+    if neutral:
+        a, b = 0.5 * (ah + aa), 0.5 * (bh + ba)
+        return exp(a + b * d), exp(a - b * d)
+    return exp(ah + bh * d), exp(aa - ba * d)
 
 
 def score_grid(lh, la, rho=0.0):
@@ -106,6 +132,254 @@ def likely_score(grid):
     return best[1], best[2]
 
 
+def _rho_log_likelihood(matches, model, rho):
+    """Exact normalized Dixon-Coles log-likelihood increment over all matches, matching score_grid's
+    max(0, tau) clamp and Z(lh, la, rho) renormalization across all four low-score cells."""
+    total = 0.0
+    for eh, ea, n, hs, as_ in matches:
+        lh, la = rates(model, eh, ea, n)
+        if hs <= 1 and as_ <= 1:
+            t = tau(hs, as_, lh, la, rho)
+            if t <= 0.0:
+                return float("-inf")
+            total += log(t)
+        p0h = exp(-lh)
+        p0a = exp(-la)
+        t00 = max(0.0, 1.0 - lh * la * rho)
+        t01 = max(0.0, 1.0 + lh * rho)
+        t10 = max(0.0, 1.0 + la * rho)
+        t11 = max(0.0, 1.0 - rho)
+        z = 1.0 + p0h * p0a * ((t00 - 1.0) + la * (t01 - 1.0) + lh * (t10 - 1.0) + lh * la * (t11 - 1.0))
+        if z <= 0.0:
+            return float("-inf")
+        total -= log(z)
+    return total
+
+
+def fit_dixon_coles_rho(pairs, grid=RHO_GRID):
+    """Exact Dixon-Coles correlation rho fitted by MLE over `pairs = [(lh, la, hg, ag)]`,
+    strictly enforcing tau(i, j, lh, la, rho) > 0 for all four low scores (0,0),(0,1),(1,0),(1,1)
+    across EVERY match in `pairs` (not only matches with hg<=1 and ag<=1) so the score grid
+    normalization identity sum_{i,j} p_i p_j tau(i,j) == 1 holds universally."""
+    if not pairs:
+        return 0.0
+    max_prod = max(lh * la for lh, la, _, _ in pairs)
+    max_lam = max(max(lh, la) for lh, la, _, _ in pairs)
+    rho_hi = min(1.0 - 1e-6, (1.0 - 1e-6) / max_prod if max_prod > 0 else 1.0)
+    rho_lo = max(-1.0 + 1e-6, -(1.0 - 1e-6) / max_lam if max_lam > 0 else -1.0)
+    candidates = [r for r in grid if rho_lo < r < rho_hi]
+    if 0.0 not in candidates:
+        candidates.append(0.0)
+    low = [(lh, la, hg, ag) for lh, la, hg, ag in pairs if hg <= 1 and ag <= 1]
+    if not low:
+        return 0.0
+
+    def ll(rho):
+        total = 0.0
+        for lh, la, hg, ag in low:
+            t = tau(hg, ag, lh, la, rho)
+            if t <= 0:
+                return float("-inf")
+            total += log(t)
+        return total
+
+    return max(candidates, key=ll)
+
+
+def _valid_xg(xgh, xga):
+    return (
+        xgh is not None
+        and xga is not None
+        and isfinite(float(xgh))
+        and isfinite(float(xga))
+        and AD_XG_BOUNDS[0] <= float(xgh) <= AD_XG_BOUNDS[1]
+        and AD_XG_BOUNDS[0] <= float(xga) <= AD_XG_BOUNDS[1]
+    )
+
+
+def fit_attack_defense(
+    matches,
+    *,
+    as_of=None,
+    half_life_days=365.0,
+    ridge=AD_CLUB_RIDGE,
+    iterations=40,
+    scope="clubs",
+    xg_weight=AD_XG_WEIGHT,
+):
+    """Time-decayed Poisson Attack/Defense goal model with per-league intercepts, symmetric
+    home/neutral advantage, L2 regularization (sum(attack)=sum(defense)=0), optional xG-blended
+    goal targets, and exact integer-goal Dixon-Coles rho.
+
+    `matches`: 7-tuples `(league_id, home_id, away_id, is_neutral, home_goals, away_goals, match_date)`
+    or 9-tuples appending `(home_xg, away_xg)`. When valid xG is present and `xg_weight > 0`,
+    Attack/Defense updates fit on `(1 - xg_weight) * goals + xg_weight * xg`, while Dixon-Coles
+    `rho` is always fitted on integer actual goals `(int(hg), int(ag))`.
+    Returns dict with keys: version, scope, home_adv, league_mu, attack, defense, rho, matches."""
+    if not matches:
+        return None
+    if as_of is None:
+        as_of = max(m[6] for m in matches)
+    decay_xi = log(2.0) / max(float(half_life_days), 1.0)
+    xw = max(0.0, min(1.0, float(xg_weight)))
+    leagues = sorted({m[0] for m in matches})
+    teams = sorted({t for m in matches for t in (m[1], m[2])})
+    mu = {lg: 0.2 for lg in leagues}
+    att = {t: 0.0 for t in teams}
+    dfn = {t: 0.0 for t in teams}
+    home_adv = 0.25 if scope == "clubs" else 0.15
+    weighted = []
+    by_league = defaultdict(list)
+    for m in matches:
+        lg, h, a, neutral, hg, ag, day = m[:7]
+        age = max(0.0, float((as_of - day).days))
+        w = exp(-decay_xi * age)
+        xgh = m[7] if len(m) > 7 else None
+        xga = m[8] if len(m) > 8 else None
+        if xw > 0.0 and _valid_xg(xgh, xga):
+            yh = (1.0 - xw) * float(hg) + xw * float(xgh)
+            ya = (1.0 - xw) * float(ag) + xw * float(xga)
+        else:
+            yh, ya = float(hg), float(ag)
+        row = (lg, h, a, bool(neutral), yh, ya, w, int(hg), int(ag))
+        weighted.append(row)
+        by_league[lg].append(row)
+    # Coordinate Newton-Raphson updates with L2 ridge and zero-sum centering
+    for _ in range(iterations):
+        # Update league intercepts
+        for lg in leagues:
+            num = den = 0.0
+            for _, h, a, neutral, yh, ya, w, _, _ in by_league[lg]:
+                lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
+                la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
+                num += w * ((yh - lh) + (ya - la))
+                den += w * (lh + la)
+            if den > 1e-9:
+                mu[lg] = max(-2.0, min(2.0, mu[lg] + num / (den + ridge)))
+        # Update home advantage (strictly on non-neutral matches)
+        h_num = h_den = 0.0
+        for lg, h, a, neutral, yh, ya, w, _, _ in weighted:
+            if neutral:
+                continue
+            lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + home_adv)))
+            h_num += w * (yh - lh)
+            h_den += w * lh
+        if h_den > 1e-9:
+            home_adv = max(-0.5, min(1.0, home_adv + (h_num - ridge * home_adv) / (h_den + ridge)))
+        # Update team attacks & defenses
+        a_num, a_den = defaultdict(float), defaultdict(float)
+        d_num, d_den = defaultdict(float), defaultdict(float)
+        for lg, h, a, neutral, yh, ya, w, _, _ in weighted:
+            lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
+            la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
+            a_num[h] += w * (yh - lh)
+            a_den[h] += w * lh
+            d_num[a] += w * (yh - lh)
+            d_den[a] += w * lh
+            a_num[a] += w * (ya - la)
+            a_den[a] += w * la
+            d_num[h] += w * (ya - la)
+            d_den[h] += w * la
+        for t in teams:
+            att[t] = max(-2.5, min(2.5, att[t] + (a_num[t] - ridge * att[t]) / (a_den[t] + ridge)))
+            dfn[t] = max(-2.5, min(2.5, dfn[t] + (d_num[t] - ridge * dfn[t]) / (d_den[t] + ridge)))
+        mean_a = sum(att.values()) / len(teams)
+        mean_d = sum(dfn.values()) / len(teams)
+        for t in teams:
+            att[t] -= mean_a
+            dfn[t] -= mean_d
+        for lg in leagues:
+            mu[lg] += mean_a + mean_d
+    pairs = []
+    for lg, h, a, neutral, _, _, _, hg_int, ag_int in weighted:
+        lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
+        la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
+        pairs.append((lh, la, hg_int, ag_int))
+    rho = fit_dixon_coles_rho(pairs)
+    return {
+        "version": "forecast-ad-v4",
+        "scope": scope,
+        "home_adv": home_adv,
+        "league_mu": mu,
+        "attack": att,
+        "defense": dfn,
+        "rho": rho,
+        "matches": len(matches),
+    }
+
+
+def ad_rates(model, league_id, home_id, away_id, *, neutral=False):
+    """Expected goals (lh, la) from a fitted Attack/Defense model.
+    On neutral ground, home_adv = 0 so swapping (home_id, away_id) swaps (lh, la) exactly."""
+    mu = model["league_mu"].get(league_id)
+    if mu is None:
+        mu = sum(model["league_mu"].values()) / len(model["league_mu"]) if model["league_mu"] else 0.2
+    ah = model["attack"].get(home_id, 0.0)
+    dh = model["defense"].get(home_id, 0.0)
+    aa = model["attack"].get(away_id, 0.0)
+    da = model["defense"].get(away_id, 0.0)
+    h = 0.0 if neutral else model["home_adv"]
+    return exp(mu + ah + da + h), exp(mu + aa + dh)
+
+
+def hybrid_rates(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo_away, *, neutral=False, weight=AD_HYBRID_WEIGHT):
+    """Geometric hybrid of Elo Poisson rates and xG-blended Attack/Defense rates:
+      lh = lh_elo^(1 - w) * lh_ad^w,   la = la_elo^(1 - w) * la_ad^w
+    Preserves exact neutral-ground symmetry when swapping sides. RDS OOS validated (F4)."""
+    w = max(0.0, min(1.0, float(weight)))
+    lh_e, la_e = rates(elo_model, elo_home, elo_away, neutral)
+    if ad_model is None or w <= 0.0:
+        return max(0.05, min(6.0, lh_e)), max(0.05, min(6.0, la_e))
+    lh_a, la_a = ad_rates(ad_model, league_id, home_id, away_id, neutral=neutral)
+    lh = (lh_e ** (1.0 - w)) * (lh_a ** w)
+    la = (la_e ** (1.0 - w)) * (la_a ** w)
+    return max(0.05, min(6.0, lh)), max(0.05, min(6.0, la))
+
+
+def match_terms(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo_away, neutral=False):
+    """What a match's forecast is published with (FAILURE_MODES §92.1): (the rho of its grid, home scale, away
+    scale). The scales are what the hybrid's expected goals (hybrid_rates) are of the Elo's at the two strengths
+    alone: 1 and 1, with the Elo fit's rho, without an Attack/Defense model."""
+    if ad_model is None:
+        return elo_model["rho"], 1.0, 1.0
+    lh_e, la_e = rates(elo_model, elo_home, elo_away, neutral)
+    lh, la = hybrid_rates(elo_model, ad_model, league_id, home_id, away_id, elo_home, elo_away, neutral=neutral)
+    return ad_model["rho"], lh / lh_e, la / la_e
+
+
+def forecast_with(model, terms, elo_home, elo_away, neutral=False):
+    """forecast() with a match's terms (match_terms, or None for the Elo alone): the Elo's expected goals at the
+    strengths given, a form's or a line-up's shift in them, times the scales, and the grid drawn with the terms' rho.
+    Scales that are not 1 keep the hybrid's bounds on the expected goals; the Elo alone has none, as forecast().
+    On neutral ground the two sides share one slope, so listing them the other way round changes nothing."""
+    if terms is None:
+        return forecast(model, elo_home, elo_away, neutral)
+    rho, home, away = terms
+    lh, la = rates(model, elo_home, elo_away, neutral)
+    if home != 1.0 or away != 1.0:
+        lh, la = max(0.05, min(6.0, lh * home)), max(0.05, min(6.0, la * away))
+    grid = score_grid(lh, la, rho)
+    win, draw, loss = outcome(grid)
+    return {"home": win, "draw": draw, "away": loss, "home_goals": lh, "away_goals": la, "score": likely_score(grid)}
+
+
+def fit_national_model(matches, *, as_of=None, half_life_days=730.0, ridge=0.08):
+    """Dedicated Attack/Defense model for national-team matches (longer half-life, higher shrinkage)."""
+    return fit_attack_defense(matches, as_of=as_of, half_life_days=half_life_days, ridge=ridge, scope="nations", xg_weight=0.0)
+
+
+PROBABLE_LINEUP_SHRINKAGE = 0.65
+
+
+def prematch_lineup_shift(starters, usual_sum, player_rates, elo_per_unit, *, confirmed=False, shrinkage=PROBABLE_LINEUP_SHRINKAGE):
+    """Pre-kickoff Elo shift from probable.py or confirmed lineups relative to club's usual XI.
+    Applies `shrinkage` (0.65) when using probable XI before official team-sheet confirmation,
+    switching cleanly to 1.0 once confirmed."""
+    xi_sum = sum(float(player_rates.get(p, 0.0)) for p in starters)
+    factor = 1.0 if confirmed else float(shrinkage)
+    return factor * float(elo_per_unit) * (xi_sum - float(usual_sum))
+
+
 def fit(matches):
     """The model of `matches`: [(elo_home, elo_away, neutral, home goals, away goals)], or
     None below MIN_FIT. ρ is the grid value that makes the observed scores most likely."""
@@ -114,15 +388,24 @@ def fit(matches):
     home = fit_poisson([(hs, 1.0, delta(eh, ea, n)) for eh, ea, n, hs, _ in matches])
     away = fit_poisson([(as_, 1.0, -delta(eh, ea, n)) for eh, ea, n, _, as_ in matches])
     model = {"home": home, "away": away, "rho": 0.0, "matches": len(matches)}
-    low = [(lh, la, hs, as_) for (eh, ea, n, hs, as_) in matches if hs <= 1 and as_ <= 1 for lh, la in [rates(model, eh, ea, n)]]
+    pre = [(lh, la, exp(-lh) * exp(-la), hs, as_) for eh, ea, n, hs, as_ in matches for lh, la in [rates(model, eh, ea, n)]]
 
     def likelihood(rho):
         total = 0.0
-        for lh, la, hs, as_ in low:
-            t = tau(hs, as_, lh, la, rho)
-            if t <= 0:
+        for lh, la, p00, hs, as_ in pre:
+            if hs <= 1 and as_ <= 1:
+                t = tau(hs, as_, lh, la, rho)
+                if t <= 0.0:
+                    return float("-inf")
+                total += log(t)
+            t00 = max(0.0, 1.0 - lh * la * rho)
+            t01 = max(0.0, 1.0 + lh * rho)
+            t10 = max(0.0, 1.0 + la * rho)
+            t11 = max(0.0, 1.0 - rho)
+            z = 1.0 + p00 * ((t00 - 1.0) + la * (t01 - 1.0) + lh * (t10 - 1.0) + lh * la * (t11 - 1.0))
+            if z <= 0.0:
                 return float("-inf")
-            total += log(t)
+            total -= log(z)
         return total
 
     model["rho"] = max(RHO_GRID, key=likelihood)
@@ -217,34 +500,221 @@ def _goals(rng, lam):
     return k
 
 
-def simulate(table, fixtures, model, strengths, *, simulations=SIMULATIONS, spread=STRENGTH_SPREAD, seed=0):
-    """Project a league. `table`: {team: (points, goals for, goals against, played)} so far;
-    `fixtures`: [(home, away)] still to play; `strengths`: {team: Elo}. Returns
-    {team: {"positions": [share of replays at 1st, 2nd, …], "points": mean final points}}.
-    A fixture of a club without a strength is left out of the replays."""
-    teams = sorted(set(table) | {t for f in fixtures for t in f})
+def _count(x, k, p, c, lam):
+    """The goals at cumulative weight `x` of a Poisson law of mean `lam` whose terms up to `k` (the last one `p`)
+    weigh `c` together: one of the terms that follow, the tail going to MAX_GOALS as in poisson()."""
+    while k < MAX_GOALS - 1:
+        k += 1
+        p *= lam / k
+        c += p
+        if x < c:
+            return k
+    return MAX_GOALS
+
+
+def draw_score(u, v, lh, la, rho=0.0):
+    """A score of score_grid(lh, la, rho), read at two probabilities: the home goals at `u` in the grid's home
+    marginal, the away goals at `v` in its law given them. The forecast's law cell for cell: the four lowest
+    scores corrected (tau; a correction below zero held at zero), goals stopped at MAX_GOALS."""
+    t00 = t01 = t10 = t11 = 1.0
+    if rho:  # tau() of 0-0, 0-1, 1-0 and 1-1
+        t00, t01, t10, t11 = 1.0 - lh * la * rho, 1.0 + lh * rho, 1.0 + la * rho, 1.0 - rho
+        if t00 < 0.0 or t01 < 0.0 or t10 < 0.0 or t11 < 0.0:
+            return _draw_held(u, v, lh, la, max(0.0, t00), max(0.0, t01), max(0.0, t10), max(0.0, t11))
+    # No correction held at zero: in the rows of 0 and 1 home goal, what one score loses the other gains, so each
+    # row of the grid weighs what its Poisson term does. The home goals are a Poisson count; the correction only
+    # moves the away goals given 0 or 1.
+    p = exp(-lh)
+    if u < p:
+        home, s0, s1 = 0, t00, t01
+    else:
+        c = p + p * lh
+        home, s0, s1 = (1, t10, t11) if u < c else (_count(u, 1, p * lh, c, lh), 1.0, 1.0)
+    p = exp(-la)
+    c = p * s0
+    if v < c:
+        return home, 0
+    p *= la
+    c += p * s1
+    if v < c:
+        return home, 1
+    return home, _count(v, 1, p, c, la)
+
+
+def _draw_held(u, v, lh, la, t00, t01, t10, t11):
+    """draw_score where a correction is held at zero: the grid no longer weighs 1 before it is renormalised, and
+    the rows of 0 and 1 home goal no longer weigh their Poisson terms."""
+    h0 = exp(-lh)
+    h1 = h0 * lh
+    a0 = exp(-la)
+    a1 = a0 * la
+    r0 = 1.0 + a0 * (t00 - 1.0) + a1 * (t01 - 1.0)
+    r1 = 1.0 + a0 * (t10 - 1.0) + a1 * (t11 - 1.0)
+    w0, w1 = h0 * r0, h1 * r1
+    x = u * (1.0 + (w0 - h0) + (w1 - h1))
+    if x < w0:
+        home, row, s0, s1 = 0, r0, t00, t01
+    elif x < w0 + w1:
+        home, row, s0, s1 = 1, r1, t10, t11
+    else:
+        home, row, s0, s1 = _count(x, 1, h1, w0 + w1, lh), 1.0, 1.0, 1.0
+    y = v * row
+    c = a0 * s0
+    if y < c:
+        return home, 0
+    c += a1 * s1
+    if y < c:
+        return home, 1
+    return home, _count(y, 1, a1, c, la)
+
+
+def _passed(x, p, c, lam):
+    """_count for arrays: how many of the cumulative weights of 2 to MAX_GOALS - 1 goals each `x` has reached, `p` the
+    term of 1 goal and `c` the weight up to it, summed as _count sums them."""
+    import numpy as np
+
+    goals = np.zeros(np.shape(x), dtype=np.int64)
+    for k in range(2, MAX_GOALS):
+        p = p * (lam / k)
+        c = c + p
+        goals += x >= c
+    return goals
+
+
+def _away(y, home, a0, a1, la, t00, t01, t10, t11):
+    """The away goals at `y` given `home` (draw_score's and _draw_held's last lines, for arrays): a0 and a1 the terms
+    of 0 and 1 away goal, the corrections those of the home goals' row."""
+    import numpy as np
+
+    s0 = np.where(home == 0, t00, np.where(home == 1, t10, 1.0))
+    s1 = np.where(home == 0, t01, np.where(home == 1, t11, 1.0))
+    c0 = a0 * s0
+    c1 = c0 + a1 * s1
+    return (y >= c0).astype(np.int64) + (y >= c1) + _passed(y, a1, c1, la)
+
+
+def _draw_scores(u, v, lh, la, rho=0.0):
+    """draw_score for arrays of matches: (home goals, away goals) at the probabilities `u` and `v`. The same cells
+    summed in the same order, so the same scores: the weights only grow, and the goals are how many of them the
+    probability has reached, MAX_GOALS at most. A match whose correction is held at zero is read as _draw_held does."""
+    import numpy as np
+
+    u, v, lh, la = (np.asarray(x, dtype=float) for x in (u, v, lh, la))
+    t00 = t01 = t10 = t11 = 1.0
+    held = None
+    if rho:  # tau() of 0-0, 0-1, 1-0 and 1-1
+        t00, t01, t10, t11 = 1.0 - lh * la * rho, 1.0 + lh * rho, 1.0 + la * rho, 1.0 - rho
+        held = (t00 < 0.0) | (t01 < 0.0) | (t10 < 0.0) | (t11 < 0.0)
+    h0 = np.exp(-lh)
+    h1 = h0 * lh
+    c = h0 + h1
+    home = (u >= h0).astype(np.int64) + (u >= c) + _passed(u, h1, c, lh)
+    a0 = np.exp(-la)
+    away = _away(v, home, a0, a0 * la, la, t00, t01, t10, t11)
+    if held is not None and held.any():
+        q00, q01, q10 = (np.maximum(t[held], 0.0) for t in (t00, t01, t10))
+        q11 = max(0.0, t11)
+        h0, h1, a0, lh, la = h0[held], h1[held], a0[held], lh[held], la[held]
+        a1 = a0 * la
+        r0 = 1.0 + a0 * (q00 - 1.0) + a1 * (q01 - 1.0)
+        r1 = 1.0 + a0 * (q10 - 1.0) + a1 * (q11 - 1.0)
+        w0, w1 = h0 * r0, h1 * r1
+        x = u[held] * (1.0 + (w0 - h0) + (w1 - h1))
+        w = w0 + w1
+        goals = (x >= w0).astype(np.int64) + (x >= w) + _passed(x, h1, w, lh)
+        home[held] = goals
+        away[held] = _away(v[held] * np.where(goals == 0, r0, np.where(goals == 1, r1, 1.0)), goals, a0, a1, la, q00, q01, q10, q11)
+    return home, away
+
+
+def _unpack_fixture(fixture):
+    return (fixture[0], fixture[1], bool(fixture[2])) if len(fixture) == 3 else (fixture[0], fixture[1], False)
+
+
+def fixture_keys(fixtures):
+    """A key of its own for each fixture of a list: [(home, away, later)], `later` the number of fixtures after it
+    with the same home and away clubs. The last meeting of two clubs keeps its key once an earlier one is played."""
+    later, keys = defaultdict(int), []
+    for fixture in reversed(fixtures):
+        home, away, _ = _unpack_fixture(fixture)
+        keys.append((home, away, later[(home, away)]))
+        later[(home, away)] += 1
+    return keys[::-1]
+
+
+def _stream(seed, *key):
+    """A generator of its own for one club or one fixture of a projection: what it draws does not depend on what
+    else is replayed, so a change elsewhere leaves its draws as they were."""
+    return random.Random("/".join(map(str, (seed, *key))))
+
+
+def _league(table, fixtures, strengths, spread):
+    """A league ready to replay: (teams, games, base, reach, elo), the clubs by their place in `teams`. games:
+    [(home, away)] or [(home, away, True)] for neutral matches; base: (points, goals for, goals against, played) so far;
+    reach: how far a club's strength may move, `spread` × √(share of its season still to play). A fixture of a club
+    without a strength cannot be replayed: ValueError."""
+    unpacked = [_unpack_fixture(f) for f in fixtures]
+    teams = sorted(set(table) | {t for h, a, _ in unpacked for t in (h, a)})
+    missing = sorted({t for h, a, _ in unpacked for t in (h, a) if t not in strengths})
+    if missing:
+        raise ValueError(f"no strength for {missing}: their matches left cannot be replayed")
     index = {team: i for i, team in enumerate(teams)}
-    games = [(index[h], index[a]) for h, a in fixtures if h in strengths and a in strengths]
+    games = [(index[h], index[a], True) if n else (index[h], index[a]) for h, a, n in unpacked]
     left = [0] * len(teams)
-    for h, a in games:
-        left[h] += 1
-        left[a] += 1
-    base = [tuple(table.get(team, (0, 0, 0, 0)))[:4] + (0,) * (4 - len(tuple(table.get(team, (0, 0, 0, 0)))[:4])) for team in teams]
-    # The share of each club's season still to play scales how far its strength may move.
+    for g in games:
+        left[g[0]] += 1
+        left[g[1]] += 1
+    base = [(tuple(table.get(team, ())) + (0, 0, 0, 0))[:4] for team in teams]
     reach = [spread * (left[i] / (left[i] + base[i][3])) ** 0.5 if left[i] + base[i][3] else 0.0 for i in range(len(teams))]
-    elo = [strengths.get(team, 0.0) for team in teams]
+    return teams, games, base, reach, [strengths.get(team, 0.0) for team in teams]
+
+
+def _ad_fixture_scale(teams, elo, model, h, a, neutral, ad_model, comp_id, ad_counts, ad_weight):
+    """Log-linear hybrid anchor `(scale_h, scale_a)` multiplying Elo replay rates so zero-drift
+    replays match `hybrid_rates()` exactly while preserving full `STRENGTH_SPREAD` drift variance."""
+    if ad_model is None or comp_id is None or ad_weight <= 0.0:
+        return 1.0, 1.0
+    th, ta = teams[h], teams[a]
+    if ad_counts is not None and (ad_counts.get(th, 0) < AD_MIN_MATCHES or ad_counts.get(ta, 0) < AD_MIN_MATCHES):
+        return 1.0, 1.0
+    lh_e0, la_e0 = rates(model, elo[h], elo[a], neutral)
+    lh_ad, la_ad = ad_rates(ad_model, comp_id, th, ta, neutral=neutral)
+    w = max(0.0, min(1.0, float(ad_weight)))
+    return (lh_ad / max(1e-6, lh_e0)) ** w, (la_ad / max(1e-6, la_e0)) ** w
+
+
+def _replays(teams, games, base, reach, elo, model, simulations, seed, *, ad_model=None, comp_id=None, ad_counts=None, ad_weight=AD_HYBRID_WEIGHT):
+    """A league's matches left replayed `simulations` times: yields (the strengths of the replay, the clubs in
+    their final order, their points), the clubs by their place in `teams`. Each club draws its strength shift and
+    its tie-break from its own generator, each fixture its score from its own (fixture_keys)."""
     (ah, bh), (aa, ba) = model["home"], model["away"]
-    rng = random.Random(seed)
-    counts = [[0] * len(teams) for _ in teams]
-    points_sum = [0.0] * len(teams)
+    an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
+    use_ad = ad_model is not None and comp_id is not None and ad_weight > 0.0
+    rho = ad_model["rho"] if use_ad else model["rho"]
+    n = len(teams)
+    clubs = [_stream(seed, "club", team) for team in teams]
+    shift, tie = [club.gauss for club in clubs], [club.random for club in clubs]
+    unpacked = [_unpack_fixture(g) for g in games]
+    keys = fixture_keys([(teams[h], teams[a]) for h, a, _ in unpacked])
+    plays = [
+        (h, a, neutral, _stream(seed, "match", *key).random,
+         *_ad_fixture_scale(teams, elo, model, h, a, neutral, ad_model, comp_id, ad_counts, ad_weight))
+        for (h, a, neutral), key in zip(unpacked, keys)
+    ]
+    start = [[b[k] for b in base] for k in range(3)]
     for _ in range(simulations):
-        now = [elo[i] + (rng.gauss(0.0, reach[i]) if reach[i] else 0.0) for i in range(len(teams))]
-        points = [b[0] for b in base]
-        scored = [b[1] for b in base]
-        conceded = [b[2] for b in base]
-        for h, a in games:
-            d = (now[h] + ELO_HOME - now[a]) / 400
-            hs, as_ = _goals(rng, exp(ah + bh * d)), _goals(rng, exp(aa - ba * d))
+        now = [elo[i] + (shift[i](0.0, reach[i]) if reach[i] else 0.0) for i in range(n)]
+        points, scored, conceded = start[0][:], start[1][:], start[2][:]
+        for h, a, neutral, draw, sh, sa in plays:
+            if neutral:
+                d = (now[h] - now[a]) / 400
+                lh, la = exp(an + bn * d) * sh, exp(an - bn * d) * sa
+            else:
+                d = (now[h] + ELO_HOME - now[a]) / 400
+                lh, la = exp(ah + bh * d) * sh, exp(aa - ba * d) * sa
+            if use_ad:
+                lh, la = max(0.05, min(6.0, lh)), max(0.05, min(6.0, la))
+            hs, as_ = draw_score(draw(), draw(), lh, la, rho)
             scored[h] += hs
             conceded[h] += as_
             scored[a] += as_
@@ -257,11 +727,90 @@ def simulate(table, fixtures, model, strengths, *, simulations=SIMULATIONS, spre
                 points[h] += 1
                 points[a] += 1
         # Ties beyond goals scored are split at random, as a replay cannot know the rest.
-        order = sorted(range(len(teams)), key=lambda i: (-points[i], -(scored[i] - conceded[i]), -scored[i], rng.random()))
-        for position, i in enumerate(order):
-            counts[i][position] += 1
-            points_sum[i] += points[i]
-    return {team: {"positions": [c / simulations for c in counts[i]], "points": points_sum[i] / simulations} for team, i in index.items()}
+        split = [draw() for draw in tie]
+        yield now, sorted(range(n), key=lambda i: (-points[i], -(scored[i] - conceded[i]), -scored[i], split[i])), points
+
+
+def _league_replays(teams, games, base, reach, elo, model, simulations, seed, *, ad_model=None, comp_id=None, ad_counts=None, ad_weight=AD_HYBRID_WEIGHT):
+    """_replays for all replays at once: the same generators, each read in the same order (a club its strength's shift
+    then its tie-break, replay after replay; a fixture its two probabilities), so the same replays; numpy draws the
+    scores (_draw_scores) and ranks. Returns (points, order), a row per replay: each club's final points by its place in
+    `teams`, then the clubs in their final order."""
+    import numpy as np
+
+    (ah, bh), (aa, ba) = model["home"], model["away"]
+    an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
+    use_ad = ad_model is not None and comp_id is not None and ad_weight > 0.0
+    rho = ad_model["rho"] if use_ad else model["rho"]
+    n = len(teams)
+    shift, split = np.zeros((simulations, n)), np.empty((simulations, n))
+    for i, team in enumerate(teams):
+        club = _stream(seed, "club", team)
+        if reach[i]:
+            gauss, draw, sigma = club.gauss, club.random, reach[i]
+            drawn = [(gauss(0.0, sigma), draw()) for _ in range(simulations)]
+            shift[:, i] = [s for s, _ in drawn]
+            split[:, i] = [t for _, t in drawn]
+        else:
+            split[:, i] = np.fromiter(iter(club.random, None), float, simulations)
+    now = np.asarray(elo, dtype=float) + shift
+    points, scored, conceded = (np.tile(np.array([b[k] for b in base]), (simulations, 1)) for k in range(3))
+    unpacked = [_unpack_fixture(g) for g in games]
+    keys = fixture_keys([(teams[h], teams[a]) for h, a, _ in unpacked])
+    for (h, a, neutral), key in zip(unpacked, keys):
+        drawn = np.fromiter(iter(_stream(seed, "match", *key).random, None), float, 2 * simulations)
+        sh, sa = _ad_fixture_scale(teams, elo, model, h, a, neutral, ad_model, comp_id, ad_counts, ad_weight)
+        if neutral:
+            d = (now[:, h] - now[:, a]) / 400
+            lh, la = np.exp(an + bn * d) * sh, np.exp(an - bn * d) * sa
+        else:
+            d = (now[:, h] + ELO_HOME - now[:, a]) / 400
+            lh, la = np.exp(ah + bh * d) * sh, np.exp(aa - ba * d) * sa
+        if use_ad:
+            lh, la = np.clip(lh, 0.05, 6.0), np.clip(la, 0.05, 6.0)
+        hs, as_ = _draw_scores(drawn[0::2], drawn[1::2], lh, la, rho)
+        scored[:, h] += hs
+        conceded[:, h] += as_
+        scored[:, a] += as_
+        conceded[:, a] += hs
+        points[:, h] += 3 * (hs > as_) + (hs == as_)
+        points[:, a] += 3 * (as_ > hs) + (hs == as_)
+    # Ties beyond goals scored are split at random, as a replay cannot know the rest (np.lexsort: the last key first).
+    return points, np.lexsort((split, -scored, conceded - scored, -points), axis=1)
+
+
+def simulate(
+    table,
+    fixtures,
+    model,
+    strengths,
+    *,
+    simulations=SIMULATIONS,
+    spread=STRENGTH_SPREAD,
+    seed=0,
+    ad_model=None,
+    comp_id=None,
+    ad_counts=None,
+    ad_weight=AD_HYBRID_WEIGHT,
+):
+    """Project a league. `table`: {team: (points, goals for, goals against, played)} so far;
+    `fixtures`: [(home, away)] still to play; `strengths`: {team: Elo}. Returns
+    {team: {"positions": [share of replays at 1st, 2nd, …], "points": mean final points}}.
+    The replays are _replays', drawn all at once (_league_replays). ValueError when a club of a fixture has no
+    strength."""
+    import numpy as np
+
+    teams, games, base, reach, elo = _league(table, fixtures, strengths, spread)
+    if not teams:
+        return {}
+    points, order = _league_replays(
+        teams, games, base, reach, elo, model, simulations, seed,
+        ad_model=ad_model, comp_id=comp_id, ad_counts=ad_counts, ad_weight=ad_weight,
+    )
+    n = len(teams)
+    shares = np.column_stack([np.bincount(order[:, place], minlength=n) for place in range(n)]) / simulations  # [club, place]
+    mean = points.sum(axis=0) / simulations
+    return {team: {"positions": shares[i].tolist(), "points": float(mean[i])} for i, team in enumerate(teams)}
 
 
 # A UEFA cup's knockout rounds, by the names the sources give them (the qualifying rounds
@@ -307,17 +856,22 @@ def _knockout_play(rng, model):
     played count as they are, the others are replayed, the seeded side at home second; level
     after the last leg: extra time, then penalties at 50/50 unless a played leg gives them),
     and a final (one match on neutral ground). Extra time and penalties: the user's choice,
-    16 November 2026."""
+    16 November 2026. A whole match is drawn from its forecast's law (draw_score); extra time
+    from two independent Poisson laws, the low-score correction being fitted on ninety minutes."""
     (ah, bh), (aa, ba) = model["home"], model["away"]
-
-    def goals(lam):
-        return _goals(rng, lam)
+    an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
+    rho = model["rho"]
 
     def match(home, away, now, neutral=False, share=1.0):
-        d = (now[home] + (0.0 if neutral else ELO_HOME) - now[away]) / 400
-        return goals(share * exp(ah + bh * d)), goals(share * exp(aa - ba * d))
+        if neutral:
+            d = (now[home] - now[away]) / 400
+            lh, la = share * exp(an + bn * d), share * exp(an - bn * d)
+        else:
+            d = (now[home] + ELO_HOME - now[away]) / 400
+            lh, la = share * exp(ah + bh * d), share * exp(aa - ba * d)
+        return draw_score(rng.random(), rng.random(), lh, la, rho if share == 1.0 else 0.0)
 
-    def tie(a, b, legs, now, seeded=None):
+    def tie(a, b, legs, now, seeded=None, neutral=False):
         """The winner of a two-legged tie between a and b: the legs played count as they
         are; the others are replayed, the seeded side at home second."""
         if not legs:
@@ -328,9 +882,9 @@ def _knockout_play(rng, model):
         last = len(legs) - 1
         for k, (home, away, hs, as_, hp, ap) in enumerate(legs):
             if hs is None or as_ is None:
-                hs, as_ = match(home, away, now)
+                hs, as_ = match(home, away, now, neutral=neutral)
                 if k == last and total[home] + hs == total[away] + as_:
-                    eh, ea = match(home, away, now, share=EXTRA_TIME)
+                    eh, ea = match(home, away, now, neutral=neutral, share=EXTRA_TIME)
                     hs, as_ = hs + eh, as_ + ea
             elif hp is not None and ap is not None:
                 pens = home if hp > ap else away
@@ -342,7 +896,7 @@ def _knockout_play(rng, model):
 
     def final(a, b, legs, now):
         if legs:
-            return tie(a, b, legs[:1], now)
+            return tie(a, b, legs[:1], now, neutral=True)
         ga, gb = match(a, b, now, neutral=True)
         if ga == gb:
             ea, eb = match(a, b, now, neutral=True, share=EXTRA_TIME)
@@ -354,25 +908,33 @@ def _knockout_play(rng, model):
     return match, tie, final
 
 
-def simulate_cup(table, fixtures, model, strengths, knockout, *, simulations=SIMULATIONS, spread=STRENGTH_SPREAD, seed=0):
+def simulate_cup(
+    table,
+    fixtures,
+    model,
+    strengths,
+    knockout,
+    *,
+    simulations=SIMULATIONS,
+    spread=STRENGTH_SPREAD,
+    seed=0,
+    ad_model=None,
+    comp_id=None,
+    ad_counts=None,
+    ad_weight=AD_HYBRID_WEIGHT,
+):
     """Project a UEFA cup of the league-phase format: its league phase as simulate() does,
     then its bracket. `knockout`: {stage: [{"teams": (a, b), "legs": [(home, away, home
     goals, away goals, home penalties, away penalties)]}]} of the ties drawn or played; a
     leg without a score is still to play; a stage not given is drawn in each replay by the
     competition's rules. A tie already decided stays as it is. Returns {team: {"positions",
-    "points", "stages": {top8, playoff, out, r16, qf, sf, final, win}}}."""
-    teams = sorted(set(table) | {t for f in fixtures for t in f})
+    "points", "stages": {top8, playoff, out, r16, qf, sf, final, win}}}. The league phase draws
+    as a league does (each club and fixture its own generator); the bracket's draws come from one
+    generator. ValueError when a club of a fixture has no strength."""
+    teams, games, base, reach, elo = _league(table, fixtures, strengths, spread)
     index = {team: i for i, team in enumerate(teams)}
     n = len(teams)
-    games = [(index[h], index[a]) for h, a in fixtures if h in strengths and a in strengths]
-    left = [0] * n
-    for h, a in games:
-        left[h] += 1
-        left[a] += 1
-    base = [tuple(table.get(team, (0, 0, 0, 0))) for team in teams]
-    reach = [spread * (left[i] / (left[i] + base[i][3])) ** 0.5 if left[i] + base[i][3] else 0.0 for i in range(n)]
-    elo = [strengths.get(team, 0.0) for team in teams]
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # the bracket's draws
     counts = [[0] * n for _ in range(n)]
     points_sum = [0.0] * n
     reached = {key: [0] * n for key in ("top8", "playoff", "out", "r16", "qf", "sf", "final", "win")}
@@ -382,25 +944,10 @@ def simulate_cup(table, fixtures, model, strengths, knockout, *, simulations=SIM
 
     match, tie, final = _knockout_play(rng, model)
 
-    for _ in range(simulations):
-        now = [elo[i] + (rng.gauss(0.0, reach[i]) if reach[i] else 0.0) for i in range(n)]
-        points = [b[0] for b in base]
-        scored = [b[1] for b in base]
-        conceded = [b[2] for b in base]
-        for h, a in games:
-            hs, as_ = match(h, a, now)
-            scored[h] += hs
-            conceded[h] += as_
-            scored[a] += as_
-            conceded[a] += hs
-            if hs > as_:
-                points[h] += 3
-            elif hs < as_:
-                points[a] += 3
-            else:
-                points[h] += 1
-                points[a] += 1
-        order = sorted(range(n), key=lambda i: (-points[i], -(scored[i] - conceded[i]), -scored[i], rng.random()))
+    for now, order, points in _replays(
+        teams, games, base, reach, elo, model, simulations, seed,
+        ad_model=ad_model, comp_id=comp_id, ad_counts=ad_counts, ad_weight=ad_weight,
+    ):
         place = {team: k for k, team in enumerate(order)}
         for position, i in enumerate(order):
             counts[i][position] += 1
@@ -956,7 +1503,8 @@ def evaluate(model, matches):
 FITTED = """
 SELECT eh.elo_before, ea.elo_before, coalesce(m.is_neutral, false),
   coalesce(m.home_score_90, m.home_score), coalesce(m.away_score_90, m.away_score),
-  m.home_team_id, m.away_team_id, sh.xg::float8, sa.xg::float8
+  m.home_team_id, m.away_team_id, sh.xg::float8, sa.xg::float8,
+  cs.competition_id, m.match_date
 FROM core.matches m
 JOIN agg.team_elo eh ON eh.match_id = m.id AND eh.team_id = m.home_team_id
 JOIN agg.team_elo ea ON ea.match_id = m.id AND ea.team_id = m.away_team_id
@@ -966,21 +1514,26 @@ LEFT JOIN core.team_match_stats sh ON sh.season_id = m.season_id AND sh.match_id
 LEFT JOIN core.team_match_stats sa ON sa.season_id = m.season_id AND sa.match_id = m.id AND sa.team_id = m.away_team_id AND sa.period = 'all'
 WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
 ORDER BY coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') NULLS FIRST, m.id"""
-# The season's matches of the PitchAPI editions: (match, edition, home, away, neutral,
-# status, home score, away score, regular round?, domestic league?, kick-off).
-# Every competition's matches of a season (the user, 17 November 2026: « chaque compétition doit avoir ses
-# prédictions »): each match still to play between two rated teams is forecast, whatever its source. A league,
-# replayed to its end, is a PitchAPI domestic competition or one of open-matchday's leagues (a folder that is no
-# cup); the cups' rounds are projected apart (knockout_projections, nations_projections), never as a league.
+FITTED_NATIONS = """
+SELECT cs.competition_id, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false),
+  coalesce(m.home_score_90, m.home_score), coalesce(m.away_score_90, m.away_score), m.match_date
+FROM core.matches m
+JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
+JOIN core.teams th ON th.id = m.home_team_id AND th.is_national IS TRUE
+WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND m.match_date IS NOT NULL
+ORDER BY coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') NULLS FIRST, m.id"""
 SEASON = """
 SELECT m.id, m.competition_season_id, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false), m.status::text,
   m.home_score, m.away_score, coalesce(r.stage::text, 'regular') = 'regular',
   CASE WHEN cs.cup_key IS NULL THEN c.country_code IS NOT NULL AND left(c.country_code, 3) <> 'INT'
+         AND c.kind IS DISTINCT FROM 'cup' AND c.kind IS DISTINCT FROM 'international'
        ELSE cs.cup_key LIKE 'open-matchday:%%' AND split_part(cs.cup_key, ':', 2) NOT LIKE '%%\\_CUP\\_%%' END,
-  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'), cs.cup_key IS NOT NULL
+  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'), cs.cup_key IS NOT NULL,
+  cs.competition_id, coalesce(th.is_national, false)
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN core.competitions c ON c.id = cs.competition_id
+LEFT JOIN core.teams th ON th.id = m.home_team_id
 LEFT JOIN core.rounds r ON r.id = m.round_id
 WHERE m.season_id = %s AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL"""
 # A cup source's match still « to play » this long after its day: the source stopped updating (OpenFootball's
@@ -991,9 +1544,10 @@ MIN_LEAGUE = 8  # clubs: a table of fewer is no league to project
 # phase is projected like a league, then their bracket (simulate_cup).
 LEAGUE_PHASE_CUPS = ("l_0bfbkO", "l_38d9HA", "l_2WZ2tt")  # Champions League, Europa League, Conference League
 LEAGUE_PHASE_FROM = 2024  # the first season of the format
-LEAGUE_PHASE_MATCHES = 8  # league-phase matches of each club
+LEAGUE_PHASE_MATCHES = 8  # default league-phase matches of each club (UCL & UEL; UECL is 6)
+LEAGUE_PHASE_MATCHES_BY_CUP = {"l_0bfbkO": 8, "l_38d9HA": 8, "l_2WZ2tt": 6}
 PHASES = """
-SELECT cs.id FROM core.competition_seasons cs
+SELECT cs.id, p.provider_key FROM core.competition_seasons cs
 JOIN core.provider_ids p ON p.entity_type = 'competition' AND p.entity_id = cs.competition_id AND p.provider = 'pitchapi'
 WHERE cs.season_id = %s AND cs.season_id >= %s AND cs.cup_key IS NULL AND cs.archive_key IS NULL AND p.provider_key = ANY(%s)"""
 # The knockout matches of those editions, in order: (edition, round, home, away, finished?, home
@@ -1002,7 +1556,7 @@ KNOCKOUT = """
 SELECT m.competition_season_id, r.name, m.home_team_id, m.away_team_id, m.status = 'finished',
   m.home_score, m.away_score, m.home_penalty_score, m.away_penalty_score
 FROM core.matches m JOIN core.rounds r ON r.id = m.round_id
-WHERE m.competition_season_id = ANY(%s) AND r.stage IS DISTINCT FROM 'regular'
+WHERE m.competition_season_id = ANY(%s) AND r.stage NOT IN ('regular', 'qualifying')
   AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
 ORDER BY coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') NULLS LAST, m.id"""
 
@@ -1032,37 +1586,87 @@ def league_state(rows, held=frozenset(), phases=frozenset()):
     cups (`phases`: their editions). table: {team: (points, goals for, goals against,
     played)}; fixtures: [(home, away)]. A finished match in `held` (its round is still open,
     rounds.py) counts as still to play: a league's projection moves once a whole matchweek
-    is over."""
-    tables, fixtures = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0])), defaultdict(list)
-    coming = defaultdict(list)
-    for order, (match, edition, home, away, _, status, hs, as_, regular, domestic, *rest) in enumerate(rows):
+    is over. Each match counts once (_league_matches): a postponed match is still to play,
+    an awarded one counts with its score, a canceled one and a superseded copy do not."""
+    return {edition: state[:2] for edition, state in _leagues(rows, held, phases).items()}
+
+
+def league_ledger(rows, held=frozenset(), phases=frozenset()):
+    """How each regular match of the editions league_state gives counts: {edition: {"played", "to_play",
+    "superseded", "canceled", "outside"}}. Each match is one of them, so the five add up to the edition's regular
+    matches: none is lost, none counts twice (FAILURE_MODES §91)."""
+    return {edition: state[2] for edition, state in _leagues(rows, held, phases).items()}
+
+
+LEDGER = ("played", "to_play", "superseded", "canceled", "outside")
+SETTLED = ("finished", "awarded")  # a result, once the base holds its score
+
+
+def _league_matches(rows, held, phases):
+    """Each regular match of a domestic league or of a league phase, once, in the rows' order: [[edition, how it
+    counts, home, away, home goals, away goals, kick-off, its place in the rows]].
+    - "played": finished or awarded with its score, outside an open round (`held`);
+    - "to_play": not started, or a result of an open round;
+    - "canceled": never a result, never to play;
+    - any other row is unsettled (postponed, suspended, in play, a result whose score the base lacks): still to
+      play, unless the edition lists the same home and away clubs otherwise, the source having kept the old row of
+      a match it wrote again ("superseded"). Where two clubs meet twice on the same ground, a postponed meeting is
+      so left out as soon as the other is listed: no rule tells them apart without the edition's format."""
+    out, unsettled, listed = [], [], defaultdict(set)
+    for order, (match, edition, home, away, neutral, status, hs, as_, regular, domestic, *rest) in enumerate(rows):
         if not (regular and (domestic or edition in phases)):
             continue
-        if status == "finished" and hs is not None and as_ is not None and match not in held:
+        result = status in SETTLED and hs is not None and as_ is not None
+        how = "canceled" if status == "canceled" else "played" if result and match not in held else "to_play" if result or status == "not_started" else None
+        item = [edition, how, home, away, hs, as_, rest[0] if rest else None, order, bool(neutral)]
+        if how is None:
+            unsettled.append(item)
+        elif how != "canceled":
+            listed[edition].add((home, away))
+        out.append(item)
+    for item in unsettled:
+        edition, _, home, away = item[:4]
+        item[1] = "superseded" if (home, away) in listed[edition] else "to_play"
+        listed[edition].add((home, away))
+    return out
+
+
+def _leagues(rows, held=frozenset(), phases=frozenset()):
+    """{edition: (table, fixtures, ledger)}: league_state and league_ledger together."""
+    tables, fixtures = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0])), defaultdict(list)
+    coming = defaultdict(list)
+    ledgers = defaultdict(lambda: dict.fromkeys(LEDGER, 0))
+    for edition, how, home, away, hs, as_, kickoff, order, neutral in _league_matches(rows, held, phases):
+        if how == "played":
             for team, gf, ga in ((home, hs, as_), (away, as_, hs)):
                 entry = tables[edition][team]
                 entry[0] += 3 if gf > ga else 1 if gf == ga else 0
                 entry[1] += gf
                 entry[2] += ga
                 entry[3] += 1
-        elif status == "not_started" or match in held:
-            kickoff = rest[0] if rest else None
-            coming[edition].append((kickoff is None, kickoff or 0, order, home, away))
+        elif how == "to_play":
+            coming[edition].append((kickoff is None, kickoff or 0, order, home, away, neutral))
+            continue
+        ledgers[edition][how] += 1
+    phase_caps = phases if isinstance(phases, dict) else {ed: LEAGUE_PHASE_MATCHES for ed in phases}
     for edition, games in coming.items():
-        # A league phase holds LEAGUE_PHASE_MATCHES matches a club: a knockout match listed
-        # before its round is set reads as regular, and is not replayed as one of the phase.
+        # A league phase holds LEAGUE_PHASE_MATCHES (8 for UCL/UEL, 6 for UECL) matches a club:
+        # a knockout match listed before its round is set reads as regular, and is not replayed as one of the phase.
         count = {team: entry[3] for team, entry in tables[edition].items()}
-        for *_, home, away in sorted(games) if edition in phases else games:
-            if edition in phases:
-                if max(count.get(home, 0), count.get(away, 0)) >= LEAGUE_PHASE_MATCHES:
+        cap = phase_caps.get(edition, LEAGUE_PHASE_MATCHES)
+        for *_, home, away, neutral in sorted(games) if edition in phase_caps else games:
+            if edition in phase_caps:
+                if max(count.get(home, 0), count.get(away, 0)) >= cap:
+                    ledgers[edition]["outside"] += 1
                     continue
                 count[home] = count.get(home, 0) + 1
                 count[away] = count.get(away, 0) + 1
-            fixtures[edition].append((home, away))
+            fixtures[edition].append((home, away, True) if neutral else (home, away))
+            ledgers[edition]["to_play"] += 1
             tables[edition][home], tables[edition][away]  # a club that has not played yet is in the table
     # A league phase stays after its last round: its bracket is still to play.
     editions = set(fixtures) | (set(phases) & set(tables))
-    return {edition: ({team: tuple(v) for team, v in tables[edition].items()}, fixtures.get(edition, []))
+    return {edition: ({team: tuple(v) for team, v in tables[edition].items()}, fixtures.get(edition, []), dict(ledgers[edition]))
             for edition in editions if len(tables[edition]) >= MIN_LEAGUE}
 
 
@@ -1076,20 +1680,135 @@ def with_merges(strengths, merge):
     return out
 
 
-def refresh(conn, season):
+# The forecasts kept (194; FAILURE_MODES.md §89.1): of the season's forecasts just written, those whose match kicks off
+# after this writing and within the form's horizon (the pass's own: the matches whose forecast read the form), one row
+# per match. A match under way that the base still calls « to play » is forecast again but its row does not move; a
+# first writing keeps its time. Its rho is the one its grid was drawn with (the terms written with the forecast, 231;
+# §92.1-e), the model's for a forecast written without terms.
+LOG = """
+WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS at)
+INSERT INTO agg.match_forecast_log AS l (match_id, season_id, home_win, draw, away_win, home_goals, away_goals, rho, home_elo, away_elo,
+  home_form, away_form, model_version, kickoff_at, first_computed_at, computed_at)
+SELECT f.match_id, f.season_id, f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals, coalesce(t.rho, o.rho), f.home_elo, f.away_elo,
+  f.home_form, f.away_form, o.version, k.at, clock.at, clock.at
+FROM agg.match_forecasts f
+JOIN agg.forecast_models o ON o.id = f.model_id
+LEFT JOIN agg.match_forecast_terms t ON t.match_id = f.match_id AND t.model_id = f.model_id
+JOIN core.matches m ON m.id = f.match_id AND m.season_id = f.season_id
+CROSS JOIN LATERAL (SELECT coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS at) k
+CROSS JOIN clock
+WHERE f.season_id = %s AND k.at > clock.at AND k.at <= %s
+ON CONFLICT (match_id) DO UPDATE SET season_id = EXCLUDED.season_id, home_win = EXCLUDED.home_win, draw = EXCLUDED.draw,
+  away_win = EXCLUDED.away_win, home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals, rho = EXCLUDED.rho,
+  home_elo = EXCLUDED.home_elo, away_elo = EXCLUDED.away_elo, home_form = EXCLUDED.home_form, away_form = EXCLUDED.away_form,
+  model_version = EXCLUDED.model_version, kickoff_at = EXCLUDED.kickoff_at, computed_at = EXCLUDED.computed_at"""
+
+# The terms no forecast stands beside (231, §92.1-d): those of a forecast gone (a match played, merged, withdrawn) or
+# written again with another model.
+TERMS_GONE = """DELETE FROM agg.match_forecast_terms t
+WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts f WHERE f.match_id = t.match_id AND f.model_id = t.model_id)"""
+
+LOG_EDITIONS = LOG.replace(
+    "WHERE f.season_id = %s AND k.at > clock.at AND k.at <= %s",
+    "WHERE f.season_id = %s AND m.competition_season_id = ANY(%s) AND k.at > clock.at AND k.at <= %s",
+)
+
+
+def refresh(conn, season, *, editions=None):
     """The forecasts and projections of a season in progress (after power.refresh_elo);
     returns (matches forecast, leagues projected). A season with nothing left to play
-    keeps none."""
+    keeps none. When `editions` is given, only those competition_season_ids are simulated,
+    deleted, and rewritten, preserving every other edition's forecasts and projections."""
+    edition_set = None if editions is None else frozenset(editions)
+    if edition_set is not None and not edition_set:
+        return 0, 0
     with conn.transaction():
         observed = conn.execute(FITTED).fetchall()
+        nat_observed = conn.execute(FITTED_NATIONS).fetchall()
         rows = conn.execute(SEASON, (season,)).fetchall()
         strengths = dict(conn.execute("SELECT DISTINCT ON (team_id) team_id, elo FROM agg.team_power ORDER BY team_id, season_id DESC").fetchall())
         now = conn.execute("SELECT now()").fetchone()[0]
+        # Probable-lineup inputs for pre-kickoff shrunk lineup shifts (when no confirmed line-ups exist yet).
+        from . import lineup as _lu
+
+        lu_model = conn.execute("SELECT elo_per_unit FROM agg.lineup_models ORDER BY fitted_at DESC, id DESC LIMIT 1").fetchone()
+        elo_per_unit = float(lu_model[0]) if lu_model and lu_model[0] is not None else None
+        usual_sums = {
+            t: float(tot) / int(n)
+            for t, n, tot in conn.execute(
+                "SELECT team_id, lineups, total FROM agg.lineup_usuals WHERE season_id = %s AND lineups >= %s",
+                (season, _lu.MIN_HISTORY),
+            ).fetchall()
+        } if elo_per_unit is not None else {}
+        prob_starters = defaultdict(list)
+        if elo_per_unit is not None and usual_sums:
+            for mid, tid, pid in conn.execute(
+                """SELECT p.match_id, p.team_id, p.player_id
+                   FROM agg.match_probable_lineup_players p
+                   JOIN agg.match_probable_lineups l ON l.match_id = p.match_id AND l.team_id = p.team_id
+                   WHERE l.season_id = %s AND p.role = 'starter'""",
+                (season,),
+            ).fetchall():
+                prob_starters[(mid, tid)].append(pid)
+        prob_rates = {}
+        if prob_starters:
+            need_pids = sorted({pid for pids in prob_starters.values() for pid in pids})
+            measured_gks = {
+                pid
+                for (pid,) in conn.execute(
+                    "SELECT player_id FROM agg.player_level WHERE season_id = %s AND player_id = ANY(%s) AND measured IS TRUE",
+                    (season, need_pids),
+                ).fetchall()
+            }
+            acc_p = defaultdict(lambda: [0.0, 0.0, None])
+            for pid, role, own, mins in conn.execute(
+                """SELECT player_id, role, own_total, minutes
+                   FROM agg.player_power
+                   WHERE season_id IN (%s, %s) AND player_id = ANY(%s) AND own_total IS NOT NULL
+                   ORDER BY season_id DESC""",
+                (season, season - 1, need_pids),
+            ).fetchall():
+                acc_p[pid][0] += float(own)
+                acc_p[pid][1] += float(mins)
+                if acc_p[pid][2] is None:
+                    acc_p[pid][2] = role
+            for pid, (own, mins, role) in acc_p.items():
+                if mins <= 0:
+                    continue
+                if role == "goalkeeper":
+                    if pid in measured_gks:
+                        prob_rates[pid] = _lu.GK_WEIGHT * _lu.rate(own, mins)
+                else:
+                    prob_rates[pid] = _lu.rate(own, mins)
     # A cup source's copy of a club plays at its club's strength before the identity pass merges it.
     from .sources import identity
 
     strengths = with_merges(strengths, {team: club for team, club, *_ in identity.pairs(conn)[0]})
     model = fit([row[:5] for row in observed])
+    ad_club, ad_club_counts = None, defaultdict(int)
+    if model and len(observed) >= MIN_FIT:
+        ad_rows = [
+            (row[9], row[5], row[6], row[2], row[3], row[4], row[10], row[7], row[8])
+            for row in observed
+            if row[10] is not None
+        ]
+        for _, h, a, *_ in ad_rows:
+            ad_club_counts[h] += 1
+            ad_club_counts[a] += 1
+        if len(ad_rows) >= MIN_FIT:
+            ad_club = fit_attack_defense(
+                ad_rows,
+                as_of=now.date(),
+                ridge=AD_CLUB_RIDGE,
+                scope="clubs",
+                xg_weight=AD_XG_WEIGHT,
+            )
+    ad_nations, ad_nation_counts = None, defaultdict(int)
+    if model and len(nat_observed) >= 50:
+        for _, h, a, *_ in nat_observed:
+            ad_nation_counts[h] += 1
+            ad_nation_counts[a] += 1
+        ad_nations = fit_national_model(nat_observed, as_of=now.date())
     weights, cases, present = (0.0, 0.0), [], {}
     if model:
         # Each club's form before each match, then what the gap between two forms adds to the forecast.
@@ -1097,43 +1816,121 @@ def refresh(conn, season):
         cases = [(delta(row[0], row[1], row[2]), home[0] - away[0], home[1] - away[1], row[3], row[4])
                  for row, (home, away) in zip(observed, before) if home and away]
         weights = fit_form(cases, model)
-    upcoming = [r for r in rows if r[5] == "not_started" and r[2] in strengths and r[3] in strengths
+    upcoming = [r for r in rows if (edition_set is None or r[1] in edition_set)
+                and r[5] == "not_started" and r[2] in strengths and r[3] in strengths
                 and not (r[11] and r[10] is not None and r[10] < now - STALE_AFTER)]
     forecasts = []
     for r in upcoming if model else []:
-        # The form counts for the matches about to be played; further ahead, the strengths alone.
+        # The form and shrunk probable-lineup shifts count for matches within FORM_HORIZON.
         near = r[10] is not None and r[10] <= now + FORM_HORIZON
-        shifts = [form_shift(weights, present.get(team)) if near else 0.0 for team in (r[2], r[3])]
-        forecasts.append((r[0], forecast(model, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], r[4]), strengths[r[2]], strengths[r[3]], shifts))
+        form_shifts = [form_shift(weights, present.get(team)) if near else 0.0 for team in (r[2], r[3])]
+        shifts = list(form_shifts)
+        if near and elo_per_unit is not None:
+            for idx, team in enumerate((r[2], r[3])):
+                starters = prob_starters.get((r[0], team))
+                usual_sum = usual_sums.get(team)
+                if starters and len(starters) == 11 and usual_sum is not None:
+                    shifts[idx] += prematch_lineup_shift(starters, usual_sum, prob_rates, elo_per_unit, confirmed=False)
+        comp_id, is_nat = r[12], bool(r[13])
+        ad_src = ad_nations if is_nat else ad_club
+        ad_cnt = ad_nation_counts if is_nat else ad_club_counts
+        hybrid = ad_src is not None and ad_cnt[r[2]] >= AD_MIN_MATCHES and ad_cnt[r[3]] >= AD_MIN_MATCHES
+        # What the forecast is published with (§92.1): the Elo's expected goals at the two strengths alone times the
+        # hybrid's scales, and the rho of its grid. Every reader after this pass starts from them (the confirmed
+        # line-ups, the kept forecast, the reads), so none rebuilds the Elo's forecast in the hybrid's place.
+        terms = match_terms(model, ad_src if hybrid else None, comp_id, r[2], r[3], strengths[r[2]], strengths[r[3]], bool(r[4]))
+        pred = forecast_with(model, terms, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], bool(r[4]))
+        # Keep pure form shifts in agg.match_forecasts.(home_form, away_form) so confirmed lineups
+        # (lineup.forecast_matches) never double-count the pre-kickoff probable-lineup shift.
+        forecasts.append((r[0], pred, strengths[r[2]], strengths[r[3]], form_shifts, terms))
     # A league's matches of a round still open wait for the round's close (rounds.py).
     from .rounds import open_league_matches
 
-    held = open_league_matches(conn, season)
+    held = open_league_matches(conn, season, now=now)
     with conn.transaction():
-        phases = {r[0] for r in conn.execute(PHASES, (season, LEAGUE_PHASE_FROM, list(LEAGUE_PHASE_CUPS))).fetchall()}
+        phases = {
+            r[0]: LEAGUE_PHASE_MATCHES_BY_CUP.get(r[1], LEAGUE_PHASE_MATCHES)
+            for r in conn.execute(PHASES, (season, LEAGUE_PHASE_FROM, list(LEAGUE_PHASE_CUPS))).fetchall()
+        }
         brackets = knockout_state(conn.execute(KNOCKOUT, (sorted(phases),)).fetchall()) if phases else {}
         cup_rows = conn.execute(CUP_MATCHES, (season,)).fetchall()
         nations_rows = conn.execute(NATIONS_MATCHES, (season,)).fetchall()
+    if edition_set is not None:
+        cup_rows = [r for r in cup_rows if r[0] in edition_set]
+        nations_rows = [r for r in nations_rows if r[0] in edition_set]
+    edition_comp = {r[1]: r[12] for r in rows if len(r) > 12}
     leagues = {}
     for edition, (table, games) in sorted(league_state(rows, held, phases).items()) if model else []:
+        if edition_set is not None and edition not in edition_set:
+            continue
+        ed_comp = edition_comp.get(edition)
         if edition in phases:
             # A cup over, or with a club the Elo does not rate (its ties would be replayed at a
             # strength of 0), has no projection.
             if cup_over(brackets.get(edition, {})) or any(team not in strengths for team in table):
                 continue
-            leagues[edition] = (table, simulate_cup(table, games, model, strengths, brackets.get(edition, {}), seed=edition))
-        else:
-            leagues[edition] = (table, simulate(table, games, model, strengths, seed=edition))
+            leagues[edition] = (
+                table,
+                simulate_cup(
+                    table, games, model, strengths, brackets.get(edition, {}), seed=edition,
+                    ad_model=ad_club, comp_id=ed_comp, ad_counts=ad_club_counts,
+                ),
+            )
+        elif all(home in strengths and away in strengths for home, away, *_ in games):
+            # A league one of whose clubs still to play has no strength has no projection either: its
+            # matches cannot be replayed, and a season short of them is no projection.
+            leagues[edition] = (
+                table,
+                simulate(
+                    table, games, model, strengths, seed=edition,
+                    ad_model=ad_club, comp_id=ed_comp, ad_counts=ad_club_counts,
+                ),
+            )
     # The domestic knockout cups whose next round is drawn (VI-19, 124): their rounds, from the one in play.
     for edition, odds in (knockout_projections(cup_rows, model, strengths, now.date()) if model else {}).items():
+        if edition_set is not None and edition not in edition_set:
+            continue
         leagues[edition] = ({}, {team: {"positions": [], "points": 0.0, "stages": shares} for team, shares in odds.items()})
     # The Nations League (VI-19, 125): each group's places, then League A's knockout.
     for edition, projection in (nations_projections(nations_rows, model, strengths, now.date()) if model else {}).items():
+        if edition_set is not None and edition not in edition_set:
+            continue
         leagues[edition] = projection
+    edition_list = sorted(edition_set) if edition_set is not None else None
     with conn.transaction():
-        conn.execute("DELETE FROM agg.match_forecasts WHERE season_id = %s", (season,))
-        conn.execute("DELETE FROM agg.season_projections WHERE season_id = %s", (season,))
+        if edition_list is None:
+            conn.execute("DELETE FROM agg.match_forecasts WHERE season_id = %s", (season,))
+            # PN-78 / Residual #6: globally prune orphan agg.match_forecasts across all seasons so deleted/merged
+            # fixtures never leak through api.match_forecasts.
+            conn.execute(
+                """DELETE FROM agg.match_forecasts mf
+                   WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
+            )
+            conn.execute("DELETE FROM agg.season_projections WHERE season_id = %s", (season,))
+        else:
+            conn.execute(
+                """DELETE FROM agg.match_forecasts mf
+                   USING core.matches m
+                   WHERE m.id = mf.match_id
+                     AND m.season_id = %s
+                     AND m.competition_season_id = ANY(%s)""",
+                (season, edition_list),
+            )
+            conn.execute(
+                """DELETE FROM agg.match_forecasts mf
+                   WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
+            )
+            conn.execute(
+                "DELETE FROM agg.season_projections WHERE season_id = %s AND competition_season_id = ANY(%s)",
+                (season, edition_list),
+            )
         if not model:
+            conn.execute(TERMS_GONE)
+            conn.execute(
+                """DELETE FROM agg.forecast_models f
+                   WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts m WHERE m.model_id = f.id)
+                     AND NOT EXISTS (SELECT 1 FROM agg.season_projections s WHERE s.model_id = f.id)"""
+            )
             return 0, 0
         run = conn.execute(
             """INSERT INTO agg.forecast_models(version, matches, home_base, home_slope, away_base, away_slope, rho, strength_spread, simulations,
@@ -1141,12 +1938,66 @@ def refresh(conn, season):
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (MODEL_VERSION, model["matches"], *model["home"], *model["away"], model["rho"], STRENGTH_SPREAD, SIMULATIONS, weights[0], weights[1], len(cases)),
         ).fetchone()[0]
+        # P1-11: Stage forecasts into a temp table and JOIN core.matches inside the publication tx so
+        # a fixture merged/deleted while forecasts computed in memory can NEVER be re-inserted as an orphan!
+        conn.execute("DROP TABLE IF EXISTS pg_temp._mf_stage")
+        conn.execute(
+            """CREATE TEMP TABLE _mf_stage (
+                 match_id integer NOT NULL,
+                 season_id smallint NOT NULL,
+                 home_win real NOT NULL,
+                 draw real NOT NULL,
+                 away_win real NOT NULL,
+                 home_goals real NOT NULL,
+                 away_goals real NOT NULL,
+                 likely_home smallint NOT NULL,
+                 likely_away smallint NOT NULL,
+                 home_elo real NOT NULL,
+                 away_elo real NOT NULL,
+                 home_form real NOT NULL,
+                 away_form real NOT NULL,
+                 model_id integer NOT NULL,
+                 rho real NOT NULL,
+                 home_scale real NOT NULL,
+                 away_scale real NOT NULL
+               ) ON COMMIT DROP"""
+        )
         with conn.cursor().copy(
-            """COPY agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
-                 home_elo, away_elo, home_form, away_form, model_id) FROM STDIN"""
+            """COPY pg_temp._mf_stage(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
+                 home_elo, away_elo, home_form, away_form, model_id, rho, home_scale, away_scale) FROM STDIN"""
         ) as copy:
-            for match, f, eh, ea, shifts in forecasts:
-                copy.write_row((match, season, f["home"], f["draw"], f["away"], f["home_goals"], f["away_goals"], *f["score"], eh, ea, shifts[0], shifts[1], run))
+            for match, f, eh, ea, shifts, terms in forecasts:
+                copy.write_row((match, season, f["home"], f["draw"], f["away"], f["home_goals"], f["away_goals"], *f["score"], eh, ea, shifts[0], shifts[1], run,
+                                *terms))
+        conn.execute(
+            """INSERT INTO agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
+                 home_elo, away_elo, home_form, away_form, model_id)
+               SELECT s.match_id, s.season_id, s.home_win, s.draw, s.away_win, s.home_goals, s.away_goals, s.likely_home, s.likely_away,
+                      s.home_elo, s.away_elo, s.home_form, s.away_form, s.model_id
+               FROM pg_temp._mf_stage s
+               JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id
+               ON CONFLICT (match_id) DO UPDATE SET
+                 season_id = EXCLUDED.season_id, home_win = EXCLUDED.home_win, draw = EXCLUDED.draw, away_win = EXCLUDED.away_win,
+                 home_goals = EXCLUDED.home_goals, away_goals = EXCLUDED.away_goals, likely_home = EXCLUDED.likely_home,
+                 likely_away = EXCLUDED.likely_away, home_elo = EXCLUDED.home_elo, away_elo = EXCLUDED.away_elo,
+                 home_form = EXCLUDED.home_form, away_form = EXCLUDED.away_form, model_id = EXCLUDED.model_id"""
+        )
+        # Each forecast's terms beside it (231, §92.1-d): those no forecast stands beside removed, then one row per
+        # forecast just written, with its model.
+        conn.execute(TERMS_GONE)
+        conn.execute(
+            """INSERT INTO agg.match_forecast_terms(match_id, season_id, model_id, rho, home_scale, away_scale)
+               SELECT s.match_id, s.season_id, s.model_id, s.rho, s.home_scale, s.away_scale
+               FROM pg_temp._mf_stage s
+               JOIN agg.match_forecasts f ON f.match_id = s.match_id AND f.model_id = s.model_id
+               ON CONFLICT (match_id) DO UPDATE SET
+                 season_id = EXCLUDED.season_id, model_id = EXCLUDED.model_id, rho = EXCLUDED.rho,
+                 home_scale = EXCLUDED.home_scale, away_scale = EXCLUDED.away_scale"""
+        )
+        if edition_list is None:
+            conn.execute(LOG, (season, now + FORM_HORIZON))
+        else:
+            conn.execute(LOG_EDITIONS, (season, edition_list, now + FORM_HORIZON))
         for edition, (table, projection) in leagues.items():
             for team, p in projection.items():
                 points, _, _, played = table.get(team, (0, 0, 0, 0))

@@ -1,10 +1,16 @@
 import React from "react";
-import { number } from "../services/format.js";
 import ObservedValue from "./PlayerObservedValue.jsx";
 import styles from "./PlayerPositionPitch.module.css";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatLocalizedNumber,
+  localizePositionCode,
+} from "../i18n/details-client.js";
 
 export default function PlayerPositionPitch({ positions = [] }) {
+  const { t, td, locale } = useI18n();
   const mapped = positions.filter(
     (position) => Number.isFinite(position.x) && Number.isFinite(position.y),
   );
@@ -14,19 +20,19 @@ export default function PlayerPositionPitch({ positions = [] }) {
       aria-labelledby="player-position-pitch-title"
     >
       <div className={styles.heading}>
-        <h4 id="player-position-pitch-title">Postes joués</h4>
-        <p>Buts par poste renseigné sur la feuille de match.</p>
+        <h4 id="player-position-pitch-title">{td("player.posPitch.title")}</h4>
+        <p>{td("player.posPitch.sub")}</p>
       </div>
       {positions.length ? (
         <div className={styles.content}>
           <div className={styles.pitchWrap}>
             <div className={styles.direction} aria-hidden="true">
-              ↑ Attaque
+              {td("player.posPitch.attack")}
             </div>
             <div
               className={styles.pitch}
               role="img"
-              aria-label="Schéma des lignes jouées, attaque vers le haut"
+              aria-label={td("player.posPitch.aria")}
             >
               <svg
                 className={styles.markings}
@@ -49,7 +55,7 @@ export default function PlayerPositionPitch({ positions = [] }) {
                   style={{ left: `${position.x}%`, top: `${position.y}%` }}
                 >
                   <span className={styles.markerLabel}>
-                    {position.shortLabel}
+                    {localizePositionCode(position.shortLabel || position.key, td)}
                   </span>
                   <strong>
                     <ObservedValue
@@ -61,20 +67,20 @@ export default function PlayerPositionPitch({ positions = [] }) {
               ))}
               {!mapped.length && (
                 <p className={styles.pitchEmpty}>
-                  Position sur le terrain indisponible
+                  {td("player.posPitch.pitchEmpty")}
                 </p>
               )}
             </div>
           </div>
           <div className={styles.list}>
             <div className={styles.tableScroll}>
-              <table aria-label="Statistiques par poste joué">
+              <table aria-label={td("player.posPitch.tableAria")}>
                 <thead>
                   <tr>
-                    <th scope="col"><Term>Poste</Term></th>
-                    <th scope="col"><Term>Matchs</Term></th>
-                    <th scope="col"><Term>Buts</Term></th>
-                    <th scope="col"><Term>Passes déc.</Term></th>
+                    <th scope="col"><Term label="Poste">{td("player.bio.position")}</Term></th>
+                    <th scope="col"><Term label="Matchs">{td("player.tab.games")}</Term></th>
+                    <th scope="col"><Term label="Buts">{t("metrics.goals")}</Term></th>
+                    <th scope="col"><Term label="Passes déc.">{td("player.recent.tile.assistsShort")}</Term></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -82,10 +88,12 @@ export default function PlayerPositionPitch({ positions = [] }) {
                     <tr key={position.key}>
                       <th scope="row">
                         <span className={styles.rowLabel}>
-                          {position.label}
+                          {position.label === "Poste inconnu"
+                            ? td("player.posPitch.unknown")
+                            : localizePositionBucket(position.label, t)}
                         </span>
                       </th>
-                      <td>{number(position.matches)}</td>
+                      <td>{formatLocalizedNumber(position.matches, 0, locale)}</td>
                       <td>
                         <ObservedValue
                           {...position.goals}
@@ -107,7 +115,7 @@ export default function PlayerPositionPitch({ positions = [] }) {
         </div>
       ) : (
         <p className={styles.empty}>
-          Aucun poste renseigné pour les matchs collectés.
+          {td("player.posPitch.empty")}
         </p>
       )}
     </section>

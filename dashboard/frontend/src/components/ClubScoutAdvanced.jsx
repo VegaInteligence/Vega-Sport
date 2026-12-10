@@ -22,6 +22,11 @@ import {
   ordinal,
 } from "./ClubScoutUI.jsx";
 import { seasonTotal, sumKnown } from "../services/club-supported.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  localizeClubMetricLabel,
+  localizeClubPhase,
+} from "../i18n/details-client.js";
 import s from "./ClubScoutAdvanced.module.css";
 
 /** One view of the tab: its blocks stacked, no heading of its own. */
@@ -30,6 +35,7 @@ function Section({ children }) {
 }
 
 export function Synthesis({ dossier }) {
+  const { td, lang } = useI18n();
   const self = dossier.self,
     total = dossier.clubs.length;
   return (
@@ -37,8 +43,9 @@ export function Synthesis({ dossier }) {
       <div className={s.synthesis}>
         <Card
           className={c.grow}
-          title="Carte du référentiel"
-          text="xG créés et concédés par match. En haut à droite : les équipes qui dominent leurs matchs."
+          title={td("club.adv.mapTitle")}
+          term="Carte du référentiel"
+          text={td("club.adv.mapText")}
         >
           <LeaguePlot
             dossier={dossier}
@@ -46,27 +53,24 @@ export function Synthesis({ dossier }) {
             x="xg"
             y="xga"
             invertY
-            xLabel="xG créés / match"
-            yLabel="xG concédés / match (inversé)"
+            xLabel={td("club.adv.xgForAxis")}
+            yLabel={td("club.adv.xgAgainstAxis")}
             quadrants={[
-              ["Solide mais stérile", "top-left"],
-              ["Domine ses matchs", "top-right"],
-              ["Subit ses matchs", "bottom-left"],
-              ["Spectaculaire", "bottom-right"],
+              [td("club.adv.qSolidSterile"), "top-left"],
+              [td("club.adv.qDominates"), "top-right"],
+              [td("club.adv.qUnderPressure"), "bottom-left"],
+              [td("club.adv.qSpectacular"), "bottom-right"],
             ]}
           />
         </Card>
         <div className={s.phaseGrid}>
           <div className={`${c.card} ${s.gaugeCard}`}>
-            <Gauge value={self.vegaIndex ?? 0} label="Indice Vega" size={150} />
+            <Gauge value={self.vegaIndex ?? 0} label={td("club.perf.title")} size={150} />
             <div>
               <strong>
-                {ordinal(self.vegaRank)} sur {total}
+                {td("shared.rankOfTotal", { rank: ordinal(self.vegaRank, lang), total })}
               </strong>
-              <p className={c.note}>
-                Moyenne pondérée des phases : attaque 30 %, défense 30 %,
-                contrôle 15 %, finition 10 %, pressing 10 %, CPA 5 %.
-              </p>
+              <p className={c.note}>{td("club.adv.gaugeNote")}</p>
             </div>
           </div>
           {PHASES.map((phase) => {
@@ -80,15 +84,17 @@ export function Synthesis({ dossier }) {
                   ).length;
             return (
               <div key={phase.key} className={`${c.card} ${s.phaseTile}`}>
-                <span>{phase.label}</span>
+                <span>{localizeClubPhase(phase.key, td, phase.label)}</span>
                 <strong>{value ?? "—"}</strong>
                 {value != null && <PercentileBar value={value} />}
                 <small
                   title={phase.keys
-                    .map((key) => METRICS[key].label)
+                    .map((key) => localizeClubMetricLabel(key, td, METRICS[key].label))
                     .join(" · ")}
                 >
-                  {rank ? `${ordinal(rank)} sur ${total}` : "non classé"}
+                  {rank
+                    ? td("shared.rankOfTotal", { rank: ordinal(rank, lang), total })
+                    : td("club.unranked")}
                 </small>
               </div>
             );
@@ -100,73 +106,75 @@ export function Synthesis({ dossier }) {
 }
 
 export function WithBall({ dossier }) {
+  const { td } = useI18n();
   return (
     <Section>
-      <Card title="Production offensive, pour et contre">
+      <Card title={td("club.adv.offProdTitle")} term="Production offensive, pour et contre">
         <MirrorBars
           dossier={dossier}
           rows={[
-            { label: "Buts", own: "goalsFor", opp: "goalsAgainst", digits: 2 },
+            { label: td("club.shots.fig.goals"), own: "goalsFor", opp: "goalsAgainst", digits: 2 },
             { label: "xG", own: "xg", opp: "xga", digits: 2 },
             {
-              label: "xG en jeu ouvert",
+              label: td("club.adv.mirror.xgOpen"),
               own: "xgOpen",
               opp: "xgOpenAgainst",
               digits: 2,
             },
             {
-              label: "Grosses occasions",
+              label: td("club.adv.mirror.bigChances"),
               own: "bigChances",
               opp: "bigChancesAgainst",
             },
-            { label: "Tirs", own: "shots", opp: "shotsAgainst" },
+            { label: td("club.shots.fig.shots"), own: "shots", opp: "shotsAgainst" },
             {
-              label: "Tirs cadrés",
+              label: td("club.adv.mirror.sot"),
               own: "shotsOnTarget",
               opp: "shotsOnTargetAgainst",
             },
             {
-              label: "Ballons dans la surface",
+              label: td("club.adv.mirror.touchesBox"),
               own: "touchesBox",
               opp: "touchesBoxAgainst",
             },
-            { label: "Passes", own: "passes", opp: "passesAgainst", digits: 0 },
+            { label: td("match.passes"), own: "passes", opp: "passesAgainst", digits: 0 },
           ]}
         />
       </Card>
       <div className={c.grid2}>
         <Card
           className={c.grow}
-          title="Manière d’avoir le ballon"
-          text="Axes de style : aucune position n’est bonne ou mauvaise en soi."
+          title={td("club.adv.withBallStyleTitle")}
+          term="Manière d’avoir le ballon"
+          text={td("club.adv.withBallStyleText")}
         >
           <StyleSpectrum
             dossier={dossier}
             axes={[
               {
                 key: "possession",
-                low: "Laisse le ballon",
-                high: "Monopolise le ballon",
+                low: td("club.axis.possession.low"),
+                high: td("club.axis.possession.high"),
               },
               {
                 key: "fieldTilt",
-                low: "Joue dans son camp",
-                high: "Installé chez l’adversaire",
+                low: td("club.axis.fieldTilt.low"),
+                high: td("club.axis.fieldTilt.high"),
               },
               {
                 key: "directness",
-                low: "Jeu court",
-                high: "Jeu long et direct",
+                low: td("club.axis.directness.low"),
+                high: td("club.axis.directness.high"),
               },
               {
                 key: "crosses",
-                low: "Peu de centres",
-                high: "Beaucoup de centres",
+                low: td("club.axis.crosses.low"),
+                high: td("club.axis.crosses.high"),
               },
             ]}
           />
         </Card>
-        <Card className={c.grow} title="Qualité de la possession">
+        <Card className={c.grow} title={td("club.adv.possQualityTitle")} term="Qualité de la possession">
           <MetricTable
             dossier={dossier}
             keys={[
@@ -188,13 +196,15 @@ export function WithBall({ dossier }) {
 }
 
 export function WithoutBall({ dossier }) {
+  const { td } = useI18n();
   return (
     <Section>
       <div className={c.grid2}>
         <Card
           className={c.grow}
-          title="Carte des styles défensifs"
-          text="Possession et pressing de chaque club : en haut, les équipes qui pressent le plus."
+          title={td("club.adv.defStyleTitle")}
+          term="Carte des styles défensifs"
+          text={td("club.adv.defStyleText")}
         >
           <LeaguePlot
             dossier={dossier}
@@ -202,16 +212,16 @@ export function WithoutBall({ dossier }) {
             y="ppda"
             invertY
             fill
-            yLabel="Passes adverses par action défensive (bas = pressing intense)"
+            yLabel={td("club.style.ppdaAxis")}
             quadrants={[
-              ["Presse sans le ballon", "top-left"],
-              ["Domine et presse", "top-right"],
-              ["Bloc bas", "bottom-left"],
-              ["Possession patiente", "bottom-right"],
+              [td("club.style.qPressNoBall"), "top-left"],
+              [td("club.style.qDomPress"), "top-right"],
+              [td("club.style.qLowBlock"), "bottom-left"],
+              [td("club.style.qPatientPoss"), "bottom-right"],
             ]}
           />
         </Card>
-        <Card title="Indicateurs sans ballon">
+        <Card title={td("club.adv.withoutBallTitle")} term="Indicateurs sans ballon">
           <MetricTable
             dossier={dossier}
             keys={[
@@ -238,6 +248,7 @@ const setXg = (side) =>
   sumKnown(["corner", "setPiece", "freeKick"].map((k) => side[k].xg));
 
 export function SetPieces({ dossier }) {
+  const { td, locale } = useI18n();
   const p = dossier.shotsAll;
   const fast = p.for.fastBreak,
     fastAgainst = p.against.fastBreak;
@@ -254,57 +265,67 @@ export function SetPieces({ dossier }) {
       <Kpis
         items={[
           [
-            "Contre-attaques : tirs",
+            td("club.adv.fastBreakShots"),
             `${fast.shots} – ${fastAgainst.shots}`,
-            "pour – contre",
+            td("club.hero.forAgainst"),
+            undefined,
+            "Contre-attaques : tirs",
           ],
           [
-            "Contre-attaques : buts",
+            td("club.adv.fastBreakGoals"),
             `${fast.goals} – ${fastAgainst.goals}`,
-            `${fmtNum(fast.xg, 1)} – ${fmtNum(fastAgainst.xg, 1)} xG`,
+            `${fmtNum(fast.xg, 1, false, locale)} – ${fmtNum(fastAgainst.xg, 1, false, locale)} xG`,
+            undefined,
+            "Contre-attaques : buts",
           ],
           [
-            "Buts sur CPA (hors penalty)",
+            td("club.adv.setPieceGoalsNoPen"),
             `${setFor} – ${setAgainst}`,
-            "corners, coups francs, touches",
+            td("club.adv.setPieceTypes"),
+            undefined,
+            "Buts sur CPA (hors penalty)",
           ],
           [
-            "Penalties",
+            td("club.adv.penalties"),
             `${p.for.penalty.goals}/${p.for.penalty.shots} – ${p.against.penalty.goals}/${p.against.penalty.shots}`,
-            "marqués/tirés, pour – contre",
+            td("club.adv.penaltiesNote"),
+            undefined,
+            "Penalties",
           ],
         ]}
       />
       <div className={c.grid2}>
         <Card
           className={c.grow}
-          title="Situations de tir"
-          text="D’où viennent les tirs et les buts, des deux côtés."
+          title={td("club.adv.shotSitTitle")}
+          term="Situations de tir"
+          text={td("club.adv.shotSitText")}
         >
           <SituationTable profile={p} />
           <p className={c.note}>
-            {fmtNum(dossier.self.values.setShare, 0)} % des xG du club viennent
-            des coups de pied arrêtés en championnat (médiane{" "}
-            {fmtNum(dossier.stats.setShare?.median, 0)} %). Contre-attaques et
-            CPA réunis : {fmtNum(sumKnown([fast.xg, setXg(p.for)]), 1)} xG
-            créés, {fmtNum(sumKnown([fastAgainst.xg, setXg(p.against)]), 1)}{" "}
-            concédés.
+            {td("club.adv.setShareNote", {
+              share: fmtNum(dossier.self.values.setShare, 0, false, locale),
+              median: fmtNum(dossier.stats.setShare?.median, 0, false, locale),
+              forXg: fmtNum(sumKnown([fast.xg, setXg(p.for)]), 1, false, locale),
+              againstXg: fmtNum(sumKnown([fastAgainst.xg, setXg(p.against)]), 1, false, locale),
+            })}
           </p>
         </Card>
         <Card
-          title="Coups de pied arrêtés, pour et contre"
-          text="En championnat, par match."
+          title={td("club.adv.setPiecesForAgainstTitle")}
+          term="Coups de pied arrêtés, pour et contre"
+          text={td("club.adv.inLeaguePerMatch")}
         >
           <MirrorBars
             dossier={dossier}
             rows={[
               {
-                label: "xG sur CPA",
+                label: td("club.adv.mirror.xgSet"),
                 own: "xgSet",
                 opp: "xgSetAgainst",
                 digits: 2,
               },
-              { label: "Corners", own: "corners", opp: "cornersAgainst" },
+              { label: td("club.adv.mirror.corners"), own: "corners", opp: "cornersAgainst" },
             ]}
           />
           <div style={{ marginTop: 16 }}>
@@ -324,7 +345,9 @@ const toneOf = (value) =>
   Number.isFinite(value) ? (value >= 0 ? "up" : "down") : undefined;
 
 export function Finishing({ dossier }) {
+  const { td, lang, locale } = useI18n();
   const self = dossier.self;
+  const pctSep = lang === "fr" ? " %" : "%";
   // Season totals on each indicator's own matches (club-supported.js), not mean × every match.
   const finishing = seasonTotal(self, "finishing").value,
     placement = seasonTotal(self, "placement").value,
@@ -334,53 +357,65 @@ export function Finishing({ dossier }) {
       <Kpis
         items={[
           [
-            "Buts − xG",
-            fmtNum(finishing, 1, true),
-            `${ordinal(self.ranks.finishing)} sur ${dossier.clubs.length}`,
+            td("club.adv.goalsMinusXg"),
+            fmtNum(finishing, 1, true, locale),
+            td("shared.rankOfTotal", {
+              rank: ordinal(self.ranks.finishing, lang),
+              total: dossier.clubs.length,
+            }),
             toneOf(finishing),
+            "Buts − xG",
           ],
           [
-            "Qualité de frappe",
-            fmtNum(placement, 1, true),
-            "xGOT − xG sur la saison",
+            td("club.adv.shotQuality"),
+            fmtNum(placement, 1, true, locale),
+            td("club.adv.xgotMinusXgSeason"),
             toneOf(placement),
+            "Qualité de frappe",
           ],
           [
-            "Buts évités (gardien)",
-            fmtNum(keeper, 1, true),
-            `${ordinal(self.ranks.keeper)} sur ${dossier.clubs.length}`,
+            td("club.adv.goalsPrevented"),
+            fmtNum(keeper, 1, true, locale),
+            td("shared.rankOfTotal", {
+              rank: ordinal(self.ranks.keeper, lang),
+              total: dossier.clubs.length,
+            }),
             toneOf(keeper),
+            "Buts évités (gardien)",
           ],
           [
-            "Conversion",
+            td("club.adv.conversion"),
             Number.isFinite(self.values.conversion)
-              ? `${fmtNum(self.values.conversion, 1)} %`
+              ? `${fmtNum(self.values.conversion, 1, false, locale)}${pctSep}`
               : "—",
-            "buts / tirs",
+            td("club.adv.goalsPerShots"),
+            undefined,
+            "Conversion",
           ],
         ]}
       />
       <div className={c.stack}>
         <Card
-          title="Efficacité des deux surfaces"
-          text="À droite : attaque qui marque plus que ses xG. En haut : gardien qui encaisse moins que l’attendu."
+          title={td("club.adv.bothBoxesTitle")}
+          term="Efficacité des deux surfaces"
+          text={td("club.adv.bothBoxesText")}
         >
           <LeaguePlot
             dossier={dossier}
             x="finishing"
             y="keeper"
-            xLabel="Buts − xG / match"
-            yLabel="Buts évités / match"
+            xLabel={td("club.adv.goalsMinusXgAxis")}
+            yLabel={td("club.adv.goalsPreventedAxis")}
             ratio="21 / 8"
             quadrants={[
-              ["Gardien décisif", "top-left"],
-              ["Efficace partout", "top-right"],
-              ["En sous-régime", "bottom-left"],
-              ["Attaque efficace", "bottom-right"],
+              [td("club.adv.qDecisiveKeeper"), "top-left"],
+              [td("club.adv.qEfficientEverywhere"), "top-right"],
+              [td("club.adv.qUnderperforming"), "bottom-left"],
+              [td("club.adv.qClinicalAttack"), "bottom-right"],
             ]}
           />
         </Card>
-        <Card title="Cartes des tirs" text="Toutes compétitions.">
+        <Card title={td("club.matches.shotMapsTitle")} term="Cartes des tirs" text={td("club.matches.allComps")}>
           <ShotPair profile={dossier.shotsAll} />
         </Card>
       </div>
@@ -389,13 +424,15 @@ export function Finishing({ dossier }) {
 }
 
 export function Standings({ dossier }) {
+  const { td } = useI18n();
   const [sort, setSort] = useState("points");
   if (mixedReferential(dossier))
     return (
       <Section>
         <Card
-          title="Écart aux points attendus, par match"
-          text="Les championnats n’ont ni le même calendrier ni le même nombre de clubs : pas de classement commun. Chaque club est lu par match, avec ses rangs réel et attendu dans son propre championnat."
+          title={td("club.adv.gapTableTitle")}
+          term="Écart aux points attendus, par match"
+          text={td("club.adv.gapTableText")}
         >
           <ExpectedGapTable dossier={dossier} />
         </Card>
@@ -405,16 +442,17 @@ export function Standings({ dossier }) {
     <Section>
       <Card
         title={
-          sort === "xpts" ? "Classement aux points attendus" : "Classement"
+          sort === "xpts" ? td("club.adv.xptsStandingsTitle") : td("club.adv.standingsTitle")
         }
+        term={sort === "xpts" ? "Classement aux points attendus" : "Classement"}
         action={
           <Segments
-            label="Ordre du classement"
+            label={td("club.adv.standingsOrderAria")}
             value={sort}
             onChange={setSort}
             items={[
-              ["points", "Points"],
-              ["xpts", "Points attendus"],
+              ["points", td("club.adv.orderPoints")],
+              ["xpts", td("club.adv.orderXpts")],
             ]}
           />
         }

@@ -12,6 +12,8 @@ export const bindValue = (values, value) => {
   return `$${values.length}`;
 };
 
+const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/;
+
 export function parseReadScope(params) {
   const season = params.get("season");
   if (!/^\d{4}(?:\/\d{4})?$/.test(season || "")) reject(400, "Saison invalide.");
@@ -20,12 +22,12 @@ export function parseReadScope(params) {
   if (raw === "none") leagueIds = [];
   else if (raw && raw !== "all") {
     const ids = raw.split(",");
-    if (ids.length > 200 || ids.some((id) => !/^l_[A-Za-z0-9]{6}$/.test(id))) reject(400, "Périmètre invalide.");
+    if (ids.length > 200 || ids.some((id) => !LEAGUE.test(id))) reject(400, "Périmètre invalide.");
     leagueIds = [...new Set(ids)].sort();
   }
   const league = params.get("league");
   if (league && league !== "all") {
-    if (!/^l_[A-Za-z0-9]{6}$/.test(league)) reject(400, "Compétition invalide.");
+    if (!LEAGUE.test(league)) reject(400, "Compétition invalide.");
     leagueIds = leagueIds === null || leagueIds.includes(league) ? [league] : [];
   }
   const generation = params.get("generation");
@@ -49,9 +51,44 @@ export function scopeWhere(alias, scope, values, { seasonId = false } = {}) {
 export const EDITIONS_SQL = `SELECT (SELECT k.season_id FROM api.season_keys k WHERE k.season=$1) AS season_id,
   coalesce((SELECT array_agg(e.competition_season_id ORDER BY e.competition_season_id) FROM api.edition_keys e
     WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))),'{}') AS ids`;
-export async function resolveEditions(read, scope) {
+const EDITIONS_CACHE = new WeakMap();
+const ID_CACHE_TTL_MS = 60_000;
+const ID_CACHE_MAX = 2000;
+export function rememberEditions(read, scope, result, { now = Date.now } = {}) {
+  if (result?.seasonId == null) return;
+  let cache = EDITIONS_CACHE.get(read);
+  if (!cache) {
+    cache = new Map();
+    EDITIONS_CACHE.set(read, cache);
+  }
+  const key = `${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}`;
+  if (cache.size >= ID_CACHE_MAX) cache.delete(cache.keys().next().value);
+  cache.set(key, { value: { seasonId: result.seasonId, ids: [...result.ids] }, expires: now() + ID_CACHE_TTL_MS });
+}
+
+export function peekEditions(read, scope, { now = Date.now } = {}) {
+  const cache = EDITIONS_CACHE.get(read);
+  if (!cache) return null;
+  const key = `${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}`;
+  const hit = cache.get(key);
+  if (hit && hit.expires > now()) return { seasonId: hit.value.seasonId, ids: [...hit.value.ids] };
+  return null;
+}
+
+export async function resolveEditions(read, scope, { now = Date.now } = {}) {
+  let cache = EDITIONS_CACHE.get(read);
+  if (!cache) {
+    cache = new Map();
+    EDITIONS_CACHE.set(read, cache);
+  }
+  const key = `${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}`;
+  const ts = now();
+  const hit = cache.get(key);
+  if (hit && hit.expires > ts) return { seasonId: hit.value.seasonId, ids: [...hit.value.ids] };
   const [row] = await read(EDITIONS_SQL, [scope.season, scope.leagueIds]);
-  return { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
+  const result = { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
+  rememberEditions(read, scope, result, { now: () => ts });
+  return result;
 }
 
 /** scopeWhere on resolved ids (resolveEditions): `alias` must expose `season_id` and
@@ -102,18 +139,21 @@ export function scopeVersion(read, shape, scope, now) {
 
 /**
  * The version of a read made of the editions `source` gives (a statement of their ids,
- * with `values`): `key` names the read's form and what it is of.
+ * with `values`): `key` names the read's form and what it is of. `extra`: a statement of one
+ * more value the read is made from, with the same `values`, read in the same statement (a
+ * club's forecasts, GH139); without it, the version is the one before it.
  */
-export async function editionsVersion(read, key, source, values, now) {
+export async function editionsVersion(read, key, source, values, now, { extra = null, returnMeta = null } = {}) {
   const [row] = await read(
     `SELECT coalesce(json_agg(json_build_array(e.id,coalesce(v.version,0),p.retrieved_at,p.match_count,
-        p.finished_count,p.collected_count,p.team_count) ORDER BY e.id),'[]'::json) AS editions
+        p.finished_count,p.collected_count,p.team_count) ORDER BY e.id),'[]'::json) AS editions${extra ? `,(${extra}) AS extra` : ""}${returnMeta ? `,${returnMeta}` : ""}
      FROM (${source}) e
      LEFT JOIN api.versions v ON v.resource_kind='competition_season' AND v.resource_id=e.id
      LEFT JOIN api.editions p ON p.competition_season_id=e.id`,
     values,
   );
-  return sha([...key, row?.editions ?? [], Math.floor(now / DAY)]).slice(0, 16);
+  const version = sha([...key, row?.editions ?? [], Math.floor(now / DAY), ...(extra ? [row?.extra ?? null] : [])]).slice(0, 16);
+  return returnMeta ? { version, row } : version;
 }
 
 /**
@@ -121,12 +161,12 @@ export async function editionsVersion(read, key, source, values, now) {
  * `v` (the version a first page gave) is no longer the version, and "unchanged" to
  * whoever holds the answer. Gives the answer's validator, and that response if any.
  */
-export function versionGate(req, params, version, { ttl = 30 } = {}) {
+export function versionGate(req, params, version, { ttl = 30, stale = null } = {}) {
   const pin = params.get("v");
   if (pin !== null && pin !== version) reject(409, "Les données ont été actualisées. Rechargez la première page.");
   const etag = `W/"versioned-${sha([new URL(req.url).pathname, [...params].sort(([a], [b]) => a.localeCompare(b)), version])}"`;
   const held = req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag);
-  return { version, etag, unchanged: held ? send(req, null, 200, { etag, ttl }) : null };
+  return { version, etag, unchanged: held ? send(req, null, 200, { etag, ttl, stale }) : null };
 }
 
 /** `v` belongs to a read that names no publication, and is a version. */

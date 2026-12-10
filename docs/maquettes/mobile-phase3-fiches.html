@@ -1,0 +1,1887 @@
+<!doctype html>
+<html lang="fr" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vega-Sport · Phase 3 Mobile — Fiches à grand en-tête & onglets collants (Vercel Design)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    /* Vercel monochrome dark palette aligned with Vega-Sport tokens */
+    --bg: #08090b;
+    --surface: #111316;
+    --surface-2: #171a1f;
+    --ink-strong: #ededed;
+    --ink: #d4d7dc;
+    --muted: #8a9099;
+    --muted-2: #666c75;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --pill-quiet: rgba(255, 255, 255, 0.07);
+    --pill-quiet-hover: rgba(255, 255, 255, 0.12);
+    --pill-fill: #ededed;
+    --pill-ink: #08090b;
+
+    /* Semantic signals only (no decorative color) */
+    --accent: #72beff;
+    --accent-tab: #ededed;
+    --live: #ff5b52;
+    --live-soft: rgba(255, 91, 82, 0.15);
+    --good: #46c982;
+    --good-bg: rgba(70, 201, 130, 0.14);
+    --bad: #f06a6e;
+    --bad-bg: rgba(240, 106, 110, 0.14);
+    --draw-bg: rgba(255, 255, 255, 0.09);
+    --home-col: #d8c28c;
+    --away-col: #ec4d79;
+    --bar-home: #72beff;
+    --bar-away: #e0973a;
+
+    /* Liquid-glass shell tokens (approved Phase 1) */
+    --glass: rgba(34, 37, 43, 0.48);
+    --glass-hi: rgba(255, 255, 255, 0.34);
+    --glass-lo: rgba(255, 255, 255, 0.08);
+    --glass-sel: rgba(255, 255, 255, 0.12);
+    --glass-shadow: 0 14px 34px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
+
+    --header-h: 52px;
+    --gutter: 16px;
+  }
+
+  html[data-theme="light"] {
+    --bg: #ffffff;
+    --surface: #f7f8f9;
+    --surface-2: #eff1f4;
+    --ink-strong: #0b0d0f;
+    --ink: #24292f;
+    --muted: #616873;
+    --muted-2: #7e8692;
+    --border: rgba(11, 13, 15, 0.09);
+    --border-strong: rgba(11, 13, 15, 0.16);
+    --pill-quiet: rgba(11, 13, 15, 0.06);
+    --pill-quiet-hover: rgba(11, 13, 15, 0.11);
+    --pill-fill: #0b0d0f;
+    --pill-ink: #ffffff;
+
+    --accent: #0066cc;
+    --accent-tab: #0b0d0f;
+    --live: #d93025;
+    --live-soft: rgba(217, 48, 37, 0.11);
+    --good: #137a46;
+    --good-bg: rgba(19, 122, 70, 0.11);
+    --bad: #c0272d;
+    --bad-bg: rgba(192, 39, 45, 0.11);
+    --draw-bg: rgba(11, 13, 15, 0.08);
+    --home-col: #7d5c18;
+    --away-col: #b61e4b;
+    --bar-home: #0066cc;
+    --bar-away: #a35f0c;
+
+    --glass: rgba(255, 255, 255, 0.62);
+    --glass-hi: rgba(255, 255, 255, 0.96);
+    --glass-lo: rgba(255, 255, 255, 0.45);
+    --glass-sel: rgba(11, 13, 15, 0.08);
+    --glass-shadow: 0 12px 28px rgba(13, 33, 52, 0.16), 0 1px 4px rgba(13, 33, 52, 0.09);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background: #030304;
+    color: #ededed;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  html[data-theme="light"] body { background: #eceef1; color: #0b0d0f; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  /* ---------------- Studio Chrome (hidden in ?bare=1) ---------------- */
+  .studio {
+    min-height: 100vh;
+    display: grid;
+    grid-template-rows: auto 1fr;
+  }
+  .studio-bar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    padding: 12px 20px;
+    background: rgba(10, 11, 13, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  }
+  html[data-theme="light"] .studio-bar {
+    background: rgba(255, 255, 255, 0.94);
+    border-bottom-color: rgba(11, 13, 15, 0.1);
+  }
+  .studio-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-right: 8px;
+  }
+  .studio-badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    border: 1px solid var(--border-strong);
+    color: var(--ink-strong);
+  }
+  .studio-title h1 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink-strong);
+  }
+  .ctrl-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    background: var(--pill-quiet);
+    border-radius: 8px;
+  }
+  .ctrl-group button {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .ctrl-group button[aria-pressed="true"] {
+    background: var(--pill-fill);
+    color: var(--pill-ink);
+    font-weight: 600;
+  }
+  .studio-main {
+    display: grid;
+    grid-template-columns: auto minmax(280px, 400px);
+    justify-content: center;
+    align-items: start;
+    gap: 32px;
+    padding: 28px 24px 48px;
+  }
+  @media (max-width: 860px) {
+    .studio-main { grid-template-columns: 1fr; justify-items: center; }
+  }
+
+  /* Design notes rail */
+  .notes {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 20px;
+    display: grid;
+    gap: 16px;
+  }
+  .notes h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink-strong);
+  }
+  .notes-kicker {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin: 0 0 4px;
+  }
+  .delta-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 10px;
+    border-top: 1px solid var(--border);
+    padding-top: 14px;
+  }
+  .delta-list li {
+    display: grid;
+    grid-template-columns: 18px 1fr;
+    gap: 8px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--ink);
+  }
+  .delta-list li b { color: var(--ink-strong); font-weight: 600; }
+  .delta-mark {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    padding-top: 2px;
+  }
+  .metrics-box {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  .metrics-box > div {
+    padding: 12px 10px 12px 0;
+  }
+  .metrics-box > div + div {
+    padding-left: 14px;
+    border-left: 1px solid var(--border);
+  }
+  .metrics-box dt {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .metrics-box dd {
+    margin: 4px 0 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink-strong);
+  }
+  .metrics-box small {
+    display: block;
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--good);
+  }
+
+  /* ---------------- Phone Device Frame ---------------- */
+  .phone-wrap {
+    position: relative;
+  }
+  .phone {
+    position: relative;
+    width: 375px;
+    height: 812px;
+    background: var(--bg);
+    color: var(--ink);
+    border-radius: 42px;
+    overflow: hidden;
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-strong);
+    transition: width 0.2s ease;
+  }
+  .phone.w320 { width: 320px; height: 690px; border-radius: 34px; }
+
+  /* Bare screenshot mode (?bare=1): exact 375x812 viewport, zero outer chrome */
+  body.is-bare { background: var(--bg); }
+  body.is-bare .studio-bar,
+  body.is-bare .notes { display: none; }
+  body.is-bare .studio { display: block; min-height: 0; }
+  body.is-bare .studio-main { display: block; padding: 0; }
+  body.is-bare .phone {
+    border-radius: 0;
+    box-shadow: none;
+    height: 812px;
+  }
+  body.is-bare .phone.w320 { height: 690px; }
+
+  /* Scroll container inside phone */
+  .viewport {
+    position: absolute;
+    inset: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 104px;
+  }
+  .viewport::-webkit-scrollbar { display: none; }
+
+  /* ---------------- Liquid-Glass Top Bar (Phase 1 + Phase 3 Asymmetric Title Fix) ---------------- */
+  .topbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--header-h);
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    pointer-events: none;
+  }
+  .topbar::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 -10px;
+    z-index: -1;
+    opacity: 0;
+    background: linear-gradient(var(--bg) 52px, transparent);
+    transition: opacity 0.16s ease;
+  }
+  .topbar.is-scrolled::before { opacity: 1; }
+  .topbar-back,
+  .topbar-capsule {
+    pointer-events: auto;
+    position: relative;
+    isolation: isolate;
+    height: 40px;
+    border-radius: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(12px) saturate(1.8);
+    backdrop-filter: blur(12px) saturate(1.8);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      var(--glass-shadow);
+    color: var(--ink-strong);
+  }
+  .topbar-back { width: 40px; flex: none; }
+  .topbar-capsule { margin-left: auto; padding: 0 2px; gap: 0; flex: none; }
+  .topbar-capsule button {
+    width: 38px;
+    height: 40px;
+    border-radius: 20px;
+    display: grid;
+    place-items: center;
+    color: var(--ink-strong);
+  }
+  .topbar-capsule button.is-saved { color: var(--accent); }
+  /* Phase 3 fix: asymmetric bounds so title fits cleanly between 40px back button and 1-3 action icons */
+  .topbar-title {
+    position: absolute;
+    left: 60px;
+    right: 98px;
+    top: 50%;
+    transform: translateY(calc(-50% + 4px));
+    text-align: center;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  .topbar.has-3-actions .topbar-title { right: 132px; text-align: left; }
+  .topbar.has-1-action .topbar-title { right: 60px; }
+  .topbar.is-condensed .topbar-title { opacity: 1; transform: translateY(-50%); }
+
+  /* ---------------- Liquid-Glass Bottom Tab Bar (Phase 1 preserved) ---------------- */
+  .tabbar-fade {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 88px;
+    z-index: 38;
+    pointer-events: none;
+    background: linear-gradient(transparent, color-mix(in srgb, var(--bg) 62%, transparent));
+  }
+  .tabbar {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 14px;
+    height: 60px;
+    padding: 4px;
+    border-radius: 30px;
+    z-index: 42;
+    display: flex;
+    align-items: stretch;
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(12px) saturate(1.9);
+    backdrop-filter: blur(12px) saturate(1.9);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      var(--glass-shadow);
+    transition: right 0.36s cubic-bezier(0.3, 1.25, 0.5, 1), height 0.25s;
+  }
+  .tabbar.is-mini {
+    right: calc(100% - 72px);
+    height: 54px;
+    border-radius: 27px;
+  }
+  .tabbar-item {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    border-radius: 26px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .tabbar-item.is-active {
+    background: var(--glass-sel);
+    color: var(--accent);
+  }
+  .tabbar.is-mini .tabbar-item:not(.is-active) { display: none; }
+  .tabbar.is-mini .tabbar-item.is-active { background: none; }
+  .tabbar.is-mini .tabbar-item span { display: none; }
+
+  /* ---------------- PHASE 3: GRAND EDITORIAL HEADER (Vercel Design) ---------------- */
+  .hero {
+    padding: calc(var(--header-h) + 6px) var(--gutter) 14px;
+    background: var(--bg);
+  }
+  .hero-top-center {
+    display: flex;
+    justify-content: center;
+    margin-bottom: 12px;
+  }
+  .comp-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 11px 0 8px;
+    border-radius: 999px;
+    background: var(--pill-quiet);
+    color: var(--ink-strong);
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    max-width: 100%;
+  }
+  .comp-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .comp-pill .sep { color: var(--muted-2); font-weight: 400; }
+  .comp-pill .muted { color: var(--muted); font-weight: 500; }
+
+  /* Match Scoreboard Grand Header */
+  .scoreboard {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: start;
+    gap: 8px;
+  }
+  .sb-team {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 7px;
+    text-align: center;
+    min-width: 0;
+  }
+  .sb-team strong {
+    font-size: 13.5px;
+    font-weight: 650;
+    line-height: 1.22;
+    letter-spacing: -0.01em;
+    color: var(--ink-strong);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .sb-team small {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    letter-spacing: 0;
+  }
+  .sb-center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: 2px;
+    min-width: 96px;
+  }
+  .sb-score {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 42px;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.04em;
+    color: var(--ink-strong);
+  }
+  .sb-score .dash {
+    font-size: 26px;
+    font-weight: 500;
+    color: var(--muted-2);
+  }
+  .sb-status {
+    margin-top: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .sb-status.is-live {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--live-soft);
+    color: var(--live);
+  }
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--live);
+  }
+
+  /* Compact 4-column hairline Match KPIs strip (replaces bulky 220px 5-tile box) */
+  .match-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    margin: 14px calc(-1 * var(--gutter)) 0;
+    border-top: 1px solid var(--border);
+  }
+  .match-kpi-strip > div {
+    padding: 10px 4px 2px;
+    text-align: center;
+    position: relative;
+  }
+  .match-kpi-strip > div + div::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 12px;
+    bottom: 2px;
+    width: 1px;
+    background: var(--border);
+  }
+  .match-kpi-strip dt {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted);
+    margin: 0 0 3px;
+    white-space: nowrap;
+  }
+  .match-kpi-strip dd {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+  .match-kpi-strip .h { color: var(--home-col); }
+  .match-kpi-strip .a { color: var(--away-col); }
+  .match-kpi-strip .d { color: var(--muted-2); font-weight: 400; margin: 0 2px; }
+
+  /* Club / Nation / Player / Competition Identity Block (edge-to-edge monochrome editorial) */
+  .id-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .id-words { min-width: 0; flex: 1; }
+  .id-title {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 750;
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+    color: var(--ink-strong);
+  }
+  .phone.w320 .id-title { font-size: 21px; }
+  .id-sub {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    line-height: 1.3;
+  }
+  .id-sub a, .id-sub .link-inline {
+    color: var(--ink);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .id-dot { color: var(--muted-2); }
+
+  /* Compact selector track inside hero (zero truncation even at 320px) */
+  .hero-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .hero-controls::-webkit-scrollbar { display: none; }
+  .ctrl-pill {
+    flex: none;
+    height: 30px;
+    padding: 0 10px 0 11px;
+    border-radius: 999px;
+    background: var(--pill-quiet);
+    color: var(--ink-strong);
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .ctrl-pill.is-quiet { color: var(--muted); }
+
+  /* Hairline 3x2 metric grid for Club & Nation (replaces 400px radial-gradient card) */
+  .hero-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin: 14px calc(-1 * var(--gutter)) 0;
+    border-top: 1px solid var(--border);
+  }
+  .hero-metric {
+    padding: 10px 10px 10px 12px;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    min-width: 0;
+  }
+  .hero-metric:nth-child(3n) { border-right: 0; }
+  .hero-metric:nth-last-child(-n+3) { border-bottom: 0; padding-bottom: 2px; }
+  .hero-metric:nth-child(3n+1) { padding-left: var(--gutter); }
+  .hero-metric dt {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hero-metric dd {
+    margin: 2px 0 0;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    color: var(--ink-strong);
+    white-space: nowrap;
+  }
+  .phone.w320 .hero-metric dd { font-size: 16.5px; }
+  .hero-metric small {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hero-metric small.up { color: var(--good); font-weight: 500; }
+
+  /* Square Form Marks (Vercel Design: data marks are square, never round bubbles) */
+  .form-marks {
+    display: inline-flex;
+    gap: 2px;
+    margin-top: 5px;
+    max-width: 100%;
+  }
+  .form-marks b {
+    width: 15px;
+    height: 15px;
+    display: grid;
+    place-items: center;
+    font-size: 9.5px;
+    font-weight: 700;
+    border-radius: 2px;
+    flex: none;
+  }
+  .phone.w320 .form-marks b { width: 13.5px; height: 13.5px; font-size: 8.5px; }
+  .form-marks b[data-r="V"] { background: var(--good-bg); color: var(--good); }
+  .form-marks b[data-r="N"] { background: var(--draw-bg); color: var(--muted); }
+  .form-marks b[data-r="D"] { background: var(--bad-bg); color: var(--bad); }
+
+  /* Player Bio disclosure line (replaces boxed card-in-card "Fiche du joueur v") */
+  .bio-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: calc(100% + 2 * var(--gutter));
+    margin: 12px calc(-1 * var(--gutter)) -14px;
+    padding: 10px var(--gutter);
+    border-top: 1px solid var(--border);
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .bio-toggle strong { color: var(--ink); font-weight: 600; }
+  .bio-drawer {
+    display: none;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin: 14px calc(-1 * var(--gutter)) -14px;
+    padding: 10px var(--gutter) 12px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .bio-drawer.open { display: grid; }
+  .bio-drawer dt { font-size: 10.5px; color: var(--muted); }
+  .bio-drawer dd { margin: 2px 0 0; font-size: 13px; font-weight: 600; color: var(--ink-strong); }
+
+  /* ---------------- PHASE 3: UNIFIED STICKY OPAQUE UNDERLINED TABS ---------------- */
+  .utabs-wrap {
+    position: sticky;
+    top: var(--header-h);
+    z-index: 30;
+    background: var(--bg);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  .utabs {
+    display: flex;
+    align-items: stretch;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 0 var(--gutter);
+    gap: 18px;
+  }
+  .utabs::-webkit-scrollbar { display: none; }
+  .utabs.has-overflow {
+    -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 28px), transparent 100%);
+  }
+  .utabs button {
+    position: relative;
+    flex: none;
+    height: 44px;
+    display: inline-flex;
+    align-items: center;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .utabs button[aria-selected="true"] {
+    color: var(--ink-strong);
+    font-weight: 650;
+  }
+  .utabs button[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: var(--accent-tab);
+  }
+
+  /* ---------------- Media strict AGENTS.md scale (16, 20, 24, 28, 32, 40, 48, 64, 96) ---------------- */
+  .m20 { width: 20px; height: 20px; flex: none; display: inline-grid; place-items: center; }
+  .m24 { width: 24px; height: 24px; flex: none; display: inline-grid; place-items: center; }
+  .m32 { width: 32px; height: 32px; flex: none; display: inline-grid; place-items: center; }
+  .m40 { width: 40px; height: 40px; flex: none; display: inline-grid; place-items: center; }
+  .m48 { width: 48px; height: 48px; flex: none; display: inline-grid; place-items: center; }
+  .m64 { width: 64px; height: 64px; flex: none; display: inline-grid; place-items: center; }
+
+  .crest-svg { width: 100%; height: 100%; display: block; }
+  .avatar-wrap { position: relative; width: 64px; height: 64px; flex: none; }
+  .avatar-circle {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: linear-gradient(145deg, #273247, #141923);
+    display: grid;
+    place-items: center;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: #ededed;
+    overflow: hidden;
+  }
+  html[data-theme="light"] .avatar-circle {
+    background: linear-gradient(145deg, #dbe3ef, #bcc8db);
+    color: #0b0d0f;
+  }
+  .avatar-badge {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--bg);
+    box-shadow: 0 0 0 2px var(--bg);
+    display: grid;
+    place-items: center;
+  }
+
+  /* ---------------- Content Body Sections (Vercel Design clean editorial cards/tables) ---------------- */
+  .panel {
+    padding: 16px var(--gutter) 0;
+    display: grid;
+    gap: 14px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  .card-kicker {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 8px;
+  }
+  .card-kicker.good { color: var(--good); }
+  .card-h {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 10px;
+  }
+  .card-h h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink-strong);
+  }
+  .card-h small { font-size: 12px; color: var(--muted); }
+
+  /* Best player row */
+  .mvp {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .mvp-avatar {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: var(--surface-2);
+    border: 1.5px solid var(--good);
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 15px;
+    color: var(--ink-strong);
+    flex: none;
+  }
+  .mvp-copy { min-width: 0; flex: 1; }
+  .mvp-copy strong { display: block; font-size: 16px; font-weight: 700; color: var(--ink-strong); letter-spacing: -0.015em; }
+  .mvp-copy small { display: block; font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .grade-pill {
+    font-family: var(--font-mono);
+    font-size: 17px;
+    font-weight: 700;
+    padding: 5px 9px;
+    border-radius: 4px;
+    background: var(--good-bg);
+    color: var(--good);
+    flex: none;
+  }
+
+  /* 2-col stat grid (zero orphan dead cell!) */
+  .kpi-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .kpi-cell {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+  }
+  .kpi-cell:nth-child(even) { border-right: 0; }
+  .kpi-cell.span-2 { grid-column: 1 / -1; border-right: 0; display: flex; align-items: baseline; justify-content: space-between; }
+  .kpi-cell:last-child,
+  .kpi-cell:nth-last-child(2):not(.span-2):not(:nth-child(even)) { border-bottom: 0; }
+  .kpi-cell dt { font-size: 11.5px; color: var(--muted); }
+  .kpi-cell dd { margin: 3px 0 0; font-size: 21px; font-weight: 750; letter-spacing: -0.025em; color: var(--ink-strong); }
+  .kpi-cell small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--muted); }
+
+  /* Leaders list */
+  .leader-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 0;
+    border-top: 1px solid var(--border);
+  }
+  .leader-row:first-child { border-top: 0; padding-top: 2px; }
+  .leader-row:last-child { padding-bottom: 2px; }
+  .leader-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .leader-left strong { display: block; font-size: 13.5px; font-weight: 650; color: var(--ink-strong); }
+  .leader-left small { display: block; font-size: 12px; color: var(--muted); }
+  .leader-val { font-size: 15px; font-weight: 750; color: var(--ink-strong); text-align: right; white-space: nowrap; }
+
+  /* Standings table (Vercel numeric right alignment, hairline rows) */
+  .standings {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  .standings th {
+    padding: 8px 6px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    text-align: left;
+  }
+  .standings th.r, .standings td.r { text-align: right; }
+  .standings td {
+    padding: 10px 6px;
+    border-bottom: 1px solid var(--border);
+    color: var(--ink);
+  }
+  .standings tr:last-child td { border-bottom: 0; }
+  .standings .rk {
+    width: 24px;
+    font-weight: 600;
+    color: var(--muted);
+    position: relative;
+    padding-left: 10px;
+  }
+  .standings .rk::before {
+    content: "";
+    position: absolute;
+    left: 0; top: 6px; bottom: 6px;
+    width: 2.5px;
+    background: var(--zone, transparent);
+  }
+  .standings .team-cell {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 600;
+    color: var(--ink-strong);
+  }
+  .standings .pts { font-weight: 750; color: var(--ink-strong); }
+
+  /* Match minute-by-minute bar / chart */
+  .prob-chart {
+    width: 100%;
+    height: auto;
+    display: block;
+    margin-top: 8px;
+  }
+  .prob-bar {
+    display: flex;
+    gap: 3px;
+    height: 6px;
+    margin-top: 8px;
+  }
+  .prob-bar i { display: block; border-radius: 1px; }
+  .prob-nums {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 6px;
+    font-size: 12.5px;
+    font-weight: 650;
+  }
+
+  /* Matchday Picker Sheet */
+  .sheet-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.56);
+    display: none;
+    align-items: flex-end;
+  }
+  .sheet-overlay.open { display: flex; }
+  .sheet {
+    width: 100%;
+    background: var(--surface);
+    border-top: 1px solid var(--border-strong);
+    border-radius: 20px 20px 0 0;
+    padding: 10px 16px 24px;
+    max-height: 70%;
+    overflow-y: auto;
+  }
+  .sheet-grab { width: 36px; height: 4px; border-radius: 2px; background: var(--border-strong); margin: 0 auto 12px; }
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .sheet-head h3 { margin: 0; font-size: 15px; font-weight: 700; color: var(--ink-strong); }
+  .sheet-close { font-size: 13px; font-weight: 600; color: var(--accent); padding: 4px 8px; }
+  .sheet-row {
+    display: grid;
+    grid-template-columns: 1fr 48px 1fr;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 10px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .sheet-row.is-cur { background: var(--pill-fill); color: var(--pill-ink); font-weight: 650; }
+  .sheet-row .rh { text-align: right; }
+  .sheet-row .rs { text-align: center; font-weight: 700; }
+
+  /* Comparison bars in Stats tab */
+  .stat-cmp { display: grid; gap: 12px; }
+  .stat-cmp-row { display: grid; gap: 5px; }
+  .stat-cmp-top { display: flex; justify-content: space-between; font-size: 13px; }
+  .stat-cmp-top span { color: var(--muted); font-size: 12px; }
+  .stat-cmp-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; height: 5px; }
+  .stat-cmp-bar > div { background: var(--pill-quiet); overflow: hidden; display: flex; }
+  .stat-cmp-bar > div:first-child { justify-content: flex-end; }
+  .stat-cmp-bar i { display: block; height: 100%; }
+</style>
+</head>
+<body>
+<div class="studio">
+  <header class="studio-bar">
+    <div class="studio-title">
+      <span class="studio-badge">PHASE 3 · GH #457</span>
+      <h1>Fiches mobiles · Grand en-tête + Onglets soulignés collants</h1>
+    </div>
+    <div class="ctrl-group" id="screen-switcher" role="group" aria-label="Fiche">
+      <button data-screen="match" aria-pressed="true">Match</button>
+      <button data-screen="match-live" aria-pressed="false">Match direct</button>
+      <button data-screen="club" aria-pressed="false">Club</button>
+      <button data-screen="player" aria-pressed="false">Joueur</button>
+      <button data-screen="comp-league" aria-pressed="false">Ligue</button>
+      <button data-screen="comp-cup" aria-pressed="false">Coupe</button>
+      <button data-screen="nation" aria-pressed="false">Nation</button>
+    </div>
+    <div class="ctrl-group" id="theme-switcher" role="group" aria-label="Thème">
+      <button data-theme-btn="dark" aria-pressed="true">Sombre</button>
+      <button data-theme-btn="light" aria-pressed="false">Clair</button>
+    </div>
+    <div class="ctrl-group" id="width-switcher" role="group" aria-label="Largeur">
+      <button data-w="375" aria-pressed="true">375 px</button>
+      <button data-w="320" aria-pressed="false">320 px</button>
+    </div>
+    <div class="ctrl-group" id="scroll-switcher" role="group" aria-label="Défilement">
+      <button data-scroll="0" aria-pressed="true">En haut</button>
+      <button data-scroll="360" aria-pressed="false">Défilé (collé)</button>
+    </div>
+  </header>
+
+  <main class="studio-main">
+    <div class="phone-wrap">
+      <div class="phone" id="phone">
+        <div class="topbar" id="topbar">
+          <button class="topbar-back" aria-label="Retour">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <span class="topbar-title" id="topbar-title"></span>
+          <div class="topbar-capsule" id="topbar-actions"></div>
+        </div>
+
+        <div class="viewport" id="viewport"></div>
+
+        <div class="tabbar-fade"></div>
+        <nav class="tabbar" id="tabbar" aria-label="Navigation principale"></nav>
+
+        <div class="sheet-overlay" id="sheet-overlay">
+          <div class="sheet" id="sheet"></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="notes" id="notes"></aside>
+  </main>
+</div>
+
+<script>
+  const IC = {
+    bookmark: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`,
+    report: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>`,
+    compare: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>`,
+    search: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>`,
+    chevDown: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>`,
+    home: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>`,
+    matches: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>`,
+    comps: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M8 21h8M12 17v4M7 4h10v6a5 5 0 0 1-10 0V4zM7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3"/></svg>`,
+    teams: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l7 3v6c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3z"/></svg>`,
+    players: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="9" cy="7" r="4"/><path d="M2 21v-2a5 5 0 0 1 10 0v2"/><circle cx="17" cy="9" r="3"/><path d="M22 21v-1.5a3.5 3.5 0 0 0-3-3.4"/></svg>`,
+  };
+
+  function shieldSvg(bg, accent, label) {
+    return `<svg class="crest-svg" viewBox="0 0 48 48" aria-hidden="true">
+      <path d="M24 3l16 6v14c0 11.5-6.8 18.6-16 22C14.8 41.6 8 34.5 8 23V9l16-6z" fill="${bg}" stroke="${accent}" stroke-width="2.2"/>
+      <text x="24" y="28" text-anchor="middle" fill="#fff" font-family="Geist,sans-serif" font-size="11.5" font-weight="800" letter-spacing="-0.03em">${label}</text>
+    </svg>`;
+  }
+
+  function compMark(type, size = 20) {
+    if (type === "laliga") {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 7h5l-3 14h9l-1 4H2z" fill="#ff4b44"/><path d="M16 7h5l-2.4 11h6.4l-1 4H13z" fill="#ff4b44" opacity="0.88"/></svg>`;
+    }
+    if (type === "pl") {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="currentColor" opacity="0.14"/><path d="M10 12l2-3 4 2 4-2 2 3-2 9-4 3-4-3-2-9z" fill="currentColor"/></svg>`;
+    }
+    if (type === "ucl") {
+      return `<svg width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="1.8"/><polygon points="16,6 18.4,12.5 25,13 19.8,17.2 21.5,24 16,20 10.5,24 12.2,17.2 7,13 13.6,12.5" fill="currentColor"/></svg>`;
+    }
+    return `<svg width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12" fill="currentColor" opacity="0.18"/></svg>`;
+  }
+
+  function flagSpain(size = 48) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 48 48" aria-hidden="true">
+      <clipPath id="es-clip-${size}"><circle cx="24" cy="24" r="22"/></clipPath>
+      <g clip-path="url(#es-clip-${size})">
+        <rect x="0" y="0" width="48" height="12" fill="#c81e2b"/>
+        <rect x="0" y="12" width="48" height="24" fill="#f5c211"/>
+        <rect x="0" y="36" width="48" height="12" fill="#c81e2b"/>
+        <rect x="13" y="18" width="8" height="11" rx="2" fill="#a81d25" opacity="0.85"/>
+      </g>
+      <circle cx="24" cy="24" r="22" fill="none" stroke="rgba(127,127,127,0.28)" stroke-width="1.5"/>
+    </svg>`;
+  }
+
+  const CRESTS = {
+    dep: shieldSvg("#1f3a75", "#7ea7e8", "DEP"),
+    barca: shieldSvg("#7a153a", "#e4b43a", "FCB"),
+    newc: shieldSvg("#1c1f24", "#d1d5db", "NEW"),
+    sund: shieldSvg("#a31922", "#e5e7eb", "SUN"),
+    psg: shieldSvg("#0e2554", "#d92534", "PSG"),
+    rma: shieldSvg("#24304d", "#e4b94d", "RMA"),
+    atm: shieldSvg("#991c28", "#4d78b8", "ATM"),
+    bet: shieldSvg("#137447", "#d8e6df", "BET"),
+    sev: shieldSvg("#9c1d24", "#f3f4f6", "SEV"),
+    rso: shieldSvg("#14549c", "#e5e7eb", "RSO"),
+    liv: shieldSvg("#a41623", "#f1c453", "LIV"),
+    ars: shieldSvg("#b81d24", "#e0b84e", "ARS"),
+  };
+
+  const TABS_NAV = [
+    { key: "home", label: "Accueil", icon: IC.home },
+    { key: "matches", label: "Matchs", icon: IC.matches },
+    { key: "comps", label: "Compétitions", icon: IC.comps },
+    { key: "teams", label: "Équipes", icon: IC.teams },
+    { key: "players", label: "Joueurs", icon: IC.players },
+  ];
+
+  const SCREENS = {
+    match: {
+      activeNav: "matches",
+      condensedTitle: "Deportivo 1–5 Barça",
+      actions: ["bookmark", "report"],
+      defaultTab: "resume",
+      tabs: [
+        ["resume", "Résumé"],
+        ["compos", "Compositions"],
+        ["stats", "Statistiques"],
+        ["analyses", "Analyses"],
+        ["classement", "Classement"],
+        ["avant", "Avant-match"],
+      ],
+      notes: {
+        kicker: "Fiche Match · /matchs/?id=...",
+        title: "Tableau de score immédiat, onglets collants opaques",
+        metrics: [
+          { dt: "Position onglets", dd: "y = 308 px", small: "−256 px (était 564 px)" },
+          { dt: "Superposition scroll", dd: "0 px", small: "Fond opaque var(--bg)" },
+        ],
+        deltas: [
+          ["01", "<b>Carrousel .thread masqué sur téléphone</b> : la pastille <code>LaLiga · J14 ▾</code> ouvre déjà la feuille de sélection des journées et matchs en un tap (gain ~115 px)."],
+          ["02", "<b>Grand tableau de score épuré</b> : écussons <code>--media-48</code>, score 42 px <code>tabular-nums</code>, statut sur 1 ligne (<code>Terminé · 29 nov. · 16:15</code>), libellés secondaires <code>Domicile</code>/<code>Extérieur</code> retirés."],
+          ["03", "<b>Bandeau KPI 4 colonnes filets</b> : 54 px de haut au lieu des 5 cartes empilées de 220 px (zéro 5e case isolée)."],
+          ["04", "<b>Onglets collants opaques</b> : corrige le bug critique de Phase 1 où les onglets transparents passaient sur la photo de Raphinha au défilement."],
+          ["05", "<b>Titre condensé avec score</b> : <code>Deportivo 1–5 Barça</code> au lieu de <code>RC Deportivo d...</code>."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="hero-top-center">
+              <button class="comp-pill" data-open-sheet="matchday">
+                <span class="m20">${compMark("laliga", 18)}</span>
+                <span>LaLiga</span><span class="sep">·</span><span class="muted">14<sup>e</sup> journée</span>
+                ${IC.chevDown}
+              </button>
+            </div>
+            <div class="scoreboard">
+              <div class="sb-team">
+                <span class="m48">${CRESTS.dep}</span>
+                <strong>RC Deportivo</strong>
+                <small>4-4-2</small>
+              </div>
+              <div class="sb-center">
+                <div class="sb-score num"><span>1</span><span class="dash">–</span><span>5</span></div>
+                <div class="sb-status num">Terminé · 29 nov. · 16:15</div>
+              </div>
+              <div class="sb-team">
+                <span class="m48">${CRESTS.barca}</span>
+                <strong>FC Barcelona</strong>
+                <small>4-3-3</small>
+              </div>
+            </div>
+            <dl class="match-kpi-strip num">
+              <div><dt>xG</dt><dd><span class="h">1,19</span><span class="d">–</span><span class="a">3,31</span></dd></div>
+              <div><dt>Tirs</dt><dd><span class="h">7</span><span class="d">–</span><span class="a">23</span></dd></div>
+              <div><dt>Cadrés</dt><dd><span class="h">5</span><span class="d">–</span><span class="a">12</span></dd></div>
+              <div><dt>Poss.</dt><dd><span class="h">26</span><span class="d">–</span><span class="a">74%</span></dd></div>
+            </dl>
+          </section>`;
+      },
+      renderPanel(tab) {
+        if (tab === "stats") {
+          const rows = [
+            ["Buts attendus (xG)", "1,19", "3,31", 26, 74],
+            ["Possession", "26 %", "74 %", 26, 74],
+            ["Tirs", "7", "23", 23, 77],
+            ["Tirs cadrés", "5", "12", 29, 71],
+            ["Grosses occasions", "1", "6", 14, 86],
+            ["Passes réussies", "218", "642", 25, 75],
+          ];
+          return `<div class="panel"><div class="card"><div class="card-h"><h3>Statistiques équipes</h3><small>Match complet</small></div><div class="stat-cmp num">${rows.map(([l, h, a, hp, ap]) => `
+            <div class="stat-cmp-row">
+              <div class="stat-cmp-top"><b style="color:var(--home-col)">${h}</b><span>${l}</span><b style="color:var(--away-col)">${a}</b></div>
+              <div class="stat-cmp-bar"><div><i style="width:${hp}%;background:var(--home-col)"></i></div><div><i style="width:${ap}%;background:var(--away-col)"></i></div></div>
+            </div>`).join("")}</div></div></div>`;
+        }
+        return `<div class="panel">
+          <div class="card">
+            <p class="card-kicker good">Meilleure note du match</p>
+            <div class="mvp">
+              <div class="mvp-avatar">RA</div>
+              <div class="mvp-copy">
+                <strong>Raphinha</strong>
+                <small>FC Barcelona · 90 min · 3 buts · 6 occ.</small>
+              </div>
+              <span class="grade-pill num">8,6</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Faits marquants</h3><small>Note & volume</small></div>
+            <div class="leader-row">
+              <div class="leader-left"><span class="m32">${CRESTS.barca}</span><div><strong>Raphinha</strong><small>Le plus dangereux · 3 buts · 7 tirs</small></div></div>
+              <div class="leader-val num">2,08 xG+xA</div>
+            </div>
+            <div class="leader-row">
+              <div class="leader-left"><span class="m32">${CRESTS.barca}</span><div><strong>Pedri</strong><small>Le plus présent · 96 % réussies</small></div></div>
+              <div class="leader-val num">109 passes</div>
+            </div>
+            <div class="leader-row">
+              <div class="leader-left"><span class="m32">${CRESTS.barca}</span><div><strong>Lamine Yamal</strong><small>Le plus solide · 4 tacles & int.</small></div></div>
+              <div class="leader-val num">9 duels</div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Probabilité de victoire</h3><small>Minute par minute</small></div>
+            <svg class="prob-chart" viewBox="0 0 315 110" aria-hidden="true">
+              <path d="M0 10H315M0 55H315M0 100H315" stroke="var(--border)" stroke-width="1"/>
+              <polyline points="0,84 52,82 88,92 140,94 195,98 250,99 315,100" fill="none" stroke="var(--home-col)" stroke-width="2"/>
+              <polyline points="0,34 52,32 88,18 140,14 195,8 250,4 315,2" fill="none" stroke="var(--away-col)" stroke-width="2.2"/>
+            </svg>
+            <div class="prob-nums num"><span style="color:var(--home-col)">Deportivo 0 %</span><span style="color:var(--muted)">Nul 0 %</span><span style="color:var(--away-col)">Barça 100 %</span></div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Buteurs</h3><small>1–5</small></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Raphinha</strong><small>FC Barcelona</small></div></div><div class="leader-val mono">14' · 51' · 78'</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Lamine Yamal</strong><small>FC Barcelona</small></div></div><div class="leader-val mono">34'</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Yeremay Hernández</strong><small>RC Deportivo</small></div></div><div class="leader-val mono">41'</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Robert Lewandowski</strong><small>FC Barcelona</small></div></div><div class="leader-val mono">67'</div></div>
+          </div>
+        </div>`;
+      },
+    },
+
+    "match-live": {
+      activeNav: "matches",
+      condensedTitle: "Newcastle 0–0 Sunderland",
+      actions: ["bookmark", "report"],
+      defaultTab: "direct",
+      tabs: [
+        ["direct", "Direct"],
+        ["compos", "Compositions"],
+        ["classement", "Classement"],
+        ["avant", "Avant-match"],
+      ],
+      notes: {
+        kicker: "Fiche Match · En direct",
+        title: "Logo lisible en sombre + statut direct net",
+        metrics: [
+          { dt: "Position onglets", dd: "y = 248 px", small: "−125 px (était 373 px)" },
+          { dt: "Contraste logo PL", dd: "Inversé clair", small: "Lisible sur fond sombre" },
+        ],
+        deltas: [
+          ["01", "<b>Logo Premier League lisible en thème sombre</b> : filtre <code>brightness(0) invert(0.92)</code> étendu à la pastille <code>.match-nav</code> (invisible avant)."],
+          ["02", "<b>Pastille direct concise</b> : <code>● En direct · 15'</code> sur 1 ligne sans coupure sur 2 lignes."],
+          ["03", "<b>Onglets collants opaques</b> dès <code>y = 248 px</code> : le fil du match et la probabilité en direct s'affichent immédiatement dans le premier écran."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="hero-top-center">
+              <button class="comp-pill" data-open-sheet="matchday">
+                <span class="m20">${compMark("pl", 18)}</span>
+                <span>Premier League</span><span class="sep">·</span><span class="muted">14<sup>e</sup> journée</span>
+                ${IC.chevDown}
+              </button>
+            </div>
+            <div class="scoreboard">
+              <div class="sb-team">
+                <span class="m48">${CRESTS.newc}</span>
+                <strong>Newcastle United</strong>
+                <small>4-2-3-1</small>
+              </div>
+              <div class="sb-center">
+                <div class="sb-score num"><span>0</span><span class="dash">–</span><span>0</span></div>
+                <div class="sb-status is-live num"><i class="live-dot"></i>En direct · 15'</div>
+              </div>
+              <div class="sb-team">
+                <span class="m48">${CRESTS.sund}</span>
+                <strong>Sunderland AFC</strong>
+                <small>4-2-3-1</small>
+              </div>
+            </div>
+          </section>`;
+      },
+      renderPanel() {
+        return `<div class="panel">
+          <div class="card">
+            <div class="card-h"><h3>Probabilité en direct</h3><small class="mono" style="color:var(--live)">15' · 1re mi-temps</small></div>
+            <div class="prob-bar">
+              <i style="flex:54;background:var(--bar-home)"></i>
+              <i style="flex:24;background:var(--muted-2)"></i>
+              <i style="flex:22;background:var(--bar-away)"></i>
+            </div>
+            <div class="prob-nums num">
+              <span style="color:var(--bar-home)">54 %</span>
+              <span style="color:var(--muted)">24 %</span>
+              <span style="color:var(--bar-away)">22 %</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Fil du match</h3><small>Temps réel</small></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Tir cadré · Alexander Isak</strong><small>Newcastle United · xG 0,18</small></div></div><div class="leader-val mono">12'</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Corner · Sunderland AFC</strong><small>Côté droit</small></div></div><div class="leader-val mono">7'</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Coup d'envoi</strong><small>St James' Park</small></div></div><div class="leader-val mono">1'</div></div>
+          </div>
+        </div>`;
+      },
+    },
+
+    club: {
+      activeNav: "teams",
+      condensedTitle: "Paris Saint-Germain",
+      actions: ["bookmark", "report"],
+      defaultTab: "overview",
+      tabs: [
+        ["overview", "Vue d'ensemble"],
+        ["stats", "Statistiques"],
+        ["advanced", "Stats avancées"],
+        ["style", "Style"],
+        ["matches", "Matchs"],
+        ["squad", "Effectif"],
+        ["absences", "Absences"],
+      ],
+      notes: {
+        kicker: "Fiche Club · /clubs/?id=...",
+        title: "En-tête monochrome éditorial + grille 3×2 + onglets collants",
+        metrics: [
+          { dt: "Hauteur en-tête", dd: "252 px", small: "−148 px (était 400 px)" },
+          { dt: "Onglets au scroll", dd: "Collés 52 px", small: "Étaient statiques (−134 px)" },
+        ],
+        deltas: [
+          ["01", "<b>Zéro carte flottante ni halo radial</b> : en-tête pleine largeur sur le fond neutre Vercel Design (finit l'effet boîte-dans-la-boîte)."],
+          ["02", "<b>Grille 3×2 à filets 1 px</b> : 6 chiffres scannables sur 2 rangées au lieu de 3, suppression des sous-textes redondants (<code>V · N · D</code>, <code>pour – contre</code>, <code>5 derniers matchs</code>)."],
+          ["03", "<b>Marques de forme carrées</b> (<code>V V N V V</code>, <code>2 px</code>) conformes aux badges <code>V/N/D</code> de PR #448."],
+          ["04", "<b>Onglets soulignés collants opaques</b> avec fondu droit indiquant le défilement horizontal."],
+          ["05", "<b>Titre condensé asymétrique</b> : <code>Paris Saint-Germain</code> visible au lieu de <code>Paris Saint-Ger...</code>."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="id-row">
+              <span class="m48">${CRESTS.psg}</span>
+              <div class="id-words">
+                <h1 class="id-title">Paris Saint-Germain FC</h1>
+                <p class="id-sub"><span>Ligue 1</span><span class="id-dot">·</span><span>Luis Enrique</span><span class="id-dot">·</span><span>Parc des Princes</span></p>
+              </div>
+            </div>
+            <div class="hero-controls">
+              <button class="ctrl-pill num">2026/2027 ${IC.chevDown}</button>
+              <button class="ctrl-pill">Europe ${IC.chevDown}</button>
+            </div>
+            <dl class="hero-metrics num">
+              <div class="hero-metric"><dt>Ligue 1</dt><dd>1<sup>er</sup></dd><small>32 pts · 13 m</small></div>
+              <div class="hero-metric"><dt>Force Club</dt><dd>94</dd><small>Elo 1 980 · 5<sup>e</sup></small></div>
+              <div class="hero-metric"><dt>Bilan</dt><dd>10–2–1</dd><small>2,50 pts / m</small></div>
+              <div class="hero-metric"><dt>Buts</dt><dd>29–12</dd><small>+17 diff.</small></div>
+              <div class="hero-metric"><dt>xPts</dt><dd>26,9</dd><small class="up">+5,1 vs att.</small></div>
+              <div class="hero-metric"><dt>Forme</dt><dd><span class="form-marks"><b data-r="V">V</b><b data-r="V">V</b><b data-r="N">N</b><b data-r="V">V</b><b data-r="V">V</b></span></dd></div>
+            </dl>
+          </section>`;
+      },
+      renderPanel() {
+        return `<div class="panel">
+          <dl class="kpi-grid-2 num">
+            <div class="kpi-cell"><dt>Points / match</dt><dd>2,50</dd><small>4<sup>e</sup> / 31 Europe</small></div>
+            <div class="kpi-cell"><dt>Buts toutes comp.</dt><dd>51–19</dd><small>2,83 – 1,06 / m</small></div>
+            <div class="kpi-cell"><dt>xG pour</dt><dd>2,49</dd><small>4<sup>e</sup> / 31</small></div>
+            <div class="kpi-cell"><dt>xG contre</dt><dd>1,35</dd><small>19<sup>e</sup> / 31</small></div>
+            <div class="kpi-cell"><dt>Diff. xG / match</dt><dd style="color:var(--good)">+1,14</dd><small>5<sup>e</sup> / 31</small></div>
+            <div class="kpi-cell"><dt>Sans encaisser</dt><dd>33 %</dd><small>6 matchs</small></div>
+          </dl>
+          <div class="card">
+            <div class="card-h"><h3>Profil tactique</h3><small>Centiles vs 31 clubs Europe</small></div>
+            <div class="stat-cmp num">
+              <div class="stat-cmp-row"><div class="stat-cmp-top"><b>Passes réussies</b><span>95<sup>e</sup> centile</span></div><div class="prob-bar"><i style="flex:95;background:var(--bar-home)"></i><i style="flex:5;background:var(--pill-quiet)"></i></div></div>
+              <div class="stat-cmp-row"><div class="stat-cmp-top"><b>Territoire (field tilt)</b><span>92<sup>e</sup> centile</span></div><div class="prob-bar"><i style="flex:92;background:var(--bar-home)"></i><i style="flex:8;background:var(--pill-quiet)"></i></div></div>
+              <div class="stat-cmp-row"><div class="stat-cmp-top"><b>xG créés</b><span>89<sup>e</sup> centile</span></div><div class="prob-bar"><i style="flex:89;background:var(--bar-home)"></i><i style="flex:11;background:var(--pill-quiet)"></i></div></div>
+              <div class="stat-cmp-row"><div class="stat-cmp-top"><b>Grosses occasions concédées</b><span>19<sup>e</sup> centile</span></div><div class="prob-bar"><i style="flex:19;background:var(--bar-away)"></i><i style="flex:81;background:var(--pill-quiet)"></i></div></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Derniers résultats</h3><small>Toutes compétitions</small></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>PSG – Rennes</strong><small>Ligue 1 · J13</small></div></div><div class="leader-val num" style="color:var(--good)">3–1</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Arsenal – PSG</strong><small>Champions League · J5</small></div></div><div class="leader-val num" style="color:var(--good)">1–2</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Nice – PSG</strong><small>Ligue 1 · J12</small></div></div><div class="leader-val num">1–1</div></div>
+          </div>
+        </div>`;
+      },
+    },
+
+    player: {
+      activeNav: "players",
+      condensedTitle: "Lamine Yamal",
+      actions: ["bookmark", "compare", "report"],
+      defaultTab: "overview",
+      tabs: [
+        ["overview", "Vue d'ensemble"],
+        ["stats", "Statistiques"],
+        ["advanced", "Stats avancées"],
+        ["physical", "Physique"],
+        ["compare", "Comparer"],
+        ["similar", "Similaires"],
+        ["evolution", "Évolution"],
+        ["projection", "Projection"],
+        ["games", "Matchs"],
+      ],
+      notes: {
+        kicker: "Fiche Joueur · /joueurs/?id=...",
+        title: "Identité d'abord, filtres complets, 9 onglets collants",
+        metrics: [
+          { dt: "Coupure filtre", dd: "0 px", small: "« Toute la saison » entier" },
+          { dt: "Titre barre haute", dd: "Lamine Yamal", small: "Était « Lamine ... »" },
+        ],
+        deltas: [
+          ["01", "<b>Identité en premier</b> : portrait exact <code>--media-64</code> (sans rognage 62×62) + badge club <code>--media-24</code> avant les filtres."],
+          ["02", "<b>Sous-titre éditorial 1 ligne</b> : <code>Attaquant · FC Barcelona · Espagne</code> remplace le texte d'aide sur 2 lignes et les 3 pilules qui passaient à la ligne."],
+          ["03", "<b>Filtres sous l'identité, sans troncature</b> : <code>2026/2027 ▾</code> · <code>Toute la saison ▾</code> · <code>Toutes comp. ▾</code> (corrige « Toute la saiso » coupé à 375 px)."],
+          ["04", "<b>Tiroir Fiche sur filet</b> : remplace la boîte imbriquée ; <b>case vide supprimée</b> dans la grille 5 KPI (5e métrique pleine largeur)."],
+          ["05", "<b>Titre barre haute asymétrique</b> : <code>Lamine Yamal</code> complet malgré la capsule 3 icônes ; barre flottante bureau <code>.floating</code> masquée sur téléphone."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="id-row">
+              <div class="avatar-wrap">
+                <div class="avatar-circle">LY</div>
+                <span class="avatar-badge">${CRESTS.barca}</span>
+              </div>
+              <div class="id-words">
+                <h1 class="id-title">Lamine Yamal</h1>
+                <p class="id-sub">
+                  <span>Attaquant</span><span class="id-dot">·</span>
+                  <span class="link-inline">FC Barcelona</span><span class="id-dot">·</span>
+                  <span>Espagne</span>
+                </p>
+              </div>
+            </div>
+            <div class="hero-controls">
+              <button class="ctrl-pill num">2026/2027 ${IC.chevDown}</button>
+              <button class="ctrl-pill">Toute la saison ${IC.chevDown}</button>
+              <button class="ctrl-pill is-quiet">LaLiga ${IC.chevDown}</button>
+            </div>
+            <button class="bio-toggle" data-toggle-bio aria-expanded="false">
+              <span><strong>19 ans</strong> · Gaucher · 180 cm · <strong>220 M€</strong></span>
+              <span style="display:inline-flex;align-items:center;gap:4px">Fiche ${IC.chevDown}</span>
+            </button>
+            <dl class="bio-drawer num" id="bio-drawer">
+              <div><dt>Naissance</dt><dd>13 juil. 2007</dd></div>
+              <div><dt>Contrat</dt><dd>Juin 2031</dd></div>
+              <div><dt>Score Vega</dt><dd>84 · 1<sup>er</sup></dd></div>
+            </dl>
+          </section>`;
+      },
+      renderPanel() {
+        return `<div class="panel">
+          <dl class="kpi-grid-2 num">
+            <div class="kpi-cell"><dt>Matchs</dt><dd>19</dd><small>19 titularisations</small></div>
+            <div class="kpi-cell"><dt>Minutes</dt><dd>1 597</dd><small>84 min / match</small></div>
+            <div class="kpi-cell"><dt>Buts</dt><dd>15</dd><small>xG 11,25</small></div>
+            <div class="kpi-cell"><dt>Passes décisives</dt><dd>15</dd><small>xA 8,98</small></div>
+            <div class="kpi-cell span-2">
+              <div><dt>Min. par but ou passe décisive</dt><small>30 contributions décisives</small></div>
+              <dd>53'</dd>
+            </div>
+          </dl>
+          <div class="card">
+            <div class="card-h"><h3>Score Vega</h3><small class="mono">sur 100</small></div>
+            <div class="leader-row">
+              <div class="leader-left"><div><strong>Niveau actuel · 1<sup>er</sup> au poste</strong><small>1 630 milieux offensifs et attaquants</small></div></div>
+              <span class="grade-pill num">84</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Disponibilité</h3><small>12 derniers mois</small></div>
+            <div class="leader-row">
+              <div class="leader-left"><div><strong>4 absences</strong><small>15 sem. cumulées · 4 j en cours</small></div></div>
+              <div class="leader-val mono">78 %</div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Derniers matchs</h3><small>Notes Vega</small></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Deportivo 1–5 Barça</strong><small>1 but · 9 duels · 90 min</small></div></div><span class="grade-pill num">8,1</span></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Barça 3–0 Séville</strong><small>1 but · 2 PD · 84 min</small></div></div><span class="grade-pill num">8,9</span></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Barça 2–1 Inter</strong><small>1 PD · 5 tirs · 90 min</small></div></div><span class="grade-pill num">7,8</span></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Real Betis 1–3 Barça</strong><small>2 buts · 90 min</small></div></div><span class="grade-pill num">8,7</span></div>
+          </div>
+        </div>`;
+      },
+    },
+
+    "comp-league": {
+      activeNav: "comps",
+      condensedTitle: "LaLiga",
+      actions: ["search"],
+      defaultTab: "standings",
+      tabs: [
+        ["standings", "Classement"],
+        ["matches", "Matchs"],
+        ["projection", "Projection"],
+        ["players", "Joueurs"],
+      ],
+      notes: {
+        kicker: "Fiche Compétition · Ligue (/competitions/?id=l_0ErfuF)",
+        title: "Vues alignées en onglets soulignés collants",
+        metrics: [
+          { dt: "Style vues", dd: "Onglets collés", small: "Aligné sur les 4 autres fiches" },
+          { dt: "Troncature saison", dd: "0 px", small: "« 2026/2027 » jamais coupé" },
+        ],
+        deltas: [
+          ["01", "<b>Unification des 5 fiches</b> : remplace les pilules remplies non collantes (<code>Classement · Matchs · Projection · Joueurs</code>) par les mêmes onglets soulignés collants à fond opaque."],
+          ["02", "<b>Contrôles lisibles</b> : pilules indépendantes à défilement propre (<code>2026/2027 ▾</code> · <code>Changer ▾</code> · <code>Archives</code>), sans compression en 3 tiers."],
+          ["03", "<b>Logo officiel <code>--media-40</code></b> en grand en-tête éditorial, classement plein cadre dès le haut de l'écran."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="id-row">
+              <span class="m40">${compMark("laliga", 36)}</span>
+              <div class="id-words">
+                <h1 class="id-title">LaLiga</h1>
+                <p class="id-sub"><span>Espagne</span><span class="id-dot">·</span><span>Journée 15</span></p>
+              </div>
+            </div>
+            <div class="hero-controls">
+              <button class="ctrl-pill num">2026/2027 ${IC.chevDown}</button>
+              <button class="ctrl-pill">Changer de compétition ${IC.chevDown}</button>
+              <button class="ctrl-pill is-quiet">Archives</button>
+            </div>
+          </section>`;
+      },
+      renderPanel() {
+        const rows = [
+          [1, CRESTS.barca, "FC Barcelona", 15, "+31", 45, "#3b82f6"],
+          [2, CRESTS.rma, "Real Madrid CF", 15, "+22", 36, "#3b82f6"],
+          [3, CRESTS.atm, "Club Atlético de Madrid", 15, "+17", 34, "#3b82f6"],
+          [4, CRESTS.bet, "Real Betis Balompié", 15, "+8", 27, "#3b82f6"],
+          [5, CRESTS.sev, "Sevilla FC", 15, "+3", 22, "#f97316"],
+          [6, CRESTS.rso, "Real Sociedad", 15, "+4", 22, "#22c55e"],
+          [7, CRESTS.dep, "RC Deportivo", 15, "+1", 21, "transparent"],
+          [8, CRESTS.ars, "Athletic Club", 15, "0", 19, "transparent"],
+        ];
+        return `<div class="panel"><div class="card" style="padding:4px 12px 6px"><table class="standings num">
+          <thead><tr><th>#</th><th>Équipe</th><th class="r">J</th><th class="r">Diff</th><th class="r">Pts</th></tr></thead>
+          <tbody>${rows.map(([rk, c, name, j, d, pts, z]) => `
+            <tr><td class="rk" style="--zone:${z}">${rk}</td><td><span class="team-cell"><span class="m24">${c}</span>${name}</span></td><td class="r" style="color:var(--muted)">${j}</td><td class="r" style="color:var(--muted)">${d}</td><td class="r pts">${pts}</td></tr>`).join("")}
+          </tbody>
+        </table></div></div>`;
+      },
+    },
+
+    "comp-cup": {
+      activeNav: "comps",
+      condensedTitle: "Champions League",
+      actions: ["search"],
+      defaultTab: "standings",
+      tabs: [
+        ["standings", "Classement"],
+        ["matches", "Matchs"],
+        ["bracket", "Tableau"],
+        ["projection", "Projection"],
+      ],
+      notes: {
+        kicker: "Fiche Compétition · Coupe (/competitions/?id=l_0bfbkO)",
+        title: "Zéro troncature sur Champions League + onglets collants",
+        metrics: [
+          { dt: "Saison 375 px", dd: "2026/2027", small: "Était « 2026/20... »" },
+          { dt: "Nom coupe", dd: "Entier", small: "Était « Champions Lea... »" },
+        ],
+        deltas: [
+          ["01", "<b>Fin de la double troncature</b> : sur Phase 1+2, le nom <code>Champions League</code> était déjà dans le <code>h1</code> ET répété/coupé dans la barre (<code>2026/20... | Champions Lea... | Archives</code>). Le bouton <code>Compétitions ▾</code> libère toute la place pour <code>2026/2027</code> complet."],
+          ["02", "<b>Logo officiel <code>--media-40</code> inversé clair</b> en thème sombre."],
+          ["03", "<b>Onglets soulignés collants opaques</b> : <code>Classement · Matchs · Tableau · Projection</code>."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="id-row">
+              <span class="m40">${compMark("ucl", 36)}</span>
+              <div class="id-words">
+                <h1 class="id-title">Champions League</h1>
+                <p class="id-sub"><span>UEFA</span><span class="id-dot">·</span><span>Phase de ligue · J5</span></p>
+              </div>
+            </div>
+            <div class="hero-controls">
+              <button class="ctrl-pill num">2026/2027 ${IC.chevDown}</button>
+              <button class="ctrl-pill">Compétitions ${IC.chevDown}</button>
+              <button class="ctrl-pill is-quiet">Archives</button>
+            </div>
+          </section>`;
+      },
+      renderPanel() {
+        const rows = [
+          [1, CRESTS.rma, "Real Madrid CF", 5, "+11", 15, "#3b82f6"],
+          [2, CRESTS.psg, "Paris Saint-Germain", 5, "+8", 13, "#3b82f6"],
+          [3, CRESTS.barca, "FC Barcelona", 5, "+9", 12, "#3b82f6"],
+          [4, CRESTS.liv, "Liverpool FC", 5, "+7", 12, "#3b82f6"],
+          [5, CRESTS.bet, "Real Betis Balompié", 5, "+5", 12, "#3b82f6"],
+          [6, CRESTS.ars, "Arsenal FC", 5, "+6", 11, "#3b82f6"],
+        ];
+        return `<div class="panel"><div class="card" style="padding:4px 12px 6px"><table class="standings num">
+          <thead><tr><th>#</th><th>Équipe</th><th class="r">J</th><th class="r">Diff</th><th class="r">Pts</th></tr></thead>
+          <tbody>${rows.map(([rk, c, name, j, d, pts, z]) => `
+            <tr><td class="rk" style="--zone:${z}">${rk}</td><td><span class="team-cell"><span class="m24">${c}</span>${name}</span></td><td class="r" style="color:var(--muted)">${j}</td><td class="r" style="color:var(--muted)">${d}</td><td class="r pts">${pts}</td></tr>`).join("")}
+          </tbody>
+        </table></div></div>`;
+      },
+    },
+
+    nation: {
+      activeNav: "teams",
+      condensedTitle: "Espagne",
+      actions: ["bookmark"],
+      defaultTab: "overview",
+      tabs: [
+        ["overview", "Vue d'ensemble"],
+        ["matches", "Matchs"],
+        ["players", "Joueurs"],
+        ["tournaments", "Tournois"],
+      ],
+      notes: {
+        kicker: "Fiche Nation · /nations/?id=t_486gYN",
+        title: "Même grammaire éditoriale que Club, sans halo bleu parasite",
+        metrics: [
+          { dt: "Hauteur en-tête", dd: "256 px", small: "−168 px (était 424 px)" },
+          { dt: "Onglets au scroll", dd: "Collés 52 px", small: "Étaient statiques" },
+        ],
+        deltas: [
+          ["01", "<b>Suppression du halo radial bleu</b> qui jurait avec le drapeau rouge/or de l'Espagne."],
+          ["02", "<b>Suppression des libellés secondaires</b> (<code>Sélection nationale</code>, <code>V · N · D</code>, <code>pour – contre</code>, <code>6 derniers matchs</code>)."],
+          ["03", "<b>Grille 3×2 à filets 1 px</b> + marques carrées (<code>V V V V V D</code>) + onglets soulignés collants opaques."],
+        ],
+      },
+      renderHero() {
+        return `
+          <section class="hero" data-hero>
+            <div class="id-row">
+              <span class="m48">${flagSpain(48)}</span>
+              <div class="id-words">
+                <h1 class="id-title">Espagne</h1>
+                <p class="id-sub"><span>Ligue des nations</span><span class="id-dot">·</span><span>Groupe 3</span></p>
+              </div>
+            </div>
+            <div class="hero-controls">
+              <button class="ctrl-pill num">2026/2027 ${IC.chevDown}</button>
+            </div>
+            <dl class="hero-metrics num">
+              <div class="hero-metric"><dt>Rang Vega</dt><dd>1<sup>er</sup></dd><small>sur 215</small></div>
+              <div class="hero-metric"><dt>Elo Vega</dt><dd>2 205</dd><small class="up">+6,0 saison</small></div>
+              <div class="hero-metric"><dt>Bilan</dt><dd>5–0–1</dd><small>6 matchs</small></div>
+              <div class="hero-metric"><dt>Buts</dt><dd>16–8</dd><small>+8 diff.</small></div>
+              <div class="hero-metric"><dt>Mondial 2026</dt><dd style="font-size:15.5px">Vainqueur</dd><small>8 m · 14–1</small></div>
+              <div class="hero-metric"><dt>Forme</dt><dd><span class="form-marks"><b data-r="V">V</b><b data-r="V">V</b><b data-r="V">V</b><b data-r="V">V</b><b data-r="V">V</b><b data-r="D">D</b></span></dd></div>
+            </dl>
+          </section>`;
+      },
+      renderPanel() {
+        return `<div class="panel">
+          <div class="card">
+            <div class="card-h"><h3>Évolution de l'Elo</h3><small class="mono">2 205 pts</small></div>
+            <svg class="prob-chart" viewBox="0 0 315 110" aria-hidden="true">
+              <path d="M0 15H315M0 55H315M0 95H315" stroke="var(--border)" stroke-width="1"/>
+              <polyline points="0,82 48,74 96,62 148,46 200,34 252,22 315,28" fill="none" stroke="var(--bar-home)" stroke-width="2.2"/>
+              <circle cx="315" cy="28" r="3.5" fill="var(--bar-home)"/>
+            </svg>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>Dernières rencontres</h3><small>Ligue des nations</small></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Espagne – Suisse</strong><small>15 nov. 2026</small></div></div><div class="leader-val num" style="color:var(--good)">3–1</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Danemark – Espagne</strong><small>12 nov. 2026</small></div></div><div class="leader-val num" style="color:var(--good)">1–2</div></div>
+            <div class="leader-row"><div class="leader-left"><div><strong>Serbie – Espagne</strong><small>14 oct. 2026</small></div></div><div class="leader-val num" style="color:var(--bad)">2–1</div></div>
+          </div>
+        </div>`;
+      },
+    },
+  };
+
+  const params = new URLSearchParams(location.search);
+  const state = {
+    screen: SCREENS[params.get("screen")] ? params.get("screen") : "match",
+    theme: params.get("theme") === "light" ? "light" : "dark",
+    width: params.get("w") === "320" ? 320 : 375,
+    scroll: Number(params.get("scroll") || 0),
+    tab: null,
+    saved: false,
+  };
+  if (params.get("bare") === "1") document.body.classList.add("is-bare");
+
+  const phone = document.getElementById("phone");
+  const topbar = document.getElementById("topbar");
+  const topbarTitle = document.getElementById("topbar-title");
+  const topbarActions = document.getElementById("topbar-actions");
+  const viewport = document.getElementById("viewport");
+  const tabbar = document.getElementById("tabbar");
+  const notes = document.getElementById("notes");
+  const sheetOverlay = document.getElementById("sheet-overlay");
+  const sheet = document.getElementById("sheet");
+
+  function render() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    phone.classList.toggle("w320", state.width === 320);
+
+    const cfg = SCREENS[state.screen];
+    const activeTab = state.tab && cfg.tabs.some(([k]) => k === state.tab) ? state.tab : cfg.defaultTab;
+    state.tab = activeTab;
+
+    // Topbar
+    topbarTitle.textContent = cfg.condensedTitle;
+    topbar.classList.toggle("has-3-actions", cfg.actions.length >= 3);
+    topbar.classList.toggle("has-1-action", cfg.actions.length === 1);
+    topbarActions.innerHTML = cfg.actions.map((a) => {
+      const cls = a === "bookmark" && state.saved ? "is-saved" : "";
+      return `<button class="${cls}" data-action="${a}" aria-label="${a}">${IC[a]}</button>`;
+    }).join("");
+
+    // Viewport content: Grand Header + Unified Sticky Opaque Underlined Tabs + Panel
+    const tabsOverflow = cfg.tabs.length >= 4;
+    viewport.innerHTML = `
+      ${cfg.renderHero()}
+      <div class="utabs-wrap">
+        <div class="utabs${tabsOverflow ? " has-overflow" : ""}" role="tablist">
+          ${cfg.tabs.map(([k, label]) => `<button role="tab" data-tab="${k}" aria-selected="${k === activeTab}">${label}</button>`).join("")}
+        </div>
+      </div>
+      ${cfg.renderPanel(activeTab)}
+    `;
+
+    // Bottom Liquid-Glass Tabbar
+    tabbar.innerHTML = TABS_NAV.map((t) =>
+      `<button class="tabbar-item${t.key === cfg.activeNav ? " is-active" : ""}" aria-current="${t.key === cfg.activeNav ? "page" : "false"}">${t.icon}<span>${t.label}</span></button>`
+    ).join("");
+
+    // Notes rail
+    const n = cfg.notes;
+    notes.innerHTML = `
+      <div>
+        <p class="notes-kicker">${n.kicker}</p>
+        <h2>${n.title}</h2>
+      </div>
+      <dl class="metrics-box num">
+        ${n.metrics.map((m) => `<div><dt>${m.dt}</dt><dd>${m.dd}</dd><small>${m.small}</small></div>`).join("")}
+      </dl>
+      <ul class="delta-list">
+        ${n.deltas.map(([num, html]) => `<li><span class="delta-mark">${num}</span><span>${html}</span></li>`).join("")}
+      </ul>
+    `;
+
+    // Sync studio buttons
+    document.querySelectorAll("[data-screen]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.screen === state.screen));
+    document.querySelectorAll("[data-theme-btn]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.themeBtn === state.theme));
+    document.querySelectorAll("[data-w]").forEach((b) => b.setAttribute("aria-pressed", Number(b.dataset.w) === state.width));
+    document.querySelectorAll("[data-scroll]").forEach((b) => b.setAttribute("aria-pressed", Number(b.dataset.scroll) === state.scroll));
+
+    viewport.scrollTop = state.scroll;
+    syncScroll();
+  }
+
+  function syncScroll() {
+    const y = viewport.scrollTop;
+    const hero = viewport.querySelector("[data-hero]");
+    const heroH = hero ? hero.offsetHeight : 180;
+    topbar.classList.toggle("is-scrolled", y > 8);
+    topbar.classList.toggle("is-condensed", y > Math.max(84, heroH - 96));
+    tabbar.classList.toggle("is-mini", y > 140);
+  }
+
+  viewport.addEventListener("scroll", syncScroll, { passive: true });
+
+  document.addEventListener("click", (e) => {
+    const scr = e.target.closest("[data-screen]");
+    if (scr) { state.screen = scr.dataset.screen; state.tab = null; state.scroll = 0; render(); return; }
+
+    const th = e.target.closest("[data-theme-btn]");
+    if (th) { state.theme = th.dataset.themeBtn; render(); return; }
+
+    const wb = e.target.closest("[data-w]");
+    if (wb) { state.width = Number(wb.dataset.w); render(); return; }
+
+    const sb = e.target.closest("[data-scroll]");
+    if (sb) { state.scroll = Number(sb.dataset.scroll); viewport.scrollTop = state.scroll; syncScroll(); document.querySelectorAll("[data-scroll]").forEach((b) => b.setAttribute("aria-pressed", b === sb)); return; }
+
+    const tb = e.target.closest("[data-tab]");
+    if (tb) { state.tab = tb.dataset.tab; const curY = viewport.scrollTop; render(); viewport.scrollTop = curY; syncScroll(); return; }
+
+    const act = e.target.closest("[data-action]");
+    if (act && act.dataset.action === "bookmark") { state.saved = !state.saved; render(); return; }
+
+    const bio = e.target.closest("[data-toggle-bio]");
+    if (bio) {
+      const dr = document.getElementById("bio-drawer");
+      const open = dr.classList.toggle("open");
+      bio.setAttribute("aria-expanded", String(open));
+      return;
+    }
+
+    const op = e.target.closest("[data-open-sheet]");
+    if (op) {
+      sheet.innerHTML = `
+        <div class="sheet-grab"></div>
+        <div class="sheet-head"><h3>LaLiga · 14<sup>e</sup> journée</h3><button class="sheet-close" data-close-sheet>Fermer</button></div>
+        <div class="sheet-row num"><span class="rh">Valencia CF</span><span class="rs">1–1</span><span>CA Osasuna</span></div>
+        <div class="sheet-row is-cur num"><span class="rh">RC Deportivo</span><span class="rs">1–5</span><span>FC Barcelona</span></div>
+        <div class="sheet-row num"><span class="rh">Celta Vigo</span><span class="rs">2–0</span><span>Villarreal CF</span></div>
+        <div class="sheet-row num"><span class="rh">Real Madrid</span><span class="rs">3–0</span><span>Getafe CF</span></div>
+      `;
+      sheetOverlay.classList.add("open");
+      return;
+    }
+
+    if (e.target.closest("[data-close-sheet]") || e.target === sheetOverlay) {
+      sheetOverlay.classList.remove("open");
+    }
+  });
+
+  render();
+</script>
+</body>
+</html>

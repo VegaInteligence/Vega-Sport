@@ -5,6 +5,8 @@
  * player (goals, cards, the minute he came on or went off, his Vega grade).
  */
 
+import { GRADE_SEASON_MINUTES, matchGradeForDisplay } from "./grades.js";
+
 const num = (value) => {
   const n = typeof value === "number" ? value : Number.parseFloat(String(value ?? "").replace(",", "."));
   return Number.isFinite(n) ? n : null;
@@ -23,10 +25,47 @@ export function teamStatsByPeriod(payload) {
 
 const CARD = { yellowcard: "yellow", secondyellow: "second", redcard: "red" };
 
-/** The match's cards in order: minute, side, player and kind (yellow, second yellow, red). */
+/** The match's cards in order: minute, side, player and kind (yellow, second yellow, red).
+ * Companion `redcard` rows emitted alongside a `secondyellow` for the same dismissal are deduplicated. */
 export function cardsOf(events, match) {
-  return (events || [])
-    .filter((e) => CARD[e.event_type])
+  const raw = (events || []).filter((e) => CARD[e.event_type]);
+  const slotOf = (e) => `${e.team_id || ""}:${e.minute}:${e.minute_added ?? 0}`;
+  // Track each secondyellow dismissal individually so it consumes at most one companion redcard.
+  const unmatchedByPlayer = new Map();
+  const unmatchedBySlot = new Map();
+  for (const e of raw) {
+    if (CARD[e.event_type] !== "second") continue;
+    const slot = slotOf(e);
+    unmatchedBySlot.set(slot, (unmatchedBySlot.get(slot) || 0) + 1);
+    if (e.player?.id) {
+      const list = unmatchedByPlayer.get(e.player.id) || [];
+      list.push(slot);
+      unmatchedByPlayer.set(e.player.id, list);
+    }
+  }
+  // Pass 1: match identified companion redcards 1-to-1 by player.id and consume their slot budget.
+  const dropIndex = new Set();
+  raw.forEach((e, idx) => {
+    if (CARD[e.event_type] !== "red" || !e.player?.id) return;
+    const slots = unmatchedByPlayer.get(e.player.id);
+    if (!slots?.length) return;
+    const matchedSlot = slots.shift();
+    dropIndex.add(idx);
+    const rem = unmatchedBySlot.get(matchedSlot) || 0;
+    if (rem > 0) unmatchedBySlot.set(matchedSlot, rem - 1);
+  });
+  // Pass 2: match unidentified companion redcards 1-to-1 against remaining unmatched secondyellows at the same slot.
+  raw.forEach((e, idx) => {
+    if (dropIndex.has(idx) || CARD[e.event_type] !== "red" || e.player?.id) return;
+    const slot = slotOf(e);
+    const rem = unmatchedBySlot.get(slot) || 0;
+    if (rem > 0) {
+      dropIndex.add(idx);
+      unmatchedBySlot.set(slot, rem - 1);
+    }
+  });
+  return raw
+    .filter((_, idx) => !dropIndex.has(idx))
     .map((e) => ({
       minute: e.minute, added: e.minute_added ?? null, kind: CARD[e.event_type],
       side: e.team_id === match?.home?.id ? "home" : e.team_id === match?.away?.id ? "away" : null,
@@ -146,7 +185,7 @@ export function lineupView(payload, events, rows, grades, images) {
       x: p.pitch_x, y: p.pitch_y, positionId: p.position_id ?? null,
       // The line-up's own photo (FAILURE_MODES § 67) is there before the statistics and the grades.
       imageUrl: row?.imageUrl || grade?.imageUrl || p.image_url || images?.get?.(p.player_id) || null,
-      grade: grade?.grade ?? row?.grade ?? null, minutes: row?.minutes ?? grade?.minutes ?? null,
+      grade: matchGradeForDisplay(grade, row?.grade), minutes: row?.minutes ?? grade?.minutes ?? null,
       goals: goals.get(p.player_id) || [], ownGoals: owns.get(p.player_id) || [], cards: cards.get(p.player_id) || [],
       off: off.get(p.player_id) || null, on: on.get(p.player_id) || null,
     };
@@ -228,7 +267,7 @@ const kickoffOf = (match) => Date.parse(match?.timeUtc || "");
 /** Not kicked off yet at `now` (the status first; it may lag behind the clock, then the kick-off and the score). */
 export function lineupsBeforeKickoff(match, now) {
   if (match?.status === "not_started") return true;
-  if (["finished", "postponed", "canceled", "abandoned", "in_play", "live", "inplay"].includes(match?.status)) return false;
+  if (["finished", "awarded", "postponed", "canceled", "abandoned", "in_play", "live", "inplay"].includes(match?.status)) return false;
   const kickoff = Date.parse(match?.timeUtc || match?.date || "");
   return Number.isFinite(kickoff) && kickoff > now && match?.home?.score == null && match?.away?.score == null;
 }
@@ -259,7 +298,7 @@ export function probableImages(payload) {
 // The board's columns: a figure, its total (« 37 / 49 ») or its share (« 5 (3) »), and its digits.
 export const BOARD_COLUMNS = [
   { key: "minutes", label: "Min" },
-  { key: "grade", label: "Note Vega" },
+  { key: "grade", label: "Note /10" },
   { key: "goals", label: "B" },
   { key: "assists", label: "PD" },
   { key: "xg", label: "xG", digits: 2 },
@@ -290,6 +329,7 @@ export function boardRows(payload, events, grades) {
         ...r,
         imageUrl: r.imageUrl || g?.imageUrl || null,
         grade: g?.grade ?? r.grade,
+        displayGrade: matchGradeForDisplay(g, r.grade),
         on: on.get(r.id) ?? null,
         off: off.get(r.id) ?? null,
         // Each needs both its terms: the family leaves out what the source did not publish, and
@@ -315,10 +355,13 @@ export function sortRows(rows, { key, direction }) {
   });
 }
 
-/** The best grade, and the most dangerous, present and solid players of the match. */
+/** The best grade (requiring GRADE_SEASON_MINUTES when available), and the most dangerous, present and solid players of the match. */
 export function leaders(rows) {
   const top = (key) => [...rows].filter((r) => r[key] != null).sort((a, b) => b[key] - a[key])[0] || null;
-  return { grade: top("grade"), threat: top("threat"), passes: top("passes"), duels: top("duelsWon") };
+  const graded = [...rows].filter((r) => r.grade != null);
+  const eligible = graded.filter((r) => r.minutes == null || r.minutes >= GRADE_SEASON_MINUTES);
+  const gradeLeader = (eligible.length ? eligible : graded).sort((a, b) => b.grade - a.grade)[0] || null;
+  return { grade: gradeLeader, threat: top("threat"), passes: top("passes"), duels: top("duelsWon") };
 }
 
 /* --------------------------------------------------------- team style */

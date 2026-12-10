@@ -10,10 +10,11 @@ import { chmod, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { createHandler } from "../src/handler.mjs";
 
-const ROOT = new URL("../../../", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const run = promisify(execFile);
 const API_YAML = await readFile(join(ROOT, "infra/aws/api.yaml"), "utf8");
 const REPORT = join(ROOT, "infra/aws/edge-cache-report.mjs");
@@ -67,13 +68,13 @@ const ID = { m: "m_2FVfvL", p: "p_4NUmpH", t: "t_1LpqZD", l: "l_3FJFUl" };
 // The read API's routes whose path carries an id (backend/api/src: match-details.mjs, matches.mjs, profiles.mjs,
 // nations.mjs, worldcup.mjs) and the live function's.
 const PATTERNS = [
-  ...["", "/summary", "/absences", "/lineups/probable", "/lineups", "/events", "/shots", "/stats", "/players", "/players/halves", "/players/display",
+  ...["", "/summary", "/absences", "/preview", "/highlights", "/lineups/probable", "/lineups", "/events", "/shots", "/stats", "/players", "/players/halves", "/players/display",
     "/momentum", "/advanced", "/advanced/players", "/advanced/network", "/heatmaps", "/h2h"].map((s) => `/api/matches/${ID.m}${s}`),
   ...["", "/actions", "/faced", "/halves", "/injuries", "/partners", "/physical", "/return", "/similar", "/style", "/transfers"].map((s) => `/api/players/${ID.p}${s}`),
   ...["", "/absences", "/age-profile", "/passing", "/similar", "/squad", "/substitutions"].map((s) => `/api/teams/${ID.t}${s}`),
   `/api/nations/${ID.t}`, "/api/worldcup/matches/wc-2022-final",
 ];
-const LIVE = ["/live/config", `/live/matches/${ID.m}`];
+const LIVE = ["/live/config", "/live/scores", `/live/matches/${ID.m}`];
 
 /** Every exact route of the read API: the paths its route modules compare `path` to. */
 async function exactRoutes() {
@@ -126,12 +127,23 @@ test("GH149-b: a family never holds an identifier, a query value or a segment ou
     [`/api/matches/${ID.m}/summary`]: "matches.id.summary",
     [`/api/players/${ID.p}/injuries`]: "players.id.injuries",
     [`/api/matches/m_v1234567/players/display`]: "matches.id.players.display",
+    [`/api/matches/m_v12345678/summary`]: "matches.id.summary",
+    [`/api/matches/m_v123456789/summary`]: "matches.id.summary",
+    [`/api/matches/m_v1234567890/summary`]: "matches.id.summary",
+    [`/api/players/p_v123456789/injuries`]: "players.id.injuries",
+    [`/api/teams/t_v1234567890/squad`]: "teams.id.squad",
     "/api/read/player": "read.player",
     "/api/fixtures": "fixtures",
     "/api/health": "health",
     "/api/ops/status": "ops.status",
     "/api/league-history": "league-history",
     [`/live/matches/${ID.m}`]: "live.matches.id",
+    "/live/matches/m_v1234567": "live.matches.id",
+    "/live/matches/m_v12345678": "live.matches.id",
+    "/live/matches/m_v123456789": "live.matches.id",
+    "/live/matches/m_v1234567890": "live.matches.id",
+    "/live/matches/m_v123456": "other",
+    "/live/matches/m_v12345678901": "other",
     "/api/read/johndoe@example.org": "other",
     "/api/read/../../etc/passwd": "other",
     [`/api/matches/${ID.m}/unknown`]: "other",
@@ -159,6 +171,26 @@ test("GH149-c: the request goes on as it came", () => {
     assert.equal(result, given.request, "the same object");
     assert.deepEqual(result, copy, "unchanged");
   }
+});
+
+test("GH148: EdgeFamily canonicalizes query parameter order and strips tracking params on public /api/ routes", () => {
+  const unsorted = event("/api/read/home", {
+    query: { v: "abc", utm_source: "twitter", season: "2026/2027", fbclid: "fb1", leagues: "all", gclid: "g1", _ga: "ga1", _gl: "gl1", mc_cid: "c1", mc_eid: "e1" },
+  });
+  unsorted.request.querystring.tag = { value: "a", multiValue: [{ value: "a" }, { value: "b" }] };
+  const { result, logged } = family(unsorted);
+  assert.equal(logged, "read.home");
+  assert.deepEqual(Object.keys(result.querystring), ["leagues", "season", "tag", "v"]);
+  assert.equal(result.querystring.season.value, "2026/2027");
+  assert.equal(result.querystring.leagues.value, "all");
+  assert.deepEqual(result.querystring.tag.multiValue, [{ value: "a" }, { value: "b" }]);
+
+  // /api/ops/* must not have its query modified.
+  const ops = event("/api/ops/status", { query: { z: "1", a: "2", utm_source: "keep" } });
+  const opsCopy = structuredClone(ops.request.querystring);
+  family(ops);
+  assert.deepEqual(Object.keys(ops.request.querystring), Object.keys(opsCopy));
+  assert.deepEqual(ops.request.querystring, opsCopy);
 });
 
 // What the delivery writes for one request (edge-logs.yaml's fields, JSON; values as strings, as CloudFront writes them).
@@ -459,5 +491,20 @@ test("GH204-b: the read API's request line names the route as the edge function 
     await handle(new Request("https://api.test" + path + (NEEDS[path] || ""), { headers: { "X-Vega-Ops-Key": "k".repeat(40) } }));
     assert.equal(lines.length, 1, path);
     assert.equal(lines[0].route, family(event(path)).logged, path);
+  }
+});
+
+test("PL-63b (F15): routeFamily matches EdgeFamily on 7..10-digit synthetic v-IDs", async () => {
+  const { routeFamily } = await import("../src/route-family.mjs");
+  const edge = load();
+  for (const [path, expected] of [
+    ["/live/matches/m_v1234567", "live.matches.id"],
+    ["/live/matches/m_v12345678", "live.matches.id"],
+    ["/live/matches/m_v1234567890", "live.matches.id"],
+    ["/api/matches/m_v12345678", "matches.id"],
+    ["/api/players/p_v123456789/style", "players.id.style"],
+  ]) {
+    assert.equal(routeFamily(path), expected, `routeFamily(${path})`);
+    assert.equal(edge(event(path)).logged, expected, `EdgeFamily(${path})`);
   }
 });

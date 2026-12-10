@@ -7,6 +7,7 @@
  */
 import { useResource, json } from "./resources.js";
 import { number } from "./format.js";
+import { activeLocale } from "../i18n/engine.js";
 
 const missing = (error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error));
 const read = (path, season) =>
@@ -32,8 +33,16 @@ export function euros(value) {
   return `${number(value / 1e3, 0)} k€`;
 }
 
-const DAY_MONTH = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
-export const readDay = (iso) => (iso ? DAY_MONTH.format(new Date(`${iso}T00:00:00Z`)) : null);
+const DAY_MONTH_FORMATS = new Map();
+export const readDay = (iso, locale = activeLocale()) => {
+  if (!iso) return null;
+  let fmt = DAY_MONTH_FORMATS.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    DAY_MONTH_FORMATS.set(locale, fmt);
+  }
+  return fmt.format(new Date(`${iso}T00:00:00Z`));
+};
 
 // The age weighted by minutes is shown when the ages known cover 90 % of the minutes played,
 // over five full matches at least (11 players × 90 minutes each).
@@ -64,9 +73,8 @@ export const SHOTS_MIN = 10;
 export const FOOT_SHARE = 70;
 
 const THIRDS = ["son tiers défensif", "le milieu de terrain", "le dernier tiers"];
-// The thirds span 5, 6 and 5 of the map's 16 cells: each share is taken per cell before the
-// rule, or the middle third would lead by its size alone.
-const THIRD_CELLS = [5, 6, 5];
+// api.player_zones now splits both PitchAPI 16x12 heatmaps and Opta coordinates into exact equal thirds (33.3% / 33.3% / 33.3%).
+const THIRD_CELLS = [1, 1, 1];
 const SIDES = ["côté droit", "dans l’axe", "côté gauche"];
 
 const shares = (values) => {
@@ -139,6 +147,7 @@ export const PHYSICAL_ROWS = {
   distance: { label: "Distance parcourue", unit: "km / 90 min", scale: 1 / 1000, digits: 1 },
   running: { label: "Distance en course", unit: "m / 90 min", scale: 1, digits: 0 },
   sprinting: { label: "Distance en sprint", unit: "m / 90 min", scale: 1, digits: 0 },
+  walking: { label: "Distance en marche", unit: "m / 90 min", scale: 1, digits: 0 },
   sprints: { label: "Sprints", unit: "/ 90 min", scale: 1, digits: 1 },
   topSpeed: { label: "Vitesse de pointe", unit: "km/h, médiane des matchs", scale: 1, digits: 1 },
 };
@@ -149,11 +158,21 @@ export function physicalValue(key, value) {
   return value == null ? "—" : number(value * row.scale, row.digits);
 }
 
-/** The distance per 90 minutes split into sprint, running and the rest, in metres. */
+/** The distance per 90 minutes split by pace, in metres (includes walking when tracked). */
 export function speedZones(metrics) {
   const get = (key) => metrics.find((m) => m.key === key)?.value ?? null;
-  const distance = get("distance"), running = get("running"), sprinting = get("sprinting");
+  const distance = get("distance"), running = get("running"), sprinting = get("sprinting"), walking = get("walking");
   if (distance == null || running == null || sprinting == null) return null;
+  if (walking != null) {
+    const rest = Math.max(0, distance - running - sprinting - walking);
+    const zones = [
+      { label: "Sprint", value: sprinting },
+      { label: "Course", value: running },
+      { label: "Marche", value: walking },
+    ];
+    if (rest > 0) zones.push({ label: "Reste de la distance", value: rest });
+    return zones;
+  }
   const rest = Math.max(0, distance - running - sprinting);
   return [
     { label: "Sprint", value: sprinting },

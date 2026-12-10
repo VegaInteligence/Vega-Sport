@@ -319,11 +319,17 @@ def club_countries(conn):
     return written
 
 
-def reconcile_teams(conn):
+def reconcile_teams(conn, *, calc_conn=None):
     """A UEFA-only club that a PitchAPI team now names exactly (same country, unique) is
     merged into it: its UEFA id and ranking rows move, the UEFA-only team goes."""
+    from .identity import _existing_mig188_team_tables, _mig188_match_slices_for_teams
+
     club_countries(conn)
+    mig188_tables = _existing_mig188_team_tables(conn)
+    compact_mig188 = [t for t in mig188_tables if t != "match_actions"]
     merged = 0
+    merged_tids: list[int] = []
+    dirty_eds: set[int] = set()
     for team, name, country in conn.execute(
         """SELECT t.id, t.name, t.country_code FROM core.teams t
            WHERE EXISTS (SELECT 1 FROM core.provider_ids p WHERE p.entity_type='team' AND p.entity_id=t.id AND p.provider='uefa')
@@ -351,6 +357,53 @@ def reconcile_teams(conn):
         if len(targets) != 1:
             continue
         target = targets.pop()
+        for (ed_id,) in conn.execute(
+            """SELECT DISTINCT competition_season_id FROM core.matches
+               WHERE (home_team_id=%s OR away_team_id=%s) AND competition_season_id IS NOT NULL
+               UNION
+               SELECT DISTINCT competition_season_id FROM core.team_seasons
+               WHERE team_id=%s AND competition_season_id IS NOT NULL""",
+            (team, team, team),
+        ).fetchall():
+            dirty_eds.add(int(ed_id))
+        # PN-73 + P1-9 + R2-P1-9: Lock affected core.matches ascending FOR NO KEY UPDATE, then repoint
+        # Migration-188 per-match team references ONLY where target participates in core.matches!
+        if mig188_tables:
+            ma_slices = _mig188_match_slices_for_teams(conn, [team], compact_mig188) if "match_actions" in mig188_tables else {}
+            mig_lock_mids: set[int] = {int(m) for ms in ma_slices.values() for m in ms}
+            for tbl in compact_mig188:
+                for (lm_id,) in conn.execute(
+                    f"""SELECT DISTINCT x.match_id
+                        FROM core.{tbl} x
+                        JOIN core.matches m ON m.season_id = x.season_id AND m.id = x.match_id
+                        WHERE x.team_id=%s AND %s IN (m.home_team_id, m.away_team_id)""",
+                    (team, target),
+                ).fetchall():
+                    mig_lock_mids.add(int(lm_id))
+            if mig_lock_mids:
+                locked_mids = sorted(mig_lock_mids)
+                conn.execute(
+                    "SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                    (locked_mids,),
+                )
+                for tbl in compact_mig188:
+                    conn.execute(
+                        f"""UPDATE core.{tbl} x SET team_id=%s
+                            FROM core.matches m
+                            WHERE x.season_id = m.season_id AND x.match_id = m.id
+                              AND x.match_id = ANY(%s)
+                              AND x.team_id=%s AND %s IN (m.home_team_id, m.away_team_id)""",
+                        (target, locked_mids, team, target),
+                    )
+                for sid, mids in ma_slices.items():
+                    conn.execute(
+                        """UPDATE core.match_actions x SET team_id=%s
+                           FROM core.matches m
+                           WHERE x.season_id = m.season_id AND x.match_id = m.id
+                             AND x.season_id=%s AND x.match_id=ANY(%s) AND x.team_id=%s
+                             AND %s IN (m.home_team_id, m.away_team_id)""",
+                        (target, sid, mids, team, target),
+                    )
         conn.execute("UPDATE core.ranking_rows SET team_id=%s WHERE team_id=%s", (target, team))
         conn.execute("UPDATE core.provider_ids SET entity_id=%s WHERE entity_type='team' AND entity_id=%s", (target, team))
         conn.execute(
@@ -362,5 +415,33 @@ def reconcile_teams(conn):
         conn.execute("DELETE FROM core.entity_names WHERE entity_type='team' AND entity_id=%s", (team,))
         # A pointer to the team it is, never a removal (094, identity.py).
         conn.execute("UPDATE core.teams SET merged_into=%s, updated_at=now() WHERE id=%s OR merged_into=%s", (target, team, team))
+        try:
+            from ..panna import reep as _reep_mod
+        except ImportError:
+            _reep_mod = None
+        _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None) if _reep_mod is not None else None
+        if _rebind_reep is not None:
+            _rebind_reep(conn, "team", int(team), int(target), reason="uefa_team_merged")
+        merged_tids.append(int(team))
         merged += 1
+    # R2-P0-2: Queue ONLY modern rebuild-safe editions so calculator never wipes <2021/archive/partial standings!
+    if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
+        from ..panna.reconcile import filter_safe_rebuild_editions
+
+        safe_dirty_eds = filter_safe_rebuild_editions(conn, dirty_eds, agg_conn=calc_conn)
+        if safe_dirty_eds:
+            conn.execute(
+                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                   FROM unnest(%s::integer[]) AS e
+                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                (sorted(safe_dirty_eds),),
+            )
+    # P0-8: Never commit agg.* deletions on a separate calc_conn while `conn` holds an uncommitted tx!
+    import psycopg as _pg
+    if calc_conn is not None and merged_tids and conn.info.transaction_status == _pg.pq.TransactionStatus.IDLE:
+        from ..panna.reconcile import purge_merged_team_agg
+
+        purge_merged_team_agg(conn, calc_conn, team_ids=merged_tids, dry_run=False, rebuild_historical=False)
     return merged

@@ -5,13 +5,13 @@
 import React, { useMemo } from "react";
 import MatchStandings from "./MatchStandings.jsx";
 import CompetitionEdition from "./CompetitionEdition.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { findCompetition } from "../services/cup-catalog.js";
 import { mergeCompetitionSeasons } from "../services/competition-selector.js";
 import { seasonLabel } from "../services/format.js";
 
 export default function MatchTable({ match }) {
-  const f = useFootball();
+  const f = useFootballData();
   const season = seasonLabel(match.season || f.season);
   // The catalogue's entry with every season the manifest knows, as the competitions page builds it.
   const competition = useMemo(() => {

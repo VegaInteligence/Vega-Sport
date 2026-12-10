@@ -9,6 +9,7 @@ import React, { useLayoutEffect, useRef } from "react";
 export default function DirectMediaImage({
   src,
   dimension,
+  priority = false,
   onLoad,
   onError,
   ...rest
@@ -62,7 +63,8 @@ export default function DirectMediaImage({
       alt=""
       width={dimension}
       height={dimension}
-      loading="lazy"
+      loading={priority ? "eager" : "lazy"}
+      fetchPriority={priority ? "high" : undefined}
       decoding="async"
       {...rest}
       src={src}

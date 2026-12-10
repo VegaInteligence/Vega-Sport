@@ -54,14 +54,15 @@ html[data-theme="light"] {
   margin-bottom: 18px;
 }
 :root .competitions-page .edition-head--page {
+  display: contents;
+}
+:root .competitions-page .edition-head--page .edition-head-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas:
-    "title bar"
-    "tools tools";
+  grid-template-areas: "title bar";
   align-items: center;
   gap: 16px 20px;
-  margin: 4px 0 18px;
+  margin: 4px 0 16px;
   padding: 0;
   border: 0;
 }
@@ -111,9 +112,10 @@ html[data-theme="light"] {
   text-decoration: none;
 }
 :root .competitions-page .edition-head--page .edition-tools {
-  grid-area: tools;
-  justify-content: flex-start;
-  margin: 0;
+  justify-content: center;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 18px;
 }
 /* The views (Classement, Matchs, Projection, Joueurs) in the home's track, the chosen one filled. */
 :root .competitions-page .edition-head--page .segmented-control {
@@ -163,7 +165,11 @@ html[data-theme="light"] {
 /* Ligue 1, the Premier League and the Champions League are drawn in black: light on the dark page. */
 html[data-theme="dark"]
   .competitions-page
-  .edition-title:is([data-league="l_3FJFUl"], [data-league="l_4WFCIZ"], [data-league="l_0bfbkO"])
+  .edition-title:is(
+    [data-league="l_3FJFUl"],
+    [data-league="l_4WFCIZ"],
+    [data-league="l_0bfbkO"]
+  )
   .edition-logo
   img {
   filter: brightness(0) invert(0.92);
@@ -187,6 +193,10 @@ html[data-theme="dark"]
 .competition-switcher-groups {
   display: grid;
   gap: 14px;
+}
+.competition-switcher-country {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 .competition-switcher-country h3 {
   margin: 4px 0 8px 4px;
@@ -219,17 +229,27 @@ html[data-theme="dark"]
 :root .competitions-page .competition-detail-layout--overview {
   align-items: stretch;
 }
-:root .competitions-page .competition-detail-layout--overview > .competition-detail {
+:root
+  .competitions-page
+  .competition-detail-layout--overview
+  > .competition-detail {
   display: flex;
   flex-direction: column;
   align-self: stretch;
 }
-:root .competitions-page .competition-detail-layout--overview > .competition-detail > .card-body {
+:root
+  .competitions-page
+  .competition-detail-layout--overview
+  > .competition-detail
+  > .card-body {
   display: flex;
   flex: 1;
   flex-direction: column;
 }
-:root .competitions-page .competition-detail-layout--overview .competition-standings {
+:root
+  .competitions-page
+  .competition-detail-layout--overview
+  .competition-standings {
   flex: 1;
 }
 :root :is(.competitions-page, .match-table-view) .competition-standings {
@@ -243,14 +263,22 @@ html[data-theme="dark"]
 :root :is(.competitions-page, .match-table-view) .standings-table tbody tr > * {
   border-bottom-color: var(--veil-line);
 }
-:root :is(.competitions-page, .match-table-view) .standings-table tbody tr:last-child > * {
+:root
+  :is(.competitions-page, .match-table-view)
+  .standings-table
+  tbody
+  tr:last-child
+  > * {
   border-bottom: 0;
 }
 :root :is(.competitions-page, .match-table-view) .standings-table :is(th, td) {
   background-color: transparent;
 }
 /* The columns that stay put when the table slides keep the veil under them. */
-:root :is(.competitions-page, .match-table-view) .standings-table :is(tbody th, thead th:nth-child(2), :is(td, th):first-child) {
+:root
+  :is(.competitions-page, .match-table-view)
+  .standings-table
+  :is(tbody th, thead th:nth-child(2), :is(td, th):first-child) {
   background-color: var(--veil);
 }
 /* On a match's page, its two teams keep their tint, the columns that stay put included (§ 85). */
@@ -264,7 +292,10 @@ html[data-theme="dark"]
 :root .competitions-page .competition-highlights {
   gap: 12px;
 }
-:root .competitions-page .competition-detail-layout--overview .competition-highlights-results.card {
+:root
+  .competitions-page
+  .competition-detail-layout--overview
+  .competition-highlights-results.card {
   /* The trimmed column ends within a result row of the table: its last card takes the rest, both feet meet. */
   display: flex;
   flex: 1 1 auto;
@@ -272,12 +303,20 @@ html[data-theme="dark"]
 }
 /* hugo, 27 Nov 2026, 17 h 04 « remplis, la y'en a 2 mais y'a un gap »: the rest goes to the results' rows, shared
    evenly, each one centred in its share, so no empty strip stays under the last one. */
-:root .competitions-page .competition-detail-layout--overview .competition-highlights-results.card > .card-body {
+:root
+  .competitions-page
+  .competition-detail-layout--overview
+  .competition-highlights-results.card
+  > .card-body {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
 }
-:root .competitions-page .competition-detail-layout--overview .competition-highlights-results .competition-highlight-match {
+:root
+  .competitions-page
+  .competition-detail-layout--overview
+  .competition-highlights-results
+  .competition-highlight-match {
   flex: 1 0 auto;
   align-content: center;
 }
@@ -314,6 +353,73 @@ html[data-theme="dark"]
   border-color: var(--veil-line);
 }
 
+/* Base matchday schedule & round toolbar layout (used by MatchdaySchedule and LeagueHistory). */
+.matchday-schedule {
+  margin-top: 4px;
+}
+.matchday-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 14px;
+  margin: 4px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--surface-hover);
+}
+.matchday-heading {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-md);
+}
+.matchday-note {
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.matchday-navigation {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.matchday-navigation .settings-picker {
+  min-width: 0;
+}
+.matchday-arrow {
+  min-width: 38px;
+  padding-inline: 10px;
+}
+.matchday-more {
+  margin-top: 12px;
+}
+/* The matchday after the selected one, under its own heading (shown on a phone too). */
+.matchday-next {
+  margin-top: 20px;
+}
+.matchday-next-heading {
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  font-size: var(--text-md);
+}
+@media (max-width: 600px) {
+  .matchday-toolbar {
+    padding: 8px;
+  }
+  .matchday-heading {
+    display: none;
+  }
+  .matchday-navigation {
+    width: 100%;
+  }
+  .matchday-navigation .settings-picker {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+}
+
 /* The rounds: round arrows, the round in a pill, the score in a pill. */
 :root :is(.competitions-page, .match-table-view) .matchday-toolbar {
   margin: 4px 0;
@@ -324,6 +430,7 @@ html[data-theme="dark"]
 :root :is(.competitions-page, .match-table-view) .matchday-arrow.button {
   width: 32px;
   height: 32px;
+  min-width: 0;
   min-height: 0;
   padding: 0;
   border: 0;
@@ -369,18 +476,24 @@ html[data-theme="dark"]
   border-radius: 0;
   background: transparent;
 }
-:root :is(.competitions-page, .match-table-view) :is(.matchday-current, .matchday-next) {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.matchday-current, .matchday-next) {
   margin: 0;
   padding: 6px 14px 10px;
   border-radius: 22px;
   background: var(--veil);
 }
-:root :is(.competitions-page, .match-table-view) :is(.matchday-title, .matchday-next-title) {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.matchday-title, .matchday-next-title) {
   display: grid;
   gap: 2px;
   min-width: 0;
 }
-:root :is(.competitions-page, .match-table-view) :is(.matchday-heading, .matchday-next-heading) {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.matchday-heading, .matchday-next-heading) {
   margin: 0;
   padding: 0;
   border: 0;
@@ -397,16 +510,24 @@ html[data-theme="dark"]
 :root :is(.competitions-page, .match-table-view) .matchday-next-title {
   padding: 12px 0 8px 6px;
 }
-:root :is(.competitions-page, .match-table-view) .matchday-arrow.button:disabled {
+:root
+  :is(.competitions-page, .match-table-view)
+  .matchday-arrow.button:disabled {
   opacity: 0.35;
 }
 :root :is(.competitions-page, .match-table-view) .matchday-note {
   margin: 4px 6px 10px;
 }
-:root :is(.competitions-page, .match-table-view) :is(.matchday-current, .matchday-next) .match-league {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.matchday-current, .matchday-next)
+  .match-league {
   display: none;
 }
-:root :is(.competitions-page, .match-table-view) :is(.matchday-current, .matchday-next) .match-row {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.matchday-current, .matchday-next)
+  .match-row {
   padding: 8px 12px;
 }
 :root :is(.competitions-page, .match-table-view) .list-forecast-bar {
@@ -428,33 +549,61 @@ html[data-theme="dark"]
 }
 
 /* Projection and Joueurs: the table on the veil, as the standings; the columns that stay put keep the veil. */
-:root :is(.competitions-page, .match-table-view) :is(.season-projection-view, .league-race-view) {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.season-projection-view, .league-race-view) {
   padding: 6px 14px 12px;
   border-radius: 22px;
   background: var(--veil);
 }
-:root :is(.competitions-page, .match-table-view) :is(.season-projection, .league-race-table) thead th {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.season-projection, .league-race-table)
+  thead
+  th {
   border-bottom-color: var(--veil-line);
   background-color: var(--veil);
 }
-:root :is(.competitions-page, .match-table-view) :is(.season-projection, .league-race-table) tbody tr > * {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.season-projection, .league-race-table)
+  tbody
+  tr
+  > * {
   border-bottom-color: var(--veil-line);
   background-color: transparent;
 }
-:root :is(.competitions-page, .match-table-view) :is(.season-projection, .league-race-table) tbody tr:last-child > * {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.season-projection, .league-race-table)
+  tbody
+  tr:last-child
+  > * {
   border-bottom: 0;
 }
-:root :is(.competitions-page, .match-table-view) .season-projection :is(tbody th, :is(td, th):first-child) {
+:root
+  :is(.competitions-page, .match-table-view)
+  .season-projection
+  :is(tbody th, :is(td, th):first-child) {
   background-color: var(--veil);
 }
-:root :is(.competitions-page, .match-table-view) .season-projection :is(th, td)[data-first] {
+:root
+  :is(.competitions-page, .match-table-view)
+  .season-projection
+  :is(th, td)[data-first] {
   border-left-color: var(--veil-line);
 }
-:root :is(.competitions-page, .match-table-view) :is(.season-projection-view, .league-race-view) .standings-note {
+:root
+  :is(.competitions-page, .match-table-view)
+  :is(.season-projection-view, .league-race-view)
+  .standings-note {
   margin: 10px 4px 2px;
 }
 /* A share as a pill, shaded by its size: the accent for the title and the top four, red for the bottom three. */
-:root :is(.competitions-page, .match-table-view) .season-projection td.projection-share {
+:root
+  :is(.competitions-page, .match-table-view)
+  .season-projection
+  td.projection-share {
   text-align: center;
 }
 :root :is(.competitions-page, .match-table-view) .projection-share > span {
@@ -465,26 +614,44 @@ html[data-theme="dark"]
   height: 26px;
   padding: 0 10px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--heat) calc(var(--p) * 70%), var(--pill-quiet));
+  background: color-mix(
+    in srgb,
+    var(--heat) calc(var(--p) * 70%),
+    var(--pill-quiet)
+  );
   color: var(--ink-strong);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
-:root :is(.competitions-page, .match-table-view) .projection-share > span[data-tone="out"] {
+:root
+  :is(.competitions-page, .match-table-view)
+  .projection-share
+  > span[data-tone="out"] {
   --heat: var(--danger);
 }
 /* A UEFA cup's shares: the cell clear, its share the same pill, shaded by its tone. */
-:root :is(.competitions-page, .match-table-view) .season-projection td.projection-heat {
+:root
+  :is(.competitions-page, .match-table-view)
+  .season-projection
+  td.projection-heat {
   background: transparent;
 }
-:root :is(.competitions-page, .match-table-view) .season-projection td.projection-heat > span {
+:root
+  :is(.competitions-page, .match-table-view)
+  .season-projection
+  td.projection-heat
+  > span {
   display: inline-grid;
   place-items: center;
   min-width: 58px;
   height: 26px;
   padding: 0 10px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--heat) calc(var(--p) * 72%), var(--pill-quiet));
+  background: color-mix(
+    in srgb,
+    var(--heat) calc(var(--p) * 72%),
+    var(--pill-quiet)
+  );
   color: var(--ink-strong);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
@@ -512,13 +679,28 @@ html[data-theme="dark"]
   color: var(--muted);
   font-size: var(--text-xs);
 }
-:root :is(.competitions-page, .match-table-view) .league-race-table tbody tr:hover > * {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-race-table
+  tbody
+  tr:hover
+  > * {
   background-color: var(--pill-quiet);
 }
-:root :is(.competitions-page, .match-table-view) .league-race-table tbody tr > :first-child {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-race-table
+  tbody
+  tr
+  > :first-child {
   border-radius: 14px 0 0 14px;
 }
-:root :is(.competitions-page, .match-table-view) .league-race-table tbody tr > :last-child {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-race-table
+  tbody
+  tr
+  > :last-child {
   border-radius: 0 14px 14px 0;
 }
 
@@ -526,13 +708,19 @@ html[data-theme="dark"]
 :root :is(.competitions-page, .match-table-view) .league-round-select {
   flex: 0 0 auto;
 }
-:root :is(.competitions-page, .match-table-view) .league-round-select .filter-input-wrap {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-round-select
+  .filter-input-wrap {
   height: var(--pill-h);
   border: 0;
   border-radius: 999px;
   background: var(--pill-quiet);
 }
-:root :is(.competitions-page, .match-table-view) .league-round-select .filter-input-wrap:hover {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-round-select
+  .filter-input-wrap:hover {
   background: var(--pill-quiet-hover);
 }
 :root :is(.competitions-page, .match-table-view) .league-round-select select {
@@ -559,7 +747,10 @@ html[data-theme="dark"]
   color: var(--pill-quiet-ink);
   font-size: var(--pill-text);
 }
-:root :is(.competitions-page, .match-table-view) .pagination .button:hover:not(:disabled) {
+:root
+  :is(.competitions-page, .match-table-view)
+  .pagination
+  .button:hover:not(:disabled) {
   background: var(--pill-quiet-hover);
 }
 :root :is(.competitions-page, .match-table-view) .pagination .button:disabled {
@@ -583,14 +774,20 @@ html[data-theme="dark"]
   background: light-dark(#0f8a5f, #34d399);
   color: light-dark(#fff, #052e1f);
 }
-:root :is(.competitions-page, .match-table-view) .team-pitch-avatar .rating-pill {
+:root
+  :is(.competitions-page, .match-table-view)
+  .team-pitch-avatar
+  .rating-pill {
   min-width: 34px;
   height: 22px;
   padding: 0 7px;
   box-shadow: 0 0 0 2px var(--veil);
   font-size: 12px;
 }
-:root :is(.competitions-page, .match-table-view) .team-pitch-avatar .rating-pill:not(.rating-high) {
+:root
+  :is(.competitions-page, .match-table-view)
+  .team-pitch-avatar
+  .rating-pill:not(.rating-high) {
   background: var(--bg);
 }
 
@@ -601,15 +798,24 @@ html[data-theme="dark"]
   border-radius: 22px;
   background: var(--veil);
 }
-:root :is(.competitions-page, .match-table-view) .league-round-cards .card-header {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-round-cards
+  .card-header {
   min-height: 44px;
   padding: 10px 0 2px;
   border-bottom: 0;
 }
-:root :is(.competitions-page, .match-table-view) .league-round-cards .card-body {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-round-cards
+  .card-body {
   padding: 0;
 }
-:root :is(.competitions-page, .match-table-view) .league-round-cards .card-note {
+:root
+  :is(.competitions-page, .match-table-view)
+  .league-round-cards
+  .card-note {
   color: var(--muted);
   font-size: var(--text-xs);
 }
@@ -619,12 +825,11 @@ html[data-theme="dark"]
 }
 
 @media (max-width: 1050px) {
-  :root .competitions-page .edition-head--page {
+  :root .competitions-page .edition-head--page .edition-head-row {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "title"
-      "bar"
-      "tools";
+      "bar";
     gap: 12px;
   }
   :root .competitions-page .edition-bar {
@@ -666,11 +871,24 @@ html[data-theme="dark"]
     display: flex;
     width: 100%;
   }
-  :root .match-table-view .edition-head .edition-tools .segmented-control button {
+  :root
+    .match-table-view
+    .edition-head
+    .edition-tools
+    .segmented-control
+    button {
     flex: 1 1 auto;
     padding: 0 8px;
   }
-  :root :is(.competitions-page, .match-table-view) :is(.competition-standings, .matchday-current, .matchday-next, .season-projection-view, .league-race-view) {
+  :root
+    :is(.competitions-page, .match-table-view)
+    :is(
+      .competition-standings,
+      .matchday-current,
+      .matchday-next,
+      .season-projection-view,
+      .league-race-view
+    ) {
     padding: 4px 6px 8px;
     border-radius: 18px;
   }
@@ -679,14 +897,23 @@ html[data-theme="dark"]
     border-radius: 18px;
   }
   /* A phone: the matchday's arrows and choice on the first row, its days under them. */
-  :root :is(.competitions-page, .match-table-view) .matchday-current .matchday-toolbar {
+  :root
+    :is(.competitions-page, .match-table-view)
+    .matchday-current
+    .matchday-toolbar {
     flex-wrap: wrap;
     padding: 8px 2px 4px;
   }
-  :root :is(.competitions-page, .match-table-view) .matchday-current .matchday-navigation {
+  :root
+    :is(.competitions-page, .match-table-view)
+    .matchday-current
+    .matchday-navigation {
     order: -1;
   }
-  :root :is(.competitions-page, .match-table-view) .matchday-current .matchday-title {
+  :root
+    :is(.competitions-page, .match-table-view)
+    .matchday-current
+    .matchday-title {
     flex: 1 1 100%;
     padding: 0 6px;
   }
@@ -778,7 +1005,9 @@ html[data-theme="dark"]
 }
 :root .archives-page .archive-line {
   display: grid;
-  grid-template-columns: minmax(110px, 190px) minmax(0, 1fr) auto minmax(0, 1fr) 28px;
+  grid-template-columns:
+    minmax(110px, 190px) minmax(0, 1fr) auto minmax(0, 1fr)
+    28px;
   align-items: center;
   gap: 14px;
   min-height: 48px;
@@ -914,7 +1143,10 @@ html[data-theme="dark"]
 :root .archives-page .archive-goal-copy small {
   color: var(--muted);
 }
-:root .archives-page :is(.archive-goal-home, .archive-goal-unknown) .archive-goal-copy {
+:root
+  .archives-page
+  :is(.archive-goal-home, .archive-goal-unknown)
+  .archive-goal-copy {
   grid-column: 1;
   text-align: right;
 }
@@ -989,5 +1221,90 @@ html[data-theme="dark"]
   }
   :root .archives-page .archive-match.card {
     padding: 4px 12px 16px;
+  }
+
+  /* Phase 3 (GH #457): competition head flows directly in main so .edition-tools sticks across the whole page,
+     season/competition bar never clips, and view switcher matches the unified sticky opaque underlined tabs. */
+  :root .competitions-page .edition-head--page,
+  :root .competitions-page .edition-head--page .edition-head-row {
+    display: contents;
+  }
+  :root .competitions-page .edition-head--page .edition-title {
+    gap: 10px;
+    margin: 0 0 10px;
+  }
+  :root .competitions-page .edition-bar {
+    display: flex;
+    flex-wrap: nowrap;
+    justify-self: stretch;
+    width: 100%;
+    margin: 0 0 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  :root .competitions-page .edition-bar::-webkit-scrollbar {
+    display: none;
+  }
+  :root .competitions-page .edition-bar > *,
+  :root .competitions-page .edition-bar > .settings-picker {
+    flex: none;
+    width: auto;
+    min-width: auto;
+  }
+  :root .competitions-page .edition-bar .home-settings-segment {
+    width: auto;
+    max-width: none;
+    justify-content: center;
+  }
+  :root .competitions-page .edition-head--page .edition-tools {
+    position: sticky;
+    top: var(--header-h);
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: calc(100% + 2 * var(--page-gutter));
+    max-width: none;
+    margin: 0 calc(-1 * var(--page-gutter)) 12px;
+    padding: 0 var(--page-gutter);
+    overflow-x: auto;
+    scrollbar-width: none;
+    background: var(--bg);
+    box-shadow:
+      inset 0 1px 0 var(--border),
+      inset 0 -1px 0 var(--border);
+  }
+  :root
+    .competitions-page
+    .edition-head--page
+    .edition-tools::-webkit-scrollbar {
+    display: none;
+  }
+  :root .competitions-page .edition-head--page .segmented-control {
+    display: flex;
+    gap: 4px;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root .competitions-page .edition-head--page .segmented-control button {
+    height: 36px;
+    padding: 0 8px;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  :root
+    .competitions-page
+    .edition-head--page
+    .segmented-control
+    button[aria-pressed="true"] {
+    background: transparent;
+    color: var(--ink-strong);
+    box-shadow: inset 0 -2px 0 var(--accent-dark);
   }
 }

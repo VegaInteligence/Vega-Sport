@@ -1,20 +1,33 @@
 import { acceptedImageSource } from "./image-source.js";
 import { apiUrl } from "../data-url.js";
+
+const currentLocale = () =>
+  typeof globalThis.__vegaActiveLocale === "function"
+    ? globalThis.__vegaActiveLocale()
+    : "fr-FR";
 export {
   formatNumber as number,
   isNumber,
   normalizeText,
   seasonLabel,
 } from "../model.js";
-const dateFormatter = new Intl.DateTimeFormat("fr-FR", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  timeZone: "Europe/Paris",
-});
-export const date = (value) =>
+const dateFormatters = new Map();
+function getDateFormatter(locale) {
+  let fmt = dateFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: "Europe/Paris",
+    });
+    dateFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+export const date = (value, locale = currentLocale()) =>
   value && !Number.isNaN(Date.parse(value))
-    ? dateFormatter.format(
+    ? getDateFormatter(locale).format(
         new Date(value.includes("T") ? value : `${value}T12:00:00Z`),
       )
     : "—";

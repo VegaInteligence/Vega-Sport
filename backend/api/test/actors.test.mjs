@@ -87,7 +87,8 @@ test("a league's season: every match once, as each club's summary read gives it"
   assert.equal(finished.pagination.total, done.length);
   for (const m of finished.data.matches) assert.deepEqual(matches.get(m.id), m);
   assert.equal((await get(`/api/read/league?${league}&played=0`)).response.status, 400);
-  assert.equal((await get("/api/read/club?season=2025/2026&leagues=all&team=t_aaaaa1&played=1")).response.status, 400);
+  assert.equal((await get("/api/read/club?season=2025/2026&leagues=all&team=t_aaaaa1&played=1")).response.status, 200);
+  assert.equal((await get("/api/read/player?season=2025/2026&leagues=all&player=p_aaaab1&played=1")).response.status, 400);
   // One competition, in the summary detail, without player rows.
   for (const query of ["season=2025/2026&detail=summary", "season=2025/2026&league=l_3FJFUl", `${league}&include=shots`, `${league}&leagues=all`, `${league}&team=t_aaaaa1`])
     assert.equal((await get(`/api/read/league?${query}`)).response.status, 400, query);
@@ -115,6 +116,23 @@ test("each side carries its match's scoring, alike in the league summary and the
   assert.ok(full.matches.find((m) => m.id === "m_aaaaa1").shots.length > 0, "the full read keeps its shots");
   const summary = (await get(`/api/read/club?${scope}&team=t_aaaaa1&detail=summary`)).body.data;
   for (const m of summary.matches) assert.deepEqual(sides(m), want[m.id], m.id);
+});
+
+test("GH139-a: a club's match to come carries the base forecast /api/forecasts/match gives; no other fixture does", { skip }, async () => {
+  // FAILURE_MODES_OPTIMISATIONS.md GH139 (written before the read). Seed: m_aaaaa6, t_aaaaa2 at home to t_aaaaa3, is the
+  // match to come with a forecast.
+  const { forecast } = (await get("/api/forecasts/match?match=m_aaaaa6")).body;
+  const shares = { home: forecast.home, draw: forecast.draw, away: forecast.away };
+  assert.deepEqual(shares, { home: 0.5123, draw: 0.2501, away: 0.2376 });
+  for (const team of ["t_aaaaa2", "t_aaaaa3"])
+    for (const query of ["", "&detail=summary", "&include=appearances,shots"]) {
+      const { fixtures } = (await get(`/api/read/club?${scope}&team=${team}${query}`)).body.data;
+      assert.deepEqual(fixtures.find((f) => f.id === "m_aaaaa6")?.forecast, shares, team + query);
+      assert.ok(fixtures.every((f) => f.status === "not_started" || !Object.hasOwn(f, "forecast")), team + query);
+    }
+  const league = (await get("/api/read/league?season=2025/2026&league=l_3FJFUl&detail=summary&limit=100")).body.data;
+  assert.ok(league.fixtures.some((f) => f.id === "m_aaaaa6"));
+  assert.ok(league.fixtures.every((f) => !Object.hasOwn(f, "forecast")), "the league read is as before");
 });
 
 test("profile errors", { skip }, async () => {

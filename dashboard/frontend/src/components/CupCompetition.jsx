@@ -1,15 +1,16 @@
 "use client";
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
+import Icon from "./Icon.jsx";
 import { Card, Media, Pager, Segments, AsyncState, Empty, Skeleton } from "./UI.jsx";
-import { date, seasonLabel } from "../services/format.js";
+import { seasonLabel } from "../services/format.js";
 import { parisDay } from "../services/fixtures.js";
 import KnockoutBracket from "./KnockoutBracket.jsx";
 import { cupEditionTable, cupTable } from "../services/catalog-client.js";
 import { useResource } from "../services/resources.js";
 import { editionArtworkUrl } from "../services/competition-artwork.js";
 import { competitionCountryLabel } from "../services/competition-selector.js";
-import { normalizeOpenCup, normalizeRoundSides, normalizeSupplementalCup, filterCupMatches, resultsAsOpenCup, leagueTable, numberedCupRounds, groupTables, scorerLines } from "../services/cup-matches.js";
+import { normalizeOpenCup, normalizeRoundSides, normalizeSupplementalCup, filterCupMatches, resultsAsOpenCup, leagueTable, numberedCupRounds, groupTables, scorerLines, cupMatchHref } from "../services/cup-matches.js";
 import { combineCupLegs, knockoutStage } from "../services/knockout-bracket.js";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { NATIONAL_CUP_ARCHIVES, GERMAN_CUP_FOLDER, isGermanCupSeason } from "../services/cup-archives.js";
@@ -19,53 +20,88 @@ import { useCupProjectionState } from "../services/cup-projection.js";
 import MatchForecastBar from "./MatchForecastBar.jsx";
 import { Term } from "./Hint.jsx";
 import EditionHeader, { FollowedTeam, useEditionPage } from "./EditionHeader.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useWorldCupIndex, withWorldCupKeys } from "../services/worldcup-matches.js";
 import { nationalTeamLabel, sameNationalTeam } from "../services/national-flags.js";
 import { trophyArt } from "../services/trophy-art.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import { formatShortDate, localizeCupNote, localizeRoundLabel } from "../i18n/details-client.js";
 
-function editionLabel(competition, season) {
-  return competition.sourceKey === "euro" && season === "2020" ? "2020 (joué en 2021)" : season;
+function editionLabel(competition, season, td) {
+  return competition.sourceKey === "euro" && season === "2020"
+    ? td("cup.euro2020Played2021")
+    : season;
 }
 /** A complementary league's standings, from the results its source gives (VI-19). */
 function LeagueStandings({ name, matches }) {
+  const { t, td } = useI18n();
   const rows = useMemo(() => leagueTable(matches), [matches]);
-  if (!rows.length) return <Empty>Aucun résultat disponible pour cette édition.</Empty>;
+  if (!rows.length) return <Empty>{td("cup.noResultEdition")}</Empty>;
+  const aria = td("cup.standingsOfAria", { name });
   return <>
-    <div className="table-scroll" role="region" aria-label={"Classement de la " + name} tabIndex={0}>
-      <table className="data-table nations-table" aria-label={"Classement de la " + name}>
-        <thead><tr><th scope="col">#</th><th scope="col"><Term>Équipe</Term></th><th scope="col"><Term>J</Term></th><th scope="col"><Term>G</Term></th><th scope="col"><Term>N</Term></th><th scope="col"><Term>D</Term></th><th scope="col"><Term>BP</Term></th><th scope="col"><Term>BC</Term></th><th scope="col"><Term>Diff.</Term></th><th scope="col"><Term>Pts</Term></th></tr></thead>
+    <div className="table-scroll" role="region" aria-label={aria} tabIndex={0}>
+      <table className="data-table nations-table" aria-label={aria}>
+        <thead>
+          <tr>
+            <th scope="col">#</th>
+            <th scope="col"><Term label="Équipe">{t("report.teamCol")}</Term></th>
+            <th scope="col"><Term label="J">{t("competitions.colPlayed")}</Term></th>
+            <th scope="col"><Term label="G">{t("competitions.colWon")}</Term></th>
+            <th scope="col"><Term label="N">{t("competitions.colDrawn")}</Term></th>
+            <th scope="col"><Term label="D">{t("competitions.colLost")}</Term></th>
+            <th scope="col"><Term label="BP">{t("competitions.colGF")}</Term></th>
+            <th scope="col"><Term label="BC">{t("competitions.colGA")}</Term></th>
+            <th scope="col"><Term label="Diff.">{t("competitions.colGD")}</Term></th>
+            <th scope="col"><Term label="Pts">{t("competitions.colPts")}</Term></th>
+          </tr>
+        </thead>
         <tbody>{rows.map((row) => <tr key={row.name}><td>{row.position}</td><th scope="row"><span className="cup-match-team">{row.name}</span></th><td>{row.played}</td><td>{row.wins}</td><td>{row.draws}</td><td>{row.losses}</td><td>{row.goalsFor}</td><td>{row.goalsAgainst}</td><td>{row.difference > 0 ? "+" : ""}{row.difference}</td><td><strong>{row.points}</strong></td></tr>)}</tbody>
       </table>
     </div>
-    <p className="nations-note">Classement calculé à partir des résultats disponibles.</p>
+    <p className="nations-note">{td("cup.standingsDerivedNote")}</p>
   </>;
 }
 /** A tournament's groups (the archives' World Cups and Euros): one table a group, computed from its results. */
 function GroupTables({ matches, competition, season, highlight }) {
+  const { t, td, lang, locale } = useI18n();
   const today = parisDay(Date.now());
   const tables = useMemo(() => groupTables(matches, { competition, season, today }), [matches, competition, season, today]);
-  if (!tables.length) return <Empty>Cette édition ne s’est pas jouée en groupes.</Empty>;
+  if (!tables.length) return <Empty>{td("cup.noGroupsEdition")}</Empty>;
   return (
     <>
       <div className="edition-groups">
-        {tables.map((table) => (
-          <section className="edition-group" key={table.name}>
-            <h3>{table.name}</h3>
-            <table className="data-table" aria-label={table.name}>
-              <thead><tr><th scope="col">#</th><th scope="col">Équipe</th><th scope="col" title="Matchs joués">J</th><th scope="col" title="Différence de buts">Diff.</th><th scope="col" title="Points">Pts</th></tr></thead>
-              <tbody>{table.rows.map((row) => (
-                <tr key={row.name} className={highlight && sameNationalTeam(row.name, highlight) ? "edition-own" : undefined}>
-                  <td title={row.tied ? "Départage indisponible" : undefined}>{row.position == null ? "—" : row.position + (row.tied ? "=" : "")}</td>
-                  <th scope="row"><span className="cup-match-team"><NationalFlag name={row.name} season={season} /><span title={nationalTeamLabel(row.name)}>{nationalTeamLabel(row.name)}</span></span></th>
-                  <td>{row.played}</td><td>{row.difference == null ? "—" : (row.difference > 0 ? "+" : "") + row.difference}</td><td><strong>{row.points ?? "—"}</strong></td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </section>
-        ))}
+        {tables.map((table) => {
+          const groupTitle = localizeRoundLabel(table.name, td, locale);
+          return (
+            <section className="edition-group" key={table.name}>
+              <h3>{groupTitle}</h3>
+              <table className="data-table" aria-label={groupTitle}>
+                <thead>
+                  <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">{t("report.teamCol")}</th>
+                    <th scope="col" title={t("home.matchesPlayed")}>{t("competitions.colPlayed")}</th>
+                    <th scope="col" title={td("cup.goalDiffTitle")}>{t("competitions.colGD")}</th>
+                    <th scope="col" title={td("cup.pointsTitle")}>{t("competitions.colPts")}</th>
+                  </tr>
+                </thead>
+                <tbody>{table.rows.map((row) => {
+                  const displayName = localizeCountry(nationalTeamLabel(row.name), lang);
+                  return (
+                    <tr key={row.name} className={highlight && sameNationalTeam(row.name, highlight) ? "edition-own" : undefined}>
+                      <td title={row.tied ? td("cup.tiebreakUnavailable") : undefined}>{row.position == null ? "—" : row.position + (row.tied ? "=" : "")}</td>
+                      <th scope="row"><span className="cup-match-team"><NationalFlag name={row.name} season={season} /><span title={displayName}>{displayName}</span></span></th>
+                      <td>{row.played}</td><td>{row.difference == null ? "—" : (row.difference > 0 ? "+" : "") + row.difference}</td><td><strong>{row.points ?? "—"}</strong></td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </section>
+          );
+        })}
       </div>
-      <p className="nations-note">Classements calculés à partir des résultats disponibles.</p>
+      <p className="nations-note">{td("cup.groupsDerivedNote")}</p>
     </>
   );
 }
@@ -74,8 +110,9 @@ function GroupTables({ matches, competition, season, highlight }) {
  * A club's badge is the crest of its own side (homeImage, awayImage: the row's foreign key, VI-30), else its initials.
  */
 function CupMatch({ match, nationalTeams, season, highlight, hrefForMatch }) {
+  const { t, td, lang, locale } = useI18n();
   const badge = (name, image) => (nationalTeams ? <NationalFlag name={name} season={season || match.date} /> : <Media name={name} url={image} />);
-  const label = (name) => (nationalTeams ? nationalTeamLabel(name) : name);
+  const label = (name) => (nationalTeams ? localizeCountry(nationalTeamLabel(name), lang) : name);
   // A match with a page of its own (an archived World Cup match) opens it.
   const href = match.id && hrefForMatch ? hrefForMatch(match.id) : null;
   const Row = href ? Link : "div";
@@ -83,16 +120,16 @@ function CupMatch({ match, nationalTeams, season, highlight, hrefForMatch }) {
   const scorers = scorerLines(match.scorers);
   return (
     <Row {...(href ? { href, prefetch: false } : {})} className={"match-row cup-match" + (highlight && nationalTeams && [match.home, match.away].some((name) => sameNationalTeam(name, highlight)) ? " cup-match-own" : "")}>
-      <span className="match-date">{match.date ? date(match.date) : "Date à préciser"}</span>
+      <span className="match-date">{match.date ? formatShortDate(match.date, locale) : td("cup.dateToConfirm")}</span>
       <span className="match-teams">
         <span className="team-name home-team"><span>{label(match.home)}</span>{badge(match.home, match.homeImage)}</span>
-        <strong className="score">{match.status === "canceled" ? "Annulé" : match.score ? match.score[0] + " – " + match.score[1] : "À venir"}</strong>
+        <strong className="score">{match.status === "canceled" ? t("calendar.canceled") : match.score ? match.score[0] + " – " + match.score[1] : t("calendar.upcoming")}</strong>
         <span className="team-name">{badge(match.away, match.awayImage)}<span>{label(match.away)}</span></span>
-        {match.notes?.length > 0 && <span className="cup-match-notes">{match.notes.join(" · ")}</span>}
-        {scorers && <span className="cup-match-notes cup-match-scorers" aria-label="Buteurs"><span>{scorers.home}</span><span>{scorers.away}</span></span>}
-        {match.status === "scheduled" && <MatchForecastBar home={match.home} away={match.away} forecast={match.forecast} />}
+        {match.notes?.length > 0 && <span className="cup-match-notes">{match.notes.map((n) => localizeCupNote(n, td)).join(" · ")}</span>}
+        {scorers && <span className="cup-match-notes cup-match-scorers" aria-label={td("cup.scorersAria")}><span>{scorers.home}</span><span>{scorers.away}</span></span>}
+        {match.status === "scheduled" && <MatchForecastBar home={label(match.home)} away={label(match.away)} forecast={match.forecast} />}
       </span>
-      <span className="match-league">{match.round || ""}</span>
+      <span className="match-league">{match.round ? localizeRoundLabel(match.round, td, locale) : ""}</span>
     </Row>
   );
 }
@@ -104,6 +141,7 @@ function CupMatch({ match, nationalTeams, season, highlight, hrefForMatch }) {
  * (`onSeason`, `onView`: its address follows).
  */
 export default function CupCompetition({ competition, initialSeason, name = competition.name, editions, onEdition, initialView, onSeason, onView, highlight = "", onHighlight, heading = false }) {
+  const { t, td, lang, locale } = useI18n();
   const titled = useEditionPage();
   const [season, setSeason] = useState(
     () =>
@@ -119,8 +157,8 @@ export default function CupCompetition({ competition, initialSeason, name = comp
   const tournament = nationalTeams && supportsBracket;
   const finalPool = competition.sourceKey === "world-cup-history" && season === "1950";
   const tournamentViews = finalPool
-    ? [["groups", "Groupes"], ["bracket", "Tableau"], ["matches", "Matchs"]]
-    : [["bracket", "Tableau"], ["groups", "Groupes"], ["matches", "Matchs"]];
+    ? [["groups", t("competitions.groupsTab")], ["bracket", t("competitions.bracketTab")], ["matches", t("ranking.matches")]]
+    : [["bracket", t("competitions.bracketTab")], ["groups", t("competitions.groupsTab")], ["matches", t("ranking.matches")]];
   const views = tournament ? tournamentViews.map(([value]) => value) : league ? ["standings", "matches", "projection"] : supportsBracket ? ["matches", "bracket", "projection"] : ["matches"];
   const [preferredView, setViewState] = useState(initialView);
   const setView = (next) => { setViewState(next); onView?.(next); };
@@ -183,17 +221,18 @@ export default function CupCompetition({ competition, initialSeason, name = comp
     const key = mode === "archive" ? archive.key : competition.sourceKey;
     const payload = await cupWorkerSnapshot("open-cups", key, season, "/api/open-cups?competition=" + encodeURIComponent(key) + "&season=" + encodeURIComponent(season), { signal });
     const matches = normalizeOpenCup(payload.matches);
-    return { matches: mode === "archive" && archive.twoLegged && view === "bracket" ? combineCupLegs(matches) : matches, source: payload.source, editionArtwork: payload.editionArtwork };
+    // GH #409 (Fable #2): combine two-legged open-cup ties (e.g. Copa Libertadores) in bracket view too.
+    return { matches: view === "bracket" ? combineCupLegs(matches) : matches, source: payload.source, editionArtwork: payload.editionArtwork };
   });
   // The edition's own emblem when the API attests it, else the competition's logo where it is no edition's (VI-30).
   const artwork = resource.error || resource.refreshError ? null : resource.value?.editionArtwork;
   const imageUrl = editionArtworkUrl(competition.id, competition.imageUrl, artwork);
   // An archived World Cup's matches open their page (the Fjelstul World Cup Database): the edition's index gives each
   // its key; without it (a failed read, an edition it does not hold) the matches stay as they are.
-  const f = useFootball();
+  const f = useFootballData();
   const archivedWorldCup = competition.sourceKey === "world-cup-history";
   const pages = useWorldCupIndex(String(season), archivedWorldCup);
-  const hrefForMatch = archivedWorldCup ? (key) => f.href("/matchs/", { cdm: key }) : undefined;
+  const hrefForMatch = (key) => cupMatchHref(f?.href, key, { archivedWorldCup });
   const withPages = (matches) => (archivedWorldCup && pages.value?.length ? withWorldCupKeys(matches, pages.value) : matches);
   function pickSeason(next) {
     const other = (editions || []).find((edition) => edition.season === next && edition.id !== competition.id);
@@ -205,27 +244,27 @@ export default function CupCompetition({ competition, initialSeason, name = comp
   }
   // On the competition page (§ 82) the head is the page's title, above the card.
   const head = (
-      <EditionHeader imageUrl={imageUrl} name={name} heading={heading} season={season} onSeason={pickSeason} label="Édition de la coupe"
-        editions={(editions || competition.seasons.map((value) => ({ season: value, id: competition.id }))).map((edition) => ({ ...edition, label: editionLabel(competition, edition.season) }))}>
-        {highlight && nationalTeams && <FollowedTeam label={nationalTeamLabel(highlight)} flag={<NationalFlag name={highlight} season={season} />} onClear={() => onHighlight?.("")} />}
-        {tournament && <Segments label="Vue de la compétition" value={view} onChange={setView} items={tournamentViews} />}
-        {supportsBracket && !tournament && <Segments label="Vue de la compétition" value={view} onChange={setView} items={[["matches", "Matchs"], ["bracket", "Tableau"], ...(projected ? [["projection", "Projection"]] : [])]} />}
-        {league && <Segments label="Vue de la compétition" value={view} onChange={setView} items={[["standings", "Classement"], ["matches", "Matchs"], ...(projected ? [["projection", "Projection"]] : [])]} />}
+      <EditionHeader imageUrl={imageUrl} name={name} heading={heading} season={season} onSeason={pickSeason} label={td("cup.cupEditionLabel")}
+        editions={(editions || competition.seasons.map((value) => ({ season: value, id: competition.id }))).map((edition) => ({ ...edition, label: editionLabel(competition, edition.season, td) }))}>
+        {highlight && nationalTeams && <FollowedTeam label={localizeCountry(nationalTeamLabel(highlight), lang)} flag={<NationalFlag name={highlight} season={season} />} onClear={() => onHighlight?.("")} />}
+        {tournament && <Segments label={t("competitions.viewAria")} value={view} onChange={setView} items={tournamentViews} />}
+        {supportsBracket && !tournament && <Segments label={t("competitions.viewAria")} value={view} onChange={setView} items={[["matches", t("ranking.matches")], ["bracket", t("competitions.bracketTab")], ...(projected ? [["projection", t("competitions.projectionTab")]] : [])]} />}
+        {league && <Segments label={t("competitions.viewAria")} value={view} onChange={setView} items={[["standings", t("competitions.standingsTab")], ["matches", t("ranking.matches")], ...(projected ? [["projection", t("competitions.projectionTab")]] : [])]} />}
       </EditionHeader>
   );
   return (
     <>{titled && head}<Card className="cup-detail edition-card">
       {!titled && head}
       {view === "matches" && <div className="cup-controls">
-        <Segments label="Vue des matchs" value={status} onChange={(next) => { setStatus(next); setPage(1); }} items={[["finished", "Résultats"], ["scheduled", "À venir"], ["all", "Tous"]]} />
-        <input type="search" aria-label="Rechercher une équipe dans la coupe" placeholder="Rechercher une équipe…" value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+        <Segments label={t("calendar.matchesViewAria")} value={status} onChange={(next) => { setStatus(next); setPage(1); }} items={[["finished", t("calendar.results")], ["scheduled", t("calendar.upcoming")], ["all", t("ui.allMasculine")]]} />
+        <label className="home-settings-search"><Icon name="search" /><input type="search" aria-label={td("cup.searchTeamAria")} placeholder={td("cup.searchTeamPlaceholder")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} /></label>
       </div>}
-      {awaitingProjection ? <Skeleton label="Chargement de la projection…" lines={8} /> : showProjection ? <SeasonProjection projection={projection} competition={competition} season={season} /> : <>
-      {tournament && view !== "matches" ? null : mode === "archive" ? <p className="cup-source">Archive {season}</p> : mode === "openligadb" ? <p className="cup-source">Résultats et calendrier</p> : competition.source === "open-matchday" ? (competition.sourceDate && <p className="cup-source">Données du {date(competition.sourceDate)}</p>) : <p className="cup-source">{competition.coverage || "Résultats et calendrier"}</p>}
-      {competition.sourceKey === "euro" && season === "2028" && <p className="cup-source">Les équipes indiquées par des codes restent à déterminer.</p>}
+      {awaitingProjection ? <Skeleton label={t("competitions.loadingProjection")} lines={8} /> : showProjection ? <SeasonProjection projection={projection} competition={competition} season={season} /> : <>
+      {tournament && view !== "matches" ? null : mode === "archive" ? <p className="cup-source">{td("cup.archiveSeason", { season })}</p> : mode === "openligadb" ? <p className="cup-source">{td("cup.resultsAndFixtures")}</p> : competition.source === "open-matchday" ? (competition.sourceDate && <p className="cup-source">{td("cup.dataFromDate", { date: formatShortDate(competition.sourceDate, locale) })}</p>) : <p className="cup-source">{competition.coverage || td("cup.resultsAndFixtures")}</p>}
+      {competition.sourceKey === "euro" && season === "2028" && <p className="cup-source">{td("cup.euro2028CodesNote")}</p>}
       <AsyncState resource={resource}>
-        {(value) => value.unavailable ? <div className="cup-bracket-unavailable"><Empty>Les tours de cette édition ne sont pas disponibles.</Empty>{archive && season !== archive.season && <button className="button button-secondary" onClick={() => setSeason(archive.season)}>Voir le tableau {archive.season}</button>}</div> : <>
-          {value.matches.some((match) => match.status === "scheduled" && match.date && match.date < parisDay(Date.now())) && <p className="cup-source">Certains scores de cette édition ne sont pas encore renseignés.</p>}
+        {(value) => value.unavailable ? <div className="cup-bracket-unavailable"><Empty>{td("cup.roundsUnavailable")}</Empty>{archive && season !== archive.season && <button className="button button-secondary" onClick={() => setSeason(archive.season)}>{td("cup.seeBracketSeason", { season: archive.season })}</button>}</div> : <>
+          {value.matches.some((match) => match.status === "scheduled" && match.date && match.date < parisDay(Date.now())) && <p className="cup-source">{td("cup.missingScoresNote")}</p>}
           {view === "bracket" ? <KnockoutBracket matches={withPages(value.matches)} hrefForMatch={hrefForMatch} nationalTeams={nationalTeams} competition={competition.sourceKey} season={season} highlight={highlight} trophy={trophyArt({ title: name, trophyYear: Number(String(season).slice(0, 4)) })} /> : view === "groups" ? <GroupTables matches={value.matches} competition={competition.sourceKey} season={season} highlight={highlight} /> : view === "standings" ? <LeagueStandings name={competition.name} matches={value.matches} /> : <CupMatchList matches={withPages(value.matches)} hrefForMatch={hrefForMatch} status={status} query={query} page={page} onPage={setPage} nationalTeams={nationalTeams} season={season} highlight={highlight} />}
         </>}
       </AsyncState>
@@ -234,11 +273,21 @@ export default function CupCompetition({ competition, initialSeason, name = comp
   );
 }
 export function CupMatchList({ matches, status, query, page, onPage, nationalTeams = false, season, highlight = "", hrefForMatch }) {
-  const rows = useMemo(() => filterCupMatches(matches, status, query, Date.now(), nationalTeams ? nationalTeamLabel : undefined), [matches, status, query, nationalTeams]);
+  const { td, lang } = useI18n();
+  const rows = useMemo(() => {
+    const teamLabel = nationalTeams
+      ? (name) => {
+          const french = nationalTeamLabel(name);
+          const localized = localizeCountry(french, lang);
+          return localized && localized !== french ? `${french} ${localized}` : french;
+        }
+      : undefined;
+    return filterCupMatches(matches, status, query, Date.now(), teamLabel);
+  }, [matches, status, query, nationalTeams, lang]);
   const pages = Math.max(1, Math.ceil(rows.length / 30)), current = Math.min(page, pages);
   return <>
     <div className="cup-match-list">{rows.slice((current - 1) * 30, current * 30).map((match) => <CupMatch key={match.key} match={match} nationalTeams={nationalTeams} season={season} highlight={highlight} hrefForMatch={hrefForMatch} />)}</div>
-    {!rows.length && <Empty>{status === "scheduled" ? "Aucune rencontre à venir disponible." : "Aucun résultat disponible pour cette sélection."}</Empty>}
+    {!rows.length && <Empty>{status === "scheduled" ? td("cup.noUpcoming") : td("cup.noResultsSelection")}</Empty>}
     <Pager page={current} total={pages} onChange={onPage} />
   </>;
 }

@@ -37,19 +37,16 @@ test("player directory: envelope, grade order, records", { skip }, async () => {
     [p1.name, p1.imageUrl, p1.team, p1.league, p1.position, p1.positionId, p1.matches],
     ["Élie Durand", "https://img.example/p1.png", "Olympique Été", "Ligue 1", "Attaquant", 91, 3],
   );
-  // The player power ranking of the season; p_aaaab3 is not ranked (under 900 minutes in the seed).
+  // The player's Score Vega of the season (api.player_levels preferred, fallback to api.power_players).
   assert.deepEqual(p1.power, {
-    rank: 1, score: 87.5, index: 1.4, role: "centre_forward", position: "Avant-centre", roleRank: 1,
-    ownContribution: 3, clubLevel: 1.2, linked: true, topDivision: true, eligible: true, provisional: false, universe: "men", inLeague: null, provisionalReason: null,
-    blocks: {
-      finishing: { contribution: 3.1, percentile: 95 }, creation: { contribution: 0.8, percentile: 70.5 }, defence: { contribution: 0.3, percentile: 40 },
-    },
-    roles: [
-      { role: "centre_forward", position: "Avant-centre", matches: 2, minutes: 200, contribution: 3.9, rate: 0.539 },
-      { role: "winger", position: "Ailier / milieu offensif", matches: 1, minutes: 60, contribution: 0.3, rate: 0.053 },
-    ],
+    rank: 1, score: 79.7, role: "centre_forward", position: "Avant-centre", positionKey: "centre_forward", roleRank: 1, positionRank: 1,
+    ownContribution: 14.2, clubLevel: 7.2, linked: true, eligible: true, measured: true, provisional: false, universe: "men", provisionalReason: null,
   });
-  assert.equal(body.data.players.find((p) => p.id === "p_aaaab3").power, null);
+  assert.deepEqual(body.data.players.find((p) => p.id === "p_aaaab3").power, {
+    rank: 3, score: 40.5, role: "goalkeeper", position: "Gardien", positionKey: "goalkeeper", roleRank: 1, positionRank: 1,
+    ownContribution: -6, clubLevel: 0, linked: true, eligible: true, measured: false, provisional: true, universe: "men", provisionalReason: "keeper_data",
+  });
+  assert.equal(body.data.players.find((p) => p.id === "p_aaaab2").power, null);
   close(p1.minutes, 260 / 3);
   // The season grade: the grade of his minutes-weighted mean z (2.5, −3 and 0 over 90, 90 and 80 minutes).
   close(p1.grade, 100 / (1 + 10 ** (((90 * 3 - 90 * 2.5) / 260) / 4)), 6);
@@ -99,9 +96,9 @@ test("rankings and their eligibility", { skip }, async () => {
   assert.deepEqual(ids((await get(players + "&ranking=goals")).body), ["p_aaaab4", "p_aaaab1"]);
   // Fewer than five graded matches: nobody is ranked on the season grade.
   assert.equal((await get(players + "&ranking=grade")).body.pagination.total, 0);
-  // By the Vega score of the season: the ranked players, best first.
-  assert.deepEqual(ids((await get(players + "&ranking=score")).body), ["p_aaaab1", "p_aaaab4"]);
-  assert.deepEqual(ids((await get(players + "&sort=score&direction=asc")).body).slice(0, 2), ["p_aaaab4", "p_aaaab1"]);
+  // By the Vega score of the season: the ranked players, best first (api.player_levels).
+  assert.deepEqual(ids((await get(players + "&ranking=score")).body), ["p_aaaab1", "p_aaaab4", "p_aaaab3"]);
+  assert.deepEqual(ids((await get(players + "&sort=score&direction=asc")).body).slice(0, 3), ["p_aaaab3", "p_aaaab4", "p_aaaab1"]);
   assert.deepEqual(ids((await get(players + "&basis=total&sort=goals")).body), ["p_aaaab4", "p_aaaab1", "p_aaaab3", "p_aaaab2"]);
   assert.deepEqual(ids((await get(players + "&sort=name&direction=asc")).body), ["p_aaaab4", "p_aaaab1", "p_aaaab3", "p_aaaab2"]);
 });
@@ -241,7 +238,7 @@ test("the similarity runs from 100 for the same profile to 0 at the median dista
 test("what followed a club's first change of each match", { skip }, async () => {
   const { data } = (await get("/api/teams/t_aaaaa1/substitutions?season=2025/2026")).body;
   // Match 1: leading 2-0 at its first change (65'), won. Match 5: level at 60', drawn. Match 3 has no change recorded.
-  assert.deepEqual(data, { id: "t_aaaaa1", season: "2025/2026", matches: 2, pointsThen: 4, points: 4, gained: 0, minute: 63,
+  assert.deepEqual(data, { id: "t_aaaaa1", season: "2025/2026", framing: "descriptive_non_causal", matches: 2, pointsThen: 4, points: 4, gained: 0, minute: 63,
     leading: { matches: 1, pointsThen: 3, points: 3 }, level: { matches: 1, pointsThen: 1, points: 1 }, behind: { matches: 0, pointsThen: 0, points: 0 }, substitutes: [] });
   assert.equal((await get("/api/teams/t_aaaaa3/substitutions?season=2025/2026")).response.status, 404);
   assert.equal((await get("/api/teams/t_aaaaa1/substitutions")).response.status, 400);
@@ -258,7 +255,7 @@ test("points before and after the changes, by the state of the score", async () 
     row(0, 0, 0, 0, 65), // level, stayed level
     row(0, 2, 3, 2, 30, false), // a timeline that does not give the final score is left out
   ]);
-  assert.deepEqual(impact, { matches: 4, pointsThen: 4, points: 6, gained: 2, minute: 59,
+  assert.deepEqual(impact, { framing: "descriptive_non_causal", matches: 4, pointsThen: 4, points: 6, gained: 2, minute: 59,
     leading: { matches: 1, pointsThen: 3, points: 1 }, level: { matches: 1, pointsThen: 1, points: 1 }, behind: { matches: 2, pointsThen: 0, points: 4 } });
   assert.equal(changeImpact([]).matches, 0);
 });
@@ -288,11 +285,11 @@ test("a player's season by half", { skip }, async () => {
 test("a keeper's shots faced: the goals they should have given, the goals they gave, his place", async () => {
   const { keeperStanding } = await import("../src/routes/profiles.mjs");
   const others = Array.from({ length: 9 }, (_, i) => ({ own: false, shots: 100, goals: 30, xgot: 32 + i }));
-  // 40 shots worth 14.3 goals for 11 conceded: 3.3 prevented, 8.25 per 100 shots; only the keepers at +9 and +10 per 100 do better.
+  // 40 shots worth 14.3 goals for 11 conceded: 3.3 prevented, 8.3 raw per 100, 3.3 EB-shrunk per 100 (prior 60 shots -> rank 6 of 10).
   assert.deepEqual(keeperStanding([{ own: true, shots: 40, goals: 11, xgot: 14.3 }, ...others, { own: false, shots: 12, goals: 0, xgot: 6 }]),
-    { shots: 40, goals: 11, xgot: 14.3, prevented: 3.3, per100: 8.3, rank: 3, keepers: 10 });
+    { shots: 40, goals: 11, xgot: 14.3, prevented: 3.3, per100: 8.3, shrunkPer100: 3.3, rank: 6, keepers: 10 });
   // Too few shots faced: his figures, without a place; a player who faced none has no reading.
-  assert.deepEqual(keeperStanding([{ own: true, shots: 12, goals: 5, xgot: 3.5 }, ...others]), { shots: 12, goals: 5, xgot: 3.5, prevented: -1.5, per100: -12.5 });
+  assert.deepEqual(keeperStanding([{ own: true, shots: 12, goals: 5, xgot: 3.5 }, ...others]), { shots: 12, goals: 5, xgot: 3.5, prevented: -1.5, per100: -12.5, shrunkPer100: -2.1 });
   assert.equal(keeperStanding(others), null);
 });
 

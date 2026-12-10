@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from vega import transfermarkt as tm
 from prerequisites import required
+from template_base import fresh, is_disposable_local_dsn
 
 try:
     import psycopg
@@ -116,14 +117,9 @@ class Base(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from vega.store import connect_local, migrate
-
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_sources_test":
-            raise RuntimeError("dedicated local sources DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_sources_test",), prefixes=("vega_v2_sources_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable sources test DB required")
+        cls.db = fresh(DSN)
         x = cls.db.execute
         ENVIRONMENT.setdefault("postgres", x("SELECT version()").fetchone()[0])
         cls.T = x("SELECT current_date").fetchone()[0]
@@ -1119,6 +1115,79 @@ class AbsenceProofRolesTest(Base):
             self.collect.execute("SET LOCAL vega.allow_history_delete = 'on'")
             self.collect.execute("DELETE FROM core.player_transfers WHERE id = %s", (transfer,))
         self.expect("an authorized deletion of the move takes its absence", self.db.execute(trace).fetchall(), [])
+
+    def test_p1_10_quarantined_club_not_attached_on_transfers_or_contracts(self):
+        self.case("p1_10", "key-level and entity-level quarantined clubs must not attach on transfers or contracts")
+        self.player(1690)
+        # Quarantine club 11 by key, club 22 by entity (different key '22999')
+        self.db.execute(
+            """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+               VALUES ('team', 'transfermarkt', '11', 11, 'club_votes', now(), 'wrong_club'),
+                      ('team', 'transfermarkt', '22999', 22, 'club_votes', now(), 'wrong_club')"""
+        )
+        try:
+            tr_data = history(move(9901, self.d(-500), 11, 22, fee=1000000, season="25/26"))
+            self.expect("transfer read ok", self.read("transfers_q_clubs", 1690, data=tr_data, reader=self.collector), "ok")
+            row = self.db.execute(
+                "SELECT from_provider_club, from_team_id, to_provider_club, to_team_id FROM core.player_transfers WHERE player_id = 1690 AND source_key = '9901'"
+            ).fetchone()
+            self.expect("quarantined clubs keep provider keys with NULL team_ids", row, ("11", None, "22", None))
+
+            # Contract pointing to entity-quarantined club 22 must NOT write a contract row for team 22!
+            self.api.records["1690"] = record(1690, 22, self.d(-100), self.d(400), value=5000000)
+            self.expect("profile read ok", self.read("profile_q_club", 1690, kind="profile", reader=self.collector), "ok")
+            cnt = self.db.execute("SELECT count(*) FROM core.player_contracts WHERE player_id = 1690 AND team_id = 22").fetchone()[0]
+            self.expect("no contract attached to entity-quarantined team 22", cnt, 0)
+        finally:
+            self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key IN ('11', '22999')")
+
+    def test_p1_10_contract_does_not_supersede_on_quarantined_club(self):
+        self.case("p1_10_contract", "re-reading an active player's profile when his club is quarantined must NOT supersede his existing active contract")
+        self.player(1691)
+        # First, establish an active contract at club 11 (unquarantined)
+        self.api.records["1691"] = record(1691, 11, self.d(-200), self.d(400), value=5000000)
+        self.expect("initial contract written", self.read("initial_contract", 1691, kind="profile", reader=self.collector), "ok")
+        before = self.db.execute(
+            "SELECT team_id, superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+        ).fetchone()
+        self.expect("active contract at club 11 exists", before, (11, None))
+
+        # Now quarantine club 11 (key quarantine in ops.provider_links) and re-read player 1691's unchanged profile!
+        self.db.execute(
+            """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+               VALUES ('team', 'transfermarkt', '11', 11, 'club_votes', now(), 'wrong_club')"""
+        )
+        try:
+            self.shift = 1
+            self.expect("re-read profile while club 11 quarantined", self.read("reread_q_club", 1691, kind="profile", reader=self.collector), "ok")
+            after = self.db.execute(
+                "SELECT team_id, superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+            ).fetchone()
+            self.expect("active contract NOT superseded when club is quarantined", after, (11, None))
+
+            # Also test entity-level quarantine on club 11 (different key '11999')!
+            self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key = '11'")
+            self.db.execute(
+                """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                   VALUES ('team', 'transfermarkt', '11999', 11, 'club_votes', now(), 'wrong_club')"""
+            )
+            self.shift = 2
+            self.expect("re-read profile while club 11 entity-quarantined", self.read("reread_ent_q_club", 1691, kind="profile", reader=self.collector), "ok")
+            after_ent = self.db.execute(
+                "SELECT team_id, superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+            ).fetchone()
+            self.expect("active contract NOT superseded on entity-quarantined club", after_ent, (11, None))
+
+            # Verify moving to a genuinely UNLINKED (non-quarantined) club 9999 STILL supersedes!
+            self.api.records["1691"] = record(1691, 9999, self.d(-5), self.d(600), value=6000000)
+            self.shift = 3
+            self.expect("move to unlinked club ok", self.read("move_unlinked", 1691, kind="profile", reader=self.collector), "ok")
+            after_move = self.db.execute(
+                "SELECT superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+            ).fetchone()[0]
+            self.expect("move to genuinely unlinked club still supersedes", after_move, self.d(-5))
+        finally:
+            self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key IN ('11', '11999')")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,11 @@
  */
 import { useResource, json } from "./resources.js";
 
-const text = (value, decimals) => value.toLocaleString("fr-FR", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+const text = (value, decimals) =>
+  value.toLocaleString(globalThis.__vegaActiveLocale?.() || "fr-FR", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
 const signed = (value, decimals) => `${value > 0 ? "+" : ""}${text(value, decimals)}`;
 // In French, a quantity under two takes the singular.
 const points = (value, decimals) => `${signed(value, decimals)} ${Math.abs(value) < 2 ? "point" : "points"}`;

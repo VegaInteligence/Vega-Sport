@@ -1,4 +1,5 @@
 import { positionOf } from "./player-profile.js";
+import { canonicalPositionCode } from "./advanced-filters.js";
 
 export const ROSTER_GROUPS = [
   ["G", "Gardiens"],
@@ -43,17 +44,7 @@ export function clubRoster(appearances, clubId) {
   }
   const groups = Object.fromEntries(ROSTER_GROUPS.map(([key]) => [key, []]));
   for (const player of players.values()) {
-    const label = player.role?.label;
-    const group =
-      label === "Gardien"
-        ? "G"
-        : label === "Défenseur"
-          ? "D"
-          : label === "Milieu" || label === "Milieu offensif"
-            ? "M"
-            : label === "Attaquant"
-              ? "A"
-              : "unknown";
+    const group = canonicalPositionCode(player.role) || "unknown";
     const { matches, ...entry } = player;
     const records = [...matches.values()];
     groups[group].push({

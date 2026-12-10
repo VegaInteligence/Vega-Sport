@@ -1,8 +1,8 @@
 // Contract tests of the ranking catalogue (relational-catalog.js on main).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { get, skip } from "./context.mjs";
-import { comingMatches, cupFormat, cupStages, groupsByTeam, levelReason, levelsByTeam, powerRow, provisionalReason, roundOpponents, roundRace, RACE_CARD } from "../src/routes/rankings.mjs";
+import { context, counting, get, skip } from "./context.mjs";
+import { comingMatches, consensusOdds, cupFormat, cupStages, groupsByTeam, levelReason, levelsByTeam, LIVE_SQL, powerRow, provisionalReason, roundOpponents, roundRace, RACE_CARD } from "../src/routes/rankings.mjs";
 
 test("club links and a club's UEFA ranking history", { skip }, async () => {
   const links = (await get("/api/club-links?club=t_aaaaa1")).body;
@@ -86,9 +86,9 @@ test("the players' level of a season (Score Vega v9.1), read beside the power ra
   const own = (await get("/api/rankings/level/player?season=2025/2026&player=p_aaaab1")).body;
   assert.deepEqual([own.season, own.method.version], ["2025/2026", "score-vega-v9.1"]);
   assert.deepEqual(own.player, {
-    id: "p_aaaab1", rank: 1, positionRank: 1, position: "Avant-centre", positionKey: "centre_forward", score: 79.7, level: 21.4, own: 14.2, blocks: 11,
+    id: "p_aaaab1", rank: 1, positionRank: 1, positionCount: 1, position: "Avant-centre", positionKey: "centre_forward", score: 79.7, level: 21.4, own: 14.2, blocks: 11,
     starts: 3.2, club: 7.2, startShare: 0.9, minutes: 260, universe: "men", eligible: true, linked: true, measured: true, provisional: false,
-    provisionalReason: null,
+    provisionalReason: null, breakout: null,
     positions: [
       { position: "Avant-centre", positionKey: "centre_forward", judged: true, minutes: 200, minutesTwoSeasons: 2600, share: 1, value: 13.5, level: 21.4,
         talents: { finishing: 1.25, creation: 0.4, progression: 0.1, defence: -0.3, retention: 0.2 } },
@@ -111,7 +111,7 @@ test("60q: the Ballon d'Or race on the level (Score Vega v9.1 and the three crit
   assert.deepEqual([body.season, body.page, body.limit, body.total], ["2025/2026", 1, 30, 2]);
   assert.deepEqual(body.method, { version: "vega-award-v1", computedAt: "2025-09-06T03:06:00.000Z" });
   assert.deepEqual(Object.keys(body.rows[0]), ["rank", "playerId", "name", "imageUrl", "teamId", "team", "teamImageUrl", "position", "score",
-    "individual", "collective", "fairPlay", "level"]);
+    "individual", "collective", "fairPlay", "level", "individualScore", "collectiveScore", "fairPlayScore", "fairPlayCovered"]);
   assert.deepEqual(body.rows.map((r) => [r.rank, r.playerId, r.teamId, r.position, r.score, r.individual, r.collective, r.fairPlay, r.level]), [
     [1, "p_aaaab1", "t_aaaaa1", "Avant-centre", 82.5, 21.4, 0.5, -0.25, 25.5],
     [2, "p_aaaab4", "t_aaaaa2", "Milieu offensif", 52.5, 0, 0.2, -0.1, 1.5],
@@ -269,9 +269,8 @@ test("power rankings of players and clubs for a season", { skip }, async () => {
   // A coming match's odds: each bookmaker (its opening line, its margin), the market's consensus, the best prices, Vega's forecast and fair odds.
   const odds = (await get("/api/forecasts/odds?match=m_aaaaa6")).body;
   assert.deepEqual(odds.bookmakers.map((b) => [b.name, b.home, b.draw, b.away, b.opening.home]), [["Betclic", 2, 3.4, 3.5, 2.1], ["Winamax", 1.95, 3.35, 3.6, 1.95]]);
-  const chances = (h, d, a) => [1 / h, 1 / d, 1 / a].map((x, _, all) => x / all.reduce((s, y) => s + y, 0));
-  const [bh] = chances(2, 3.4, 3.5), [wh] = chances(1.95, 3.35, 3.6);
-  assert.ok(Math.abs(odds.market.home - (bh + wh) / 2) < 1e-4);
+  const expectedConsensus = consensusOdds([{ home: 2, draw: 3.4, away: 3.5 }, { home: 1.95, draw: 3.35, away: 3.6 }]);
+  assert.deepEqual(odds.market, expectedConsensus);
   assert.deepEqual(odds.best, { home: 2, draw: 3.4, away: 3.6 });
   assert.ok(Math.abs(odds.bookmakers[0].margin - (1 / 2 + 1 / 3.4 + 1 / 3.5 - 1)) < 1e-4);
   assert.deepEqual([odds.vega.home, odds.vega.fair.home], [0.5123, 1.95]);
@@ -310,8 +309,8 @@ test("the forecast of a match still to play and a league replayed to its end", {
   // forecast gives them; a club with no match ahead has none.
   const coming = season.teams.map((t) => t.next).filter(Boolean);
   const sides = [
-    { matches: 1, home: 1, opponentLevel: 1490, expectedPoints: 1.8, rank: null },
-    { matches: 1, home: 0, opponentLevel: 1540, expectedPoints: 1, rank: null },
+    { matches: 1, home: 1, opponentLevel: 1490, difficultyLevel: 1425, expectedPoints: 1.8, rank: null },
+    { matches: 1, home: 0, opponentLevel: 1540, difficultyLevel: 1605, expectedPoints: 1, rank: null },
   ];
   assert.ok(coming.length >= 1 && coming.every((next) => sides.some((side) => JSON.stringify(side) === JSON.stringify(next))), JSON.stringify(coming));
   assert.ok(season.teams.every((t) => "next" in t));
@@ -354,12 +353,12 @@ test("a club's coming matches: five at most, ranked by the opponents' strength",
   const fixture = ([home, away]) => ({ home_key: home, away_key: away, home_elo: elo[home], away_elo: elo[away], home_win: 0.5, draw: 0.25, away_win: 0.25 });
   const round = ["AB", "CA", "BC", "BA", "AC", "CB"];
   const next = comingMatches([...round, ...round].map(fixture));
-  // The weakest club meets the two strongest: the hardest run. Home matches are worth 1.75 points here, away ones 1.
-  assert.deepEqual(next.get("C"), { matches: 5, home: 3, opponentLevel: 1660, expectedPoints: 7.3, rank: 1 });
-  assert.deepEqual(next.get("B"), { matches: 5, home: 2, opponentLevel: 1620, expectedPoints: 6.5, rank: 2 });
-  assert.deepEqual(next.get("A"), { matches: 5, home: 3, opponentLevel: 1560, expectedPoints: 7.3, rank: 3 });
+  // The weakest club meets the two strongest: the hardest run (venue-adjusted difficulty: C 3H/2A => 1647, B 2H/3A => 1633, A 3H/2A => 1547).
+  assert.deepEqual(next.get("C"), { matches: 5, home: 3, opponentLevel: 1660, difficultyLevel: 1647, expectedPoints: 7.3, rank: 1 });
+  assert.deepEqual(next.get("B"), { matches: 5, home: 2, opponentLevel: 1620, difficultyLevel: 1633, expectedPoints: 6.5, rank: 2 });
+  assert.deepEqual(next.get("A"), { matches: 5, home: 3, opponentLevel: 1560, difficultyLevel: 1547, expectedPoints: 7.3, rank: 3 });
   // A club with fewer matches ahead than the others is not ranked against them.
-  assert.deepEqual(comingMatches(["AB", "CA", "BC"].map(fixture)).get("A"), { matches: 2, home: 1, opponentLevel: 1550, expectedPoints: 2.8, rank: null });
+  assert.deepEqual(comingMatches(["AB", "CA", "BC"].map(fixture)).get("A"), { matches: 2, home: 1, opponentLevel: 1550, difficultyLevel: 1550, expectedPoints: 2.8, rank: null });
   assert.equal(comingMatches([]).size, 0);
 });
 
@@ -449,6 +448,43 @@ test("a match that went to extra time, minute by minute", { skip }, async () => 
   assert.deepEqual([plain.points.length, "extraTime" in plain, "penalties" in plain], [91, false, false]);
   const inPlay = await live("m_live91");
   assert.deepEqual([inPlay.status, inPlay.points.length, "extraTime" in inPlay, inPlay.points[90].score], ["in_play", 91, false, [1, 1]]);
+});
+
+// GH141-k–n (docs/audits/2026-12-01/wave2-api-failure-modes.md FM-10): the data version, then one statement; for a
+// match that cannot be read, nothing of the body is scanned.
+const planNodes = (plan) => [plan, ...(plan.Plans || []).flatMap(planNodes)];
+const explained = async (id) => {
+  const [{ "QUERY PLAN": [{ Plan }] }] = await context.reader.read(`EXPLAIN (ANALYZE, FORMAT JSON) ${LIVE_SQL}`, [id]);
+  return planNodes(Plan).filter((n) => /^(forecast_models|inplay_models|match_lineup_forecasts|match_events|match_momentum)/.test(n["Relation Name"] || ""));
+};
+
+test("GH141-k–n: a match minute by minute in the version and one statement; nothing of the body read for an unknown match", { skip }, async () => {
+  const ask = counting();
+  for (const id of ["m_aaaaa1", "m_aaaaa6", "m_xtime1", "m_xtime2", "m_xtime3", "m_shoot1", "m_shoot2", "m_stop90", "m_live91"]) {
+    const r = await ask(`/api/forecasts/live?match=${id}`);
+    assert.deepEqual([r.status, r.statements.length], [200, 2], id);
+    assert.match(r.statements[0], /api\.data_version\(/, id);
+    const held = await ask(`/api/forecasts/live?match=${id}`, { "if-none-match": r.etag });
+    assert.deepEqual([held.status, held.etag, held.cache, held.statements.length], [304, r.etag, r.cache, 1], `${id}: its tag`);
+  }
+  // k: the model's date, the typed column's; its other fields and the coefficients' type as before.
+  const [model] = await context.reader.read("SELECT version, fitted_at, matches FROM api.inplay_models ORDER BY fitted_at DESC, id DESC LIMIT 1");
+  const { body } = await get("/api/forecasts/live?match=m_aaaaa1");
+  assert.deepEqual(body.model, { version: model.version, fittedAt: model.fitted_at.toISOString(), matches: model.matches });
+  assert.deepEqual([typeof body.rho, body.lineups], ["number", true]);
+  assert.ok(body.events.length && body.events.every((e) => Object.keys(e).join() === "minute,added,kind,side" && Number.isInteger(e.minute) && Number.isInteger(e.added)));
+  // m: an unknown match, a 404 after the version and one statement; a malformed id, a 400 without any.
+  const unknown = await ask("/api/forecasts/live?match=m_zzzzzz");
+  assert.deepEqual([unknown.status, unknown.statements.length], [404, 2]);
+  const malformed = await ask("/api/forecasts/live?match=1");
+  assert.deepEqual([malformed.status, malformed.statements.length], [400, 0]);
+  // m: none of the body's relations scanned for the unknown match; for a match in play, its season's partitions only.
+  const skipped = await explained("m_zzzzzz");
+  assert.ok(skipped.length >= 4, "the plan names the body's relations");
+  assert.deepEqual(skipped.filter((n) => n["Actual Loops"] > 0).map((n) => n["Relation Name"]), []);
+  const read = (await explained("m_live91")).filter((n) => n["Actual Loops"] > 0).map((n) => n["Relation Name"]);
+  for (const table of ["match_events", "match_momentum"])
+    assert.equal(new Set(read.filter((name) => name.startsWith(table))).size, 1, `${table}: one partition scanned (${read})`);
 });
 
 test("the season's breakouts, and a player's own flag", { skip }, async () => {

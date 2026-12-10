@@ -3,9 +3,10 @@ Description: >-
   Vega alerts in the deploy's region: the topic vega-v2-alerts and its e-mail subscription,
   and the alarms of the read API's function, the database and the worker. The alarms on the
   distribution and the outside probe are in alerts-edge.yaml (us-east-1, where CloudFront
-  and Route 53 metrics exist). Every alarm says ALARM and OK to the topic
-  (backend/tests/test_alerts.py). On 20 November 2026 the API refused every read for hours
-  and no one was told (VI-33).
+  and Route 53 metrics exist). Critical outage alarms send ALARM and OK to the topic;
+  non-critical performance/capacity warnings stay on the vega-v2 CloudWatch Dashboard with
+  zero e-mail (GH #459, enforced fail-closed in backend/tests/test_alerts.py). On 20 November
+  2026 the API refused every read for hours and no one was told (VI-33).
 Parameters:
   AlertEmail:
     Type: String
@@ -42,6 +43,18 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: 'true: the connections alarm counts the account login vega_v2_account (18 connections)'
+  # true once SSM /vega/v2/panna-deploy is on (deploy.sh), then kept: PannaData's login counts (GH278).
+  Panna:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 'true: the connections alarm counts the PannaData login vega_v2_panna (4 connections)'
+  # Track A P1-12: true while PannaScheduleState=ENABLED on worker.yaml so missing-success alerts only when scheduled.
+  WatchPannaSync:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 'true while vega-v2-panna-daily schedule is ENABLED: alerts if no successful panna-sync run completes in 24h'
 Conditions:
   HasEmail: !Not [!Equals [!Ref AlertEmail, '']]
   HasEmail2: !Not [!Equals [!Ref AlertEmail2, '']]
@@ -49,6 +62,8 @@ Conditions:
   Backfill: !Equals [!Ref WatchBackfill, 'true']
   Live: !Equals [!Ref WatchLive, 'true']
   Account: !Equals [!Ref Account, 'true']
+  Panna: !Equals [!Ref Panna, 'true']
+  PannaSync: !Equals [!Ref WatchPannaSync, 'true']
 Resources:
   Topic:
     Type: AWS::SNS::Topic
@@ -77,75 +92,76 @@ Resources:
   # --- The read API's function (api.yaml: vega-v2-api, 32 copies, 25 s) ---------------
   # Errors are what the handler did not catch: a crash, a timeout, memory. A database
   # error is not one (the handler answers 503): the log filters below count those.
+  # GH450 / VI-232: single 15-minute rolling window (1/1 x 900s) avoids modulo-5 sliding echoes.
   ApiErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-errors
-      AlarmDescription: vega-v2-api failed 5 times or more in each of 2 of the last 3 five-minute periods (crash, timeout or memory, not a 503)
+      AlarmDescription: vega-v2-api failed 10 times or more over a trailing 15-minute window (crash, timeout or memory, not a 503)
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: 5
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 10
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
   # Requests Lambda refused because the 32 copies were all busy (429; the site asks again).
-  # A burst of a page's reads gives a few; 20 in each of two periods is a lasting shortage.
+  # A burst of a page's reads gives a few; 40 over a trailing 10-minute window is a lasting shortage.
   ApiThrottlesAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-throttles
-      AlarmDescription: vega-v2-api refused 20 requests or more (all its copies busy) in each of 2 five-minute periods
+      AlarmDescription: vega-v2-api refused 40 requests or more (all its copies busy) over a trailing 10-minute window
       Namespace: AWS/Lambda
       MetricName: Throttles
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
-      Threshold: 20
+      Period: 600
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 40
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # Before the refusals: 90 % of the copies (ceil(0.9 x 32) = 29) in use for 15 minutes.
+  # Before the refusals: 90 % of the copies (ceil(0.9 x 32) = 29) on average over 15 minutes
+  # (Average over a single 900 s window avoids 1-min burst false positives and modulo-5 flapping).
+  # GH #459: warning tier (CloudWatch dashboard only; actual refusals page via vega-v2-api-throttles).
   ApiCopiesAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-copies
-      AlarmDescription: 29 of the 32 copies of vega-v2-api or more ran at once in each of 3 five-minute periods (README, The read API's connections)
+      AlarmDescription: 29 of the 32 copies of vega-v2-api or more ran on average over a trailing 15-minute window (README, The read API's connections; warning — dashboard only)
       Namespace: AWS/Lambda
       MetricName: ConcurrentExecutions
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 29
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref Topic]
-      OKActions: [!Ref Topic]
   # 80 % of the function's 25 s. A statement stops at 8 s (db.mjs), so answers that long
-  # wait on something else: connections, the base's processors, compression. p90, not
-  # the maximum: one slow read at night is not an alarm.
+  # wait on something else: connections, the base's processors, compression. p90 over a single
+  # 15-minute rolling window: one slow read at night is not an alarm and modulo-5 dips do not flap.
   ApiSlowAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-slow
-      AlarmDescription: The slowest tenth of vega-v2-api's answers took 20 s or more (its limit is 25 s) for 15 minutes
+      AlarmDescription: The slowest tenth of vega-v2-api's answers took 20 s or more (its limit is 25 s) over a trailing 15-minute window
       Namespace: AWS/Lambda
       MetricName: Duration
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       ExtendedStatistic: p90
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 20000
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
@@ -191,46 +207,46 @@ Resources:
       FilterPattern: '%\x22status\x22:5[0-9][0-9],%'
       MetricTransformations:
         - {MetricNamespace: Vega/Api, MetricName: Responses5xx, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  # GH450 / VI-232: single 15-minute rolling sum (>= 25) eliminates modulo-5 flapping on brief lulls.
   Responses5xxAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-5xx
-      AlarmDescription: vega-v2-api answered 10 errors (5xx) or more in each of 2 five-minute periods
+      AlarmDescription: vega-v2-api answered 25 errors (5xx) or more over a trailing 15-minute window
       Namespace: Vega/Api
       MetricName: Responses5xx
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
-      Threshold: 10
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 25
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
 
-  # GH204 (FAILURE_MODES_OPTIMISATIONS.md): a slowing long before the 20 s of vega-v2-api-slow, for the whole function
-  # (a percentile: it holds whatever the traffic).
+  # GH204 (FAILURE_MODES_OPTIMISATIONS.md) + GH450 / VI-232: a slowing long before the 20 s of vega-v2-api-slow,
+  # evaluated over a single 30-minute rolling p95 window (1/1 x 1800 s) so brief dips never flap modulo 5.
+  # GH #459: warning tier (CloudWatch dashboard only; severe latency stalls page via vega-v2-api-slow / vega-v2-api-5xx).
   ApiP95Alarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-p95
-      AlarmDescription: The slowest twentieth of vega-v2-api's answers took 3 s or more for 30 minutes (6 five-minute periods)
+      AlarmDescription: The slowest twentieth of vega-v2-api's answers took 3 s or more over a trailing 30-minute window (warning — dashboard only)
       Namespace: AWS/Lambda
       MetricName: Duration
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       ExtendedStatistic: p95
-      Period: 300
-      EvaluationPeriods: 6
-      DatapointsToAlarm: 6
+      Period: 1800
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 3000
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref Topic]
-      OKActions: [!Ref Topic]
-  # GH204: one route failing for its visitors (GH #220: 133 of 168 calls of /api/read/home-favourites in 503 while the
-  # function's total stayed under vega-v2-api-5xx's 10). The request lines are JSON lines of their own
-  # (infra/aws/api-index.mjs) naming their route (src/route-family.mjs, identifiers written id): one rule counts the 5xx
-  # answers by route, whatever the routes; the alarm reads the route with the most in each period.
+  # GH204 + GH450 / VI-232: one route failing for its visitors (GH #220: 133 of 168 calls of /api/read/home-favourites
+  # in 503 while the function's total stayed under vega-v2-api-5xx). Single 15-minute rolling window (>= 10 errors on one
+  # route) eliminates stray-error chatter and modulo-5 boundary flapping while catching sustained route failures.
+  # GH #459: warning tier (CloudWatch dashboard only; global 5xx outages page via vega-v2-api-5xx and vega-v2-api-edge-5xx).
   RouteErrorsRule:
     Type: AWS::CloudWatch::InsightRule
     Properties:
@@ -243,39 +259,57 @@ Resources:
     DependsOn: RouteErrorsRule
     Properties:
       AlarmName: vega-v2-api-route-5xx
-      AlarmDescription: One route of vega-v2-api answered 2 errors (5xx) or more in each of 3 five-minute periods (Contributor Insights rule vega-v2-api-route-5xx names it)
+      AlarmDescription: One route of vega-v2-api answered 10 errors (5xx) or more over a trailing 15-minute window (Contributor Insights rule vega-v2-api-route-5xx names it; warning — dashboard only)
       Metrics:
         - Id: route
           Label: 5xx of the route with the most
           ReturnData: true
           Expression: "INSIGHT_RULE_METRIC('vega-v2-api-route-5xx', 'MaxContributorValue')"
-          Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
-      Threshold: 2
+          Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 10
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-      AlarmActions: [!Ref Topic]
-      OKActions: [!Ref Topic]
 
   # --- The database (database.yaml: vega-football-db-postgres) -------------------------
   # The first three were in database.yaml until 23 November 2026, with no action.
+  # GH450 / VI-232: single 15-minute rolling Average eliminates modulo-5 flapping while ignoring 1-min spikes.
   DatabaseLowMemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-low-memory
-      AlarmDescription: Under 300 MB freeable on vega-football-db-postgres for 15 minutes
+      AlarmDescription: Under 300 MB 15-minute average freeable memory on vega-football-db-postgres
       Namespace: AWS/RDS
       MetricName: FreeableMemory
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
-      Statistic: Minimum
-      Period: 300
-      EvaluationPeriods: 3
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 314572800
       ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # GH364 / VI-195: 60-minute trailing average > 512 MiB (1 of 1) eliminates routine db.t4g.medium
+  # page-cache swapping noise (p90=244 MiB, p99=483 MiB) and modulo-5 sliding-window flapping.
+  # GH #459: warning tier (CloudWatch dashboard only; real memory exhaustion pages via vega-v2-db-low-memory).
+  DatabaseHighSwapAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-high-swap
+      AlarmDescription: Over 512 MiB 60-minute average swap usage on vega-football-db-postgres (warning — dashboard only)
+      Namespace: AWS/RDS
+      MetricName: SwapUsage
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 3600
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 536870912
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
   DatabaseLowStorageAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -292,43 +326,118 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # GH450 / VI-232: single 30-minute rolling Average eliminates modulo-5 flapping on brief dips.
   DatabaseHighCpuAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-high-cpu
-      AlarmDescription: Over 90 % CPU on vega-football-db-postgres for 30 minutes
+      AlarmDescription: Over 90 % 30-minute average CPU on vega-football-db-postgres
       Namespace: AWS/RDS
       MetricName: CPUUtilization
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
       Statistic: Average
-      Period: 300
-      EvaluationPeriods: 6
+      Period: 1800
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 90
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # The three logins together hold at most 78 connections (vega/migrate.py: collect 6,
-  # calc 4, read 68), 96 with the account's (18) once the account is on; owner's margin: 10
-  # (migrations, a psql session, RDS's own). Above 88 (106) for 15 minutes, something holds
-  # connections no login limit bounds (the owner's),
+  # The three logins together hold at most 84 connections (vega/migrate.py: collect 10,
+  # calc 6, read 68), 102 with the account's (18) once the account is on, 4 more with PannaData's
+  # once it is on (88 or 106); owner's margin: 10 (migrations, a psql session, RDS's own).
+  # Above 94 (112 with the account, 98 with PannaData, 116 with both) on average over 15 minutes,
+  # something holds connections no login limit bounds (the owner's),
   # long before the instance's ~400 run out. The read login's own limit shows as
   # vega-v2-api-db-refused (53300), not here: the metric counts all logins together.
   DatabaseConnectionsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-connections
-      AlarmDescription: !If [Account, "More than the logins' 96 connections plus 10 on vega-football-db-postgres for 15 minutes",
-                             "More than the logins' 78 connections plus 10 on vega-football-db-postgres for 15 minutes"]
+      AlarmDescription: !If [Account, !If [Panna, "More than the logins' 106 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
+                                                 "More than the logins' 102 connections plus 10 on average over 15 minutes on vega-football-db-postgres"],
+                                      !If [Panna, "More than the logins' 88 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
+                                                 "More than the logins' 84 connections plus 10 on average over 15 minutes on vega-football-db-postgres"]]
       Namespace: AWS/RDS
       MetricName: DatabaseConnections
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
-      Threshold: !If [Account, 106, 88]
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: !If [Account, !If [Panna, 116, 112], !If [Panna, 98, 94]]
       ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  # GH #188 (C4) + GH450 / VI-232: burstable db.t4g credit balance & surplus charge alarms (notBreaching so non-burstable classes stay OK).
+  # Single 15-minute rolling Average smooths 5-min RDS credit samples without modulo-5 flapping.
+  # GH #459: warning tier (CloudWatch dashboard only; sustained CPU saturation pages via vega-v2-db-high-cpu and spend via budget.yaml).
+  DatabaseCpuCreditBalanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-cpu-credits
+      AlarmDescription: Under 40 CPU credits 15-minute average remaining on vega-football-db-postgres (risk of surplus billing or throttling; warning — dashboard only)
+      Namespace: AWS/RDS
+      MetricName: CPUCreditBalance
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 40
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+  DatabaseCpuSurplusCreditsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-cpu-surplus
+      AlarmDescription: Surplus CPU credits charged on vega-football-db-postgres ($0.075/vCPU-h burst spend above T4g baseline; warning — dashboard only)
+      Namespace: AWS/RDS
+      MetricName: CPUSurplusCreditsCharged
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  # Lot 3B: catch EBS burst throughput/IOPS credit depletion early (e.g. unscoped scan storms on db.t4g.medium).
+  # Single 15-minute rolling Average (< 20 %) avoids 5-min noise and modulo-5 flapping; notBreaching for non-burstable classes.
+  # Critical tier (email): EBS burst exhaustion caused multi-hour 503 outages when read throughput collapsed.
+  DatabaseEbsByteBalanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-ebs-byte-balance
+      AlarmDescription: Under 20 % 15-minute average EBS byte burst balance on vega-football-db-postgres (risk of severe read throttling)
+      Namespace: AWS/RDS
+      MetricName: EBSByteBalance%
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 20
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  DatabaseEbsIoBalanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-ebs-io-balance
+      AlarmDescription: Under 20 % 15-minute average EBS I/O burst balance on vega-football-db-postgres (risk of severe IOPS throttling)
+      Namespace: AWS/RDS
+      MetricName: EBSIOBalance%
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 20
+      ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
@@ -385,6 +494,240 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # GH168 (W12) + GH450 / VI-232: p95 queue lag of score-lane jobs (now - run_after at claim), emitted via CloudWatch EMF.
+  # Single 15-minute rolling window eliminates 2/3 x 5m modulo-5 ghost echoes on brief spikes.
+  # GH #459: warning tier (CloudWatch dashboard only; worker downtime/crashes page via vega-v2-worker-down / vega-v2-worker-restarts).
+  ScoreLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-worker-score-lag
+      AlarmDescription: Worker score-lane job lag p95 reached 300 s or more over a trailing 15-minute window (warning — dashboard only)
+      Namespace: Vega/Worker
+      MetricName: JobLagSeconds
+      Dimensions: [{Name: Lane, Value: score}]
+      ExtendedStatistic: p95
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 300
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  # GH348 (Fable P2-5, Astra P2-04): alert once per worker provider pause regardless of release outcome.
+  # GH #459: warning tier (CloudWatch dashboard only; prolonged breakage pages via daily-missing-success / live-critical-errors).
+  WorkerProviderDeferralsFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: Worker
+    Properties:
+      LogGroupName: /ecs/vega-v2-worker
+      FilterPattern: '"provider_paused=true"'
+      MetricTransformations:
+        - {MetricNamespace: Vega/Worker, MetricName: WorkerProviderDeferrals, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  WorkerProviderDeferralsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-worker-provider-deferrals
+      AlarmDescription: vega-v2-worker deferred jobs on provider daily quota exhaustion or suspended subscription (warning — dashboard only)
+      Namespace: Vega/Worker
+      MetricName: WorkerProviderDeferrals
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  # Track A OP-01 / P1-12: standalone ECS Fargate tasks (vega-v2-daily, vega-v2-panna-sync) do NOT carry
+  # group=service:vega-v2-worker; watch them directly via taskDefinitionArn prefix (launch + non-zero exit + 24h success).
+  DailyLaunchStopsRule:
+    Type: AWS::Events::Rule
+    Condition: Worker
+    Properties:
+      Name: vega-v2-daily-launch-stops
+      Description: vega-v2-daily standalone tasks failing to start (alerts.yaml, OP-01)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-daily:'
+          lastStatus: [STOPPED]
+          stopCode: [TaskFailedToStart]
+  DailyLaunchStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-daily-launch-stops
+      AlarmDescription: A standalone vega-v2-daily task failed to start in 30 minutes (EventBridge rule vega-v2-daily-launch-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-daily-launch-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  DailyCrashStopsRule:
+    Type: AWS::Events::Rule
+    Condition: Worker
+    Properties:
+      Name: vega-v2-daily-crash-stops
+      Description: vega-v2-daily standalone tasks exiting with a non-zero exit code (alerts.yaml, OP-01)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-daily:'
+          lastStatus: [STOPPED]
+          stopCode: [EssentialContainerExited]
+          containers:
+            exitCode:
+              - anything-but: [0]
+  DailyCrashStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-daily-crash-stops
+      AlarmDescription: A standalone vega-v2-daily task exited non-zero in 30 minutes (EventBridge rule vega-v2-daily-crash-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-daily-crash-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  DailyMissingSuccessFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: Worker
+    Properties:
+      LogGroupName: /ecs/vega-v2-worker
+      FilterPattern: '%step=daily_once\x20ms=[0-9]+\x20outcome=ok%'
+      MetricTransformations:
+        - {MetricNamespace: Vega/Worker, MetricName: DailyOnceSuccess, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  DailyMissingSuccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-daily-missing-success
+      AlarmDescription: No clean daily_once pass (outcome=ok) completed in /ecs/vega-v2-worker over the last 28 hours (24h cadence + 4h jitter/runtime grace)
+      Namespace: Vega/Worker
+      MetricName: DailyOnceSuccess
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 28
+      DatapointsToAlarm: 28
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PannaSyncLaunchStopsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: vega-v2-panna-sync-launch-stops
+      Description: vega-v2-panna-sync standalone tasks failing to start (alerts.yaml, P1-12)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-panna-sync:'
+          lastStatus: [STOPPED]
+          stopCode: [TaskFailedToStart]
+  PannaSyncLaunchStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-panna-sync-launch-stops
+      AlarmDescription: A standalone vega-v2-panna-sync task failed to start in 30 minutes (EventBridge rule vega-v2-panna-sync-launch-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-panna-sync-launch-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PannaSyncCrashStopsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: vega-v2-panna-sync-crash-stops
+      Description: vega-v2-panna-sync standalone tasks exiting with a non-zero exit code (alerts.yaml, P1-12)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-panna-sync:'
+          lastStatus: [STOPPED]
+          stopCode: [EssentialContainerExited]
+          containers:
+            exitCode:
+              - anything-but: [0]
+  PannaSyncCrashStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-panna-sync-crash-stops
+      AlarmDescription: A standalone vega-v2-panna-sync task exited non-zero in 30 minutes (EventBridge rule vega-v2-panna-sync-crash-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-panna-sync-crash-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PannaSyncMissingSuccessFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: PannaSync
+    Properties:
+      LogGroupName: /ecs/vega-v2-worker
+      FilterPattern: '%\x22event\x22:\x20?\x22sync_complete\x22.*\x22status\x22:\x20?\x22ok\x22%'
+      MetricTransformations:
+        - {MetricNamespace: Vega/Worker, MetricName: PannaSyncSuccess, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  PannaSyncMissingSuccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: PannaSync
+    Properties:
+      AlarmName: vega-v2-panna-sync-missing-success
+      AlarmDescription: No clean PannaData sync (sync_complete status=ok) completed in /ecs/vega-v2-worker over the last 28 hours while schedule is ENABLED (24h cadence + 4h jitter/runtime grace)
+      Namespace: Vega/Worker
+      MetricName: PannaSyncSuccess
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 28
+      DatapointsToAlarm: 28
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
   BackfillStopsRule:
     Type: AWS::Events::Rule
     Condition: Backfill
@@ -431,25 +774,177 @@ Resources:
       OKActions: [!Ref Topic]
 
   # --- Live (live.yaml), only once a provider is chosen --------------------------------
+  # GH450 / VI-232: single 15-minute rolling sum (>= 10) eliminates 2/3 x 5m modulo-5 ghost echoes.
   LiveReadErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: Live
     Properties:
       AlarmName: vega-v2-live-read-errors
-      AlarmDescription: vega-v2-live-read failed 5 times or more in each of 2 of the last 3 five-minute periods
+      AlarmDescription: vega-v2-live-read failed 10 times or more over a trailing 15-minute window
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: vega-v2-live-read}]
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: 5
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 10
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # GH204: one page of what the alarms watch (the first three dashboards are free).
+  # GH #348: split ECS launch failures vs non-zero container crashes (normal exitCode 0 every 15m is excluded).
+  LiveIngestorLaunchStopsRule:
+    Type: AWS::Events::Rule
+    Condition: Live
+    Properties:
+      Name: vega-v2-live-launch-stops
+      Description: vega-v2-live tasks failing to start (alerts.yaml, GH348)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-live:'
+          lastStatus: [STOPPED]
+          stopCode: [TaskFailedToStart]
+  LiveIngestorLaunchStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-launch-stops
+      AlarmDescription: A task of vega-v2-live failed to start 2 times or more in 30 minutes (EventBridge rule vega-v2-live-launch-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-live-launch-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  LiveIngestorCrashStopsRule:
+    Type: AWS::Events::Rule
+    Condition: Live
+    Properties:
+      Name: vega-v2-live-crash-stops
+      Description: vega-v2-live tasks exiting with a non-zero exit code (alerts.yaml, GH348)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-live:'
+          lastStatus: [STOPPED]
+          stopCode: [EssentialContainerExited]
+          containers:
+            exitCode:
+              - anything-but: [0]
+  LiveIngestorCrashStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-crash-stops
+      AlarmDescription: A task of vega-v2-live crashed (non-zero exit code) 2 times or more in 30 minutes (EventBridge rule vega-v2-live-crash-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-live-crash-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  LiveCriticalErrorsFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: Live
+    Properties:
+      LogGroupName: /ecs/vega-v2-live
+      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global|outcome=lease_lost|outcome=schedule_check_failed|outcome=schedule_metadata_failed|outcome=db_query_timeout|outcome=quota_embargo_unpersisted|outcome=db_reconnect_exhausted|outcome=broadcast_oversized|outcome=stream_breaker_opened|outcome=lease_release_unresolved|outcome=rollover_lease_unresolved|outcome=rollover_wait_timeout|outcome=rollover_aborted_post_lease|outcome=ddb_unavailable_exhausted%'
+      MetricTransformations:
+        - {MetricNamespace: Vega/Live, MetricName: LiveCriticalErrors, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  LiveCriticalErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-critical-errors
+      AlarmDescription: vega-v2-live logged auth_failed, daily_quota_exceeded, global plan_upgrade_required, lease_lost, schedule guard failure, db_query_timeout, quota_embargo_unpersisted, db_reconnect_exhausted, ddb_unavailable_exhausted, broadcast_oversized, stream_breaker_opened, or rollover/lease-release failure
+      Namespace: Vega/Live
+      MetricName: LiveCriticalErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  LiveSchedulerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-scheduler-errors
+      AlarmDescription: EventBridge Scheduler recorded 2 or more TargetErrorCount in 30 minutes on the default schedule group (hosts vega-v2-live-ingestor)
+      Namespace: AWS/Scheduler
+      MetricName: TargetErrorCount
+      Dimensions: [{Name: ScheduleGroup, Value: default}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  # GH348 (Astra P2-05): separate alarm on InvocationDroppedCount so drop-only failures alert without double-counting TargetErrorCount.
+  LiveSchedulerDroppedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-scheduler-dropped
+      AlarmDescription: EventBridge Scheduler recorded 2 or more InvocationDroppedCount in 30 minutes on the default schedule group (hosts vega-v2-live-ingestor)
+      Namespace: AWS/Scheduler
+      MetricName: InvocationDroppedCount
+      Dimensions: [{Name: ScheduleGroup, Value: default}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  # GH450 / VI-232: 5 consecutive 1-minute periods > 300 s filters weekend matchday polling waves
+  # (p95=302 s, max=383 s for <= 3 min) with zero modulo-P aliasing while catching real stalls in 5 min.
+  # GH #459: warning tier (CloudWatch dashboard only; hard live crashes/auth/quota/scheduler failures still page by e-mail).
+  LiveStaleFeedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-stale-feed
+      AlarmDescription: Active in-play match freshness exceeded 300 s for 5 consecutive minutes (Vega/Live MaxFreshnessAgeSeconds; warning — dashboard only)
+      Namespace: Vega/Live
+      MetricName: MaxFreshnessAgeSeconds
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  # GH204 + GH459: one page of what the alarms watch (the first three dashboards are free),
+  # splitting Critical alarms (email) from Warning alarms (dashboard only).
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
@@ -468,12 +963,13 @@ Resources:
            {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"Worker and backfill: tasks running (CPU samples), abnormal stops","region":"${AWS::Region}","period":300,
             "metrics":[["AWS/ECS","CPUUtilization","ClusterName","vega-v2","ServiceName","vega-v2-worker",{"stat":"SampleCount"}],["...","vega-v2-backfill",{"stat":"SampleCount"}],
              ["AWS/Events","MatchedEvents","RuleName","vega-v2-worker-stops",{"stat":"Sum","yAxis":"right"}],["...","vega-v2-backfill-stops",{"stat":"Sum","yAxis":"right"}]]}},
-           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Base: CPU, connections, freeable memory","region":"${AWS::Region}","period":300,
-            "metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","vega-football-db-postgres",{"stat":"Average"}],[".","DatabaseConnections",".",".",{"stat":"Maximum","yAxis":"right"}],[".","FreeableMemory",".",".",{"stat":"Minimum","yAxis":"right"}]]}},
+           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Base: CPU, EBS balance, credits, connections, memory, swap","region":"${AWS::Region}","period":300,
+            "metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","vega-football-db-postgres",{"stat":"Average"}],[".","EBSByteBalance%",".",".",{"stat":"Minimum"}],[".","EBSIOBalance%",".",".",{"stat":"Minimum"}],[".","CPUCreditBalance",".",".",{"stat":"Minimum","yAxis":"right"}],[".","DatabaseConnections",".",".",{"stat":"Maximum","yAxis":"right"}],[".","FreeableMemory",".",".",{"stat":"Minimum","yAxis":"right"}],[".","SwapUsage",".",".",{"stat":"Average","yAxis":"right"}]]}},
            {"type":"metric","x":0,"y":18,"width":12,"height":6,"properties":{"title":"Distribution (us-east-1): requests and 5xx rate","region":"us-east-1","period":300,
             "metrics":[[{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"Requests\"', 'Sum', 300)","id":"requests"}],
              [{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"5xxErrorRate\"', 'Average', 300)","id":"errors","yAxis":"right"}]]}},
-           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Alarms","alarms":["${Errors}","${Throttles}","${Copies}","${Slow}","${P95}","${Five}","${Route}","${Refused}","${Memory}","${Storage}","${Cpu}","${Connections}"]}}
+           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Critical alarms (email)","alarms":["${Errors}","${Throttles}","${Slow}","${Five}","${Refused}","${Memory}","${Storage}","${Cpu}","${Connections}","${EbsByte}","${EbsIo}","${PannaLaunch}","${PannaCrash}"${WorkerCriticalAlarms}${BackfillAlarms}${PannaSyncAlarms}${LiveCriticalAlarms}]}},
+           {"type":"alarm","x":0,"y":24,"width":24,"height":4,"properties":{"title":"Warning alarms (dashboard only)","alarms":["${Copies}","${P95}","${Route}","${Swap}","${CpuCredits}","${CpuSurplus}"${WorkerWarningAlarms}${LiveWarningAlarms}]}}
           ]}
         - Errors: !GetAtt ApiErrorsAlarm.Arn
           Throttles: !GetAtt ApiThrottlesAlarm.Arn
@@ -484,8 +980,21 @@ Resources:
           Route: !GetAtt RouteErrorsAlarm.Arn
           Refused: !GetAtt DatabaseRefusedAlarm.Arn
           Memory: !GetAtt DatabaseLowMemoryAlarm.Arn
+          Swap: !GetAtt DatabaseHighSwapAlarm.Arn
           Storage: !GetAtt DatabaseLowStorageAlarm.Arn
           Cpu: !GetAtt DatabaseHighCpuAlarm.Arn
           Connections: !GetAtt DatabaseConnectionsAlarm.Arn
+          CpuCredits: !GetAtt DatabaseCpuCreditBalanceAlarm.Arn
+          CpuSurplus: !GetAtt DatabaseCpuSurplusCreditsAlarm.Arn
+          EbsByte: !GetAtt DatabaseEbsByteBalanceAlarm.Arn
+          EbsIo: !GetAtt DatabaseEbsIoBalanceAlarm.Arn
+          PannaLaunch: !GetAtt PannaSyncLaunchStopsAlarm.Arn
+          PannaCrash: !GetAtt PannaSyncCrashStopsAlarm.Arn
+          WorkerCriticalAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}","${DailyLaunchStopsAlarm.Arn}","${DailyCrashStopsAlarm.Arn}","${DailyMissingSuccessAlarm.Arn}"', '']
+          WorkerWarningAlarms: !If [Worker, !Sub ',"${ScoreLagAlarm.Arn}","${WorkerProviderDeferralsAlarm.Arn}"', '']
+          BackfillAlarms: !If [Backfill, !Sub ',"${BackfillDownAlarm.Arn}","${BackfillRestartsAlarm.Arn}"', '']
+          PannaSyncAlarms: !If [PannaSync, !Sub ',"${PannaSyncMissingSuccessAlarm.Arn}"', '']
+          LiveCriticalAlarms: !If [Live, !Sub ',"${LiveReadErrorsAlarm.Arn}","${LiveIngestorLaunchStopsAlarm.Arn}","${LiveIngestorCrashStopsAlarm.Arn}","${LiveCriticalErrorsAlarm.Arn}","${LiveSchedulerErrorsAlarm.Arn}","${LiveSchedulerDroppedAlarm.Arn}"', '']
+          LiveWarningAlarms: !If [Live, !Sub ',"${LiveStaleFeedAlarm.Arn}"', '']
 Outputs:
   TopicArn: {Value: !Ref Topic, Export: {Name: vega-v2-alerts-topic}}

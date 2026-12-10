@@ -12,7 +12,7 @@ from vega.schema_contract import PITCHAPI_TEAM_KEYS, TEAM_STATS_COLUMNS
 
 class TeamStatKeysTest(unittest.TestCase):
     def test_keys_columns_and_site_order(self):
-        api = re.findall(r'\["([^"]+)", "([a-z_]+)", "(double|integer)"\]', (ROOT / "api/src/team-stats.mjs").read_text())
+        api = re.findall(r'\["([^"]+)", "([a-z_]+)", "(double|integer|distance)"\]', (ROOT / "api/src/team-stats.mjs").read_text())
         self.assertTrue(api)
         for key, column, fmt in api:
             self.assertEqual(PITCHAPI_TEAM_KEYS[key], column, key)

@@ -5,7 +5,7 @@
  * edge function of infra/aws/api.yaml (EdgeFamily) writes the same names for the access logs, and
  * test/edge-logs.test.mjs keeps the two together. Never an identifier, a query or a value: a finite set.
  */
-const ID = /^[mptl]_(?:[A-Za-z0-9]{6}|v\d{7})$/;
+const ID = /^[mptl]_(?:[A-Za-z0-9]{6}|v\d{7,10})$/;
 const KEY = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function routeFamily(path) {

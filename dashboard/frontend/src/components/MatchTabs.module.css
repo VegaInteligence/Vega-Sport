@@ -429,17 +429,47 @@
 
 /* ---------------------------------------------------------------- line-ups */
 .lineupHead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 16px;
   margin-bottom: 12px;
 }
+.lineupSide {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.lineupSide[data-side="away"] {
+  grid-column: 3;
+  flex-direction: row-reverse;
+  text-align: right;
+}
+.lineupHead .legend {
+  grid-column: 2;
+  justify-content: center;
+}
 .lineupHead h3 {
-  margin: 0 0 2px;
+  margin: 0;
+  overflow: hidden;
   color: var(--ink-strong);
   font-size: var(--text-md);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .lineupHead {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .lineupSide[data-side="away"] {
+    grid-column: 2;
+  }
+  .lineupHead .legend {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+  }
 }
 .pitch {
   position: relative;

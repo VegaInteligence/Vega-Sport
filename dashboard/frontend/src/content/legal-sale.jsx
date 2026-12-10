@@ -9,6 +9,7 @@
 import Link from "next/link";
 import { CalendarX2, CreditCard, Hourglass, Undo2 } from "lucide-react";
 import { LegalField, LegalTable, legalRefs } from "../components/Legal.jsx";
+import { SITE_URL } from "../brand-config.js";
 
 const Ref = legalRefs(() => sale.sections);
 const Name = () => <LegalField name="publisherName" />;
@@ -67,8 +68,8 @@ export const sale = {
           <p>
             Ces conditions générales de vente (« CGV ») régissent la vente des
             abonnements payants du site Vega Sport (
-            <a href="https://vegasport.vercel.app">
-              https://vegasport.vercel.app
+            <a href={SITE_URL}>
+              {SITE_URL}
             </a>
             ), édité par <Name /> (voir la <Ref to="vendeur" />
             ), à des consommateurs, c'est-à-dire des personnes qui agissent à
@@ -84,7 +85,7 @@ export const sale = {
           </p>
           <p>
             Elles complètent les «{" "}
-            <Link href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
+            <Link prefetch={false} href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
             », qui s'appliquent à tout le site, avec ou sans abonnement. Pour
             un abonnement, ces CGV l'emportent en cas de contradiction.
           </p>
@@ -332,7 +333,7 @@ export const sale = {
           <p>
             L'éditeur peut résilier un abonnement en cas de manquement grave
             aux «{" "}
-            <Link href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
+            <Link prefetch={false} href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
             » (par exemple le partage d'un compte ou une fraude), après une
             mise en demeure par e-mail restée sans effet pendant 15 jours, sauf
             en cas de fraude. S'il arrête le service, il vous prévient au moins
@@ -424,7 +425,7 @@ export const sale = {
             statistiques, notes, probabilités et prévisions restent fournies à
             titre d'information et ne sont pas des conseils de paris, comme le
             disent les «{" "}
-            <Link href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
+            <Link prefetch={false} href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
             ».
           </p>
           <p>
@@ -449,7 +450,7 @@ export const sale = {
           <p>
             Les factures sont conservées dix ans, comme la loi l'impose. Vos
             autres données et vos droits sont décrits dans la page «{" "}
-            <Link href="/confidentialite">Confidentialité</Link> ».
+            <Link prefetch={false} href="/confidentialite">Confidentialité</Link> ».
           </p>
         </>
       ),

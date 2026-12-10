@@ -448,27 +448,163 @@ def local_store(root):
     return put
 
 
+MAJOR_EDITION_FAMILIES = (
+    ("pitchapi", "l_1XLtP0"),
+    ("vega", "cup:open-cups:world-cup-history"),
+    ("vega", "cup:open-cups:euro"),
+    ("vega", "cup:open-cups:club-world-cup"),
+    ("vega", "cup:nations-results:afcon"),
+    ("vega", "cup:nations-results:copa-america"),
+    ("vega", "cup:nations-results:asian-cup"),
+    ("vega", "cup:nations-results:gold-cup"),
+)
+
+
+def audit_missing_logos(conn):
+    """Return every visible public competition lacking a backed logo_asset_id and every major tournament edition lacking a backed emblem_asset_id.
+
+    Reads core.* tables directly (granted to vega_collect and owner) using the exact visibility predicates of
+    api.competitions (native/Opta editions) and api.cup_editions (cup_key IS NOT NULL).
+    """
+    fam_providers = [p for p, _ in MAJOR_EDITION_FAMILIES]
+    fam_keys = [k for _, k in MAJOR_EDITION_FAMILIES]
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        comp_rows = conn.execute(
+            """SELECT c.id,
+                      coalesce(cp.provider_key, 'l_v' || lpad(c.id::text, 7, '0')) AS public_id,
+                      c.name,
+                      c.country_code,
+                      EXISTS (
+                        SELECT 1 FROM core.competition_seasons cs
+                        WHERE cs.competition_id = c.id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+                      ) AS has_native,
+                      EXISTS (
+                        SELECT 1 FROM core.competition_seasons cs
+                        WHERE cs.competition_id = c.id AND cs.cup_key IS NOT NULL
+                      ) AS has_cup
+               FROM core.competitions c
+               LEFT JOIN core.assets la ON la.id = c.logo_asset_id
+               LEFT JOIN core.provider_ids cp
+                 ON cp.entity_type = 'competition' AND cp.provider = 'pitchapi' AND cp.entity_id = c.id AND cp.is_current
+               WHERE (
+                   c.logo_asset_id IS NULL
+                   OR la.source_url IS NULL
+                   OR (la.source_url LIKE 'https://media.vega.invalid/%%' AND la.s3_key IS NULL)
+                 )
+                 AND (
+                   EXISTS (
+                     SELECT 1 FROM core.competition_seasons cs
+                     WHERE cs.competition_id = c.id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM core.competition_seasons cs
+                     WHERE cs.competition_id = c.id AND cs.cup_key IS NOT NULL
+                   )
+                   OR NOT EXISTS (
+                     SELECT 1 FROM core.competition_seasons cs
+                     WHERE cs.competition_id = c.id AND cs.archive_key IS NOT NULL
+                   )
+                 )
+               ORDER BY c.id"""
+        ).fetchall()
+        missing_competitions = [
+            {
+                "id": public_id,
+                "internal_id": cid,
+                "name": name,
+                "country": country,
+                "surfaces": [s for s, flag in (("manifest", has_native or not has_cup), ("cups", has_cup)) if flag],
+            }
+            for cid, public_id, name, country, has_native, has_cup in comp_rows
+        ]
+        ed_rows = conn.execute(
+            """SELECT cs.id,
+                      c.id,
+                      coalesce(cp.provider_key, 'l_v' || lpad(c.id::text, 7, '0')) AS public_id,
+                      c.name,
+                      cs.season_id,
+                      s.label,
+                      cs.native_label,
+                      cs.cup_key
+               FROM core.competition_seasons cs
+               JOIN core.competitions c ON c.id = cs.competition_id
+               JOIN core.seasons s ON s.id = cs.season_id
+               LEFT JOIN core.assets ea ON ea.id = cs.emblem_asset_id
+               LEFT JOIN core.provider_ids cp
+                 ON cp.entity_type = 'competition' AND cp.provider = 'pitchapi' AND cp.entity_id = c.id AND cp.is_current
+               WHERE (
+                   cs.emblem_asset_id IS NULL
+                   OR ea.source_url IS NULL
+                   OR (ea.source_url LIKE 'https://media.vega.invalid/%%' AND ea.s3_key IS NULL)
+                 )
+                 AND cs.archive_key IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM core.provider_ids fp
+                   JOIN unnest(%s::text[], %s::text[]) AS fam(provider, provider_key)
+                     ON fp.provider::text = fam.provider AND fp.provider_key = fam.provider_key
+                   WHERE fp.entity_type = 'competition' AND fp.entity_id = c.id
+                 )
+               ORDER BY c.id, cs.season_id DESC, cs.id""",
+            (fam_providers, fam_keys),
+        ).fetchall()
+        missing_major_editions = [
+            {
+                "edition_id": eid,
+                "competition_id": cid,
+                "public_id": public_id,
+                "competition_name": cname,
+                "season_id": sid,
+                "season_label": slabel,
+                "native_label": native_label,
+                "cup_key": cup_key,
+            }
+            for eid, cid, public_id, cname, sid, slabel, native_label, cup_key in ed_rows
+        ]
+    return {
+        "missing_competitions": missing_competitions,
+        "missing_major_editions": missing_major_editions,
+        "ok": not missing_competitions and not missing_major_editions,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--pack", type=Path, required=True)
-    parser.add_argument("--expected-manifest-sha256", required=True)
-    parser.add_argument("--plan", type=Path, required=True, help="the report, written in every case")
+    parser.add_argument("--audit", action="store_true", help="audit public competitions and major tournament editions for missing logos/emblems")
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--pack", type=Path)
+    parser.add_argument("--expected-manifest-sha256")
+    parser.add_argument("--plan", type=Path, help="the report, written in every case")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--store", type=Path, help="a local content store instead of V2_MEDIA_BUCKET")
     parser.add_argument("--receipt", type=Path, help="with --apply: the report, rewritten after every record (default: --plan's path + .receipt)")
     args = parser.parse_args(argv)
+
+    pack_flags = (args.manifest, args.pack, args.expected_manifest_sha256, args.plan, args.apply, args.store, args.receipt)
+    if args.audit:
+        if any(pack_flags):
+            parser.error("--audit cannot be combined with pack/apply options (--manifest, --pack, --expected-manifest-sha256, --plan, --apply, --store, --receipt)")
+    elif not (args.manifest and args.pack and args.expected_manifest_sha256 and args.plan):
+        parser.error("--manifest, --pack, --expected-manifest-sha256, and --plan are required unless --audit is set")
+
     dsn = os.environ.get("V2_DATABASE_URL")
     if not dsn:
         print("V2_DATABASE_URL is required", file=sys.stderr)
         return 2
     from .worker import connect
 
+    if args.audit:
+        with connect(dsn) as conn:
+            report = audit_missing_logos(conn)
+        print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+        return 0 if report["ok"] else 1
+
     put = None
     if args.apply:
         put = local_store(args.store) if args.store else media.s3_writer(os.environ["V2_MEDIA_BUCKET"])
     receipt = (args.receipt or Path(str(args.plan) + ".receipt")) if args.apply else None
-    report = run(connect(dsn), args.manifest, args.pack, args.expected_manifest_sha256, apply=args.apply, put=put, receipt=receipt)
+    with connect(dsn) as conn:
+        report = run(conn, args.manifest, args.pack, args.expected_manifest_sha256, apply=args.apply, put=put, receipt=receipt)
     args.plan.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(report["counts"], sort_keys=True), flush=True)
     return 0 if report["complete"] else 1

@@ -12,6 +12,7 @@ import { matchForecast, normalizeOpenCup, normalizeSupplementalCup } from "../da
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -28,7 +29,7 @@ async function compile(file, stubs) {
   const filename = path.join(root, "dashboard/frontend/src/components", file);
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name in stubs) return stubs[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
   return mod.exports;
 }
 // The forecast bar every list shares (MatchForecastBar.jsx), with the site's share format.
@@ -67,16 +68,18 @@ test("an upcoming match shows its forecast in the list, a played one its score",
   const forecasts = await import("../dashboard/frontend/src/services/forecasts.js");
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => elem("section", null, children), Media: () => null, Pager: () => null, Segments: () => null, AsyncState: () => null, Empty: ({ children }) => elem("p", null, children) },
     "./KnockoutBracket.jsx": { __esModule: true, default: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./EditionHeader.jsx": editionHeaderStub(React),
     "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => React.createElement("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
     "../services/worldcup-matches.js": { useWorldCupIndex: () => ({}), withWorldCupKeys: (matches) => matches },
     "../services/national-flags.js": nationalFlags,
     "../services/trophy-art.js": trophies,
     "../services/format.js": { date: String, seasonLabel: String },
+    "../i18n/details-client.js": { ...resolveI18nStub("../i18n/details-client.js"), formatShortDate: String },
     "../services/fixtures.js": { parisDay: () => "2026-11-17" },
     "../services/resources.js": { useResource: () => ({}) },
     "../services/competition-artwork.js": await import("../dashboard/frontend/src/services/competition-artwork.js"),
@@ -117,17 +120,19 @@ test("a complementary league's projection has its tab, as a league's", async () 
   let projection = { competition: "l_v0000099", season: "2026/2027", teams: [{ id: "t_1", name: "York City", points: 30, played: 15, projectedPoints: 80, places: [0.4, 0.3] }] };
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => elem("section", null, children), Media: () => null, Pager: () => null,
       Segments: ({ items }) => elem("div", null, items.map(([id, text]) => elem("button", { key: id }, text))), AsyncState: () => null, Empty: () => null },
     "./KnockoutBracket.jsx": { __esModule: true, default: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./EditionHeader.jsx": editionHeaderStub(React),
     "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => React.createElement("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
     "../services/worldcup-matches.js": { useWorldCupIndex: () => ({}), withWorldCupKeys: (matches) => matches },
     "../services/national-flags.js": nationalFlags,
     "../services/trophy-art.js": trophies,
     "../services/format.js": { date: String, seasonLabel: String },
+    "../i18n/details-client.js": { ...resolveI18nStub("../i18n/details-client.js"), formatShortDate: String },
     "../services/fixtures.js": { parisDay: () => "2026-11-17" },
     "../services/resources.js": { useResource: () => ({}) },
     "../services/competition-artwork.js": await import("../dashboard/frontend/src/services/competition-artwork.js"),
@@ -146,7 +151,7 @@ test("a complementary league's projection has its tab, as a league's", async () 
   const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name in stubs) return stubs[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
   const league = { id: "open-matchday:ENG_5_national-league", name: "National League", source: "open-matchday", folder: "ENG_5_national-league", seasons: ["2026/2027"], defaultSeason: "2026/2027" };
   assert.match(renderToStaticMarkup(elem(mod.exports.default, { competition: league })), /<button>Projection<\/button>/);
   projection = null;
@@ -159,7 +164,7 @@ test("the main lists' rows show the same forecast bar before kick-off", async ()
   const stubs = {
     react: React,
     "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => elem("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: () => "/matchs/", client: { normalizedRemote: (m) => m } }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: () => "/matchs/", client: { normalizedRemote: (m) => m } }) },
     "../services/format.js": { number: String, date: String },
     "../services/national-flags.js": { nationalFlagCode: () => null, nationalTeamName: (n) => n },
     "./Icon.jsx": { __esModule: true, default: () => null },

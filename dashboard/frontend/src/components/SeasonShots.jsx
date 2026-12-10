@@ -2,39 +2,48 @@
 
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
-import { date, isNumber, number } from "../services/format.js";
+import { useFootballData } from "../hooks/FootballContext.jsx";
+import { isNumber } from "../services/format.js";
 import { shotOutcome, shotPosition, strikeQuality } from "../services/season-shots.js";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  formatLocalizedNumber,
+  formatShortIsoDate,
+  localizeShotOutcome,
+} from "../i18n/details-client.js";
 import styles from "./SeasonShots.module.css";
 
 const PITCH_LENGTH = 105;
 const PITCH_WIDTH = 68;
 const HALF_PITCH = PITCH_LENGTH / 2;
 const FILTERS = [
-  { value: "all", label: "Tous les tirs", color: styles.all },
-  { value: "But", label: "Buts", color: styles.goal },
-  { value: "Cadré sans but", label: "Cadrés sans but", color: styles.target },
-  { value: "Non cadré", label: "Non cadrés", color: styles.miss },
-  { value: "Bloqué", label: "Bloqués", color: styles.blocked },
-  { value: "Poteau", label: "Poteaux", color: styles.post },
+  { value: "all", key: "player.shots.filterAll", color: styles.all },
+  { value: "But", key: "player.shots.filterGoal", color: styles.goal },
+  { value: "Cadré sans but", key: "player.shots.filterTarget", color: styles.target },
+  { value: "Non cadré", key: "player.shots.filterMiss", color: styles.miss },
+  { value: "Bloqué", key: "player.shots.filterBlocked", color: styles.blocked },
+  { value: "Poteau", key: "player.shots.filterPost", color: styles.post },
   {
     value: "Contre son camp",
-    label: "Contre son camp",
+    key: "player.shots.filterOwn",
     color: styles.own,
     optional: true,
   },
   {
     value: "Résultat inconnu",
-    label: "Résultat inconnu",
+    key: "player.shots.filterUnknown",
     color: styles.unknown,
     optional: true,
   },
 ];
 const COLORS = new Map(FILTERS.map(({ value, color }) => [value, color]));
-const distanceLabel = (pos) =>
-  pos?.distance != null ? `${number(pos.distance, 1)}\u00a0m` : "—";
-const minuteLabel = (minute) => (isNumber(minute) ? `${number(minute)}′` : "");
+const distanceLabel = (pos, locale) =>
+  pos?.distance != null
+    ? `${formatLocalizedNumber(pos.distance, 1, locale)} m`
+    : "—";
+const minuteLabel = (minute, locale) =>
+  isNumber(minute) ? `${formatLocalizedNumber(minute, 0, locale)}′` : "";
 
 function PitchEnd() {
   return (
@@ -60,19 +69,20 @@ function ShotMap({
   halfPitch,
   select,
 }) {
+  const { td, locale } = useI18n();
   const depth = halfPitch ? HALF_PITCH : PITCH_LENGTH;
   const keyboardShot = selected?.point ? selected : placed[0];
   const selectedPoint = selected?.point;
   return (
     <figure className={styles.figure}>
       <div className={styles.pitchHeader}>
-        <span>{halfPitch ? "Demi-terrain offensif" : "Terrain complet"}</span>
+        <span>{halfPitch ? td("player.shots.halfPitch") : td("player.shots.fullPitch")}</span>
         {directionKnown ? (
           <span className={styles.direction}>
-            But attaqué <Icon name="arrow" />
+            {td("player.shots.attackedGoal")} <Icon name="arrow" />
           </span>
         ) : (
-          placed.length > 0 && <span>Sens d’attaque non renseigné</span>
+          placed.length > 0 && <span>{td("player.shots.dirUnknown")}</span>
         )}
       </div>
       <div className={styles.plot}>
@@ -80,12 +90,9 @@ function ShotMap({
           className={styles.pitch}
           viewBox={`-3 -4 ${PITCH_WIDTH + 6} ${depth + 8}`}
           role="group"
-          aria-label="Carte des tirs"
+          aria-label={td("player.stats.shotMapTitle")}
         >
-          <desc>
-            Utilisez les flèches gauche et droite pour passer d’un point à
-            l’autre au clavier.
-          </desc>
+          <desc>{td("player.shots.kbDesc")}</desc>
           <g aria-hidden="true">
             <rect className={styles.field} width={PITCH_WIDTH} height={depth} />
             <PitchEnd />
@@ -109,11 +116,12 @@ function ShotMap({
           {placed.map((entry, index) => {
             const { key, shot, outcome, pos, point } = entry;
             const label = [
-              shot.date && date(shot.date),
-              minuteLabel(shot.minute),
-              outcome,
-              pos.distance != null && `${distanceLabel(pos)} du but`,
-              isNumber(shot.xg) && `xG ${number(shot.xg, 2)}`,
+              shot.date && formatShortIsoDate(shot.date, locale),
+              minuteLabel(shot.minute, locale),
+              localizeShotOutcome(outcome, td),
+              pos.distance != null &&
+                td("player.shots.distFromGoal", { dist: distanceLabel(pos, locale) }),
+              isNumber(shot.xg) && `xG ${formatLocalizedNumber(shot.xg, 2, locale)}`,
             ]
               .filter(Boolean)
               .join(" · ");
@@ -175,27 +183,29 @@ function ShotMap({
         {!placed.length && (
           <p className={styles.plotEmpty}>
             {count
-              ? "Positions indisponibles pour ces tirs"
-              : "Aucun tir pour ce résultat"}
+              ? td("player.shots.noPositions")
+              : td("player.shots.noForOutcome")}
           </p>
         )}
       </div>
       <figcaption>
         {placed.length < count && (
           <span>
-            {number(placed.length)} tirs placés sur {number(count)}
+            {td("player.shots.placedCount", {
+              placed: formatLocalizedNumber(placed.length, 0, locale),
+              count: formatLocalizedNumber(count, 0, locale),
+            })}
           </span>
         )}
-        {placed.length > 0 && (
-          <span>Taille des points selon le xG renseigné</span>
-        )}
+        {placed.length > 0 && <span>{td("player.shots.sizeByXg")}</span>}
       </figcaption>
     </figure>
   );
 }
 
 function ShotDetail({ selected }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { td, locale } = useI18n();
   const shot = selected?.shot;
   const match =
     shot?.matchId && f.data.matches.find(({ id }) => id === shot.matchId);
@@ -204,7 +214,7 @@ function ShotDetail({ selected }) {
       ? `${match.home.name} – ${match.away.name}`
       : null;
   return (
-    <aside className={styles.inspector} aria-label="Détail du tir">
+    <aside className={styles.inspector} aria-label={td("player.shots.detailAria")}>
       {shot ? (
         <>
           <div className={styles.event}>
@@ -213,24 +223,24 @@ function ShotDetail({ selected }) {
                 className={`${styles.swatch} ${COLORS.get(selected.outcome)}`}
                 aria-hidden="true"
               />
-              <strong>{selected.outcome}</strong>
+              <strong>{localizeShotOutcome(selected.outcome, td)}</strong>
             </div>
-            {minuteLabel(shot.minute) && (
-              <span className={styles.minute}>{minuteLabel(shot.minute)}</span>
+            {minuteLabel(shot.minute, locale) && (
+              <span className={styles.minute}>{minuteLabel(shot.minute, locale)}</span>
             )}
           </div>
           <div className={styles.match}>
             {matchLabel && <strong>{matchLabel}</strong>}
-            <span>{date(shot.date)}</span>
+            <span>{formatShortIsoDate(shot.date, locale)}</span>
           </div>
           <dl className={styles.metrics}>
             <div>
-              <dt>Distance au but</dt>
-              <dd>{distanceLabel(selected.pos)}</dd>
+              <dt>{td("player.shots.distToGoal")}</dt>
+              <dd>{distanceLabel(selected.pos, locale)}</dd>
             </div>
             <div>
-              <dt>xG du tir</dt>
-              <dd>{number(shot.xg, 2)}</dd>
+              <dt>{td("player.shots.shotXg")}</dt>
+              <dd>{formatLocalizedNumber(shot.xg, 2, locale)}</dd>
             </div>
           </dl>
           {shot.matchId && (
@@ -243,14 +253,13 @@ function ShotDetail({ selected }) {
               })}
               prefetch={false}
             >
-              Voir le match <Icon name="arrow" />
+              {td("player.shots.seeMatch")} <Icon name="arrow" />
             </Link>
           )}
         </>
       ) : (
         <p className={styles.positionNote}>
-          Survolez ou touchez un point pour afficher sa distance, son xG et son
-          match.
+          {td("player.shots.hoverHint")}
         </p>
       )}
     </aside>
@@ -259,9 +268,11 @@ function ShotDetail({ selected }) {
 
 export default function SeasonShots({
   shots: sourceShots,
-  title = "Tirs de la saison",
+  title,
   legacyPitchApi = false,
 }) {
+  const { t, td, locale } = useI18n();
+  const heading = title || td("player.shots.defaultTitle");
   const shots = useMemo(
     () =>
       sourceShots.map((source, index) => {
@@ -290,10 +301,10 @@ export default function SeasonShots({
   const [selectedKey, setSelectedKey] = useState(null);
   if (!shots.length)
     return (
-      <section className={styles.shots} aria-label={title}>
-        <h3>{title}</h3>
+      <section className={styles.shots} aria-label={heading}>
+        <h3>{heading}</h3>
         <p className={styles.positionNote}>
-          Aucun tir collecté dans ce périmètre.
+          {td("player.shots.noneInScope")}
         </p>
       </section>
     );
@@ -331,35 +342,41 @@ export default function SeasonShots({
   );
 
   return (
-    <section className={styles.shots} aria-label={title}>
+    <section className={styles.shots} aria-label={heading}>
       <div className={styles.heading}>
-        <h3>{title}</h3>
-        <dl className={styles.totals} aria-label="Bilan des tirs affichés">
+        <h3>{heading}</h3>
+        <dl className={styles.totals} aria-label={td("player.shots.totalsAria")}>
           <div>
-            <dt>Tirs</dt>
-            <dd>{number(filtered.length)}</dd>
+            <dt>{t("metrics.shots")}</dt>
+            <dd>{formatLocalizedNumber(filtered.length, 0, locale)}</dd>
           </div>
           <div>
-            <dt>Buts</dt>
-            <dd>{number(goals)}</dd>
+            <dt>{t("home.goals")}</dt>
+            <dd>{formatLocalizedNumber(goals, 0, locale)}</dd>
           </div>
           <div>
-            <dt>xG cumulés</dt>
-            <dd>{number(totalXg, 2)}</dd>
+            <dt>{td("player.shots.cumulXg")}</dt>
+            <dd>{formatLocalizedNumber(totalXg, 2, locale)}</dd>
             {knownXg.length < xgEligible.length && (
               <small>
-                {knownXg.length} / {xgEligible.length} tirs renseignés
+                {td("player.shots.recordedCount", {
+                  known: knownXg.length,
+                  total: xgEligible.length,
+                })}
               </small>
             )}
           </div>
           {strike && (
-            <div title="Somme des xGOT moins les xG : ce que le placement des frappes ajoute ou retire aux occasions. Un tir non cadré ou bloqué vaut 0 après la frappe.">
-              <dt>Après la frappe</dt>
+            <div title={td("player.shots.strikeTitle")}>
+              <dt>{td("player.shots.postShot")}</dt>
               <dd>
-                {strike.value > 0 ? "+" : ""}
-                {number(strike.value, 2)}
+                {formatLocalizedNumber(strike.value, 2, locale, { signed: true })}
               </dd>
-              <small>xGOT − xG · {number(strike.onTarget)} cadrés</small>
+              <small>
+                {td("player.shots.xgotSub", {
+                  count: formatLocalizedNumber(strike.onTarget, 0, locale),
+                })}
+              </small>
             </div>
           )}
         </dl>
@@ -367,9 +384,9 @@ export default function SeasonShots({
       <div
         className={styles.filters}
         role="group"
-        aria-label="Résultat des tirs"
+        aria-label={td("player.shots.filterAria")}
       >
-        {availableFilters.map(({ value, label, color }) => (
+        {availableFilters.map(({ value, key, color }) => (
           <button
             className={styles.filter}
             key={value}
@@ -378,7 +395,7 @@ export default function SeasonShots({
             onClick={() => setFilter(value)}
           >
             <span className={`${styles.swatch} ${color}`} aria-hidden="true" />
-            <span className={styles.filterLabel}>{label}</span>
+            <span className={styles.filterLabel}>{td(key)}</span>
           </button>
         ))}
       </div>
@@ -395,9 +412,8 @@ export default function SeasonShots({
       </div>
       {hasDistance && (
         <p className={styles.note}>
-          Distance calculée jusqu’au centre du but attaqué.
-          {usesReferencePitch &&
-            " Référence de 105 × 68 m lorsque les dimensions du terrain sont inconnues."}
+          {td("player.shots.distNote")}
+          {usesReferencePitch && td("player.shots.refPitch")}
         </p>
       )}
     </section>

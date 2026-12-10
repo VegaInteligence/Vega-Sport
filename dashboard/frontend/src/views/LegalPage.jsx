@@ -1,6 +1,7 @@
 // The legal pages (/confidentialite, /conditions-utilisation, /conditions-generales-de-vente): a night banner with the title, « En bref », the
 // Sommaire and the numbered sections. The text lives in src/content/legal-*.jsx; this view only lays it out.
 // A server component: the whole page is in the server's HTML; only the Sommaire's marking runs in the browser.
+import "../legal.css";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import AccountArt from "../components/AccountArt.jsx";
@@ -11,20 +12,21 @@ import {
   missingLegalFields,
   missingSaleFields,
 } from "../content/legal-identity.js";
+import { DEFAULT_LANGUAGE } from "../i18n/config.js";
+import {
+  formatLegalDate,
+  legalChrome,
+  legalPageCopy,
+  legalSiblingTitle,
+} from "../i18n/legal-server.js";
 
-const SITE = "https://vegasport.vercel.app";
-const dateLabel = (iso) =>
-  new Intl.DateTimeFormat("fr-FR", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    timeZone: "UTC",
-  }).format(new Date(`${iso}T00:00:00Z`));
+import { SITE_URL as SITE } from "../brand-config.js";
 
 /** The page's metadata: title, description, canonical (the bare address, the one given to Google). */
-export function legalMetadata(page) {
-  const title = frenchText(page.title),
-    description = frenchText(page.description);
+export function legalMetadata(page, lang = DEFAULT_LANGUAGE) {
+  const localized = legalPageCopy(page.path, lang);
+  const title = localized ? localized.title : frenchText(page.title),
+    description = localized ? localized.description : frenchText(page.description);
   return {
     title,
     description,
@@ -38,20 +40,25 @@ export function legalMetadata(page) {
   };
 }
 
-export default function LegalPage({ page: source }) {
-  // The text as written in src/content, set in French typography (Legal.jsx).
+export default function LegalPage({ page: source, lang = DEFAULT_LANGUAGE }) {
+  const chrome = legalChrome(lang);
+  const localized = legalPageCopy(source.path, lang);
+  // The text as written in src/content, set in French typography (Legal.jsx); chrome, metadata and summary facts are localized server-side.
   const page = {
     ...source,
-    title: frenchText(source.title),
-    intro: typeset(source.intro),
+    title: localized ? localized.title : frenchText(source.title),
+    intro: localized?.intro ? localized.intro : typeset(source.intro),
     siblings: source.siblings.map((sibling) => ({
       ...sibling,
-      title: frenchText(sibling.title),
+      title:
+        lang === "fr"
+          ? frenchText(sibling.title)
+          : legalSiblingTitle(sibling.path, frenchText(sibling.title), lang),
     })),
-    facts: (source.facts || []).map((fact) => ({
+    facts: (source.facts || []).map((fact, index) => ({
       ...fact,
-      label: frenchText(fact.label),
-      value: frenchText(fact.value),
+      label: localized?.facts?.[index]?.[0] || frenchText(fact.label),
+      value: localized?.facts?.[index]?.[1] || frenchText(fact.value),
     })),
     sections: source.sections.map((section) => ({
       ...section,
@@ -74,7 +81,7 @@ export default function LegalPage({ page: source }) {
     missingLegalFields().length > 0 ||
     (source.saleFields && missingSaleFields().length > 0);
   return (
-    <LegalShell path={page.path}>
+    <LegalShell path={page.path} lang={lang}>
       <article className="legal">
         <header className="legal-hero">
           <AccountArt className="legal-art" />
@@ -86,11 +93,13 @@ export default function LegalPage({ page: source }) {
             {page.intro && <p className="legal-intro">{page.intro}</p>}
             <p className="legal-meta">
               <span>
-                Mise à jour le{" "}
-                <time dateTime={page.updated}>{dateLabel(page.updated)}</time>
+                {chrome.updatedOn}{" "}
+                <time dateTime={page.updated}>
+                  {formatLegalDate(page.updated, lang)}
+                </time>
               </span>
               {page.siblings.map((sibling) => (
-                <Link
+                <Link prefetch={false}
                   key={sibling.path}
                   className="legal-sibling"
                   href={sibling.path}
@@ -105,14 +114,14 @@ export default function LegalPage({ page: source }) {
 
         {provisional && (
           <p className="legal-provisional" data-legal-provisional="">
-            Version provisoire : les champs entre crochets restent à compléter.
+            {chrome.provisional}
           </p>
         )}
 
         {page.facts.length > 0 && (
           <section className="legal-facts" aria-labelledby="legal-facts-title">
             <h2 id="legal-facts-title" className="legal-facts-title">
-              En bref
+              {chrome.inBrief}
             </h2>
             <ul
               data-count={page.facts.length}
@@ -136,6 +145,12 @@ export default function LegalPage({ page: source }) {
               ))}
             </ul>
           </section>
+        )}
+
+        {chrome.referenceNotice && (
+          <p className="legal-provisional" data-legal-language-notice="">
+            {chrome.referenceNotice}
+          </p>
         )}
 
         <div className="legal-body">

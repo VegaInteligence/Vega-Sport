@@ -21,31 +21,103 @@ far from goal. Python and SQL read the same logit, bounded at ±30 before the si
 
 from math import exp, inf, isfinite, log
 
-MODEL_VERSION = "xg-v2"
+MODEL_VERSION = "xg-v3"
 MIN_FIT = 20000  # shots; below, no model is fitted
 REFIT_GROWTH = 1.25  # the base holds this many times the shots of the last fit: fit again
 PITCH_LENGTH, PITCH_WIDTH, GOAL_WIDTH = 105.0, 68.0, 7.32
 SITUATIONS = ("from_corner", "set_piece", "fast_break", "free_kick", "throw_in_set_piece", "individual_play")
-# The model's terms, in the order of agg.xg_models' columns.
+# Opta piecewise box-landmark calibration (0..100 Opta -> exact FIFA 105x68 meters):
+# Opta places 18-yard box at x=83.0 (16.5m), penalty spot at x=88.5 (11.0m), 6-yard box at x=94.2 (5.5m),
+# box sides at y=21.1/78.9 (13.84m/54.16m), 6-yard sides at y=36.8/63.2 (24.84m/43.16m), posts at y=45.2/54.8.
+_OPTA_X_KNOTS = ((0.0, 0.0), (5.8, 5.5), (11.5, 11.0), (17.0, 16.5), (50.0, 52.5), (83.0, 88.5), (88.5, 94.0), (94.2, 99.5), (100.0, 105.0))
+_OPTA_Y_KNOTS = ((0.0, 0.0), (21.1, 13.84), (36.8, 24.84), (45.2, 30.34), (50.0, 34.0), (54.8, 37.66), (63.2, 43.16), (78.9, 54.16), (100.0, 68.0))
+
+# Strictly PRE-SHOT Opta qualifiers allowed in xg-opta; post-shot qualifiers are explicitly blacklisted.
+PRESHOT_QUALIFIER_MAP = {
+    "214": "big_chance",
+    "15": "header",
+    "72": "left_foot",
+    "20": "right_foot",
+    "22": "regular_play",
+    "23": "fast_break",
+    "24": "set_piece",
+    "25": "from_corner",
+    "26": "free_kick",
+    "9": "penalty",
+    "108": "volley",
+    "113": "strong",
+    "29": "assisted",
+    "154": "intentional_assist",
+}
+POSTSHOT_QUALIFIER_IDS = frozenset({"82", "100", "101", "102", "103", "138", "139", "140", "141", "230", "231", "233"})
+
+
+def _piecewise(val, knots):
+    v = max(knots[0][0], min(knots[-1][0], float(val)))
+    for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+        if v <= x1:
+            t = (v - x0) / (x1 - x0) if x1 > x0 else 0.0
+            return y0 + t * (y1 - y0)
+    return knots[-1][1]
+
+
+def opta_to_meters(x, y):
+    """Map Opta 0..100 pitch coordinates to exact FIFA 105x68 meters using piecewise box landmarks."""
+    return _piecewise(x, _OPTA_X_KNOTS), _piecewise(y, _OPTA_Y_KNOTS)
+
+
+def extract_preshot_qualifiers(raw_qualifiers):
+    """Parse Opta qualifier strings (`id:val,id:val,...` or JSON/dict) keeping ONLY strictly
+    pre-shot qualifiers. Post-shot qualifiers (goalmouth 102/103, blocked 82, saved 100/101,
+    woodwork 138, etc.) are unconditionally discarded to prevent target leakage."""
+    out = {}
+    if not raw_qualifiers:
+        return out
+    if isinstance(raw_qualifiers, dict):
+        items = [(str(k), v) for k, v in raw_qualifiers.items()]
+    else:
+        items = []
+        for token in str(raw_qualifiers).replace(";", ",").split(","):
+            part = token.strip()
+            if not part:
+                continue
+            if ":" in part:
+                k, v = part.split(":", 1)
+                items.append((k.strip(), v.strip()))
+            else:
+                items.append((part, "1"))
+    for qid, val in items:
+        if qid in POSTSHOT_QUALIFIER_IDS:
+            continue
+        name = PRESHOT_QUALIFIER_MAP.get(qid)
+        if name is not None:
+            out[name] = True if str(val).lower() not in ("0", "false", "") else False
+    return out
+
+
+# The model's terms, in the order of agg.xg_models' columns (xg-v3 adds monotone log_distance).
 TERMS = ("intercept", "angle", "distance", "distance_sq", "angle_distance", "header", "other_body",
-         "from_corner", "set_piece", "fast_break", "free_kick", "throw_in", "individual_play", "header_distance")
-# The bounds of the constrained terms (the others are free). The logit's slope in the distance at
-# a fixed angle is distance + distance_sq·d/50 + angle_distance·angle/10 + header_distance/10 for a
-# header: never positive. Its slope in the angle is angle + angle_distance·d/10: never negative.
-# Both hold whatever the shot only with angle_distance at 0.
+         "from_corner", "set_piece", "fast_break", "free_kick", "throw_in", "individual_play", "header_distance", "log_distance")
+# The bounds of the constrained terms (the others are free). Monotonicity guarantees:
+# d(logit)/d(distance) = distance + distance_sq*d/50 + log_distance/(1+d) + header_distance/10 <= 0
+# d(logit)/d(angle) = angle >= 0
 CONSTRAINTS = {
     "angle": (0.0, inf),
     "distance": (-inf, 0.0),
     "distance_sq": (-inf, 0.0),
     "angle_distance": (0.0, 0.0),
     "header_distance": (-inf, 0.0),
+    "log_distance": (-inf, 0.0),
 }
 
-# A shot the model reads: taken on the pitch, with an outcome, not an own goal.
+# A shot the model reads: taken on the pitch, with an outcome, not an own goal,
+# excluding (0, 0) thin-feed missing-coordinate sentinels (PN-79 / OP-02).
 _SHOTS = """
 FROM core.shots s
 WHERE s.is_own_goal IS NOT TRUE AND s.outcome IS NOT NULL
+  AND s.period IS DISTINCT FROM 'penalties'
   AND s.x BETWEEN 0 AND {length} AND s.y BETWEEN 0 AND {width}
+  AND NOT (s.x = 0 AND s.y = 0)
 """.format(length=PITCH_LENGTH, width=PITCH_WIDTH)
 # Distance to the goal's centre and the angle the goal fills, from the shot's place.
 _GEOMETRY = """
@@ -69,7 +141,7 @@ SELECT z.season_id, z.match_id, z.shot_no,
   -- The logit bounded at ±30 before the sigmoid, as probability() bounds it.
   CASE WHEN z.penalty THEN %(penalty)s::float8 ELSE 1 / (1 + exp(-greatest(-30::float8, least(30::float8,
       %(intercept)s::float8 + %(angle)s::float8 * z.th + %(distance)s::float8 * z.d + %(distance_sq)s::float8 * z.d * z.d / 100
-    + %(angle_distance)s::float8 * z.th * z.d / 10
+    + %(angle_distance)s::float8 * z.th * z.d / 10 + %(log_distance)s::float8 * ln(1 + z.d)
     + CASE z.body WHEN 'header' THEN %(header)s::float8 + %(header_distance)s::float8 * z.d / 10 WHEN 'other' THEN %(other_body)s::float8 ELSE 0 END
     + CASE z.situation WHEN 'from_corner' THEN %(from_corner)s::float8 WHEN 'set_piece' THEN %(set_piece)s::float8
         WHEN 'fast_break' THEN %(fast_break)s::float8 WHEN 'free_kick' THEN %(free_kick)s::float8
@@ -83,10 +155,10 @@ WHERE NOT z.penalty OR %(penalty)s::float8 IS NOT NULL
 
 
 def features(situation, body, distance, angle):
-    """The model's terms for one shot, in the order of TERMS."""
+    """The model's terms for one shot, in the order of TERMS (xg-v3 includes log(1 + d))."""
     header = 1.0 if body == "header" else 0.0
     return [1.0, angle, distance, distance * distance / 100, angle * distance / 10, header, 1.0 if body == "other" else 0.0,
-            *(1.0 if situation == name else 0.0 for name in SITUATIONS), header * distance / 10]
+            *(1.0 if situation == name else 0.0 for name in SITUATIONS), header * distance / 10, log(1.0 + max(0.0, distance))]
 
 
 def _solve(matrix, vector):
@@ -342,5 +414,52 @@ def refresh(conn, season):
         else:
             conn.execute("DELETE FROM agg.shot_xg WHERE season_id = %s", (scope,))
         written = conn.execute(SCORE, params).rowcount
+        # P2-5a: Keep single-season refresh strictly season-scoped (avoid 2M-row cross-season anti-join!);
+        # prune cross-season orphans on full refreshes (`scope is None`) or via `prune_orphan_shot_xg()`.
+        if scope is None:
+            conn.execute(
+                """DELETE FROM agg.shot_xg v
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM core.shots s
+                     WHERE s.season_id = v.season_id AND s.match_id = v.match_id AND s.shot_no = v.shot_no
+                   )"""
+            )
         conn.execute("DELETE FROM agg.xg_models m WHERE NOT EXISTS (SELECT 1 FROM agg.shot_xg x WHERE x.model_id = m.id) AND m.id <> %s", (model[0],))
     return written
+
+
+def prune_orphan_shot_xg(conn, *, chunk_size: int = 200) -> int:
+    """Bounded LIMIT-chunked PK-ordered deletion of cross-season orphan `agg.shot_xg` rows (PN-80 / P2-5a / R2-P2-2b)."""
+    has_agg = bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'agg' AND has_schema_privilege(oid, 'USAGE'))"
+        ).fetchone()[0]
+    )
+    if not has_agg or not conn.execute("SELECT to_regclass('agg.shot_xg') IS NOT NULL").fetchone()[0]:
+        return 0
+    deleted = 0
+    step = max(1, int(chunk_size))
+    while True:
+        with conn.transaction():
+            res = conn.execute(
+                """WITH doomed AS (
+                     SELECT v.season_id, v.match_id, v.shot_no
+                     FROM agg.shot_xg v
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM core.shots s
+                       WHERE s.season_id = v.season_id AND s.match_id = v.match_id AND s.shot_no = v.shot_no
+                     )
+                     ORDER BY v.season_id, v.match_id, v.shot_no
+                     LIMIT %s
+                     FOR UPDATE
+                   )
+                   DELETE FROM agg.shot_xg tgt
+                   USING doomed d
+                   WHERE tgt.season_id = d.season_id AND tgt.match_id = d.match_id AND tgt.shot_no = d.shot_no""",
+                (step,),
+            )
+            cnt = int(res.rowcount or 0)
+            deleted += cnt
+            if cnt == 0:
+                break
+    return deleted

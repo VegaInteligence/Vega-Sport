@@ -1,7 +1,9 @@
 /* A player's last matches for the bubble of « Compositions » before the kick-off (FAILURE_MODES § 71): his season
  * read over every club competition, the matches he played, and four figures chosen by his line. */
 import { compactGeneration } from "./compact-reads.js";
+import { weightedMeanGrade } from "./grades.js";
 import { shortCompetition } from "./home-insights.js";
+import { activeLocale } from "../i18n/engine.js";
 
 export const RECENT_MATCHES = 5;
 // A few more than five: an appearance on the bench without minutes, and the match itself, are listed too.
@@ -77,7 +79,7 @@ async function readPages(read, params, { matchId, signal }) {
 }
 
 const fr = (value, digits = 0) =>
-  value.toLocaleString("fr-FR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  value.toLocaleString(activeLocale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const has = (value) => typeof value === "number" && Number.isFinite(value);
 
 /** The sum of a figure over the matches, or null when no match carries it. */
@@ -92,12 +94,24 @@ function total(matches, ...keys) {
   return seen ? sum : null;
 }
 
+/** Sum two paired figures over matches carrying both, or null when no match does. */
+function paired(matches, a, b) {
+  let seen = false, sumA = 0, sumB = 0;
+  for (const m of matches)
+    if (has(m[a]) && has(m[b])) {
+      seen = true;
+      sumA += m[a];
+      sumB += m[b];
+    }
+  return seen ? [sumA, sumB] : null;
+}
+
 const count = (value) => (value == null ? "–" : fr(value));
 const share = (part, whole) => (part == null || !whole ? "–" : `${fr((100 * part) / whole)} %`);
 
 function tilesOf(line, matches) {
-  const accurate = total(matches, "passesAccurate"), attempted = total(matches, "passesAttempted");
-  const passes = accurate == null || attempted == null ? "–" : share(accurate, attempted);
+  const passPair = paired(matches, "passesAccurate", "passesAttempted");
+  const passes = passPair == null ? "–" : share(passPair[0], passPair[1]);
   if (line === "G") {
     const prevented = total(matches, "goalsPrevented");
     const known = matches.filter((m) => has(m.goalsConceded));
@@ -114,10 +128,10 @@ function tilesOf(line, matches) {
     ];
   }
   if (line === "D") {
-    const won = total(matches, "duelsWon"), lost = total(matches, "duelsLost");
+    const duels = paired(matches, "duelsWon", "duelsLost");
     return [
       // A share needs both parts: an unknown half is never read as zero.
-      { label: "Duels gagnés", value: won == null || lost == null ? "–" : share(won, won + lost) },
+      { label: "Duels gagnés", value: duels == null ? "–" : share(duels[0], duels[0] + duels[1]) },
       { label: "Tacles + interc.", value: count(total(matches, "tackles", "interceptions")) },
       { label: "Dégagements", value: count(total(matches, "clearances")) },
       { label: "Passes réussies", value: passes },
@@ -133,12 +147,12 @@ function tilesOf(line, matches) {
     ];
   }
   if (line === "A") {
-    const xg = total(matches, "xg"), shots = total(matches, "shots"), onTarget = total(matches, "shotsOnTarget");
+    const xg = total(matches, "xg"), shotPair = paired(matches, "shotsOnTarget", "shots");
     return [
       { label: "Buts", value: count(total(matches, "goals")) },
       { label: "Passes d.", value: count(total(matches, "assists")) },
       { label: "xG", value: xg == null ? "–" : fr(xg, 1) },
-      { label: "Tirs cadrés", value: shots == null || onTarget == null ? "–" : `${onTarget} / ${shots}` },
+      { label: "Tirs cadrés", value: shotPair == null ? "–" : `${shotPair[0]} / ${shotPair[1]}` },
     ];
   }
   return [];
@@ -172,12 +186,11 @@ export function recentForm(body, { playerId, matchId, positionId } = {}) {
     grade: has(a.grade) && a.minutes >= GRADE_MINUTES ? a.grade : null,
   }));
   const graded = matches.filter((m) => m.grade != null);
-  const weight = graded.reduce((sum, m) => sum + m.minutes, 0);
   return {
     line,
     matches,
     minutes: matches.reduce((sum, m) => sum + m.minutes, 0),
-    grade: weight ? graded.reduce((sum, m) => sum + m.grade * m.minutes, 0) / weight : null,
+    grade: weightedMeanGrade(graded, { minMinutes: GRADE_MINUTES, weighted: true }),
     tiles: matches.length ? tilesOf(line, matches) : [],
   };
 }

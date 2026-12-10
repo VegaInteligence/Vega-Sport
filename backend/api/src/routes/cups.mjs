@@ -29,8 +29,9 @@ import { editionArtworkFields } from "../edition-artwork.mjs";
 import { scorersBy, withScorers } from "../international-goals.mjs";
 
 const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
-  YEAR = /^\d{4}(?:\/\d{4})?$/;
+  YEAR = /^(?:\d{4}(?:[/-]\d{4})?(?: +[A-Za-z][A-Za-z0-9'/ -]{0,60})?|[A-Za-z][A-Za-z0-9_' -]{0,40}\d{4}(?:[/-]\d{4})?)$/;
 const iso = (v) => (v instanceof Date ? v.toISOString() : v ?? null);
+const isoTs = (v) => (v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString());
 const pair = (a, b) => (a != null && b != null ? [a, b] : null);
 // The English round names of frontend/src/services/openligadb.js (main), by French name.
 const GERMAN_ROUND_NAMES = {
@@ -55,13 +56,6 @@ export function withForecast(match, f) {
   return f && !played ? { ...match, forecast: forecastOf(f) } : match;
 }
 
-/** The forecasts of these matches, by internal match id. */
-async function forecastsOf(read, ids) {
-  if (!ids.length) return new Map();
-  const rows = await read("SELECT match_key, home_win, draw, away_win FROM api.match_forecasts WHERE match_key = ANY($1)", [ids]);
-  return new Map(rows.map((r) => [Number(r.match_key), r]));
-}
-
 /**
  * A row's two sides by its own foreign keys (136, 144, VI-30): the public id of the team each FK names and that team's
  * crest reference (null without one); a side without an FK is left out, and `sides` when both are. Beside the CSV
@@ -74,16 +68,19 @@ function ownSides(r) {
   return Object.keys(sides).length ? { sides } : {};
 }
 
+/** Public match id for a cup row when RDS already holds collected details (GH #376 / VI-198). */
+const collectedId = (r) => (r.detail_collected && r.match_public_id ? { id: r.match_public_id } : {});
+
 /** A row of main's catalogue tables (the source's CSV line), from typed facts; a fixture with its forecast. */
 export function tableRow(r, f) {
   const row = { gw: text(r.gw), away: r.away, date: r.date ?? "", home: r.home, time: "" };
-  if (r.status !== "finished") return { ...row, ...(f && { forecast: forecastOf(f) }), ...ownSides(r) };
+  if (r.status !== "finished") return { ...row, ...(f && { forecast: forecastOf(f) }), ...ownSides(r), ...collectedId(r) };
   const sides = {};
   for (const side of ["home", "away"])
     for (const k of ["shots", "target", "fouls", "corners", "yellow", "red", "corners_1h", "corners_2h"]) sides[`${side}_${k}`] = text(r[`${side}_${k}`]);
   return {
     ...row, source: "", ft_away: text(r.away_score), ft_home: text(r.home_score), ht_away: text(r.away_score_ht), ht_home: text(r.home_score_ht),
-    ft_result: outcome(r.home_score, r.away_score), ht_result: outcome(r.home_score_ht, r.away_score_ht), goal_minutes: "", ...sides, ...ownSides(r),
+    ft_result: outcome(r.home_score, r.away_score), ht_result: outcome(r.home_score_ht, r.away_score_ht), goal_minutes: "", ...sides, ...ownSides(r), ...collectedId(r),
   };
 }
 
@@ -133,6 +130,7 @@ const openCupMatch = (m) => {
   const awarded = m.status === "awarded";
   const score = awarded ? {} : periodsOf(m);
   return {
+    ...collectedId(m),
     ...(m.round != null && { round: m.round }),
     ...(m.group_name != null && { group: m.group_name }),
     ...(m.match_number != null && { num: m.match_number }),
@@ -161,6 +159,7 @@ const openLigaMatch = (competition, season) => (m) => {
   const finished = m.status === "finished";
   const periods = finished && competition === "germany-cup" && ["2025/2026", "2026/2027"].includes(season) ? periodsOf(m) : {};
   return {
+    ...collectedId(m),
     key: `openliga:${m.key}`, date: m.date ?? "", home: m.home, away: m.away, homeId: m.home_key, awayId: m.away_key,
     ...ownSides(m),
     score: finished ? pair(m.home_score, m.away_score) : null,
@@ -175,25 +174,44 @@ const openLigaMatch = (competition, season) => (m) => {
 
 // A tournament of the other confederations (International Results): no league or group, its neutral grounds.
 const tournamentMatch = (competition) => (m) => ({
+  ...collectedId(m),
   key: `${competition}:${m.key}`, date: m.date ?? "", home: m.home, away: m.away, homeId: m.home_key, awayId: m.away_key,
   score: pair(m.home_score, m.away_score), status: "finished", neutral: m.is_neutral,
 });
 
 const nationsMatch = (m) => ({
+  ...collectedId(m),
   key: `nations:${m.key}`, date: m.date ?? "", home: m.home, away: m.away, homeId: m.home_key, awayId: m.away_key,
   score: pair(m.home_score, m.away_score), status: "finished",
   league: m.group_name?.[0] ?? null, group: m.group_name ? Number(m.group_name.slice(1)) : null, round: m.round ?? "",
 });
 
+const CUP_BODY_SQL = `SELECT e.*,
+  coalesce((SELECT json_agg(row_to_json(t) ORDER BY t.position)
+    FROM api.cup_table_rows t
+    WHERE e.format='table-v1' AND t.competition_season_id=e.competition_season_id), '[]'::json) AS table_rows,
+  coalesce((SELECT json_agg(row_to_json(m) ORDER BY m.position, m.match_id)
+    FROM api.cup_matches m
+    WHERE e.format<>'table-v1' AND m.competition_season_id=e.competition_season_id), '[]'::json) AS match_rows,
+  coalesce((SELECT json_agg(json_build_object('match_key', f.match_key, 'home_win', f.home_win, 'draw', f.draw, 'away_win', f.away_win))
+    FROM api.match_forecasts f
+    WHERE (e.format='table-v1' AND f.match_key IN (SELECT t.match_id FROM api.cup_table_rows t WHERE t.competition_season_id=e.competition_season_id AND t.status<>'finished' AND t.match_id IS NOT NULL))
+       OR (e.format<>'table-v1' AND f.match_key IN (SELECT m.match_id FROM api.cup_matches m WHERE m.competition_season_id=e.competition_season_id AND m.status<>'finished'))), '[]'::json) AS forecasts,
+  coalesce((SELECT json_agg(row_to_json(g))
+    FROM api.international_goals g
+    WHERE e.format<>'table-v1' AND e.kind='nations-results'
+      AND g.match_key IN (SELECT m.match_id FROM api.cup_matches m WHERE m.competition_season_id=e.competition_season_id)), '[]'::json) AS goals
+FROM api.cup_editions e WHERE e.competition_id=$1 AND e.season=$2`;
+
 /** The body of a cup edition (by Vega competition id and season), or null when it was never read. */
 export async function cupBody(read, competitionId, season) {
-  const [e] = await read("SELECT * FROM api.cup_editions WHERE competition_id=$1 AND season=$2", [competitionId, season]);
+  const [e] = await read(CUP_BODY_SQL, [competitionId, season]);
   if (!e) return null;
   const source = SOURCES[e.kind](e);
   const artwork = editionArtworkFields(e.edition_emblem_url);
+  const forecasts = new Map(e.forecasts.map((r) => [Number(r.match_key), r]));
   if (e.format === "table-v1") {
-    const table = await read("SELECT * FROM api.cup_table_rows WHERE competition_season_id=$1 ORDER BY position", [e.competition_season_id]);
-    const forecasts = await forecastsOf(read, table.filter((r) => r.status !== "finished" && r.match_id != null).map((r) => r.match_id));
+    const table = e.table_rows;
     const body = {
       name: e.name, season, source, ...artwork,
       results: table.filter((r) => r.status === "finished").map((r) => tableRow(r)),
@@ -201,11 +219,10 @@ export async function cupBody(read, competitionId, season) {
     };
     return { body, worker: { checkedAt: iso(e.checked_at), updatedAt: iso(e.updated_at) } };
   }
-  const rows = await read("SELECT * FROM api.cup_matches WHERE competition_season_id=$1 ORDER BY position, match_id", [e.competition_season_id]);
-  const forecasts = await forecastsOf(read, rows.filter((r) => r.status !== "finished").map((r) => r.match_id));
+  const rows = e.match_rows;
   // International Results' matches carry their scorers (§57).
   const scorers = e.kind === "nations-results" && rows.length
-    ? scorersBy(await read("SELECT * FROM api.international_goals WHERE match_key = ANY($1::integer[])", [rows.map((r) => r.match_id)]), (r) => Number(r.match_key))
+    ? scorersBy(e.goals, (r) => Number(r.match_key))
     : new Map();
   const each = (build) => (r) => withScorers(withForecast(build(r), forecasts.get(Number(r.match_id))), scorers.get(Number(r.match_id)));
   const body =
@@ -221,23 +238,26 @@ export async function cupBody(read, competitionId, season) {
 
 async function nativeSnapshot(read, competition, season) {
   const rows = await read(
-    `SELECT f.*,r.name AS round,r.playoff FROM api.fixtures f LEFT JOIN api.match_rounds r ON r.match_id=f.match_id
+    `SELECT f.*,r.name AS round,r.playoff,(SELECT p.published_at FROM api.publication p LIMIT 1) AS published_at
+     FROM api.fixtures f LEFT JOIN api.match_rounds r ON r.match_id=f.match_id
      WHERE f.league_id=$1 AND (f.season=$2 OR f.native_season=$2) ORDER BY f.day NULLS LAST,f.id`,
     [competition, season],
   );
   if (!rows.length) return null;
-  const [state] = await read("SELECT published_at FROM api.publication");
   const matches = rows.map((row) => {
     const f = fixture(row);
     return {
       id: f.id, season: f.season, date: f.date, time_utc: f.time_utc, status: f.status,
       home_team: f.home_team, away_team: f.away_team, league: { ...f.league, season: f.season },
       score_home: f.score_home, score_away: f.score_away,
+      ...(f.score_penalty_home != null && f.score_penalty_away != null
+        ? { score_penalty_home: f.score_penalty_home, score_penalty_away: f.score_penalty_away }
+        : {}),
       ...editionArtworkFields(row.edition_emblem_url),
     };
   });
   const rounds = Object.fromEntries(rows.filter((r) => r.round).map((r) => [r.id, { name: r.round, playoff: r.playoff }]));
-  const at = iso(state?.published_at);
+  const at = iso(rows[0].published_at);
   // Prefer the provider's edition label over the warehouse season label when both match.
   const selected = rows.find((row) => row.native_season === season) ?? rows[0];
   return { matches, rounds, ...editionArtworkFields(selected.edition_emblem_url), worker: { checkedAt: at, updatedAt: at } };
@@ -276,11 +296,15 @@ async function cupAnswer(read, path, params) {
       // main's catalogue of complementary competitions; the cup worker's own index is retired.
       const p = validate(params, { kind: /^(supplemental|worker)$/ });
       if (p.kind !== "supplemental") reject(404, "Donnée indisponible.");
-      const [revision] = await read("SELECT * FROM api.source_revisions WHERE source='open-matchday'");
-      const editions = await read(
-        `SELECT e.competition,e.name,e.season,e.logo_url,e.competition_id,(SELECT count(*) FILTER(WHERE t.status='finished')::int FROM api.cup_table_rows t WHERE t.competition_season_id=e.competition_season_id) results,
-           (SELECT count(*) FILTER(WHERE t.status<>'finished')::int FROM api.cup_table_rows t WHERE t.competition_season_id=e.competition_season_id) fixtures
-         FROM api.cup_editions e WHERE e.kind='open-matchday' ORDER BY e.competition,e.season`,
+      const [{ revision, editions }] = await read(
+        `SELECT
+           (SELECT row_to_json(r) FROM api.source_revisions r WHERE r.source='open-matchday' LIMIT 1) AS revision,
+           coalesce((SELECT json_agg(row_to_json(e) ORDER BY e.competition, e.season) FROM (
+             SELECT e.competition,e.name,e.season,e.logo_url,e.competition_id,
+               (SELECT count(*) FILTER(WHERE t.status='finished')::int FROM api.cup_table_rows t WHERE t.competition_season_id=e.competition_season_id) AS results,
+               (SELECT count(*) FILTER(WHERE t.status<>'finished')::int FROM api.cup_table_rows t WHERE t.competition_season_id=e.competition_season_id) AS fixtures
+             FROM api.cup_editions e WHERE e.kind='open-matchday'
+           ) e), '[]'::json) AS editions`,
       );
       if (!revision && !editions.length) reject(404, "Donnée indisponible.");
       return {
@@ -288,7 +312,7 @@ async function cupAnswer(read, path, params) {
           terms: "https://github.com/oladeeayo/open-matchday/blob/master/DISCLAIMER.md",
           usage: revision?.license ?? "informational, non-commercial use with attribution",
           source: revision?.url ?? "https://github.com/oladeeayo/open-matchday",
-          retrieved_at_utc: iso(revision?.retrieved_at),
+          retrieved_at_utc: isoTs(revision?.retrieved_at),
           source_generated_at_utc: revision?.revision ?? null,
         },
         competitions: editions.map((e) => ({
@@ -304,10 +328,20 @@ async function cupAnswer(read, path, params) {
     if (path === "/api/cup-table") {
       const p = validate(params, { competition: FOLDER, season: YEAR, kind: /^(results|fixtures)$/ });
       if (!p.competition || !p.season || !p.kind) reject(400, "Paramètre manquant.");
-      const rows = await read("SELECT * FROM api.cup_table_rows WHERE competition=$1 AND season=$2 ORDER BY position", [p.competition, p.season]);
+      const [{ rows, forecasts: forecastRows }] = await read(
+        `WITH t AS MATERIALIZED (
+           SELECT * FROM api.cup_table_rows WHERE competition=$1 AND season=$2 ORDER BY position
+         )
+         SELECT
+           coalesce((SELECT json_agg(row_to_json(t) ORDER BY t.position) FROM t), '[]'::json) AS rows,
+           coalesce((SELECT json_agg(json_build_object('match_key', f.match_key, 'home_win', f.home_win, 'draw', f.draw, 'away_win', f.away_win))
+             FROM api.match_forecasts f
+             WHERE $3::boolean AND f.match_key IN (SELECT match_id FROM t WHERE status<>'finished' AND match_id IS NOT NULL)), '[]'::json) AS forecasts`,
+        [p.competition, p.season, p.kind === "fixtures"],
+      );
       if (!rows.length) reject(404, "Donnée indisponible.");
       const kept = rows.filter((r) => (p.kind === "results") === (r.status === "finished"));
-      const forecasts = p.kind === "fixtures" ? await forecastsOf(read, kept.filter((r) => r.match_id != null).map((r) => r.match_id)) : new Map();
+      const forecasts = p.kind === "fixtures" ? new Map(forecastRows.map((r) => [Number(r.match_key), r])) : new Map();
       return kept.map((r) => tableRow(r, forecasts.get(Number(r.match_id))));
     }
     if (path === "/api/cup-snapshot") {

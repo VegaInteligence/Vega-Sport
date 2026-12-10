@@ -20,6 +20,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -42,6 +43,8 @@ function load(file, stubs) {
     (name) => {
       if (name in stubs) return stubs[name];
       if (name.endsWith(".css")) return { __esModule: true, default: classes };
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
       throw new Error(`unexpected import ${name}`);
     },
     mod, mod.exports, process,
@@ -52,7 +55,7 @@ function load(file, stubs) {
 const FormBars = load("components/FormBars.jsx", {
   react: React,
   "next/link": { __esModule: true, default: ({ href, children, prefetch, ...rest }) => e("a", { href, ...rest }, children) },
-  "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (page, { id }) => `${page}?id=${id}` }) },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, { id }) => `${page}?id=${id}` }) },
   "./UI.jsx": { Media: ({ name }) => e("img", { alt: "", "data-crest": name }) },
   "../services/grades.js": grades,
 }).default;
@@ -81,8 +84,8 @@ test("each bar is one match, linked to its page, oldest first (1)", () => {
 test("score and result read from the player's side (2)", () => {
   const html = render();
   const [, arsenal] = links(html)[1];
-  assert.equal(arsenal, "à Arsenal, défaite 1–2, 6 sept., note 48");
-  assert.equal(links(html)[0][1], "vs Brighton & Hove Albion, victoire 4–3, 30 août, note 55");
+  assert.equal(arsenal, "à Arsenal, défaite 1–2, 6 sept., note 4,8");
+  assert.equal(links(html)[0][1], "vs Brighton & Hove Albion, victoire 4–3, 30 août, note 5,5");
   assert.match(html, /data-result="D"/);
   assert.match(html, />1–2</);
   assert.doesNotMatch(html, />2–1</);
@@ -90,23 +93,23 @@ test("score and result read from the player's side (2)", () => {
 
 test("a match without details keeps its bar, named by its competition, nothing invented (3)", () => {
   const html = render();
-  assert.equal(links(html)[2][1], "Ligue Test, 12 sept., note 50");
+  assert.equal(links(html)[2][1], "Ligue Test, 12 sept., note 5,0");
   const column = html.split("/matchs/?id=m_c")[1].split("</a>")[0];
   assert.doesNotMatch(column, /data-result|–|vs |à /);
   assert.match(column, /Ligue Test/);
 });
 
-test("the figure and the colour agree: 59.5 shows 60 in the 60-and-over tone (4)", () => {
+test("the figure and the colour agree: 59.5 shows 6,0 in the 60-and-over tone (4)", () => {
   const html = render();
-  assert.match(html, /data-bar="60" fill="var\(--mq-pos-1\)"/);
-  assert.match(html, /data-bar="48" fill="var\(--mq-mid\)"/);
-  assert.match(html, />60<\/text>/);
+  assert.match(html, /data-bar="6,0" fill="var\(--mq-pos-1\)"/);
+  assert.match(html, /data-bar="4,8" fill="var\(--mq-mid\)"/);
+  assert.match(html, />6,0<\/text>/);
 });
 
-test("the average is drawn once with its rounded figure (5)", () => {
+test("the average is drawn once with its /10 figure (5)", () => {
   const html = render();
   assert.equal((html.match(/data-average=/g) || []).length, 1);
-  assert.match(html, /data-average="54"/);
+  assert.match(html, /data-average="5,4"/);
 });
 
 test("the curve joins the tops when there are two matches or more (6)", () => {

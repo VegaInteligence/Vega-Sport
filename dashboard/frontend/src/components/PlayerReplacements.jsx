@@ -5,12 +5,11 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import React, { useEffect, useId, useMemo, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import { searchIdentities } from "../services/global-search-client.js";
 import {
   AGE_FILTERS,
   AXES,
-  money,
   REPLACEMENT_SORTS,
   sortCandidates,
   usePlayerReplacements,
@@ -24,6 +23,14 @@ import {
   playerSelection,
 } from "../services/research-storage.js";
 import { Empty, Grade, Media, Skeleton } from "./UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatLocalizedNumber,
+  formatMarketAmount,
+  formatNumberCached,
+  localizeClubMetricShortLabel,
+} from "../i18n/details-client.js";
 import s from "./PlayerReplacements.module.css";
 
 export function ChipGroup({ label, value, items, onChange }) {
@@ -48,7 +55,10 @@ export function ChipGroup({ label, value, items, onChange }) {
   );
 }
 
-const subtitle = (p) => [p.position, p.team?.name].filter(Boolean).join(" · ");
+const subtitle = (p, t) =>
+  [p.position ? localizePositionBucket(p.position, t) : null, p.team?.name]
+    .filter(Boolean)
+    .join(" · ");
 
 function setReference(id) {
   const url = new URL(window.location.href);
@@ -57,6 +67,7 @@ function setReference(id) {
 }
 
 function ReferenceSearch({ season, onPick }) {
+  const { td } = useI18n();
   const [query, setQuery] = useState(""),
     [results, setResults] = useState([]),
     [active, setActive] = useState(0),
@@ -94,14 +105,14 @@ function ReferenceSearch({ season, onPick }) {
     <div className={s.search}>
       <input
         role="combobox"
-        aria-label="Joueur à remplacer"
+        aria-label={td("player.repl.searchAria")}
         aria-expanded={open && results.length > 0}
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={
           open && results[active] ? `${listId}-${active}` : undefined
         }
-        placeholder="Autre joueur…"
+        placeholder={td("player.repl.searchPlaceholder")}
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onFocus={() => setOpen(true)}
@@ -152,6 +163,7 @@ function ReferenceSearch({ season, onPick }) {
 }
 
 function Delta({ value, unit = "", better }) {
+  const { locale } = useI18n();
   if (!Number.isFinite(value)) return null;
   const tone =
     Math.abs(value) < 0.5
@@ -163,39 +175,35 @@ function Delta({ value, unit = "", better }) {
   return (
     <span className={`${s.delta} ${tone}`}>
       {sign}
-      {Math.abs(value).toLocaleString("fr-FR", { maximumFractionDigits: 1 })}
+      {formatNumberCached(Math.abs(value), locale, 0, 1)}
       {unit}
     </span>
   );
 }
 
-const COMPONENTS = [
-  ["profile", "Profil"],
-  ["role", "Rôle dans l’équipe"],
-  ["style", "Style de club"],
-  ["defense", "Travail défensif"],
-  ["effort", "Effort"],
-  ["discipline", "Discipline"],
+const COMPONENT_KEYS = [
+  "profile",
+  "role",
+  "style",
+  "defense",
+  "effort",
+  "discipline",
 ];
-const SHARES = [
-  ["touches", "Ballons touchés"],
-  ["passes", "Passes"],
-  ["finalThird", "Passes dernier tiers"],
-  ["chances", "Occasions créées"],
-  ["shots", "Tirs"],
-  ["defensive", "Actions défensives"],
+const SHARE_SPECS = [
+  ["touches", "t", "metrics.touches"],
+  ["passes", "t", "metrics.group.passes"],
+  ["finalThird", "td", "player.metricShort.passesFinalThird"],
+  ["chances", "t", "metrics.chancesCreated"],
+  ["shots", "t", "metrics.shots"],
+  ["defensive", "t", "metrics.defensiveActions"],
 ];
-const STYLE = [
+const STYLE_KEYS = [
   ["possession", "Possession"],
   ["fieldTilt", "Territoire"],
   ["directness", "Jeu direct"],
   ["ppda", "Pressing"],
   ["crosses", "Centres"],
 ];
-const fmt = (value, digits = 0, unit = "") =>
-  value == null
-    ? "—"
-    : `${Number(value).toLocaleString("fr-FR", { maximumFractionDigits: digits, minimumFractionDigits: digits })}${unit}`;
 
 /** Reference against candidate, one row per figure, bars on a common scale. */
 function Pairs({ rows, refName, candName }) {
@@ -230,6 +238,11 @@ function Pairs({ rows, refName, candName }) {
 }
 
 function ComponentDetail({ part, reference, candidate }) {
+  const { t, td, locale } = useI18n();
+  const fmt = (value, digits = 0, unit = "") =>
+    value == null
+      ? "—"
+      : formatLocalizedNumber(value, digits, locale, { unit: unit.trim() });
   const r = reference.context || {},
     c = candidate.context || {};
   const names = [reference.name, candidate.name];
@@ -237,17 +250,17 @@ function ComponentDetail({ part, reference, candidate }) {
     const max =
       Math.max(
         0.05,
-        ...SHARES.flatMap(([k]) => [r.shares?.[k] ?? 0, c.shares?.[k] ?? 0]),
+        ...SHARE_SPECS.flatMap(([k]) => [r.shares?.[k] ?? 0, c.shares?.[k] ?? 0]),
       ) * 1.15;
     return (
       <Pairs
         refName={names[0]}
         candName={names[1]}
-        rows={SHARES.map(([k, label]) => [
-          label,
+        rows={SHARE_SPECS.map(([k, ns, msgKey]) => [
+          ns === "t" ? t(msgKey) : td(msgKey),
           r.shares?.[k],
           c.shares?.[k],
-          (v) => fmt(v == null ? null : v * 100, 1, " %"),
+          (v) => fmt(v == null ? null : v * 100, 1, "%"),
           max,
         ])}
       />
@@ -258,8 +271,10 @@ function ComponentDetail({ part, reference, candidate }) {
       <Pairs
         refName={r.team?.name || names[0]}
         candName={c.team?.name || names[1]}
-        rows={STYLE.map(([k, label]) => [
-          label,
+        rows={STYLE_KEYS.map(([k, fallback]) => [
+          k === "possession"
+            ? t("home.statPossession")
+            : localizeClubMetricShortLabel(k, td, fallback),
           r.style?.[k],
           c.style?.[k],
           (v) => fmt(v),
@@ -273,13 +288,13 @@ function ComponentDetail({ part, reference, candidate }) {
         candName={names[1]}
         rows={[
           [
-            "Actions / 90",
+            td("player.repl.defActions90"),
             r.defensiveP90,
             c.defensiveP90,
             (v) => fmt(v, 1),
             Math.max(1, r.defensiveP90 ?? 0, c.defensiveP90 ?? 0) * 1.15,
           ],
-          ["Centile au poste", r.defensive, c.defensive, (v) => fmt(v)],
+          [td("player.stats.colPosPct"), r.defensive, c.defensive, (v) => fmt(v)],
         ]}
       />
     );
@@ -290,27 +305,27 @@ function ComponentDetail({ part, reference, candidate }) {
         candName={names[1]}
         rows={[
           [
-            "Distance / 90",
+            td("player.chart.distPer90"),
             r.distanceP90,
             c.distanceP90,
-            (v) => fmt(v == null ? null : v / 1000, 1, " km"),
+            (v) => fmt(v == null ? null : v / 1000, 1, "km"),
             13000,
           ],
           [
-            "Course rapide / 90",
+            td("player.repl.fastRun90"),
             r.runningP90,
             c.runningP90,
-            (v) => fmt(v, 0, " m"),
+            (v) => fmt(v, 0, "m"),
             Math.max(1, r.runningP90 ?? 0, c.runningP90 ?? 0) * 1.15,
           ],
           [
-            "Sprints / 90",
+            td("player.repl.sprints90"),
             r.sprintsP90,
             c.sprintsP90,
             (v) => fmt(v, 1),
             Math.max(1, r.sprintsP90 ?? 0, c.sprintsP90 ?? 0) * 1.15,
           ],
-          ["Centile au poste", r.effort, c.effort, (v) => fmt(v)],
+          [td("player.stats.colPosPct"), r.effort, c.effort, (v) => fmt(v)],
         ]}
       />
     );
@@ -321,20 +336,20 @@ function ComponentDetail({ part, reference, candidate }) {
         candName={names[1]}
         rows={[
           [
-            "Fautes / 90",
+            td("player.repl.fouls90"),
             r.foulsP90,
             c.foulsP90,
             (v) => fmt(v, 1),
             Math.max(1, r.foulsP90 ?? 0, c.foulsP90 ?? 0) * 1.15,
           ],
           [
-            "Cartons / 90",
+            td("player.repl.cards90"),
             r.cardPointsP90,
             c.cardPointsP90,
             (v) => fmt(v, 2),
             Math.max(0.1, r.cardPointsP90 ?? 0, c.cardPointsP90 ?? 0) * 1.15,
           ],
-          ["Note discipline", r.discipline, c.discipline, (v) => fmt(v)],
+          [td("player.repl.disciplineScore"), r.discipline, c.discipline, (v) => fmt(v)],
         ]}
       />
     );
@@ -342,8 +357,8 @@ function ComponentDetail({ part, reference, candidate }) {
     <Pairs
       refName={names[0]}
       candName={names[1]}
-      rows={AXES.map(([k, label]) => [
-        label,
+      rows={AXES.map(([k]) => [
+        td(`player.repl.axis.${k}`),
         reference.axes?.[k],
         candidate.axes?.[k],
         (v) => fmt(v),
@@ -355,6 +370,7 @@ function ComponentDetail({ part, reference, candidate }) {
 /** The five profile axes as a pentagon: the replaced player in grey, the candidate in blue.
  *  Hovering, focusing or tapping an axis reads both values; the legend hides either player. */
 function ProfileRadar({ reference, candidate }) {
+  const { td } = useI18n();
   const [active, setActive] = useState(null),
     [hidden, setHidden] = useState({ reference: false, candidate: false });
   if (!reference.axes && !candidate.axes) return null;
@@ -386,7 +402,10 @@ function ProfileRadar({ reference, candidate }) {
       <svg
         viewBox={`0 0 ${W} ${H}`}
         role="img"
-        aria-label={`Profil : ${reference.name} et ${candidate.name}`}
+        aria-label={td("player.repl.radarAria", {
+          ref: reference.name,
+          cand: candidate.name,
+        })}
       >
         {[25, 50, 75, 100].map((k) => (
           <polygon
@@ -429,7 +448,8 @@ function ProfileRadar({ reference, candidate }) {
                 );
               }),
         )}
-        {AXES.map(([key, label], i) => {
+        {AXES.map(([key], i) => {
+          const label = td(`player.repl.axis.${key}`);
           const [x, y] = at(i, 128);
           const on = active === key;
           return (
@@ -500,11 +520,14 @@ function ProfileRadar({ reference, candidate }) {
  *  comparison and it opens; pressed again, the candidate leaves it (the reference stays). */
 function CompareWithReference({ reference, candidate, season }) {
   const research = useResearch(),
-    f = useFootball();
+    f = useFootballData(),
+    flt = useFootballFilters(),
+    { t, td } = useI18n();
+  const selectionCtx = { season: f.season, focus: f.focus, filters: flt.filters };
   const entry = (p) =>
     playerSelection(
       { id: p.id, name: p.name, imageUrl: p.image_url },
-      f,
+      selectionCtx,
       season,
     );
   const ref = entry(reference),
@@ -515,7 +538,10 @@ function CompareWithReference({ reference, candidate, season }) {
       type="button"
       className="button button-secondary"
       aria-pressed={selected}
-      aria-label={`${selected ? "Retirer" : "Comparer"} ${candidate.name} et ${reference.name}`}
+      aria-label={td(
+        selected ? "player.repl.removePairAria" : "player.repl.comparePairAria",
+        { cand: candidate.name, ref: reference.name },
+      )}
       disabled={!research.ready}
       onClick={() => {
         if (selected) return research.toggleComparison(cand);
@@ -524,9 +550,7 @@ function CompareWithReference({ reference, candidate, season }) {
           (item) => key(item) !== key(ref) && key(item) !== key(cand),
         );
         if (others.length + 2 > 4)
-          return research.setMessage(
-            "La comparaison contient déjà quatre joueurs ou saisons.",
-          );
+          return research.setMessage(td("player.repl.limitReached"));
         // The replaced player first, marked, then the others and the candidate.
         research.setComparisonKind("players");
         research.update((previous) => ({
@@ -542,13 +566,14 @@ function CompareWithReference({ reference, candidate, season }) {
       data-compare-with-reference=""
     >
       <Icon name="compare" />
-      {selected ? "Dans la comparaison" : "Comparer"}
+      {selected ? td("player.repl.inCompare") : t("research.compare")}
     </button>
   );
 }
 
 function Comparison({ reference, candidate, season, inline = false }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { td, locale } = useI18n();
   const [part, setPart] = useState("role");
   const fit = candidate.fit || {
     score: candidate.similarity,
@@ -561,7 +586,7 @@ function Comparison({ reference, candidate, season, inline = false }) {
       {...(inline
         ? { "data-replacement-comparison-inline": candidate.id }
         : { "data-replacement-comparison": candidate.id })}
-      aria-label="Comparaison"
+      aria-label={td("player.tab.compare")}
     >
       <div className={s.comparisonHead}>
         <h3 className={s.comparisonTitle}>
@@ -569,14 +594,21 @@ function Comparison({ reference, candidate, season, inline = false }) {
           <span aria-hidden="true">→</span>
           <span>{candidate.name}</span>
         </h3>
-        <strong className={s.score} aria-label={`Compatibilité ${fit.score} %`}>
+        <strong
+          className={s.score}
+          aria-label={td("player.repl.fitAria", { score: fit.score })}
+        >
           {fit.score}
           <small>%</small>
         </strong>
       </div>
       <ProfileRadar reference={reference} candidate={candidate} />
-      <div className={s.components} role="group" aria-label="Compatibilité">
-        {COMPONENTS.map(([key, label]) => (
+      <div
+        className={s.components}
+        role="group"
+        aria-label={td("player.repl.sort.fit")}
+      >
+        {COMPONENT_KEYS.map((key) => (
           <button
             key={key}
             type="button"
@@ -585,7 +617,7 @@ function Comparison({ reference, candidate, season, inline = false }) {
             onClick={() => setPart(key)}
             data-fit-component={key}
           >
-            <span>{label}</span>
+            <span>{td(`player.repl.comp.${key}`)}</span>
             <i
               className={s.componentBar}
               style={{ "--w": `${fit[key] ?? 0}%` }}
@@ -603,29 +635,33 @@ function Comparison({ reference, candidate, season, inline = false }) {
       </div>
       <dl className={s.trio}>
         <div>
-          <dt>Âge</dt>
-          <dd>{candidate.age == null ? "—" : `${candidate.age} ans`}</dd>
+          <dt>{td("player.bio.age")}</dt>
+          <dd>
+            {candidate.age == null
+              ? "—"
+              : td("player.bio.ageYears", { age: candidate.age })}
+          </dd>
           {reference.age != null && candidate.age != null && (
             <Delta
               value={candidate.age - reference.age}
-              unit=" an"
+              unit={td("player.repl.yearUnit")}
               better="lower"
             />
           )}
         </div>
         <div>
-          <dt>Valeur</dt>
-          <dd>{money(candidate.value_eur)}</dd>
+          <dt>{td("player.chart.value")}</dt>
+          <dd>{formatMarketAmount(candidate.value_eur, locale, td)}</dd>
           {reference.value_eur != null && candidate.value_eur != null && (
             <Delta
               value={(candidate.value_eur - reference.value_eur) / 1e6}
-              unit=" M€"
+              unit={td("player.repl.millionUnit")}
               better="lower"
             />
           )}
         </div>
         <div>
-          <dt>Note</dt>
+          <dt>{td("player.cmp.gradeShort")}</dt>
           <dd>{candidate.grade == null ? "—" : candidate.grade}</dd>
           {reference.grade != null && candidate.grade != null && (
             <Delta value={candidate.grade - reference.grade} better="higher" />
@@ -633,11 +669,11 @@ function Comparison({ reference, candidate, season, inline = false }) {
         </div>
       </dl>
       <div className={s.actions}>
-        <Link
+        <Link prefetch={false}
           className="button"
           href={f.href("/joueurs/", { id: candidate.id, q: "" })}
         >
-          Voir la fiche
+          {td("player.repl.seeProfile")}
         </Link>
         <CompareWithReference
           reference={reference}
@@ -657,7 +693,8 @@ function Comparison({ reference, candidate, season, inline = false }) {
 }
 
 export default function PlayerReplacements({ fallback }) {
-  const f = useFootball(),
+  const f = useFootballData(),
+    { t, td, locale } = useI18n(),
     params = useSearchParams();
   const referenceId =
     params.get("replace") || fallback?.playerId || fallback?.id || null;
@@ -677,6 +714,24 @@ export default function PlayerReplacements({ fallback }) {
     setPicked(null);
   };
   const reference = data?.reference;
+  const ageItems = AGE_FILTERS.map(([id]) => [
+    id,
+    id === "all" ? td("player.repl.ageAll") : td("player.repl.ageMax", { age: id }),
+  ]);
+  const valueItems = VALUE_FILTERS.map(([id]) => [
+    id,
+    id === "all"
+      ? td("player.repl.valAll")
+      : td("player.repl.valMax", {
+          val: td("club.eurMillion", {
+            value: formatLocalizedNumber(Number(id) / 1e6, 0, locale),
+          }),
+        }),
+  ]);
+  const sortItems = REPLACEMENT_SORTS.map(([id]) => [
+    id,
+    td(`player.repl.sort.${id}`),
+  ]);
   return (
     <div className={s.root}>
       <div className={s.head}>
@@ -694,14 +749,16 @@ export default function PlayerReplacements({ fallback }) {
             />
             <h2 className={s.referenceName}>{reference.name}</h2>
             <p className={s.referenceMeta}>
-              {subtitle(reference) && <span>{subtitle(reference)}</span>}
-              {reference.age != null && <span>{reference.age} ans</span>}
+              {subtitle(reference, t) && <span>{subtitle(reference, t)}</span>}
+              {reference.age != null && (
+                <span>{td("player.bio.ageYears", { age: reference.age })}</span>
+              )}
               {reference.value_eur != null && (
-                <span>{money(reference.value_eur)}</span>
+                <span>{formatMarketAmount(reference.value_eur, locale, td)}</span>
               )}
               {reference.grade != null && (
                 <span>
-                  Note <Grade value={reference.grade} />
+                  {td("player.cmp.gradeShort")} <Grade value={reference.grade} scale={10} />
                 </span>
               )}
             </p>
@@ -713,42 +770,43 @@ export default function PlayerReplacements({ fallback }) {
       </div>
       <div className={s.chips} data-chip-row="">
         <ChipGroup
-          label="Âge"
+          label={td("player.bio.age")}
           value={age}
-          items={AGE_FILTERS}
+          items={ageItems}
           onChange={setAge}
         />
         <ChipGroup
-          label="Valeur"
+          label={td("player.chart.value")}
           value={value}
-          items={VALUE_FILTERS}
+          items={valueItems}
           onChange={setValue}
         />
         <ChipGroup
-          label="Trier"
+          label={td("player.repl.sortLabel")}
           value={sort}
-          items={REPLACEMENT_SORTS}
+          items={sortItems}
           onChange={setSort}
         />
       </div>
       {!referenceId || !read.enabled ? (
-        <Empty>Choisissez un joueur à remplacer.</Empty>
+        <Empty>{td("player.repl.choosePlayer")}</Empty>
       ) : read.error ? (
         <div role="alert" className="notice notice-warning">
-          {String(read.error)} <button onClick={read.retry}>Réessayer</button>
+          {String(read.error)}{" "}
+          <button onClick={read.retry}>{t("errors.retry")}</button>
         </div>
       ) : data === null ? (
-        <Empty>Pas assez de minutes cette saison pour ce joueur.</Empty>
+        <Empty>{td("player.repl.notEnoughMinutes")}</Empty>
       ) : !data ? (
         <Skeleton
           data-page-loading=""
           kind="table"
           lines={8}
-          label="Recherche des joueurs proches…"
+          label={td("player.repl.searching")}
         />
       ) : !rows.length ? (
         <div className={s.none}>
-          <Empty>Aucun joueur proche avec ces critères.</Empty>
+          <Empty>{td("player.repl.noMatches")}</Empty>
           {(age !== "all" || value !== "all") && (
             <button
               type="button"
@@ -758,7 +816,7 @@ export default function PlayerReplacements({ fallback }) {
                 setValue("all");
               }}
             >
-              Retirer les filtres
+              {td("player.repl.clearFilters")}
             </button>
           )}
         </div>
@@ -766,11 +824,11 @@ export default function PlayerReplacements({ fallback }) {
         <div className={s.body}>
           <div className={s.listCard}>
             <div className={s.listHead} aria-hidden="true">
-              <span>Joueur</span>
-              <span>Compatibilité</span>
-              <span className={s.ageCol}>Âge</span>
-              <span>Valeur</span>
-              <span>Note</span>
+              <span>{t("home.colPlayer")}</span>
+              <span>{td("player.repl.sort.fit")}</span>
+              <span className={s.ageCol}>{td("player.bio.age")}</span>
+              <span>{td("player.chart.value")}</span>
+              <span>{td("player.cmp.gradeShort")}</span>
             </div>
             <ul className={s.list}>
               {rows.map((row) => (
@@ -798,15 +856,22 @@ export default function PlayerReplacements({ fallback }) {
                       <span>
                         <strong>{row.name}</strong>
                         <small>
-                          {subtitle(row)}
+                          {subtitle(row, t)}
                           {row.levelGap != null && (
-                            <span className={s.tag}>Ligue plus faible</span>
+                            <span className={s.tag}>{td("player.repl.weakerLeague")}</span>
                           )}
                         </small>
                       </span>
                     </span>
                     <span className={s.similarity}>
-                      <span>{row.fit?.score ?? row.similarity} %</span>
+                      <span>
+                        {formatLocalizedNumber(
+                          row.fit?.score ?? row.similarity,
+                          0,
+                          locale,
+                          { unit: "%" },
+                        )}
+                      </span>
                       <i
                         style={{
                           "--w": `${row.fit?.score ?? row.similarity}%`,
@@ -814,11 +879,15 @@ export default function PlayerReplacements({ fallback }) {
                       />
                     </span>
                     <span className={s.ageCol}>
-                      {row.age == null ? "—" : `${row.age} ans`}
+                      {row.age == null
+                        ? "—"
+                        : td("player.bio.ageYears", { age: row.age })}
                     </span>
-                    <span className={s.value}>{money(row.value_eur)}</span>
+                    <span className={s.value}>
+                      {formatMarketAmount(row.value_eur, locale, td)}
+                    </span>
                     <span>
-                      {row.grade == null ? "—" : <Grade value={row.grade} />}
+                      {row.grade == null ? "—" : <Grade value={row.grade} scale={10} />}
                     </span>
                   </button>
                   {reference && row.id === selected?.id && (

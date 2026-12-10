@@ -1,8 +1,9 @@
 "use client";
 import React, { useState } from "react";
 import { Card } from "./UI.jsx";
-import { probabilityLines, share, useMatchWinProbability, withLive } from "../services/forecasts.js";
+import { probabilityLines, shareTriplet, useMatchWinProbability, withLive } from "../services/forecasts.js";
 import useBoxWidth from "../hooks/useBoxWidth.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 import s from "./MatchTabs.module.css";
 
 const HOME = "var(--home)";
@@ -53,14 +54,24 @@ export function spreadChips(centres, widths, lo, hi) {
  * drawn from while the base has not read the match yet. `bare`: the chart without its own card (a view
  * of the Résumé's « Le match minute par minute »). */
 export default function MatchWinProbability({ match, live: feed = null, bare = false }) {
+  const { t, td } = useI18n();
   const chart = probabilityLines(withLive(useMatchWinProbability(match?.id), feed, match));
   const [ref, width] = useBoxWidth(900);
   const [at, setAt] = useState(null);
   if (!chart) return null;
   const { lines, series, goals, reds, span, start, end, live, extra, penalties } = chart;
-  const home = match.home?.name || "Domicile",
-    away = match.away?.name || "Extérieur";
-  const shares = (point) => `${home} ${share(point.home)} · nul ${share(point.draw)} · ${away} ${share(point.away)}`;
+  const home = match.home?.name || t("filters.venue.home"),
+    away = match.away?.name || t("filters.venue.away");
+  const shares = (point) => {
+    const { home: homePct, draw: drawPct, away: awayPct } = shareTriplet(point.home, point.draw, point.away);
+    return td("match.winProbShares", {
+      home,
+      homePct,
+      drawPct,
+      away,
+      awayPct,
+    });
+  };
   const phone = width < 520;
   const height = phone ? 210 : 250;
   const m = { t: 30, r: 12, b: 26, l: 48 };
@@ -80,12 +91,12 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
   const scoreText = (point) => (point.score ? `${point.score[0]}–${point.score[1]}` : "");
   // The end of a match that went past the 90th: « a.p. » after extra time, the shoot-out's score after one.
   const pens = penalties ? `${penalties[0]}–${penalties[1]}` : "";
-  const after = penalties ? ` · t.a.b. ${pens}` : extra ? " a.p." : "";
+  const after = penalties ? ` · ${td("match.pensAbbr")} ${pens}` : extra ? ` ${td("match.aetAbbr")}` : "";
   const head = at
     ? `${Math.round(at.minute)}′${at.score ? ` · ${scoreText(at)}` : ""}`
     : live
-      ? penalties ? `Tirs au but · ${pens}` : `En cours · ${live.minute}′${end.score ? ` · ${scoreText(end)}` : ""}`
-      : `Fin${end.score ? ` · ${scoreText(end)}` : ""}${after}`;
+      ? penalties ? `${td("match.shootoutTitle")} · ${pens}` : `${td("match.inPlayMinute", { minute: live.minute })}${end.score ? ` · ${scoreText(end)}` : ""}`
+      : `${td("match.endLabel")}${end.score ? ` · ${scoreText(end)}` : ""}${after}`;
   const ticks = extra ? [0, 15, 30, 45, 60, 75, 90, 105, 120] : [0, 15, 30, 45, 60, 75, 90];
   // One row of chips above the plot, each nudged just enough not to touch the others.
   const widths = goals.map((goal) => chipWidth(goal.label));
@@ -93,7 +104,7 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
   const CHIP_TOP = 4,
     CHIP_H = 16;
   const Frame = bare ? React.Fragment : Card;
-  const frame = bare ? {} : { title: "Probabilité de victoire", className: "match-overview-wide" };
+  const frame = bare ? {} : { title: td("match.flowWinProb"), className: "match-overview-wide" };
   return (
     <Frame {...frame}>
       <figure className={`chart-figure ${s.winFigure}`}>
@@ -105,7 +116,7 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
               height={height}
               viewBox={`0 0 ${width} ${height}`}
               role="img"
-              aria-label={`Probabilités minute par minute. Au coup d’envoi : ${shares(start)}.`}
+              aria-label={td("match.winProbAria", { shares: shares(start) })}
               className={s.winChart}
               // Its measured size, over the site's « .chart-figure svg » that stretches every chart.
               style={{ width, height, maxHeight: "none" }}
@@ -139,7 +150,7 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
                 )}
                 {ticks.map((minute) => (
                   <text key={minute} x={x(minute)} y={height - 8} textAnchor="middle" className={s.winTick}>
-                    {minute === 45 ? "MT" : `${minute}′`}
+                    {minute === 45 ? td("match.htAbbr") : `${minute}′`}
                   </text>
                 ))}
                 <path data-line="draw" d={path("draw")} fill="none" stroke={DRAW} strokeWidth="2" strokeDasharray="4 3" />
@@ -165,12 +176,12 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
                 })}
                 {reds.map((red, i) => (
                   <rect key={`red-${i}`} x={x(red.minute) - 3} y={height - m.b + 4} width="6" height="9" fill={RED}>
-                    <title>{`${red.minute}′ : expulsion (${red.side === "home" ? home : away})`}</title>
+                    <title>{td("match.redCardTooltip", { minute: red.minute, team: red.side === "home" ? home : away })}</title>
                   </rect>
                 ))}
                 {extra && (
                   <text x={x(90) + 6} y={m.t + 12} className={s.winPeriod}>
-                    {phone ? "Prol." : "Prolongation"}
+                    {phone ? td("match.extraTimeShort") : td("match.extraTime")}
                   </text>
                 )}
                 {at && <line x1={x(at.minute)} x2={x(at.minute)} y1={m.t} y2={height - m.b} stroke="var(--ink-strong)" strokeWidth="1.5" />}
@@ -180,18 +191,21 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
           <div className={s.winReadout} data-readout aria-live="polite">
             <p className={s.winReadoutHead}>{head}</p>
             <dl>
-            {[
-              [home, shown.home, HOME],
-              // After the 90th of a match in extra time, level means a shoot-out.
-              [extra && shown.minute > 90 ? "Tirs au but" : "Nul", shown.draw, DRAW],
-              [away, shown.away, AWAY],
-            ].map(([name, value, color]) => (
+            {(() => {
+              const { home: homeText, draw: drawText, away: awayText } = shareTriplet(shown.home, shown.draw, shown.away);
+              return [
+                [home, shown.home, homeText, HOME],
+                // After the 90th of a match in extra time, level means a shoot-out.
+                [extra && shown.minute > 90 ? td("match.shootoutTitle") : t("filters.result.draw"), shown.draw, drawText, DRAW],
+                [away, shown.away, awayText, AWAY],
+              ];
+            })().map(([name, value, pctText, color]) => (
               <div key={name}>
                 <dt>
                   <i style={{ background: color }} />
                   {name}
                 </dt>
-                <dd>{value === 0 ? "0 %" : share(value)}</dd>
+                <dd>{value === 0 ? "0 %" : pctText}</dd>
               </div>
             ))}
             </dl>
@@ -212,8 +226,10 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
           </ol>
         )}
         <figcaption>
-          Au coup d’envoi{chart.lineups ? ", compositions prises en compte" : ""} : {shares(start)}. Le modèle connaît
-          le score, l’heure et les expulsions, pas le jeu lui-même.
+          {td("match.winProbCaption", {
+            withLineups: chart.lineups ? td("match.withLineupsClause") : "",
+            shares: shares(start),
+          })}
         </figcaption>
       </figure>
     </Frame>

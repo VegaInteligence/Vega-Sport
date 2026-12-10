@@ -2,7 +2,7 @@
 
 import Icon from "./Icon.jsx";
 import { useMemo, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";
 import SettingsPicker from "./SettingsPicker.jsx";
 import {
@@ -13,11 +13,13 @@ import {
 } from "./HomePreferences.jsx";
 import { competitionCountryLabel, competitionGroups } from "../services/competition-selector.js";
 import { competitionSearchText, normalizeCompetitionQuery } from "../services/cup-catalog.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCompetitionCountry, localizeCountry } from "../i18n/countries.js";
 
 export const EUROPE_SCOPE = "europe";
 
-function choiceLabel(competitions, value) {
-  if (value === EUROPE_SCOPE) return "Top 7 Europe + UEFA";
+function choiceLabel(competitions, value, t) {
+  if (value === EUROPE_SCOPE) return t("home.top7Europe");
   return competitions.find((competition) => competition.id === value)?.name;
 }
 
@@ -27,10 +29,12 @@ export function CompetitionsPane({
   close,
   onApply,
   single = false,
-  allLabel = "Toutes",
+  allLabel,
   europePreset = "selection",
 }) {
-  const f = useFootball();
+  const f = useFootballData();
+  const { lang, t } = useI18n();
+  const resolvedAllLabel = allLabel === undefined ? t("ui.all") : allLabel;
   const detailedCompetitions = useMemo(() => {
     const catalog = f?.allCatalog || [];
     const byId = new Map(catalog.map((item) => [item.id, item]));
@@ -43,7 +47,7 @@ export function CompetitionsPane({
   }, [competitions, f?.allCatalog]);
   const draft = useCompetitionDraft(detailedCompetitions, ids);
   const current = competitions.find((competition) => draft.selected.has(competition.id));
-  const unavailable = single && (current?.disabled || (!current && !allLabel));
+  const unavailable = single && (current?.disabled || (!current && !resolvedAllLabel));
   const {
     selected,
     setSelected,
@@ -57,15 +61,15 @@ export function CompetitionsPane({
   return (
     <>
       <div className="home-settings-tools">
-        {(allLabel || europePreset) && (
+        {(resolvedAllLabel || europePreset) && (
           <div
             className="home-settings-presets"
             role="group"
-            aria-label="Sélections de compétitions"
+            aria-label={t("ui.competitionPresetsAria")}
           >
-            {allLabel && (
+            {resolvedAllLabel && (
               <button type="button" aria-pressed={selected.size === 0} onClick={() => setSelected(new Set())}>
-                {allLabel}
+                {resolvedAllLabel}
               </button>
             )}
             {europePreset && (
@@ -74,7 +78,7 @@ export function CompetitionsPane({
                 aria-pressed={europePreset === "scope" ? selected.has(EUROPE_SCOPE) : isEurope && selected.size > 0}
                 onClick={() => setSelected(new Set(europePreset === "scope" ? [EUROPE_SCOPE] : europe))}
               >
-                Top 7 Europe + UEFA
+                {t("home.top7Europe")}
               </button>
             )}
           </div>
@@ -83,8 +87,8 @@ export function CompetitionsPane({
           <Icon name="search" />
           <input
             type="search"
-            aria-label="Rechercher une compétition"
-            placeholder="Compétition ou pays…"
+            aria-label={t("ui.searchCompetitionAria")}
+            placeholder={t("ui.searchCompetitionPlaceholder")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
@@ -93,7 +97,7 @@ export function CompetitionsPane({
       <div
         className="home-settings-tiles"
         role="group"
-        aria-label="Compétitions"
+        aria-label={t("nav.competitions")}
       >
         {visible.map((competition) => (
           <button
@@ -112,28 +116,28 @@ export function CompetitionsPane({
             <strong>{competition.name}</strong>
             {competition.detail ? <small>{competition.detail}</small> :
               (competition.country || competition.country_code || competition.countryCode || competition.id.startsWith("l_")) && (
-                <small>{competitionCountryLabel(competition)}</small>
+                <small>{localizeCompetitionCountry(competition, lang)}</small>
               )}
           </button>
         ))}
         {!visible.length && (
           <p className="home-settings-empty">
-            Aucune compétition pour cette recherche.
+            {t("ui.noCompetitionFound")}
           </p>
         )}
       </div>
       <div className="home-settings-foot">
         <span className="home-settings-count" role="status">
           {single && selected.size === 1
-            ? choiceLabel(competitions, [...selected][0])
-            : draftCount(draft)}
+            ? choiceLabel(competitions, [...selected][0], t)
+            : draftCount(draft, t)}
         </span>
         <button
           type="button"
           className="home-settings-action"
           onClick={() => close(true)}
         >
-          Annuler
+          {t("ui.cancel")}
         </button>
         <button
           type="button"
@@ -144,7 +148,7 @@ export function CompetitionsPane({
             close(true);
           }}
         >
-          Appliquer
+          {t("ui.apply")}
         </button>
       </div>
     </>
@@ -155,22 +159,23 @@ export function CompetitionPicker({
   competitions,
   value = "all",
   onChange,
-  label = "Compétition",
+  label,
   summary,
-  allLabel = "Toutes",
+  allLabel,
   topEurope = false,
   disabled = false,
   controlId,
   selectedIds,
   bare = false,
 }) {
-  const text = summary || choiceLabel(competitions, value) || "Toutes les compétitions";
+  const { t } = useI18n();
+  const text = summary || choiceLabel(competitions, value, t) || t("nav.allCompetitions");
   const initial = selectedIds?.length ? selectedIds : value === "all" ? [] : [value];
   return (
     <SettingsPicker
       pane="competitions"
       icon="filters"
-      label={label}
+      label={label ?? t("ui.competition")}
       text={text}
       disabled={disabled}
       controlId={controlId}
@@ -196,12 +201,21 @@ export function CompetitionPicker({
 }
 
 export function FollowedCompetitionsPicker({ f, trigger }) {
-  const { competitions, ids, label } = useHomeCompetitions(f);
+  const { t } = useI18n();
+  const flt = useFootballFilters();
+  const ctx = useMemo(
+    () =>
+      f?.filters
+        ? f
+        : { ...f, filters: flt?.filters, setFilters: flt?.setFilters },
+    [f, flt?.filters, flt?.setFilters],
+  );
+  const { competitions, ids, label } = useHomeCompetitions(ctx);
   return (
     <SettingsPicker
       pane="competitions"
       icon="filters"
-      label={trigger?.label || "Compétitions suivies"}
+      label={trigger?.label || t("ui.followedCompetitions")}
       text={trigger?.text || label}
       triggerClassName={trigger?.className}
     >
@@ -210,7 +224,7 @@ export function FollowedCompetitionsPicker({ f, trigger }) {
           competitions={competitions}
           ids={ids}
           close={close}
-          onApply={(draft) => applyCompetitionDraft(f, draft)}
+          onApply={(draft) => applyCompetitionDraft(ctx, draft)}
         />
       )}
     </SettingsPicker>
@@ -221,15 +235,16 @@ export function FollowedCompetitionsPicker({ f, trigger }) {
    its track (« À la une » or « Mes compétitions », then « Toutes », grouped by country as the former « Toutes les
    compétitions » page was), the search over every competition, and a tile that opens its page at once. It replaces
    the row of ten cards and the directory page. */
-export function CompetitionSwitcher({ lists, current, onPick, label = "Compétition", bare = true }) {
+export function CompetitionSwitcher({ lists, current, onPick, label, bare = true }) {
+  const { t } = useI18n();
   const all = lists[lists.length - 1];
   const chosen = all.competitions.find((competition) => competition.id === current?.id) || current;
   return (
     <SettingsPicker
       pane="competitions"
       icon="filters"
-      label={label}
-      text={chosen?.name || "Choisir"}
+      label={label ?? t("ui.competition")}
+      text={chosen?.name || t("ui.choose")}
       bare={bare}
       value={chosen?.id}
     >
@@ -248,6 +263,7 @@ export function CompetitionSwitcher({ lists, current, onPick, label = "Compétit
 }
 
 function SwitcherPane({ lists, current, onPick }) {
+  const { lang, t } = useI18n();
   const [list, setList] = useState(
     () => (lists.find((entry) => entry.competitions.some((competition) => competition.id === current?.id)) || lists[0]).key,
   );
@@ -259,7 +275,10 @@ function SwitcherPane({ lists, current, onPick }) {
   const found = search
     ? every.competitions.filter((competition) =>
         // Same search as the former directory: the other names too (Carabao Cup, Copa del Rey, Mondial), Codex on #262.
-        competitionSearchText(competition, competitionCountryLabel(competition)).includes(search),
+        competitionSearchText(
+          competition,
+          `${competitionCountryLabel(competition)} ${localizeCompetitionCountry(competition, lang)}`,
+        ).includes(search),
       )
     : null;
   const groups = !found && shown.grouped ? competitionGroups(shown.competitions) : null;
@@ -275,14 +294,14 @@ function SwitcherPane({ lists, current, onPick }) {
       {competition.id === current?.id && <Icon name="check" className="home-settings-check" />}
       <Media name={competition.name} url={competition.imageUrl} />
       <strong>{competition.name}</strong>
-      <small>{competition.detail || competitionCountryLabel(competition)}</small>
+      <small>{competition.detail || localizeCompetitionCountry(competition, lang)}</small>
     </button>
   );
   return (
     <div className="competition-switcher">
       <div className="home-settings-tools">
         {lists.length > 1 && (
-          <div className="home-settings-presets" role="group" aria-label="Listes de compétitions">
+          <div className="home-settings-presets" role="group" aria-label={t("ui.competitionListsAria")}>
             {lists.map((entry) => (
               <button
                 key={entry.key}
@@ -302,8 +321,8 @@ function SwitcherPane({ lists, current, onPick }) {
           <Icon name="search" />
           <input
             type="search"
-            aria-label="Rechercher une compétition"
-            placeholder="Compétition ou pays…"
+            aria-label={t("ui.searchCompetitionAria")}
+            placeholder={t("ui.searchCompetitionPlaceholder")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
@@ -311,20 +330,23 @@ function SwitcherPane({ lists, current, onPick }) {
       </div>
       {groups ? (
         <div className="home-settings-tiles competition-switcher-groups">
-          {groups.map((group) => (
-            <section key={group.key} className="competition-switcher-country" aria-label={group.label}>
-              <h3>{group.label}</h3>
-              <div className="competition-switcher-tiles" role="group" aria-label={group.label}>
-                {group.competitions.map(tile)}
-              </div>
-            </section>
-          ))}
+          {groups.map((group) => {
+            const label = localizeCountry(group.label, lang);
+            return (
+              <section key={group.key} className="competition-switcher-country" aria-label={label}>
+                <h3>{label}</h3>
+                <div className="competition-switcher-tiles" role="group" aria-label={label}>
+                  {group.competitions.map(tile)}
+                </div>
+              </section>
+            );
+          })}
         </div>
       ) : (
-        <div className="home-settings-tiles" role="group" aria-label="Compétitions">
+        <div className="home-settings-tiles" role="group" aria-label={t("nav.competitions")}>
           {(found || shown.competitions).map(tile)}
           {!(found || shown.competitions).length && (
-            <p className="home-settings-empty">Aucune compétition pour cette recherche.</p>
+            <p className="home-settings-empty">{t("ui.noCompetitionFound")}</p>
           )}
         </div>
       )}

@@ -157,3 +157,37 @@ test("a player's comparable-level clubs come from the pool's clubs and levels, w
   const unranked = scout.buildEuropeLevels({ ...POOL, clubs: [...POOL.clubs, { ...POOL.clubs[0], id: "t_nolevl", level: null }] });
   assert.ok(!scout.levelPeerClubs(unranked, "t_aaaaa1").ids.has("t_nolevl"));
 });
+
+test("team physical metrics compute per-match km/m averages in both club-scout and europe-pool with scarce guard", async () => {
+  const scout = loadClubScout([]);
+  const { summarizeEuropeMatches, buildEuropePoolFromSummary } = await import("../dashboard/shared/europe-pool.js");
+  const physMatch = {
+    ...MATCHES[0],
+    stats: [
+      ...MATCHES[0].stats,
+      { key: "physical_metrics_distance_covered", home: 116276, away: 108097 },
+      { key: "physical_metrics_running", home: 24904, away: 22307 },
+      { key: "physical_metrics_sprinting", home: 1731, away: 1702 },
+      { key: "physical_metrics_walking", home: 41200, away: 39800 },
+      { key: "physical_metrics_number_of_sprints", home: 96, away: 97 },
+    ],
+  };
+  const trackedMatches = [physMatch, ...MATCHES.slice(1)];
+  const full = scout.buildEuropePool({ ...POOL, matches: trackedMatches });
+  const summary = buildEuropePoolFromSummary(summarizeEuropeMatches({ ...POOL, matches: trackedMatches }));
+  const clubFull = full.clubs.find((c) => c.id === "t_aaaaa1");
+  const clubSummary = summary.clubs.find((c) => c.id === "t_aaaaa1");
+  for (const [key, expected] of [
+    ["distance", 116.276],
+    ["running", 24.904],
+    ["sprinting", 1731],
+    ["walking", 41.2],
+    ["sprints", 96],
+  ]) {
+    assert.equal(clubFull.values[key], expected, `club-scout ${key}`);
+    assert.equal(clubSummary.values[key], expected, `europe-pool ${key}`);
+    // Only 2 tracked clubs (< MIN_MEASURED = 5): scarce guard prevents fake ranks.
+    assert.equal(clubFull.ranks[key], null, `club-scout scarce rank ${key}`);
+    assert.equal(clubSummary.ranks[key], null, `europe-pool scarce rank ${key}`);
+  }
+});

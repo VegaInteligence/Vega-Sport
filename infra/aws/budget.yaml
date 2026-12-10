@@ -26,12 +26,13 @@ Parameters:
     Default: '2'
     AllowedPattern: '[0-9]+'
     Description: Raise it by one whenever a recipient changes; the budget is then created again under its new name.
-  # The estimate is $76-81 a month (infra/aws/README.md, "Cost"). At $120, 50 % arrives late
-  # in a normal month, 80 % ($96) means about $15 above the estimate, and 100 % half again
-  # the usual spend.
+  # The steady-state estimate is $90-105 a month (infra/aws/README.md, "Cost", GH #187; backfill off).
+  # At $150, 50 % ($75) arrives mid-month, 80 % ($120) flags ~$15 above ceiling, and 100 % leaves headroom
+  # for temporary burst/backfill work without false alerts. Updating MonthlyBudget alone does not require
+  # raising Revision (only recipient changes do).
   MonthlyBudget:
     Type: Number
-    Default: 120
+    Default: 150
     MinValue: 50
     MaxValue: 2000
     Description: Monthly cost budget in USD, gross of credits and refunds.

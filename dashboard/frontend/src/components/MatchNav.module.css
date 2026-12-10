@@ -115,12 +115,15 @@ a.step:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 5px;
-  width: 172px;
+  width: 224px;
   height: 100%;
   box-sizing: border-box;
-  padding: 10px 16px 11px;
+  padding: 10px 14px 11px;
   border: 0;
-  border-radius: var(--match-radius, 22px); /* § 75: the match page's rounding (match-pills.css). */
+  border-radius: var(
+    --match-radius,
+    22px
+  ); /* § 75: the match page's rounding (match-pills.css). */
   background: var(--pill-quiet);
   color: var(--ink);
   text-decoration: none;
@@ -140,20 +143,71 @@ a.step:focus-visible,
   color: var(--pill-ink);
 }
 .tileHead {
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
   color: var(--muted);
   font-size: var(--text-2xs);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
-.tile[aria-current="page"] :is(.tileHead, .score, .tileName, .kickoff) {
+.tileMeta {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draw {
+  flex: none;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  white-space: nowrap;
+}
+.tile[aria-current="page"] :is(.tileHead, .score, .tileName, .kickoff, .xg, .prob) {
   color: var(--pill-ink);
 }
-.tile[aria-current="page"] .tileHead {
-  opacity: 0.6;
+.tile[aria-current="page"] :is(.tileHead, .xg, .prob) {
+  opacity: 0.72;
+}
+.tileLive {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.tileLive[data-tone="live"] {
+  color: var(--live, light-dark(#d93025, #ff6b61));
+}
+.tileLive[data-tone="pause"] {
+  color: light-dark(var(--warning-ink, #7a5512), var(--gold, #d9b45a));
+}
+.tileLive[data-tone="stale"] {
+  color: var(--muted);
+}
+.tileLive i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tileLive[data-tone="live"] i {
+  animation: tileBeat 1.6s ease-in-out infinite;
+}
+.tile[aria-current="page"] .tileLive {
+  color: var(--pill-ink);
+}
+@keyframes tileBeat {
+  50% {
+    opacity: 0.35;
+  }
 }
 .tileSide {
   display: flex;
@@ -169,12 +223,31 @@ a.step:focus-visible,
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.xg,
+.prob {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+.prob {
+  font-weight: 500;
+}
 .score {
   flex: none;
   color: var(--ink-strong);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.tileSide .score {
+  min-width: 1ch;
+  margin-left: 2px;
+  font-size: 13.5px;
+  text-align: right;
 }
 .kickoff {
   flex: none;
@@ -569,21 +642,41 @@ button.center:active {
   .row {
     transition: none;
   }
+  .tileLive[data-tone="live"] i {
+    animation: none;
+  }
+}
+
+/* Dark-ink leagues (Ligue 1, Premier League, Champions League) invert on dark backgrounds. */
+:global(html[data-theme="dark"])
+  .center:is(
+    [data-league="l_3FJFUl"],
+    [data-league="l_4WFCIZ"],
+    [data-league="l_0bfbkO"]
+  )
+  :global(.crest)
+  img {
+  filter: brightness(0) invert(0.92);
 }
 
 /* ------------------------------------------------------------------------ phone */
 @media (max-width: 640px) {
+  .top {
+    justify-content: center;
+    gap: 0;
+    margin-bottom: 4px;
+  }
   .crumbs {
+    justify-content: center;
+    width: 100%;
     gap: 6px;
   }
   .centerSeason {
     display: none;
   }
-  .thread {
-    grid-template-columns: minmax(0, 1fr);
-    margin: 12px 0 14px;
-  }
-  .thread > .step {
+  /* Phase 3 (GH #457): keep the round picker dialog trigger, hide the 12-card matchday carousel on phones. */
+  .thread,
+  .threadLoading {
     display: none;
   }
   .tile {

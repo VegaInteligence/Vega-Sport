@@ -53,6 +53,14 @@
  */
 import { cleanResearch } from "./research-storage.js";
 import { HOME_PRIORITIES } from "./home-priority.js";
+import { normalizeLanguage } from "../i18n/config.js";
+import { cleanFantasyLinks } from "./fantasy-leagues.js";
+
+export const DEFAULT_NOTIFICATION_PREFS = Object.freeze({
+  matchReports: Object.freeze({ push: true, email: false }),
+  fantasyDeadline: Object.freeze({ push: true, email: false }),
+  newsletter: Object.freeze({ email: false }),
+});
 
 export const CONTRACT_VERSION = 1;
 /** sessionStorage keys holding a visit's memory of the preferences (usePreselect.js): forgotten at sign-out. */
@@ -88,6 +96,32 @@ function research(value) {
   }
 }
 
+/** Normalises account notification preferences, or null when not chosen. Never throws. */
+export function cleanNotificationPrefs(raw) {
+  if (!isObject(raw)) return null;
+  const mr = isObject(raw.matchReports) ? raw.matchReports : null;
+  const fd = isObject(raw.fantasyDeadline) ? raw.fantasyDeadline : null;
+  const nl = isObject(raw.newsletter) ? raw.newsletter : null;
+  const hasAny =
+    (mr && (typeof mr.push === "boolean" || typeof mr.email === "boolean")) ||
+    (fd && (typeof fd.push === "boolean" || typeof fd.email === "boolean")) ||
+    (nl && typeof nl.email === "boolean");
+  if (!hasAny) return null;
+  return {
+    matchReports: {
+      push: typeof mr?.push === "boolean" ? mr.push : DEFAULT_NOTIFICATION_PREFS.matchReports.push,
+      email: typeof mr?.email === "boolean" ? mr.email : DEFAULT_NOTIFICATION_PREFS.matchReports.email,
+    },
+    fantasyDeadline: {
+      push: typeof fd?.push === "boolean" ? fd.push : DEFAULT_NOTIFICATION_PREFS.fantasyDeadline.push,
+      email: typeof fd?.email === "boolean" ? fd.email : DEFAULT_NOTIFICATION_PREFS.fantasyDeadline.email,
+    },
+    newsletter: {
+      email: typeof nl?.email === "boolean" ? nl.email : DEFAULT_NOTIFICATION_PREFS.newsletter.email,
+    },
+  };
+}
+
 /** Any value → a version-1 contract with every key, invalid values at « not chosen ». Never throws. */
 function canonical(value) {
   const c = isObject(value) ? value : {};
@@ -103,12 +137,15 @@ function canonical(value) {
     v: CONTRACT_VERSION,
     focus: c.focus === "all" ? "all" : "europe",
     theme: THEMES.includes(c.theme) ? c.theme : null,
+    language: normalizeLanguage(c.language),
     leagues: [...new Set(list(c.leagues).filter((id) => pick(id, LEAGUE)))].slice(0, LIMITS.leagues),
     country: pick(c.country, COUNTRY),
     homePriority: PRIORITIES.includes(c.homePriority) ? c.homePriority : null,
     defaultSeason: pick(c.defaultSeason, SEASON),
     onboarded: c.onboarded === true,
     competition: pick(c.competition, COMPETITION),
+    fantasy: cleanFantasyLinks(c.fantasy),
+    notifications: cleanNotificationPrefs(c.notifications),
     lists: r.lists,
     activeList: r.activeList,
     views: r.views,
@@ -126,18 +163,21 @@ export function validateContract(value) {
 }
 
 /** The site's stores → the contract. Never throws: a damaged store gives its « not chosen » values. */
-export function toContract({ preferences, research: stored, theme, competition } = {}) {
+export function toContract({ preferences, research: stored, theme, language, competition, fantasy, notifications } = {}) {
   const p = isObject(preferences) ? preferences : {};
   const r = isObject(stored) ? stored : {};
   return canonical({
     focus: p.focus,
     theme,
+    language,
     leagues: p.favoriteLeagueIds,
     country: p.homeCountry,
     homePriority: p.homePriority,
     defaultSeason: p.defaultSeason,
     onboarded: p.onboardingComplete,
     competition,
+    fantasy,
+    notifications,
     lists: r.lists,
     activeList: r.activeList,
     views: r.views,
@@ -169,6 +209,9 @@ export function fromContract(contract) {
       settings: c.researchSettings,
     }),
     theme: c.theme,
+    ...(c.language !== null ? { language: c.language } : {}),
+    ...(c.fantasy !== null ? { fantasy: c.fantasy } : {}),
+    ...(c.notifications !== null ? { notifications: c.notifications } : {}),
     competition: c.competition,
   };
 }

@@ -13,15 +13,21 @@ import { ClubCrest, Empty, Media, Skeleton } from "./UI.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
 import PlayerRecent from "./PlayerRecent.jsx";
 import { AbsenceGlyph, AbsentRows } from "./Absences.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
+import useFantasySquads from "../hooks/useFantasySquads.js";
+import { FantasyBadges } from "./FantasyBadge.jsx";
+import useMatchPlayerStats from "../hooks/useMatchPlayerStats.js";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { useMatchGrades } from "../services/match-grades.js";
 import {
   LINEUPS_WATCH, lineupSides, lineupView, lineupsWatched, playerRows, probableImages, probableView, probableWanted,
 } from "../services/match-tabs.js";
-import { absenceDate } from "../services/team-absences.js";
+import { liveEventsToLineupEvents } from "../services/match-live.js";
 import { number } from "../services/format.js";
-import { GRADE_HIGH } from "../services/grades.js";
+import { GRADE_HIGH, matchGrade10 } from "../services/grades.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { formatShortIsoDate } from "../i18n/formatters.js";
 import s from "./MatchTabs.module.css";
 import o from "./MatchPlayerOpen.module.css";
 
@@ -34,23 +40,24 @@ const shortName = (name) => {
 };
 const gradeTone = (grade) => (grade == null ? "" : grade >= GRADE_HIGH ? s.gradeHigh : grade < 45 ? s.gradeLow : "");
 
-const STATE = {
-  official: "Composition officielle",
-  forecast: "Composition prévisionnelle",
-  probable: "Composition probable",
+const STATE_KEYS = {
+  official: "match.lineupOfficial",
+  forecast: "match.lineupForecast",
+  probable: "match.lineupProbable",
 };
-const shortDay = (iso) => absenceDate(iso, iso);
 function BasisLine({ basis }) {
+  const { td, locale } = useI18n();
   if (!basis?.lineups) return null;
-  const span = basis.from && basis.to ? ` · ${shortDay(basis.from)} – ${shortDay(basis.to)}` : "";
+  const span = basis.from && basis.to ? ` · ${formatShortIsoDate(basis.from, locale)} – ${formatShortIsoDate(basis.to, locale)}` : "";
   return (
     <p className={s.bubbleNote}>
-      D’après les {basis.lineups} derniers matchs{span}
+      {td("match.probableBasis", { count: basis.lineups, span })}
     </p>
   );
 }
 /** A side's state beside its name: official, the provider's forecast, or ours (its basis when hovered). */
 function SideState({ data, bubble }) {
+  const { td } = useI18n();
   if (!data?.state) return null;
   const hover =
     data.state === "probable" && data.basis
@@ -65,12 +72,13 @@ function SideState({ data, bubble }) {
   return (
     <span className={s.sideState} data-state={data.state} {...hover}>
       <i aria-hidden="true" />
-      {STATE[data.state]}
+      {STATE_KEYS[data.state] ? td(STATE_KEYS[data.state]) : data.state}
     </span>
   );
 }
 /** Before the kick-off: each side's crest, name, formation and state, facing each other over the pitch. */
 function SidesHead({ match, sides, bubble }) {
+  const { td } = useI18n();
   return (
     <div className={s.sidesHead}>
       {["home", "away"].map((side) => {
@@ -82,7 +90,7 @@ function SidesHead({ match, sides, bubble }) {
               <strong>{team.name}</strong>
               {sides[side]?.formation && <span className={s.sideFormation}>{sides[side].formation}</span>}
             </span>
-            {sides[side] ? <SideState data={sides[side]} bubble={bubble} /> : <span className={s.sideState} data-state="none">Non renseignée</span>}
+            {sides[side] ? <SideState data={sides[side]} bubble={bubble} /> : <span className={s.sideState} data-state="none">{td("match.notSpecifiedFem")}</span>}
           </div>
         );
       })}
@@ -113,19 +121,20 @@ function spot(p, side, standing) {
 
 /** A probable starter: how often he started in the basis, whom he replaces. */
 function ProbableNotes({ p, basis }) {
+  const { td } = useI18n();
   const starts = p.share != null && basis?.lineups ? Math.round(p.share * basis.lineups) : null;
   if (starts == null && !p.replaces) return null;
   return (
     <>
       {starts != null && (
         <p className={s.bubbleNote}>
-          Titulaire {starts} fois sur {basis.lineups}
+          {td("match.startedTimes", { starts, total: basis.lineups })}
         </p>
       )}
       {p.replaces && (
         <p className={`${s.bubbleNote} ${s.bubbleReplaces}`}>
           <AbsenceGlyph kind={p.replaces.kind || "unknown"} />
-          Remplace {p.replaces.name}
+          {td("match.replaces", { name: p.replaces.name })}
         </p>
       )}
     </>
@@ -142,34 +151,46 @@ function ProbableLine({ p, basis }) {
 }
 
 function PlayerLine({ p, row }) {
+  const { t, td, lang } = useI18n();
   const facts = [
-    p.minutes != null && `${number(p.minutes)} min`,
-    p.goals.length && `${p.goals.length} but${p.goals.length > 1 ? "s" : ""} (${p.goals.map((m) => `${m}′`).join(", ")})`,
-    row?.assists > 0 && `${row.assists} passe${row.assists > 1 ? "s" : ""} décisive${row.assists > 1 ? "s" : ""}`,
+    p.minutes != null && `${number(p.minutes)} ${lang === "ru" ? "мин" : "min"}`,
+    p.goals.length && `${t(pluralKey("common.goal", p.goals.length), { count: p.goals.length })} (${p.goals.map((m) => `${m}′`).join(", ")})`,
+    row?.assists > 0 && t(pluralKey("common.assistShort", row.assists), { count: row.assists }),
     row?.xg != null && `${number(row.xg, 2)} xG`,
-    row?.passes != null && row?.passesTotal && `${row.passes}/${row.passesTotal} passes`,
-    row?.duelsWon != null && `${row.duelsWon} duels gagnés`,
-    row?.saves != null && `${row.saves} arrêt${row.saves > 1 ? "s" : ""}`,
+    row?.passes != null && row?.passesTotal && `${row.passes}/${row.passesTotal} ${td("match.passes").toLowerCase()}`,
+    row?.duelsWon != null && td(pluralKey("match.duelsWonCount", row.duelsWon), { count: row.duelsWon }),
+    row?.saves != null && td(pluralKey("match.savesCount", row.saves), { count: row.saves }),
   ].filter(Boolean);
   return (
     <>
       <p className={s.bubbleHead}>
         {p.name}
-        {p.grade != null && <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(p.grade, 0)}</span>}
+        {p.grade != null && <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span>}
       </p>
-      <p className={s.bubbleNote}>{facts.join(" · ") || "Aucune statistique."}</p>
+      <p className={s.bubbleNote}>{facts.join(" · ") || td("match.noStat")}</p>
       {p.cards.map((c, i) => (
         <p key={i} className={s.bubbleNote}>
           <i className={`${s.cardIcon} ${c.kind === "yellow" ? s.yellow : s.red}`} /> {c.minute}′
         </p>
       ))}
-      {p.off && <p className={s.bubbleNote}>▼ Remplacé à la {p.off.minute}′{p.off.by?.name ? ` par ${p.off.by.name}` : ""}</p>}
-      {p.on && <p className={s.bubbleNote}>▲ Entré à la {p.on.minute}′{p.on.for?.name ? ` à la place de ${p.on.for.name}` : ""}</p>}
+      {p.off && (
+        <p className={s.bubbleNote}>
+          ▼ {td("match.subOffAt", { minute: p.off.minute })}
+          {p.off.by?.name ? ` ${td("match.subOffBy", { name: p.off.by.name })}` : ""}
+        </p>
+      )}
+      {p.on && (
+        <p className={s.bubbleNote}>
+          ▲ {td("match.subOnAt", { minute: p.on.minute })}
+          {p.on.for?.name ? ` ${td("match.subOnFor", { name: p.on.for.name })}` : ""}
+        </p>
+      )}
     </>
   );
 }
 
-function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
+function Marker({ p, side, standing, bubble, row, basis, onOpen, recent, fantasyBadges }) {
+  const { td } = useI18n();
   const at = spot(p, side, standing);
   // Before the kick-off: his last five matches and a link to his page (FAILURE_MODES § 71).
   const line = recent && p.id ? (
@@ -191,7 +212,12 @@ function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
       <span className={s.markerPhoto}>
         <Media name={p.name} url={p.imageUrl} className={`player-avatar ${s.markerAvatar} ${side === "home" ? s.homeRing : s.awayRing}`} />
         {p.shirt && <span className={s.markerNumber}>{p.shirt}</span>}
-        {p.grade != null && <span className={`${s.markerGrade} ${gradeTone(p.grade)}`}>{number(p.grade, 0)}</span>}
+        {fantasyBadges?.length > 0 && (
+          <span className="fantasy-marker-pill" title={fantasyBadges.map((b) => b.shortName).join(", ")}>
+            {fantasyBadges[0].badgeLabel}
+          </span>
+        )}
+        {p.grade != null && <span className={`${s.markerGrade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span>}
       </span>
       <span className={s.markerName}>
         {shortName(p.name)}
@@ -199,8 +225,8 @@ function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
       </span>
       {(p.goals.length > 0 || p.ownGoals.length > 0 || p.cards.length > 0 || p.off) && (
         <span className={s.markerTags}>
-          {p.goals.map((m) => <span key={`g${m}`} title={`But à la ${m}′`}>⚽</span>)}
-          {p.ownGoals.map((m) => <span key={`o${m}`} title={`But contre son camp à la ${m}′`} className={s.ownGoal}>⚽</span>)}
+          {p.goals.map((m) => <span key={`g${m}`} title={td("match.goalAt", { minute: m })}>⚽</span>)}
+          {p.ownGoals.map((m) => <span key={`o${m}`} title={td("match.ownGoalAt", { minute: m })} className={s.ownGoal}>⚽</span>)}
           {p.cards.map((c, i) => <i key={i} className={`${s.cardIcon} ${c.kind === "yellow" ? s.yellow : s.red}`} title={`${c.minute}′`} />)}
           {p.off && <span className={s.off}>▼ {p.off.minute}′</span>}
         </span>
@@ -220,7 +246,7 @@ function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
       className={`${s.marker} ${o.marker} ${p.probable ? s.probable : ""}`}
       style={style}
       data-marker={p.probable ? "probable" : "lineup"}
-      aria-label={`${p.name}${p.shirt ? `, n° ${p.shirt}` : ""}${p.replaces ? `, remplace ${p.replaces.name}` : ""}`}
+      aria-label={`${p.name}${p.shirt ? `, ${td("match.shirtNumber", { number: p.shirt })}` : ""}${p.replaces ? `, ${td("match.replacesLower", { name: p.replaces.name })}` : ""}`}
       onClick={(event) => {
         // Before the kick-off a click (or a tap) pins the bubble, whose link opens his page.
         if (recent) return bubble.pin(event.currentTarget, line);
@@ -258,21 +284,24 @@ function PitchLines({ standing }) {
   );
 }
 
-function BenchChips({ players, onOpen, hrefOf }) {
+function BenchChips({ players, onOpen, hrefOf, badgesForPlayer }) {
   return (
     <div className={o.chips}>
       {players.map((p) => {
         const text = `${p.shirt ? `${p.shirt} · ` : ""}${p.name}`;
+        const fBadges = badgesForPlayer?.(p.id);
         // Before the kick-off a substitute opens his page: the match has no performance yet (§ 71).
         if (p.id && hrefOf)
           return (
             <Link key={p.id} className={`${o.open} ${o.chip}`} href={hrefOf(p.id)} prefetch={false}>
               {text}
+              <FantasyBadges badges={fBadges} compact />
             </Link>
           );
         return p.id ? (
           <button type="button" key={p.id} className={`${o.open} ${o.chip}`} onClick={() => onOpen(p.id)}>
             {text}
+            <FantasyBadges badges={fBadges} compact />
           </button>
         ) : (
           <span key={p.name} className={o.chip}>
@@ -284,8 +313,9 @@ function BenchChips({ players, onOpen, hrefOf }) {
   );
 }
 
-function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
-  if (!data) return <p className={o.none}>Composition absente : {team?.name || side}</p>;
+function SideBench({ side, team, data, before, asOf, onOpen, hrefOf, badgesForPlayer }) {
+  const { td } = useI18n();
+  if (!data) return <p className={o.none}>{td("match.lineupMissing", { team: team?.name || side })}</p>;
   const head = (
     <div className={o.benchHead}>
       <Media name={team?.name} url={data.team?.image_url || team?.imageUrl} size={20} kind="club" />
@@ -296,34 +326,34 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
   // Our probable XI: its absents in place of the bench.
   if (data.state === "probable")
     return (
-      <section className={`${o.bench} ${side === "away" ? o.away : ""}`} aria-label={`Absents de ${team?.name || side}`} data-lineup-state="probable">
+      <section className={`${o.bench} ${side === "away" ? o.away : ""}`} aria-label={td("match.absentsOfAria", { team: team?.name || side })} data-lineup-state="probable">
         {head}
-        <p className={o.label}>Absents</p>
-        {data.absent.length ? <AbsentRows rows={data.absent} asOf={asOf} /> : <p className={o.none}>Aucun absent</p>}
+        <p className={o.label}>{td("match.absents")}</p>
+        {data.absent.length ? <AbsentRows rows={data.absent} asOf={asOf} /> : <p className={o.none}>{td("match.noAbsent")}</p>}
       </section>
     );
   // Before the kick-off: the substitutes, nobody has come on yet.
   if (before)
     return (
-      <section className={`${o.bench} ${side === "away" ? o.away : ""}`} aria-label={`Banc de ${team?.name || side}`} data-lineup-state={data.state}>
+      <section className={`${o.bench} ${side === "away" ? o.away : ""}`} aria-label={td("match.benchOfAria", { team: team?.name || side })} data-lineup-state={data.state}>
         {head}
         {data.coach && (
           <p className={o.coach}>
-            Entraîneur : <b>{data.coach}</b>
+            {td("match.coach")} : <b>{data.coach}</b>
           </p>
         )}
-        <p className={o.label}>Remplaçants</p>
-        {data.bench.length ? <BenchChips players={data.bench} onOpen={onOpen} hrefOf={hrefOf} /> : <p className={o.none}>Non renseignés</p>}
+        <p className={o.label}>{td("match.subs")}</p>
+        {data.bench.length ? <BenchChips players={data.bench} onOpen={onOpen} hrefOf={hrefOf} badgesForPlayer={badgesForPlayer} /> : <p className={o.none}>{td("match.notSpecifiedPlural")}</p>}
       </section>
     );
   return (
-    <section className={`${o.bench} ${side === "away" ? o.away : ""}`} aria-label={`Banc de ${team?.name || side}`}>
+    <section className={`${o.bench} ${side === "away" ? o.away : ""}`} aria-label={td("match.benchOfAria", { team: team?.name || side })}>
       {head}
       <p className={o.coach}>
-        Entraîneur : <b>{data.coach || "non renseigné"}</b>
-        {data.confirmed === false ? " · composition prévisionnelle" : ""}
+        {td("match.coach")} : <b>{data.coach || td("match.notSpecifiedMasc")}</b>
+        {data.confirmed === false ? ` · ${td("match.lineupForecast").toLowerCase()}` : ""}
       </p>
-      <p className={o.label}>Entrés en jeu</p>
+      <p className={o.label}>{td("match.enteredPlay")}</p>
       {data.entered.length ? (
         data.entered.map((p) => {
           const content = (
@@ -331,10 +361,13 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
               <span className={o.subMinute}>▲ {p.on.minute}′</span>
               <Media name={p.name} url={p.imageUrl} className={`player-avatar ${o.avatar}`} />
               <span className={o.who}>
-                <span className={o.name}>{p.name}</span>
-                <small>pour {p.on.for?.name || "—"}</small>
+                <span className={o.name}>
+                  {p.name}
+                  <FantasyBadges badges={badgesForPlayer?.(p.id)} compact />
+                </span>
+                <small>{td("match.forPlayer", { name: p.on.for?.name || "—" })}</small>
               </span>
-              {p.grade != null ? <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(p.grade, 0)}</span> : <span />}
+              {p.grade != null ? <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span> : <span />}
             </>
           );
           return p.id ? (
@@ -348,20 +381,22 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
           );
         })
       ) : (
-        <p className={o.none}>Aucun changement.</p>
+        <p className={o.none}>{td("match.noSub")}</p>
       )}
       {data.bench.length > 0 && (
         <>
-          <p className={o.label}>Restés sur le banc</p>
-          <BenchChips players={data.bench} onOpen={onOpen} />
+          <p className={o.label}>{td("match.unusedBench")}</p>
+          <BenchChips players={data.bench} onOpen={onOpen} badgesForPlayer={badgesForPlayer} />
         </>
       )}
     </section>
   );
 }
 
-export default function MatchLineups({ match, before, now }) {
-  const f = useFootball();
+export default function MatchLineups({ match, before, now, live = null }) {
+  const f = useFootballData();
+  const fantasy = useFantasySquads();
+  const { td } = useI18n();
   const lineupsSeen = useRef(null);
   // Watched until both sides are official, from 90 min before the kick-off to 30 min after it.
   const watch = lineupsWatched(match, lineupsSeen.current, now);
@@ -372,9 +407,23 @@ export default function MatchLineups({ match, before, now }) {
   // Ours only while a side lacks the provider's eleven; a 404 or a failed read leaves the other states.
   const wanted = probableWanted(before, lineups.data);
   const probable = useMatchSection(match, "lineups/probable", settled.current && wanted);
-  const events = useMatchSection(match, "events", !before);
-  const players = useMatchSection(match, "players", !before);
-  const grades = useMatchGrades(match.id, !before);
+  // PL-76 / P2-17 / P2-18: while live before core collection, synthesize lineup events from live.events
+  // instead of issuing guaranteed-404 requests to /events, /players, or /api/rankings/match; keep
+  // players/grades gated until core finishes or both events+stats have handed over, and honor an
+  // authoritative empty core events array once it resolves.
+  const readCoreEvents =
+    !before &&
+    (match.status === "finished" ||
+      live?.families?.events === "core" ||
+      (match.status !== "in_play" && (!live || live.status === "scheduled")));
+  const readCorePlayerPost =
+    !before &&
+    (match.status === "finished" ||
+      (live?.families?.events === "core" && live?.families?.stats === "core") ||
+      (match.status !== "in_play" && (!live || live.status === "scheduled")));
+  const events = useMatchSection(match, "events", readCoreEvents);
+  const players = useMatchPlayerStats(match, readCorePlayerPost);
+  const grades = useMatchGrades(match.id, readCorePlayerPost);
   const standing = useStanding();
   const bubble = useHoverBubble({ width: before ? 300 : 280, interactive: before });
   const recent = before ? { matchId: match.id, season: match.season || f.season } : null;
@@ -382,14 +431,18 @@ export default function MatchLineups({ match, before, now }) {
   const rows = useMemo(() => playerRows(players.data), [players.data]);
   const byId = useMemo(() => new Map(rows.map((r) => [r.id, r])), [rows]);
   const images = useMemo(() => probableImages(probable.data), [probable.data]);
+  const effectiveEvents = useMemo(() => {
+    if (Array.isArray(events.data?.events)) return events.data.events;
+    return !before && live ? liveEventsToLineupEvents(live) : null;
+  }, [events.data, before, live]);
   const view = useMemo(
-    () => lineupView(lineups.data, events.data?.events, rows, grades, images),
-    [lineups.data, events.data, rows, grades, images],
+    () => lineupView(lineups.data, effectiveEvents, rows, grades, images),
+    [lineups.data, effectiveEvents, rows, grades, images],
   );
   const sides = useMemo(() => lineupSides(view, probableView(probable.data)), [view, probable.data]);
   if (!settled.current || (wanted && probable.loading && !probable.data))
-    return <Skeleton label="Chargement des compositions…" lines={4} />;
-  if (!sides.home && !sides.away) return <Empty>Compositions non renseignées.</Empty>;
+    return <Skeleton label={td("match.loadingLineups")} lines={4} />;
+  if (!sides.home && !sides.away) return <Empty>{td("match.lineupsEmpty")}</Empty>;
   const open = (id) => f.setPlayer(`${match.id}:${id}`);
   const asOf = probable.data?.computedAt?.slice(0, 10) || null;
   const happened = ["home", "away"].some((side) =>
@@ -397,27 +450,30 @@ export default function MatchLineups({ match, before, now }) {
   );
   return (
     <section className={`card ${s.panel}`} data-lineups={before ? "before" : "played"}>
-      {before ? (
-        <SidesHead match={match} sides={sides} bubble={bubble} />
-      ) : (
-        <div className={s.lineupHead}>
-          <h3>
-            {match.home.name} <span className={s.muted}>{sides.home?.formation || ""}</span> · {match.away.name}{" "}
-            <span className={s.muted}>{sides.away?.formation || ""}</span>
-          </h3>
-          {happened && (
-            <div className={s.legend}>
-              <span>⚽ but</span>
-              <span>
-                <i className={`${s.cardIcon} ${s.yellow}`} /> carton
-              </span>
-              <span className={s.off}>▼ sorti</span>
-            </div>
-          )}
-        </div>
-      )}
+      {before && <SidesHead match={match} sides={sides} bubble={bubble} />}
       <div className={o.lineups}>
         <div className={o.pitchCol}>
+          {!before && (
+            <div className={s.lineupHead}>
+              <div className={s.lineupSide} data-side="home">
+                <h3>{match.home.name}</h3>
+                {sides.home?.formation && <span className={s.sideFormation}>{sides.home.formation}</span>}
+              </div>
+              {happened && (
+                <div className={s.legend}>
+                  <span>⚽ {td("match.legendGoal")}</span>
+                  <span>
+                    <i className={`${s.cardIcon} ${s.yellow}`} /> {td("match.legendCard")}
+                  </span>
+                  <span className={s.off}>▼ {td("match.legendSubOff")}</span>
+                </div>
+              )}
+              <div className={s.lineupSide} data-side="away">
+                <h3>{match.away.name}</h3>
+                {sides.away?.formation && <span className={s.sideFormation}>{sides.away.formation}</span>}
+              </div>
+            </div>
+          )}
           <div className={`${s.pitch} ${standing ? s.pitchStanding : ""}`} data-lineup-pitch="">
             <PitchLines standing={standing} />
             {["home", "away"].flatMap((side) =>
@@ -434,14 +490,15 @@ export default function MatchLineups({ match, before, now }) {
                     basis={sides[side]?.basis}
                     onOpen={open}
                     recent={recent}
+                    fantasyBadges={fantasy.badgesForPlayer(p.id)}
                   />
                 )),
             )}
           </div>
         </div>
         <div className={o.benches}>
-          <SideBench side="home" team={match.home} data={sides.home} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} />
-          <SideBench side="away" team={match.away} data={sides.away} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} />
+          <SideBench side="home" team={match.home} data={sides.home} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} badgesForPlayer={fantasy.badgesForPlayer} />
+          <SideBench side="away" team={match.away} data={sides.away} before={before} asOf={asOf} onOpen={open} hrefOf={playerHref} badgesForPlayer={fantasy.badgesForPlayer} />
         </div>
       </div>
       {bubble.bubble}

@@ -109,8 +109,40 @@ export const PLAYER_LAYOUTS = {
 };
 
 // A keeper's statistics come in their own layout (one group).
-const KEEPER_COLUMNS = ["saves", "goals_conceded", "xgot_faced", "goals_prevented", "diving_saves", "high_claims", "punches", "saves_inside_box"];
-const isKeeper = (r) => KEEPER_COLUMNS.some((c) => present(r[c]) && c !== "saves") || (present(r.saves) && present(r.goals_conceded));
+// Position code 11 (starting GK) always uses the keeper layout.
+// Position code 0 (substitute GK, occasionally sent by PitchAPI for unknown-line outfield subs)
+// uses keeper only when keeper-specific stats are present (a played GK has saves >= 0, while a
+// mis-filed outfield sub has all keeper columns null).
+// Known outfield positions use outfield unless genuine positive keeper actions occurred
+// (emergency outfield goalkeeper). Unknown positions never trigger keeper layout solely
+// from Opta's outfield team goals_conceded or 0.0 xgot_faced/goals_prevented sentinels.
+const POSITIVE_KEEPER_COLUMNS = [
+  "saves", "diving_saves", "high_claims", "punches",
+  "saves_inside_box", "sweeper_actions", "penalties_saved", "shootout_penalties_saved",
+];
+const KEEPER_PRESENCE_COLUMNS = [
+  "saves", "diving_saves", "high_claims", "punches", "saves_inside_box", "sweeper_actions",
+];
+const finiteNum = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+const hasPositiveKeeperAction = (r) =>
+  POSITIVE_KEEPER_COLUMNS.some((c) => finiteNum(r[c]) > 0)
+  || finiteNum(r.xgot_faced) > 0
+  || (present(r.goals_prevented) && Number.isFinite(Number(r.goals_prevented)) && Number(r.goals_prevented) !== 0);
+
+export const isKeeper = (r) => {
+  const pos = r.position_id;
+  if (pos === 11) return true;
+  if (pos === 0) return hasPositiveKeeperAction(r) || KEEPER_PRESENCE_COLUMNS.some((c) => present(r[c]));
+  if (present(pos)) return hasPositiveKeeperAction(r);
+  if (hasPositiveKeeperAction(r)) return true;
+  return present(r.saves) && (
+    present(r.diving_saves) || present(r.high_claims) || present(r.punches)
+    || present(r.saves_inside_box) || present(r.sweeper_actions)
+  );
+};
 
 function stat(r, [, key, type, column, total]) {
   if (column === "shot_accuracy") {
@@ -159,6 +191,12 @@ const TEAM_STATS = [
     ["long_balls_accurate", "Accurate long balls", "integerWithPercentage", "long_balls_accurate", "long_balls_pct"],
     ["opposition_half_passes", "Opposition half", ""], ["own_half_passes", "Own half", ""], ["passes", "Passes", "integer"],
     ["player_throws", "Throws", "integer", "throw_ins"], ["touches_opp_box", "Touches in opposition box", ""]]],
+  // Team physical tracking metrics (001/074): sent only for tracked competitions; omitted otherwise.
+  ["Physical", [["physical_metrics_distance_covered", "Distance covered", "distance", "distance_m"],
+    ["physical_metrics_number_of_sprints", "Number of sprints", "integer", "sprints"],
+    ["physical_metrics_running", "Running", "distance", "running_m"],
+    ["physical_metrics_sprinting", "Sprinting", "distance", "sprinting_m"],
+    ["physical_metrics_walking", "Walking", "distance", "walking_m"]]],
   // The source sends these for some competitions only (074): a match without them has no such group.
   ["Pressing", [["final_third_entries", "Final third entries", "integerWithPercentage", "final_third_entries", "final_third_entries_pct"],
     ["penalty_area_entries", "Penalty area entries", "integerWithPercentage", "penalty_area_entries", "penalty_area_entries_pct"],

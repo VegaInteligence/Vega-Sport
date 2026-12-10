@@ -6,7 +6,8 @@ Calculs dans [home-insights.js](../../../dashboard/frontend/src/services/home-in
 
 `matchdayWindow` ([home-insights.js](../../../dashboard/frontend/src/services/home-insights.js#L92)) :
 - par défaut, la **semaine du lundi au dimanche** en cours, en heure de Paris (jours calendaires, pour rester juste lors des changements d'heure) ;
-- si cette semaine n'a encore **aucun résultat** (lundi matin, trêve internationale) et que le dernier résultat date de **moins de 14 jours**, on garde la dernière semaine jouée (drapeau `latest`) ;
+- si cette semaine n'a encore **aucun résultat** (lundi matin, trêve internationale), on garde la **dernière semaine jouée** de la saison (drapeau `latest`, sans coupure à 14 jours) ;
+- en cours de semaine, tant qu'aucun match ou joueur de la semaine courante ne remplit le seuil d'affichage (`featured_curr_worth` / `potw_curr_worth`), **Le match de la semaine** et **Le joueur de la semaine** conservent chacun indépendamment le meilleur élément éligible de la semaine jouée précédente (`prev_featured` / `prev_potw`) ;
 - une saison archivée affiche sa dernière semaine jouée.
 
 Un match compte dans la semaine si son jour (Paris) est dans la fenêtre, n'est pas postérieur à aujourd'hui, et si son coup d'envoi explicite est déjà passé.
@@ -23,7 +24,7 @@ Le bandeau en haut de l'accueil (`scoreboardTicker`, [home-insights.js](../../..
 - Candidats : l'affiche (`billboard`), puis les matchs à venir des favoris (lecture personnelle), puis ceux du pays (`localMatches`) ; un seul enregistrement par match (le premier lu). Rien après la fin de `billboardWindow` (le match d'un favori dans 15 jours n'allonge pas le bandeau). Un match présent dans les résultats de la semaine garde son enregistrement de résultat (il a les xG).
 - **À venir** : coup d'envoi ≥ maintenant et le flux ne l'a pas commencé (la règle d'« À l'affiche »). **En cours** : le flux dit `in_play`, ou le coup d'envoi est passé depuis moins de 3 h et le flux dit encore « pas commencé » (la fenêtre du direct, `isLiveWindow`). Un match terminé ou au-delà de cette fenêtre qui n'est pas dans les résultats n'est pas montré.
 - Une case à venir a la boîte d'un résultat : compétition courte et heure de coup d'envoi (heure de Paris, comme « À l'affiche ») à la place de « Terminé », les deux équipes **sans aucun score** ; elle ouvre le match comme « À l'affiche ». Un match en cours affiche « En direct », lui aussi sans score (le propriétaire, 24 nov. 2026 : « il me faut les prédictions de victoire etc mais ne met pas les scores »).
-- **Pronostic d'avant-match** (`tickForecast`, home-insights.js) : au pied d'une case à venir ou en cours, à la place des xG d'un résultat, une barre en trois parties (domicile, nul, extérieur ; les couleurs de la barre de pronostic des listes de matchs, `MatchForecastBar`) et les trois pourcentages entiers, qui font 100 (plus forts restes ; à égalité, domicile puis nul puis extérieur). Source : le `forecast` de l'enregistrement (`{home, draw, away}`, celui de l'affiche et du pays, lu de `agg.match_forecasts` quel que soit l'état du match : il reste le pronostic d'avant-match pendant le match), sinon celui du match (`fixture.forecast`, donné seulement avant le coup d'envoi). La lecture des favoris n'en porte pas : un match présent seulement chez les favoris garde un pied vide (ni valeur inventée, ni repère). Nom accessible du pied : « Pronostic d’avant-match : Arsenal 67 %, nul 20 %, Borussia Dortmund 13 % ». Les listes de matchs arrondissent chaque part seule (`share`) : sur le même match, un point peut différer (Real Madrid – PSV 74/16/9 dans la liste, 75/16/9 au bandeau).
+- **Pronostic d'avant-match** (`tickForecast`, home-insights.js) : en ligne sur une case à venir ou en cours — « Nul X % » en haut devant l'heure / le direct, et les probabilités domicile / extérieur directement à droite de chaque équipe (avant un éventuel score en direct), sans barre ni pied afin que toutes les cases du bandeau (résultats, sélections, en cours, à venir) partagent exactement la même hauteur compacte sur trois lignes. Les trois pourcentages entiers font 100 (plus forts restes ; à égalité, domicile puis nul puis extérieur). Source : le `forecast` de l'enregistrement (`{home, draw, away}`, celui de l'affiche et du pays, lu de `agg.match_forecasts` quel que soit l'état du match : il reste le pronostic d'avant-match pendant le match), sinon celui du match (`fixture.forecast`, donné seulement avant le coup d'envoi). La lecture des favoris n'en porte pas : un match présent seulement chez les favoris n'affiche aucune probabilité (ni valeur inventée, ni repère). Nom accessible du lien de la case : « Pronostic d’avant-match : Arsenal 67 %, nul 20 %, Borussia Dortmund 13 % ». Les listes de matchs arrondissent chaque part seule (`share`) : sur le même match, un point peut différer (Real Madrid – PSV 74/16/9 dans la liste, 75/16/9 au bandeau).
 - **Ouverture** : sur la première case non terminée, avec jusqu'à deux cases avant elle en vue (moins si elle ne tiendrait plus, sur téléphone) ; un petit script dans le HTML du serveur, juste après le bandeau, fixe le défilement avant le premier affichage (pas de saut à l'hydratation) ; ensuite, seulement si le match d'ancrage change et que le visiteur n'a pas fait défiler le bandeau.
 - Le nom accessible devient « Résultats et matchs à venir … » ; avec les seuls résultats il reste « Résultats … ».
 
@@ -39,7 +40,7 @@ $$
 
 « Gros clubs » : nombre d'équipes du match (0, 1 ou 2) dans la liste `FEATURED_CLUB_IDS` de [home.js](../../../dashboard/frontend/src/services/home.js#L33) (29 clubs : Arsenal, PSG, Real Madrid, Bayern, Inter, Benfica, Ajax…). Les rangs viennent des tableaux de l'accueil.
 
-C'est `api.home_weight_v1` ([044_home_settings.sql](../../../backend/sql/044_home_settings.sql)). Il ordonne toujours le fil des résultats, le choc de la semaine et `highlights` ; seul « À l'affiche » lit l'importance v2 ci-dessous (VI-48).
+C'est `api.home_weight_v1` ([044_home_settings.sql](../../../backend/sql/044_home_settings.sql)). Il ordonne toujours le fil des résultats et `highlights` ; « À l'affiche » lit l'importance v2 ci-dessous (VI-48) et « Le match de la semaine » utilise sa propre formule mêlant enjeux et physionomie du match (voir [Match de la semaine](#match-de-la-semaine)).
 
 ## Importance d'un match (v2)
 
@@ -114,15 +115,55 @@ La saison lue est celle de la page (`season=2026/2027` par défaut) : pour un pa
 
 ## Match de la semaine
 
-`selectMatchOfTheWeek` (SQL : `showcase_weight`) :
+Affiché sous le titre **« Le match de la semaine »** (`home.motwKicker`), calculé à l'identique par `matchOfTheWeekScore` / `selectMatchOfTheWeek` ([home-insights.js](../../../dashboard/frontend/src/services/home-insights.js)) côté site et par `showcaseScoreSql` (`base_showcase_weight`) dans [home.mjs](../../../backend/api/src/routes/home.mjs) côté API.
+
+La formule recherche un **juste milieu entre l'enjeu (compétition, grands clubs, classement) et la physionomie du match (buts des deux côtés, volume, suspense)**, sans laisser un match fou d'une division inférieure supplanter les grandes affiches :
 
 $$
-\text{score} = 4 \times (\text{gros clubs}) + 2[\text{rang dom.} \le 4] + 2[\text{rang ext.} \le 4] + 2[\text{les deux} \le 3] + 3[\text{LdC}] + [\text{Top 5}] + [\text{tirs disponibles}]
+\text{score} = \text{enjeux} + \text{spectacle} + [\text{tirs disponibles}]
 $$
 
-Le plus haut score l'emporte ; à égalité, le match le plus récent.
+### 1. Enjeux et prestige (0 à 23 pts en championnat, jusqu'à 25 en LdC)
 
-Exemple : Arsenal (2e) – Liverpool (3e) en Premier League avec tirs : 4×2 + 2 + 2 + 2 + 0 + 1 + 1 = **16**.
+$$
+\text{enjeux} = \begin{cases}10 & \text{Ligue des champions}\\ 8 & \text{Top 5}\\ 6 & \text{Europa / Conférence}\\ 0 & \text{autre compétition}\end{cases} + 3 \times (\text{gros clubs}) + 2[\text{rang dom.} \le 4] + 2[\text{rang ext.} \le 4] + 2[\text{les deux} \le 4] + [\text{les deux} \le 2]
+$$
+
+- **Gros clubs** : 0, 1 ou 2 équipes présentes dans `FEATURED_CLUB_IDS` (`lists.clubs`).
+- **Rangs** : classements nationaux de l'accueil (`ranks`) ; le bonus d'affiche atteint +6 pour deux équipes du top 4 (ex. 3e vs 4e ou 1er vs 3e) et +7 pour un choc 1er vs 2e.
+
+### 2. Physionomie du match (−2 à +15 pts, plafonné)
+
+Pour un match terminé de score $(h, a)$, avec $g = h + a$ (total de buts), $d = |h - a|$ (écart) et $p = \min(h, a)$ (buts du perdant) :
+
+$$
+\text{spectacle} = 2 \min(p, 3) + \min(\max(g - 2, 0), 5) + \begin{cases}4 & g \ge 4 \text{ et } d \le 1\\ 2 & 2 \le g < 4 \text{ et } d \le 1\\ -2 & g = 0\\ 0 & \text{sinon}\end{cases}
+$$
+
+- **Match disputé dans les deux sens** (`2 × min(p, 3)`, max +6) : récompense les rencontres où les deux équipes marquent ; un score à sens unique (6–0, 0–9) reçoit 0 sur ce terme.
+- **Volume de buts** (`min(max(g − 2, 0), 5)`, max +5) : 0 jusqu'à 2 buts, puis +1 par but supplémentaire jusqu'à 7 buts et plus.
+- **Suspense** : +4 sur un match serré et prolifique (2–2, 3–2, 3–3, 4–3, 4–4, 5–6…), +2 sur un 1–1 ou 2–1 serré, −2 sur un 0–0.
+
+Le plus haut score l'emporte ; à égalité, le match le plus récent (puis l'identifiant public en SQL).
+
+### 3. Garde-fous d'éligibilité et repli sur la semaine précédente
+
+- **Filtre prestige + carte des tirs en live** (`isMatchWorthShowing` / `featured_curr_worth`) : dès que le périmètre inclut le Top 5 ou les coupes UEFA (`has_prestige`, cas par défaut Top 7 Europe + UEFA et « Toutes les compétitions »), un match ne peut prendre la place de Match de la semaine que s'il dispose de sa carte des tirs (`api.match_shots`) **et** appartient au Top 5, à une coupe UEFA ou implique un grand club (`FEATURED_CLUB_IDS`). Un 6–6 de 2. Bundesliga sans grand club est donc exclu d'office en live, et reste également derrière les grandes affiches en score brut (archives / repli).
+- **Repli indépendant** (`prev_featured`) : si la semaine en cours n'a pas encore de match éligible (ex. lundi matin ou premiers matchs sans tirs / hors prestige), l'accueil conserve le Match de la semaine éligible de la **semaine jouée précédente**, indépendamment du Joueur de la semaine (`potw_curr_worth` / `prev_potw`, qui demande une note Vega ≥ 70 soit $z \ge 1{,}4719$ et la même priorité Top 5 / UEFA).
+
+### Exemples (hors bonus +1 de carte des tirs)
+
+- **LDC Real Madrid (1er) 3–2 Bayern (1er)** : `10 + 6 + 7 + (4 + 3 + 4)` = **34**
+- **LaLiga Atlético (3e) 5–6 Real Betis (4e)** : `8 + 3 + 6 + (6 + 5 + 4)` = **32**
+- **PL Arsenal (1er) 2–2 Liverpool (2e)** : `8 + 6 + 7 + (4 + 2 + 4)` = **31**
+- **Serie A Frosinone (6e) 4–4 Inter (3e)** : `8 + 3 + 2 + (6 + 5 + 4)` = **28**
+- **LaLiga FC Barcelone (1er) 2–1 Atlético (3e)** : `8 + 6 + 6 + (2 + 1 + 2)` = **25**
+- **Ligue 1 Rennes 4–3 Brest** (milieu de tableau) : `8 + 0 + 0 + (6 + 5 + 4)` = **23**
+- **LDC Real Madrid (1er) 1–0 Bayern (1er)** : `10 + 6 + 7 + 0` = **23**
+- **2. Bundesliga 1er 6–6 2e** *(inéligible en live sur périmètre prestige)* : `0 + 0 + 7 + (6 + 5 + 4)` = **22**
+- **PL Arsenal (1er) 0–0 Liverpool (2e)** : `8 + 6 + 7 − 2` = **19**
+- **LaLiga FC Barcelone (1er) 6–0 Celta (15e)** : `8 + 3 + 2 + (0 + 4 + 0)` = **17**
+- **2. Bundesliga milieu de tableau 6–6** *(inéligible en live sur périmètre prestige)* : `0 + 0 + 0 + (6 + 5 + 4)` = **15**
 
 ## Autres encarts de la semaine
 

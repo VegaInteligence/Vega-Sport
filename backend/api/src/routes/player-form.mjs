@@ -37,7 +37,7 @@ function identity(r) {
 // The statements' relations (FAILURE_MODES_OPTIMISATIONS.md GH137A); the body ({ data }) and former tag unchanged.
 export const FORM_SPEC = { family: "player-form", data: true, ttl: 300, maxBytes: 512 * 1024,
   reads: ["api.season_keys", "api.edition_keys", "api.team_finished_matches", "api.player_identities", "api.player_season_roles",
-    "api.team_identities", "api.player_form_grades", "api.player_form_minutes"] };
+    "api.team_identities", "api.player_form_grades", "api.player_form_minutes", "api.player_returns"] };
 
 export function createPlayerFormRoute(read, { versioned = createDataVersions(read) } = {}) {
   return async (req, path, params) => (path === "/api/player-form" ? versioned(req, params, FORM_SPEC, (guarded) => form(guarded, params)) : undefined);
@@ -73,22 +73,28 @@ async function form(read, params) {
         `WITH a AS (SELECT ${asOf} AS d),
               g AS (SELECT f.player_key, f.team_key, f.minutes, f.z, f.match_date, f.kickoff_at, f.match_key
                     FROM api.player_form_grades f, a
-                    WHERE ${inScope("f")} AND f.minutes >= 20 AND f.match_date >= a.d - ${bind(FORM_SPAN_DAYS)}::int),
+                    WHERE ${inScope("f")} AND f.minutes >= 20 AND f.match_date >= a.d - ${bind(FORM_SPAN_DAYS)}::int
+                      AND f.team_is_national IS NOT TRUE),
               r AS (SELECT g.*, row_number() OVER (PARTITION BY player_key ORDER BY match_date DESC, kickoff_at DESC NULLS LAST, match_key DESC) AS n FROM g),
               w AS MATERIALIZED (
-                SELECT player_key, count(*) AS c, max(match_date) AS last_date,
+                SELECT player_key, count(*) AS c, count(DISTINCT team_key) AS clubs_count, max(match_date) AS last_date,
                   sum(z * minutes) FILTER (WHERE n <= 5) / nullif(sum(minutes) FILTER (WHERE n <= 5), 0) AS z_last,
                   sum(z * minutes) FILTER (WHERE n > 5) / nullif(sum(minutes) FILTER (WHERE n > 5), 0) AS z_before,
                   sum(minutes) FILTER (WHERE n <= 5) AS m_last, sum(minutes) FILTER (WHERE n > 5) AS m_before,
                   array_agg(z ORDER BY n DESC) AS zs, (array_agg(team_key ORDER BY n))[1] AS team_key
                 FROM r WHERE n <= 10 GROUP BY player_key),
               e AS MATERIALIZED (
-                SELECT w.*, 100 / (1 + power(10, -z_last / 4)) - 100 / (1 + power(10, -z_before / 4)) AS delta
-                FROM w, a WHERE c = 10 AND m_last >= ${bind(FORM_WINDOW_MINUTES)} AND m_before >= ${bind(FORM_WINDOW_MINUTES)} AND last_date >= a.d - ${bind(FORM_RECENT_DAYS)}::int),
-              pick AS ((SELECT 'up' AS list, e.* FROM e WHERE delta > 0 ORDER BY delta DESC, player_key LIMIT ${bind(limit)})
-                       UNION ALL (SELECT 'down', e.* FROM e WHERE delta < 0 ORDER BY delta ASC, player_key LIMIT ${bind(limit)}))
-         SELECT pick.list, pick.z_last, pick.z_before, pick.zs, (SELECT d FROM a)::text AS as_of, ${card("pick")}
-         ORDER BY pick.list, CASE WHEN pick.list = 'up' THEN -pick.delta ELSE pick.delta END, pick.player_key`,
+                SELECT w.*, (z_last - z_before) AS z_delta,
+                  100 / (1 + power(10, -z_last / 4)) - 100 / (1 + power(10, -z_before / 4)) AS delta,
+                  EXISTS (SELECT 1 FROM api.player_returns pr WHERE pr.player_key = w.player_key AND pr.absence_source = 'injury') AS injury_return
+                FROM w, a
+                WHERE c = 10 AND clubs_count = 1
+                  AND m_last >= ${bind(FORM_WINDOW_MINUTES)} AND m_before >= ${bind(FORM_WINDOW_MINUTES)}
+                  AND last_date >= a.d - ${bind(FORM_RECENT_DAYS)}::int),
+              pick AS ((SELECT 'up' AS list, e.* FROM e WHERE z_delta > 0 ORDER BY z_delta DESC, player_key LIMIT ${bind(limit)})
+                       UNION ALL (SELECT 'down', e.* FROM e WHERE z_delta < 0 ORDER BY z_delta ASC, player_key LIMIT ${bind(limit)}))
+         SELECT pick.list, pick.z_last, pick.z_before, pick.z_delta, pick.injury_return, pick.zs, (SELECT d FROM a)::text AS as_of, ${card("pick")}
+         ORDER BY pick.list, CASE WHEN pick.list = 'up' THEN -pick.z_delta ELSE pick.z_delta END, pick.player_key`,
       ),
       statement(({ bind, inScope, asOf, card }) =>
         `WITH a AS (SELECT ${asOf} AS d),
@@ -123,7 +129,15 @@ async function form(read, params) {
     const trend = (list) =>
       rows.filter((r) => r.list === list).map((r) => {
         const last = grade(r.z_last), before = grade(r.z_before);
-        return { ...identity(r), grade_last: tenth(last), grade_before: tenth(before), delta: tenth(last - before), grades: r.zs.map((z) => tenth(grade(z))) };
+        return {
+          ...identity(r),
+          grade_last: tenth(last),
+          grade_before: tenth(before),
+          delta: tenth(last - before),
+          z_delta: Math.round(Number(r.z_delta) * 100) / 100,
+          injury_return: Boolean(r.injury_return),
+          grades: r.zs.map((z) => tenth(grade(z))),
+        };
       });
     data.up = trend("up");
     data.down = trend("down");

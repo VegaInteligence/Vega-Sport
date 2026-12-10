@@ -47,9 +47,11 @@ async function call(method, path, opts = {}, setupOptions = {}) {
   return { ...s, response, status: response.status, body: text ? JSON.parse(text) : null };
 }
 
-test("the five routes, exactly", () => {
+test("the account routes, exactly", () => {
   assert.deepEqual(ACCOUNT_ROUTES, {
     session: ["POST"],
+    onboarding: ["POST"],
+    billing: ["GET"],
     preferences: ["GET", "PUT"],
     export: ["GET"],
     "": ["DELETE"],
@@ -74,6 +76,12 @@ test("P2 another method: 405 with Allow", async () => {
   assert.equal(out.response.headers.get("allow"), "GET, PUT");
   assert.equal(out.calls.length, 0);
   assert.equal((await call("GET", "/api/account", {})).status, 405);
+  const onboardingGet = await call("GET", "/api/account/onboarding", {});
+  assert.equal(onboardingGet.status, 405);
+  assert.equal(onboardingGet.response.headers.get("allow"), "POST");
+  const billingPost = await call("POST", "/api/account/billing", { headers: sameOrigin, body: "{}" });
+  assert.equal(billingPost.status, 405);
+  assert.equal(billingPost.response.headers.get("allow"), "GET");
 });
 
 test("P3 a query string is refused", async () => {
@@ -94,7 +102,7 @@ test("P4 writes from another site are refused before the session is read", async
     [{ "sec-fetch-site": "same-origin", origin: SITE }, 415],
     [{ "sec-fetch-site": "same-origin", origin: SITE, "content-type": "application/x-www-form-urlencoded" }, 415],
   ];
-  for (const [method, path] of [["POST", "/api/account/session"], ["PUT", "/api/account/preferences"], ["DELETE", "/api/account"]])
+  for (const [method, path] of [["POST", "/api/account/session"], ["POST", "/api/account/onboarding"], ["PUT", "/api/account/preferences"], ["DELETE", "/api/account"]])
     for (const [headers, status] of cases) {
       const out = await call(method, path, { headers, body: method === "DELETE" ? undefined : "{}" });
       assert.equal(out.status, status, `${method} ${path} ${JSON.stringify(headers)}`);
@@ -160,6 +168,9 @@ test("P6 the JWT goes upstream in X-Vega-Session only; the browser's cookies and
   // The other routes map to their path without /api.
   assert.equal((await call("POST", "/api/account/session", { headers: sameOrigin, body: "{}" })).calls[0].url, `${UPSTREAM}/account/session`);
   assert.equal((await call("POST", "/api/account/session", { headers: sameOrigin, body: "{}" })).calls[0].body, undefined);
+  assert.equal((await call("POST", "/api/account/onboarding", { headers: sameOrigin, body: "{}" })).calls[0].url, `${UPSTREAM}/account/onboarding`);
+  assert.equal((await call("POST", "/api/account/onboarding", { headers: sameOrigin, body: "{}" })).calls[0].body, undefined);
+  assert.equal((await call("GET", "/api/account/billing")).calls[0].url, `${UPSTREAM}/account/billing`);
   assert.equal((await call("GET", "/api/account/export")).calls[0].url, `${UPSTREAM}/account/export`);
   assert.equal((await call("DELETE", "/api/account", { headers: sameOrigin })).calls[0].url, `${UPSTREAM}/account`);
   // An If-Match that is not a revision is not forwarded.

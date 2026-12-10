@@ -1,0 +1,1146 @@
+<!doctype html>
+<html lang="fr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0f12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Vega Sport — maquette mobile A + B</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* Maquette « Piste A + idées de B » : barre d'onglets en verre liquide, piles par onglet (A),
+   onglet Matchs par jour et fiche match à grand score (B). Données : production du 5 déc. 2026. */
+:root {
+  --page: #050608;
+  --bg: #0e0f12; --surface: #15171b; --raised: #1a1c21; --subtle: #1d2025; --hero: #17191e;
+  --seg-on: #2c3038; --line: #22252b; --mark: #262a31; --avatar: #1d2530; --avatar-ink: #cfe6ff;
+  --ink: #e4e7ec; --ink-strong: #f8f9fb; --muted: #9aa1ad; --muted-2: #6e7581;
+  --border: #25282e; --border-strong: #363a43;
+  --accent: #72beff; --accent-soft: #14233a; --accent-line: #264a77; --accent-text: #cfe6ff;
+  --live: #ff8a80; --live-soft: #2a1617; --live-line: #3a2224;
+  --good: #6fd39a; --good-soft: #12301f;
+  --home: #eda552; --away: #8e7cf0; --away-ink: #a99cf5; --draw: #4a4f59;
+  --p-home: #7fb0ff; --p-away: #b9a8f0;
+  --pitch: #12241a; --pitch-line: #2c4a36;
+  --bar-bg: rgba(21, 23, 27, 0.9);
+  --backdrop: rgba(6, 10, 16, 0.62);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --brand: #f4f1ea;
+  --glass: rgba(34, 37, 43, 0.4); --glass-hi: rgba(255, 255, 255, 0.36); --glass-lo: rgba(255, 255, 255, 0.07);
+  --glass-sel: rgba(255, 255, 255, 0.11); --glass-shadow: 0 14px 34px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+html[data-theme="light"] {
+  --page: #d9dee5;
+  --bg: #f6f8fb; --surface: #ffffff; --raised: #ffffff; --subtle: #eff2f6; --hero: #ffffff;
+  --seg-on: #ffffff; --line: #edf0f4; --mark: #eef1f5; --avatar: #e6eef8; --avatar-ink: #1c5fa6;
+  --ink: #0d2134; --ink-strong: #081726; --muted: #55677b; --muted-2: #8a98a8;
+  --border: #e2e7ee; --border-strong: #ccd4df;
+  --accent: #1c5fa6; --accent-soft: #eaf2fd; --accent-line: #bcd5f5; --accent-text: #155db7;
+  --live: #c2362e; --live-soft: #fdeceb; --live-line: #f3c9c6;
+  --good: #1f7a4a; --good-soft: #e3f4ea;
+  --home: #c26a12; --away: #6a4dc4; --away-ink: #6a4dc4; --draw: #c3cad4;
+  --p-home: #1d6fd6; --p-away: #6a4dc4;
+  --pitch: #e4f1e8; --pitch-line: #b9d6c2;
+  --bar-bg: rgba(255, 255, 255, 0.9);
+  --backdrop: rgba(13, 33, 52, 0.3);
+  --shadow-pop: 0 12px 32px rgba(13, 33, 52, 0.14);
+  --brand: #07080b;
+  --glass: rgba(255, 255, 255, 0.5); --glass-hi: rgba(255, 255, 255, 0.95); --glass-lo: rgba(255, 255, 255, 0.4);
+  --glass-sel: rgba(13, 33, 52, 0.07); --glass-shadow: 0 12px 30px rgba(13, 33, 52, 0.16), 0 1px 4px rgba(13, 33, 52, 0.1);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--page); }
+body { font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; text-align: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+.ic { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+
+/* Appareil : plein écran sur un téléphone, cadre sur un grand écran. */
+.device { position: fixed; inset: 0; overflow: hidden; background: var(--bg);
+  --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
+  --nav-h: calc(50px + var(--safe-t)); --tab-h: 56px; }
+@media (min-width: 700px) and (min-height: 640px) {
+  body { display: grid; place-items: center; min-height: 100vh; }
+  .device { position: relative; width: 390px; height: min(844px, calc(100vh - 48px)); border-radius: 46px;
+    box-shadow: 0 0 0 10px #1b1d22, 0 0 0 11px #2c2f36, 0 40px 120px rgba(0, 0, 0, 0.55);
+    --safe-t: 12px; --safe-b: 18px; }
+}
+
+/* Piles et écrans */
+.stack { position: absolute; inset: 0; display: none; }
+.stack.on { display: block; }
+.screen { position: absolute; inset: 0; background: var(--bg); overflow: hidden;
+  transition: transform 0.34s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.34s; }
+.screen.enter { animation: push-in 0.34s cubic-bezier(0.2, 0.8, 0.2, 1); box-shadow: -16px 0 32px rgba(0, 0, 0, 0.3); }
+.screen.covered { transform: translateX(-26%); filter: brightness(0.7); }
+.screen.leave { animation: push-out 0.26s cubic-bezier(0.4, 0, 1, 1) forwards; box-shadow: -16px 0 32px rgba(0, 0, 0, 0.3); }
+.screen.dragging { transition: none; }
+@keyframes push-in { from { transform: translateX(100%); } }
+@keyframes push-out { from { transform: translateX(var(--drag, 0px)); } to { transform: translateX(100%); } }
+.scroll { position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  padding-top: var(--nav-h); padding-bottom: calc(var(--tab-h) + var(--safe-b) + 28px); scrollbar-width: none; }
+.scroll::-webkit-scrollbar { display: none; }
+
+/* Barre du haut : transparente, puis pleine avec le titre une fois le grand titre passé. */
+.nav { position: absolute; top: 0; left: 0; right: 0; z-index: 8; height: var(--nav-h); padding: var(--safe-t) 6px 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center;
+  border-bottom: 1px solid transparent; transition: background-color 0.2s, border-color 0.2s; }
+.nav.condensed { background: var(--bar-bg); border-bottom-color: var(--border); -webkit-backdrop-filter: saturate(1.4) blur(18px); backdrop-filter: saturate(1.4) blur(18px); }
+.nav-left { display: flex; align-items: center; min-width: 0; padding-left: 8px; }
+.nav-left:has(.back) { padding-left: 0; }
+.nav-title { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 700; color: var(--ink-strong);
+  opacity: 0; transform: translateY(4px); transition: opacity 0.2s, transform 0.2s; }
+.nav.condensed .nav-title { opacity: 1; transform: none; }
+.nav-actions { display: flex; justify-content: flex-end; }
+.icon-btn { width: 44px; height: 44px; border-radius: 22px; display: grid; place-items: center; color: var(--ink); transition: background-color 0.15s; }
+.icon-btn:active { background: var(--subtle); }
+.icon-btn[aria-pressed="true"] { color: #f1c232; }
+.icon-btn[aria-pressed="true"] .ic { fill: currentColor; }
+.back { display: flex; align-items: center; height: 44px; max-width: 150px; padding-right: 8px; color: var(--accent); font-size: 16px; font-weight: 500; }
+.back span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand { width: 26px; height: 26px; }
+.large { margin: 2px 16px 14px; font-size: 32px; line-height: 1.15; font-weight: 800; letter-spacing: -0.025em; color: var(--ink-strong); }
+
+/* Barre d'onglets fixe (piste A) */
+.tabbar { position: absolute; left: 0; right: 0; bottom: 0; z-index: 20; height: calc(var(--tab-h) + var(--safe-b));
+  padding: 0 4px var(--safe-b); display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+  background: var(--bar-bg); border-top: 1px solid var(--border); -webkit-backdrop-filter: saturate(1.4) blur(18px); backdrop-filter: saturate(1.4) blur(18px); }
+.tab { min-width: 0; overflow: hidden; white-space: nowrap; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--muted); font-size: 10.5px; font-weight: 600; }
+.tab[aria-current="page"] { color: var(--accent); }
+.tab[aria-current="page"] .ic { stroke-width: 2.1; }
+.lens { display: none; }
+
+/* Verre liquide (par défaut ; #barre-pleine remet la barre pleine) : barre d'onglets flottante,
+   lentille qui glisse sous l'onglet actif et suit le doigt, barre réduite au défilement,
+   boutons du haut en verre et fondu de bord à la place du bandeau opaque. */
+.lg :is(.back, .nav-actions) { position: relative; }
+.lg :is(.tabbar, .back, .nav-actions:not(:empty)) { isolation: isolate; background: var(--glass);
+  -webkit-backdrop-filter: blur(12px) saturate(1.9); backdrop-filter: blur(12px) saturate(1.9);
+  box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 -1px 0 var(--glass-lo), inset 0 0 14px -6px var(--glass-hi), var(--glass-shadow); }
+.lg :is(.tabbar, .back, .nav-actions:not(:empty))::before { content: ""; position: absolute; inset: 0; z-index: -1; padding: 1px; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(150deg, var(--glass-hi), transparent 30%, transparent 70%, var(--glass-lo));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
+.refract.lg .tabbar:not(.mini) { backdrop-filter: url(#lg-refract) blur(2.5px) saturate(1.9) brightness(1.04); }
+.lg .tabbar { position: absolute; left: 12px; right: 12px; bottom: max(var(--safe-b), 14px); height: 62px; padding: 4px; border: 0; border-radius: 31px;
+  display: flex; touch-action: none; user-select: none; -webkit-user-select: none;
+  transition: right 0.46s cubic-bezier(0.3, 1.25, 0.5, 1), height 0.3s, border-radius 0.3s; }
+.lg .tabbar.mini { right: calc(100% - 80px); height: 56px; border-radius: 28px; }
+.lg .tab { position: relative; z-index: 1; flex: 1 1 0; gap: 2px; border-radius: 27px; font-size: 10px; letter-spacing: -0.02em; color: var(--ink);
+  transition: flex-grow 0.46s cubic-bezier(0.3, 1.25, 0.5, 1), opacity 0.2s, color 0.2s; }
+.lg .tab[aria-current="page"] { color: var(--accent); }
+.lg .tab .ic { transition: transform 0.22s cubic-bezier(0.3, 1.4, 0.5, 1); }
+.lg .tab.under .ic { transform: scale(1.2); }
+.lg .lbl { max-height: 14px; overflow: hidden; transition: max-height 0.3s, opacity 0.2s; }
+.lg .tabbar.mini .tab:not([aria-current]) { flex-grow: 0.0001; opacity: 0; pointer-events: none; }
+.lg .tabbar.mini .lbl { max-height: 0; opacity: 0; }
+.lg .lens { display: block; position: absolute; top: 4px; bottom: 4px; left: 0; width: 70px; border-radius: 27px; background: var(--glass-sel);
+  box-shadow: inset 0 1px 0 var(--glass-lo); pointer-events: none;
+  transition: transform 0.5s cubic-bezier(0.3, 1.3, 0.45, 1), width 0.5s cubic-bezier(0.3, 1.3, 0.45, 1), scale 0.24s cubic-bezier(0.3, 1.4, 0.5, 1), opacity 0.2s, background-color 0.2s, box-shadow 0.2s; }
+.lg .lens.dragging { transition: scale 0.24s cubic-bezier(0.3, 1.4, 0.5, 1), background-color 0.2s, box-shadow 0.2s; }
+.lg .lens.lifted { scale: 1.12 1.24; background: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 -1px 0 var(--glass-lo), inset 0 0 0 1px var(--glass-lo), 0 8px 22px rgba(0, 0, 0, 0.28); }
+.lg .lens.squish { animation: squish 0.5s cubic-bezier(0.3, 1.2, 0.5, 1); }
+@keyframes squish { 35% { scale: 1.16 0.9; } }
+.lg .tabbar.mini .lens, .lg .tabbar.expanding .lens { opacity: 0; }
+.lg .scroll { padding-bottom: calc(62px + max(var(--safe-b), 14px) + 24px); }
+.lg .device::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; z-index: 15; height: 96px; pointer-events: none;
+  background: linear-gradient(transparent, color-mix(in srgb, var(--bg) 55%, transparent)); }
+.lg .nav.condensed { background: none; border-bottom-color: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.lg .nav::before { content: ""; position: absolute; inset: 0 0 -26px; z-index: -1; pointer-events: none; opacity: 0; transition: opacity 0.2s;
+  background: linear-gradient(var(--bg) 30%, transparent); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  -webkit-mask: linear-gradient(#000 50%, transparent); mask: linear-gradient(#000 50%, transparent); }
+.lg .nav.condensed::before { opacity: 1; }
+.lg .back { width: 44px; height: 44px; margin-left: 6px; padding: 0 2px 0 0; border-radius: 22px; justify-content: center; color: var(--ink-strong); }
+.lg .back span { display: none; }
+.lg .back .ic { width: 26px; height: 26px; }
+.lg .nav-actions { justify-self: end; margin-right: 6px; border-radius: 22px; }
+.lg .icon-btn:active { background: var(--glass-sel); }
+
+/* Blocs */
+.sec { margin-top: 26px; padding: 0 16px; }
+.sec-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.sec-head h2 { margin: 0; font-size: 19px; font-weight: 700; color: var(--ink-strong); }
+.sec-head small { font-size: 13px; font-weight: 600; color: var(--muted); }
+.link-btn { margin-left: auto; height: 36px; padding: 0 2px 0 8px; display: flex; align-items: center; color: var(--accent); font-size: 14px; font-weight: 600; }
+.card { display: block; width: 100%; border-radius: 20px; background: var(--surface); padding: 16px; }
+.list { border-radius: 18px; background: var(--surface); overflow: hidden; }
+.row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 58px; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--ink); }
+.list > .row:first-child, .list > :first-child .row { border-top: 0; }
+.row .t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.row .t b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; color: var(--ink-strong); }
+.row .t small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--muted); }
+.row .rank { width: 22px; font-size: 14px; font-weight: 700; color: var(--muted); }
+.row .val { font-size: 16px; font-weight: 800; color: var(--ink-strong); }
+.chev { color: var(--muted-2); }
+.mark { flex: none; width: 36px; height: 36px; border-radius: 10px; background: var(--mark); display: grid; place-items: center; font-size: 11px; font-weight: 800; color: var(--ink); }
+.avatar { flex: none; width: 40px; height: 40px; border-radius: 50%; background: var(--avatar); display: grid; place-items: center; font-size: 14px; font-weight: 700; color: var(--avatar-ink); }
+.rating { flex: none; padding: 5px 9px; border-radius: 9px; background: var(--good-soft); color: var(--good); font-size: 16px; font-weight: 800; }
+.flag { flex: none; width: 36px; height: 26px; border-radius: 5px; box-shadow: inset 0 0 0 1px rgba(127, 127, 127, 0.25); }
+.empty { padding: 40px 16px; text-align: center; font-size: 15px; color: var(--muted); }
+.day-h { margin: 18px 4px 8px; font-size: 13px; font-weight: 700; color: var(--muted); }
+.day-h:first-child { margin-top: 4px; }
+
+/* Filtres et segments */
+.chips { display: flex; gap: 8px; padding: 0 16px 12px; overflow-x: auto; scrollbar-width: none; }
+.chips::-webkit-scrollbar { display: none; }
+.chip { flex: none; height: 36px; padding: 0 12px 0 14px; border-radius: 18px; border: 1px solid var(--border-strong); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--ink); }
+.chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+.chip .ic { color: var(--muted); }
+.field-wrap { padding: 0 16px 12px; }
+.field { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 14px; border-radius: 22px; background: var(--subtle); color: var(--muted); }
+.field input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: none; font-size: 16px; color: var(--ink-strong); }
+.field input::placeholder { color: var(--muted); }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; margin: 0 16px 16px; padding: 3px; border-radius: 12px; background: var(--subtle); }
+.seg button { height: 34px; border-radius: 9px; text-align: center; font-size: 13.5px; font-weight: 600; color: var(--muted); }
+.seg button[aria-selected="true"] { background: var(--seg-on); color: var(--ink-strong); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18); }
+[data-panel] { display: none; }
+[data-panel].on { display: block; }
+.panel-pad { padding: 0 16px; }
+.panel-pad > .list + .day-h, .panel-pad > .list + .list { margin-top: 12px; }
+
+/* Onglet Matchs : jours, filtre direct, groupes par compétition (piste B) */
+.sticky-sub { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+.dates { display: flex; gap: 6px; padding: 4px 16px 10px; overflow-x: auto; scrollbar-width: none; }
+.dates::-webkit-scrollbar { display: none; }
+.date { position: relative; flex: none; width: 50px; height: 56px; border-radius: 16px; background: var(--surface); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; text-align: center; }
+.date small { font-size: 11px; font-weight: 600; color: var(--muted); }
+.date b { font-size: 18px; font-weight: 700; color: var(--ink-strong); }
+.date[aria-pressed="true"] { background: var(--ink-strong); }
+.date[aria-pressed="true"] small, .date[aria-pressed="true"] b { color: var(--bg); }
+.date.has-live::after { content: ""; position: absolute; top: 7px; right: 8px; width: 6px; height: 6px; border-radius: 3px; background: var(--live); }
+.group { margin: 0 12px 12px; border-radius: 18px; background: var(--surface); overflow: hidden; }
+.ghead { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+.gtoggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 46px; padding-left: 14px; }
+.gtoggle .mark { width: 24px; height: 24px; border-radius: 7px; font-size: 9px; }
+.gtoggle b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 700; color: var(--ink-strong); }
+.gtoggle .count { font-size: 12px; font-weight: 600; color: var(--muted); }
+.gtoggle .ic { margin-left: auto; color: var(--muted); transition: transform 0.18s; }
+.group.collapsed .gtoggle .ic { transform: rotate(-90deg); }
+.group.collapsed .ghead { border-bottom-color: transparent; }
+.group.collapsed .gbody { display: none; }
+.gopen { width: 44px; height: 46px; display: grid; place-items: center; color: var(--muted-2); }
+.mrow { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 64px; padding: 8px 14px; border-top: 1px solid var(--line); }
+.gbody .mrow:first-child, .list .mrow:first-child { border-top: 0; }
+.mclock { width: 46px; display: flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 700; color: var(--muted); }
+.mclock.live { color: var(--live); }
+.mteams { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.mteam { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14.5px; color: var(--ink); }
+.mteam span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mteam.win { font-weight: 700; color: var(--ink-strong); }
+.mright { display: flex; flex-direction: column; align-items: flex-end; gap: 7px; min-width: 38px; font-size: 15px; font-weight: 700; color: var(--ink-strong); }
+.mright.probs { font-size: 12.5px; color: var(--muted); }
+.pulse { width: 6px; height: 6px; border-radius: 3px; background: var(--live); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.3; } }
+
+/* Accueil */
+.hscroll { display: flex; gap: 10px; margin: 0 -16px; padding: 0 16px; overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding: 0 16px; scrollbar-width: none; }
+.hscroll::-webkit-scrollbar { display: none; }
+.lcard { flex: none; width: 236px; scroll-snap-align: start; display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 20px; background: var(--surface); border: 1px solid var(--live-line); }
+.lc-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; color: var(--muted); }
+.lc-top .live-min { display: flex; align-items: center; gap: 5px; color: var(--live); }
+.lc-team { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; color: var(--ink); }
+.lc-team span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-team b { font-size: 16px; color: var(--ink-strong); }
+.count-pill { padding: 1px 8px; border-radius: 10px; background: var(--live-soft); color: var(--live); font-size: 12px; font-weight: 700; }
+.dot-live { width: 8px; height: 8px; border-radius: 4px; background: var(--live); }
+.pbar { display: flex; gap: 3px; height: 5px; }
+.pbar i { border-radius: 3px; }
+.pbar .h { background: var(--p-home); } .pbar .d { background: var(--draw); } .pbar .a { background: var(--p-away); }
+.pnums { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+/* Sur la fiche match, les probabilités prennent les couleurs des équipes. */
+.panels .pbar .h { background: var(--home); } .panels .pbar .a { background: var(--away); }
+.feat { display: flex; flex-direction: column; gap: 14px; }
+.feat-meta { font-size: 12px; font-weight: 600; color: var(--muted); }
+.feat-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.feat-foot b { color: var(--ink); }
+.score-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 6px; }
+.hteam { display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; font-size: 14px; font-weight: 700; color: var(--ink-strong); }
+.hteam small { font-size: 12px; font-weight: 600; color: var(--muted); }
+.fscore { font-size: 40px; font-weight: 800; letter-spacing: -0.02em; color: var(--ink-strong); }
+
+/* Fiches (match, compétition, club, joueur) : grand en-tête (piste B) */
+.hero { margin-top: calc(-1 * var(--nav-h)); padding: calc(var(--nav-h) + 4px) 16px 18px; background: var(--hero); text-align: center; }
+.hero-meta { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.hero-meta button { color: var(--accent); font-weight: 600; }
+.hero .score-grid { margin-top: 14px; }
+.hero .hteam { font-size: 16px; }
+.hscore { font-size: 52px; line-height: 1; font-weight: 800; letter-spacing: -0.03em; color: var(--ink-strong); }
+.hscore.pre { font-size: 34px; }
+.status { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; padding: 3px 10px; border-radius: 10px; background: var(--subtle); font-size: 12px; font-weight: 700; color: var(--muted); }
+.status.live { background: var(--live-soft); color: var(--live); }
+.center-col { display: flex; flex-direction: column; align-items: center; }
+.hero-id { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.hero-id h1 { margin: 4px 0 0; font-size: 26px; line-height: 1.15; font-weight: 800; letter-spacing: -0.02em; color: var(--ink-strong); }
+.hero-id .chip { margin-top: 2px; }
+.big-mark { width: 60px; height: 60px; border-radius: 18px; background: var(--mark); display: grid; place-items: center; font-size: 18px; font-weight: 800; color: var(--ink); }
+.big-avatar { width: 84px; height: 84px; border-radius: 42px; background: var(--avatar); display: grid; place-items: center; font-size: 30px; font-weight: 700; color: var(--avatar-ink); }
+.big-flag { width: 72px; height: 50px; border-radius: 8px; box-shadow: inset 0 0 0 1px rgba(127, 127, 127, 0.25); }
+.utabs { position: sticky; top: 0; z-index: 5; display: flex; background: var(--hero); border-bottom: 1px solid var(--border); }
+.utabs button { position: relative; flex: 1; height: 46px; text-align: center; font-size: 14.5px; font-weight: 600; color: var(--muted); }
+.utabs button[aria-selected="true"] { color: var(--ink-strong); }
+.utabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 20%; right: 20%; bottom: -1px; height: 2.5px; border-radius: 2px; background: var(--accent); }
+.panels { padding: 16px 16px 0; }
+.vstack { display: flex; flex-direction: column; gap: 12px; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.tile { display: flex; flex-direction: column; gap: 4px; padding: 14px; border-radius: 18px; background: var(--surface); text-align: left; }
+.tile b { font-size: 26px; font-weight: 800; color: var(--ink-strong); }
+.tile b.good { color: var(--good); }
+.tile small { font-size: 13px; color: var(--muted); }
+.card-title { margin: 0 0 12px; font-size: 15px; font-weight: 700; color: var(--ink-strong); }
+.cmp { display: flex; flex-direction: column; gap: 6px; }
+.cmp + .cmp { margin-top: 16px; }
+.cmp-top { display: flex; justify-content: space-between; align-items: baseline; font-size: 15px; }
+.cmp-top b:first-child { color: var(--home); } .cmp-top b:last-child { color: var(--away-ink); }
+.cmp-top span { font-size: 13px; color: var(--muted); }
+.cmp-bar { display: flex; gap: 4px; height: 6px; }
+.cmp-bar i { border-radius: 3px; }
+.cmp-bar .h { background: var(--home); } .cmp-bar .a { background: var(--away); }
+.goals { display: grid; grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr); row-gap: 10px; align-items: center; font-size: 14px; }
+.goals .min { text-align: center; font-weight: 700; color: var(--muted); }
+.goals .gh { text-align: right; } .goals .gh, .goals .ga { color: var(--ink); font-weight: 600; }
+.goals button { color: var(--accent); font-weight: 600; }
+.best { display: flex; align-items: center; gap: 14px; text-align: left; }
+.best .avatar { width: 52px; height: 52px; font-size: 16px; box-shadow: 0 0 0 2px var(--good); }
+.best .t { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.best .t small:first-child { font-size: 12px; font-weight: 700; color: var(--good); }
+.best .t b { font-size: 17px; font-weight: 700; color: var(--ink-strong); }
+.best .t small { font-size: 13px; color: var(--muted); }
+.best .rating { font-size: 20px; padding: 6px 10px; }
+.prob-legend { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); text-align: center; }
+.prob-legend b { display: block; font-size: 22px; font-weight: 800; }
+.prob-legend small { font-size: 12px; color: var(--muted); }
+.chart { display: block; width: 100%; height: auto; margin-top: 14px; }
+.chart text { fill: var(--muted); font-size: 11px; font-family: inherit; }
+.table-h, .table-r { display: grid; grid-template-columns: 30px minmax(0, 1fr) 56px 40px; align-items: center; padding: 0 14px; }
+.table-h { height: 36px; font-size: 12px; font-weight: 700; color: var(--muted); }
+.table-r { width: 100%; min-height: 54px; border-top: 1px solid var(--line); text-align: left; }
+.table-r .pos { font-size: 14px; font-weight: 700; color: var(--muted); }
+.table-r .club { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 15px; font-weight: 600; color: var(--ink-strong); }
+.table-r .club span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-r .gap { text-align: right; font-size: 13px; color: var(--muted); }
+.table-r .pts { text-align: right; font-size: 16px; font-weight: 800; color: var(--ink-strong); }
+.r { text-align: right; }
+
+/* Feuilles du bas et recherche */
+.layer { position: absolute; inset: 0; z-index: 40; display: none; }
+.layer.open { display: block; }
+.backdrop { position: absolute; inset: 0; background: var(--backdrop); animation: fade 0.2s; }
+.sheet { position: absolute; left: 0; right: 0; bottom: 0; padding: 8px 16px calc(var(--safe-b) + 16px); border-radius: 26px 26px 0 0; background: var(--raised); box-shadow: var(--shadow-pop); animation: sheet-in 0.3s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.sheet.dragging { animation: none; }
+.grab { display: flex; justify-content: center; height: 22px; align-items: center; touch-action: none; cursor: grab; }
+.grab span { width: 38px; height: 5px; border-radius: 3px; background: var(--border-strong); }
+.sheet h2 { margin: 2px 4px 12px; font-size: 18px; font-weight: 700; color: var(--ink-strong); }
+.opt { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 52px; padding: 0 14px; border-radius: 14px; font-size: 16px; color: var(--ink); }
+.opt[aria-checked="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.opt .ic { visibility: hidden; }
+.opt[aria-checked="true"] .ic { visibility: visible; }
+.sheet .seg { margin: 0 0 14px; }
+.sheet-row { display: flex; justify-content: space-between; align-items: center; min-height: 52px; padding: 0 4px; font-size: 16px; color: var(--ink); }
+.sheet-row span:last-child { color: var(--muted); }
+.primary { display: flex; align-items: center; justify-content: center; width: 100%; height: 52px; margin-top: 12px; border-radius: 26px; background: var(--ink-strong); color: var(--bg); font-size: 16px; font-weight: 700; }
+.sheet-label { margin: 0 4px 8px; font-size: 13px; font-weight: 700; color: var(--muted); }
+.search-layer { background: var(--bg); z-index: 50; animation: fade 0.15s; }
+.search-top { display: flex; align-items: center; gap: 8px; padding: calc(var(--safe-t) + 8px) 12px 10px; }
+.search-top .field { flex: 1; height: 48px; border-radius: 24px; border: 1.5px solid var(--accent-line); }
+.search-top .close { height: 44px; padding: 0 4px; color: var(--accent); font-size: 15px; font-weight: 500; }
+.search-body { position: absolute; top: calc(var(--safe-t) + 66px); left: 0; right: 0; bottom: 0; overflow-y: auto; padding: 4px 16px 40px; }
+.search-body h2 { margin: 18px 4px 8px; font-size: 13px; font-weight: 700; color: var(--muted); }
+.search-body h2:first-child { margin-top: 6px; }
+.recents { display: flex; flex-wrap: wrap; gap: 8px; }
+@keyframes fade { from { opacity: 0; } }
+@keyframes sheet-in { from { transform: translateY(100%); } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position: absolute" aria-hidden="true">
+  <filter id="lg-refract" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+    <feImage id="lg-map" x="0" y="0" width="362" height="62" preserveAspectRatio="none" result="map"/>
+    <feDisplacementMap in="SourceGraphic" in2="map" scale="36" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></symbol>
+  <symbol id="i-trophy" viewBox="0 0 24 24"><path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M17 5h3a3 3 0 0 1-3 4M7 5H4a3 3 0 0 0 3 4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M21.5 20a6.5 6.5 0 0 0-4-6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+  <symbol id="i-chev-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-medal" viewBox="0 0 24 24"><circle cx="12" cy="9" r="5"/><path d="m9 13.5-2 7.5 5-3 5 3-2-7.5"/></symbol>
+</svg>
+
+<div class="device" id="app">
+  <div class="stack on" data-stack="home"></div>
+  <div class="stack" data-stack="matches"></div>
+  <div class="stack" data-stack="comps"></div>
+  <div class="stack" data-stack="teams"></div>
+  <div class="stack" data-stack="players"></div>
+
+  <nav class="tabbar" aria-label="Navigation principale">
+    <span class="lens" aria-hidden="true"></span>
+    <button class="tab" data-tab="home" aria-current="page"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#i-home"/></svg><span class="lbl">Accueil</span></button>
+    <button class="tab" data-tab="matches"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#i-calendar"/></svg><span class="lbl">Matchs</span></button>
+    <button class="tab" data-tab="comps"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#i-trophy"/></svg><span class="lbl">Compétitions</span></button>
+    <button class="tab" data-tab="teams"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#i-shield"/></svg><span class="lbl">Équipes</span></button>
+    <button class="tab" data-tab="players"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#i-users"/></svg><span class="lbl">Joueurs</span></button>
+  </nav>
+
+  <div class="layer" id="sheet-layer">
+    <div class="backdrop" data-close-sheet></div>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="grab" data-grab><span></span></div>
+      <h2 id="sheet-title"></h2>
+      <div id="sheet-body"></div>
+    </div>
+  </div>
+
+  <div class="layer search-layer" id="search-layer" role="dialog" aria-modal="true" aria-label="Recherche">
+    <div class="search-top">
+      <label class="field"><svg class="ic" width="20" height="20" aria-hidden="true"><use href="#i-search"/></svg><input id="search-input" type="search" placeholder="Joueur, club, match…" aria-label="Rechercher" autocomplete="off"></label>
+      <button class="close" data-close-search>Fermer</button>
+    </div>
+    <div class="search-body" id="search-body"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ---------- Données (production, semaine du 30 nov. au 6 déc. 2026) ---------- */
+const CLUBS = {
+  FCB: ["Barcelona", "FC Barcelona", "LL", "#2d4f9e"], ATM: ["Atlético", "Club Atlético de Madrid", "LL", "#b8323f"],
+  RMA: ["Real Madrid", "Real Madrid CF", "LL", "#b9bfc8"], RSO: ["Real Sociedad", "Real Sociedad de Fútbol", "LL", "#3d6bb3"],
+  ALA: ["Alavés", "Deportivo Alavés", "LL", "#3d6bb3"], ESP: ["Espanyol", "RCD Espanyol de Barcelona", "LL", "#4d86c8"],
+  CEL: ["Celta", "RC Celta de Vigo", "LL", "#7fb7e0"], ATH: ["Athletic", "Athletic Club", "LL", "#c8323c"],
+  BET: ["Betis", "Real Betis Balompié", "LL", "#2e8b57"], SEV: ["Sevilla", "Sevilla FC", "LL", "#c9ccd2"],
+  MAL: ["Málaga", "Málaga CF", "LL", "#5a8fd0"], VIL: ["Villarreal", "Villarreal CF", "LL", "#e0c43a"],
+  NEW: ["Newcastle", "Newcastle United FC", "PL", "#8a8f98"], MUN: ["Man. United", "Manchester United FC", "PL", "#d0333a"],
+  BRE: ["Brentford", "Brentford FC", "PL", "#c8323c"], ARS: ["Arsenal", "Arsenal FC", "PL", "#d03a3a"],
+  LIV: ["Liverpool", "Liverpool FC", "PL", "#c8102e"], SUN: ["Sunderland", "Sunderland AFC", "PL", "#c8323c"],
+  MCI: ["Man. City", "Manchester City FC", "PL", "#6cabdd"], LEE: ["Leeds", "Leeds United FC", "PL", "#d7dbe0"],
+  CHE: ["Chelsea", "Chelsea FC", "PL", "#2f5fb3"], CRY: ["Crystal Palace", "Crystal Palace FC", "PL", "#3d5fb3"],
+  AVL: ["Aston Villa", "Aston Villa FC", "PL", "#8a2a4a"], EVE: ["Everton", "Everton FC", "PL", "#2f5fb3"],
+  TOT: ["Tottenham", "Tottenham Hotspur FC", "PL", "#d7dbe0"], FUL: ["Fulham", "Fulham FC", "PL", "#9aa1ad"],
+  COV: ["Coventry", "Coventry City FC", "PL", "#7fb7e0"],
+  TFC: ["Toulouse", "Toulouse FC", "L1", "#7b57b8"], PSG: ["PSG", "Paris Saint-Germain FC", "L1", "#2a4b8f"],
+  LIL: ["Lille", "Lille OSC", "L1", "#c8323c"], AJA: ["Auxerre", "AJ Auxerre", "L1", "#3d6bb3"],
+  STR: ["Strasbourg", "RC Strasbourg Alsace", "L1", "#3d6bb3"], LOR: ["Lorient", "FC Lorient", "L1", "#d98a3a"],
+  PFC: ["Paris FC", "Paris FC", "L1", "#4a6fa5"], LMA: ["Le Mans", "Le Mans FC", "L1", "#c8323c"],
+  MON: ["Monaco", "AS Monaco FC", "L1", "#c8323c"], ANG: ["Angers", "Angers SCO", "L1", "#8a8f98"],
+  RCL: ["Lens", "Racing Club de Lens", "L1", "#e0b23a"], HAC: ["Le Havre", "Le Havre AC", "L1", "#5a8fd0"],
+  TRO: ["Troyes", "ESTAC Troyes", "L1", "#3d6bb3"], OL: ["Lyon", "Olympique Lyonnais", "L1", "#3d6bb3"],
+  REN: ["Rennes", "Stade Rennais FC", "L1", "#c8323c"], B29: ["Brest", "Stade Brestois 29", "L1", "#c8323c"],
+  OM: ["Marseille", "Olympique de Marseille", "L1", "#5fb3e0"], NIC: ["Nice", "OGC Nice", "L1", "#c8323c"],
+  BOL: ["Bologna", "Bologna FC 1909", "SA", "#a8323c"], ROM: ["Roma", "AS Roma", "SA", "#a33a2a"],
+  FRO: ["Frosinone", "Frosinone Calcio", "SA", "#e0c43a"], INT: ["Inter", "FC Internazionale Milano", "SA", "#2a4b8f"],
+  LAZ: ["Lazio", "SS Lazio", "SA", "#7fb7e0"], ATA: ["Atalanta", "Atalanta BC", "SA", "#3d6bb3"],
+  VEN: ["Venezia", "Venezia FC", "SA", "#d98a3a"], SAS: ["Sassuolo", "US Sassuolo Calcio", "SA", "#2e8b57"],
+  FIO: ["Fiorentina", "ACF Fiorentina", "SA", "#7b57b8"], CAG: ["Cagliari", "Cagliari Calcio", "SA", "#a8323c"],
+  NAP: ["Napoli", "SSC Napoli", "SA", "#5fb3e0"],
+  BAY: ["Bayern", "FC Bayern München", "BL", "#d0333a"], PAD: ["Paderborn", "SC Paderborn 07", "BL", "#3d6bb3"],
+  LEV: ["Leverkusen", "Bayer 04 Leverkusen", "BL", "#d0333a"], BMG: ["Gladbach", "Borussia Mönchengladbach", "BL", "#b9bfc8"],
+  SCF: ["Freiburg", "SC Freiburg", "BL", "#c8323c"], TSG: ["Hoffenheim", "TSG 1899 Hoffenheim", "BL", "#3d6bb3"],
+  RBL: ["Leipzig", "RB Leipzig", "BL", "#d0333a"],
+  SCP: ["Sporting", "Sporting Clube de Portugal", "LP", "#2e8b57"], MAR: ["Marítimo", "CS Marítimo Funchal", "LP", "#2e8b57"],
+  NAC: ["Nacional", "CD Nacional", "LP", "#b9bfc8"], SLB: ["Benfica", "SL Benfica", "LP", "#d0333a"],
+  ALV: ["Alverca", "FC Alverca", "LP", "#3d6bb3"], MOR: ["Moreirense", "Moreirense FC", "LP", "#2e8b57"],
+  FCP: ["Porto", "FC Porto", "LP", "#2a4b8f"],
+  WIL: ["Willem II", "Willem II", "ERE", "#c8323c"], FEY: ["Feyenoord", "Feyenoord Rotterdam", "ERE", "#d8454f"],
+  TEL: ["Telstar", "Telstar 1963", "ERE", "#b9bfc8"], GRO: ["Groningen", "FC Groningen", "ERE", "#2e8b57"],
+  AJX: ["Ajax", "AFC Ajax", "ERE", "#c8323c"],
+  ASSE: ["Saint-Étienne", "AS Saint-Étienne", "L2", "#2e8b57"], NAN: ["Nancy", "AS Nancy-Lorraine", "L2", "#c8323c"],
+  ROD: ["Rodez", "Rodez Aveyron Football", "L2", "#c8323c"], REI: ["Reims", "Stade de Reims", "L2", "#c8323c"],
+  VIK: ["Viking", "Viking FK", null, "#2a4b8f"], BRU: ["Club Brugge", "Club Brugge KV", null, "#2a4b8f"],
+  SLA: ["Slavia Prague", "SK Slavia Praha", null, "#c8323c"], AEK: ["AEK Athènes", "AEK Athens FC", null, "#e0c43a"],
+  GAL: ["Galatasaray", "Galatasaray Spor Kulübü", null, "#c8323c"],
+  WYC: ["Wycombe", "Wycombe Wanderers FC", null, "#5a8fd0"], MNZ: ["Monza", "AC Monza", null, "#c8323c"],
+  BRA: ["Brann", "SK Brann", null, "#c8323c"], ZAL: ["Žalgiris", "FK Žalgiris Vilnius", null, "#2e8b57"]
+};
+const COMPS = {
+  PL: { name: "Premier League", sub: "Angleterre", mark: "PL" }, LL: { name: "LaLiga", sub: "Espagne", mark: "LL" },
+  BL: { name: "Bundesliga", sub: "Allemagne", mark: "BL" }, SA: { name: "Serie A", sub: "Italie", mark: "SA" },
+  L1: { name: "Ligue 1", sub: "France", mark: "L1" }, LP: { name: "Liga Portugal", sub: "Portugal", mark: "LP" },
+  ERE: { name: "Eredivisie", sub: "Pays-Bas", mark: "ER" }, L2: { name: "Ligue 2", sub: "France", mark: "L2" },
+  LDC: { name: "Ligue des champions", sub: "Europe", mark: "LDC" }, UEL: { name: "Ligue Europa", sub: "Europe", mark: "UEL" },
+  UECL: { name: "Ligue Conférence", sub: "Europe", mark: "UECL" },
+  CM: { name: "Coupe du monde", sub: "FIFA", mark: "CM", eds: [["2022", "Argentine"], ["2018", "France"], ["2014", "Allemagne"], ["2010", "Espagne"]] },
+  EURO: { name: "Championnat d’Europe", sub: "UEFA", mark: "EU", eds: [["2024", "Espagne"], ["2020", "Italie"], ["2016", "Portugal"], ["2012", "Espagne"]] },
+  COPA: { name: "Copa América", sub: "CONMEBOL", mark: "CA", eds: [["2024", "Argentine"], ["2021", "Argentine"], ["2019", "Brésil"], ["2016", "Chili"]] }
+};
+const COMP_ORDER = ["L1", "PL", "LL", "BL", "SA", "LP", "ERE", "L2", "LDC"];
+const DAYS = { 2: ["Mer.", "mer. 2 déc."], 3: ["Jeu.", "jeu. 3 déc."], 4: ["Ven.", "ven. 4 déc."], 5: ["Auj.", "sam. 5 déc."], 6: ["Dim.", "dim. 6 déc."], 7: ["Lun.", "lun. 7 déc."], 8: ["Mar.", "mar. 8 déc."] };
+const DAY_TITLE = { 2: "Mercredi 2 décembre", 3: "Jeudi 3 décembre", 4: "Hier", 5: "Aujourd’hui", 6: "Demain", 7: "Lundi 7 décembre", 8: "Mardi 8 décembre" };
+
+const M = [];
+const add = (day, comp, st, clock, h, a, hs, as, x = {}) => M.push({ id: `${h}-${a}-${day}`, day, comp, st, clock, h, a, hs, as, ...x });
+add(2, "LL", "fin", "Fin", "FCB", "ATM", 2, 1, { xg: ["2,20", "0,42"], ranks: ["1er", "3e"], goals: [[26, "Raphinha", "h", "raphinha"], [49, "Yamal", "h"], [87, "David", "a"]], best: ["Rodri", "FC Barcelona", 71] });
+add(2, "PL", "fin", "Fin", "NEW", "MUN", 2, 1, { xg: ["1,77", "1,32"] });
+add(2, "PL", "fin", "Fin", "BRE", "ARS", 1, 1, { xg: ["1,01", "3,18"] });
+add(2, "PL", "fin", "Fin", "LIV", "SUN", 2, 1, { xg: ["2,79", "0,76"] });
+add(2, "PL", "fin", "Fin", "MCI", "LEE", 2, 0, { xg: ["1,08", "0,40"] });
+add(2, "LL", "fin", "Fin", "RSO", "RMA", 0, 4, { xg: ["0,25", "1,74"] });
+add(2, "PL", "fin", "Fin", "CHE", "CRY", 2, 1, { xg: ["1,76", "1,27"] });
+add(2, "PL", "fin", "Fin", "AVL", "EVE", 2, 1, { xg: ["1,77", "2,18"] });
+add(3, "PL", "fin", "Fin", "TOT", "FUL", 1, 1, { xg: ["0,44", "0,83"] });
+add(4, "L1", "fin", "Fin", "TFC", "PSG", 0, 2, { xg: ["0,72", "1,41"] });
+add(4, "SA", "fin", "Fin", "BOL", "ROM", 1, 0, { xg: ["0,98", "2,88"] });
+add(4, "BL", "fin", "Fin", "BAY", "PAD", 1, 0, { xg: ["2,58", "2,57"] });
+add(4, "LP", "fin", "Fin", "SCP", "MAR", 3, 2, { xg: ["1,52", "1,47"] });
+add(4, "LL", "fin", "Fin", "ALA", "ESP", 2, 2, { xg: ["2,62", "1,32"] });
+add(4, "ERE", "fin", "Fin", "TEL", "GRO", 1, 1, { xg: ["0,93", "1,96"] });
+add(5, "L1", "live", "38′", "STR", "LOR", 0, 0, { p: [43, 33, 24] });
+add(5, "L1", "live", "38′", "PFC", "LMA", 0, 0, { p: [53, 30, 17] });
+add(5, "L1", "live", "38′", "MON", "ANG", 1, 1, { p: [68, 23, 9] });
+add(5, "L1", "live", "38′", "RCL", "HAC", 0, 1, { p: [36, 29, 35] });
+add(5, "L2", "live", "36′", "ASSE", "NAN", 0, 0, { p: [48, 32, 20] });
+add(5, "PL", "live", "23′", "BRE", "MCI", 0, 0, { p: [20, 28, 52] });
+add(5, "LL", "live", "19′", "FCB", "CEL", 0, 0, { p: [79, 15, 6] });
+add(5, "L1", "fin", "Fin", "LIL", "AJA", 1, 1, { xg: ["4,38", "1,30"] });
+add(5, "PL", "fin", "Fin", "CHE", "LIV", 3, 0, { xg: ["2,73", "0,65"] });
+add(5, "SA", "fin", "Fin", "FRO", "INT", 4, 4, { xg: ["2,32", "2,48"] });
+add(5, "BL", "fin", "Fin", "LEV", "BMG", 3, 1, { xg: ["3,89", "0,71"] });
+add(5, "PL", "fin", "Fin", "MUN", "COV", 3, 1, { xg: ["2,21", "1,18"] });
+add(5, "LP", "fin", "Fin", "NAC", "SLB", 0, 4, { xg: ["0,34", "1,30"] });
+add(5, "ERE", "fin", "Fin", "WIL", "FEY", 1, 0, { xg: ["1,06", "1,77"], detail: true, best: ["Mats Lemmens", "Willem II · 90 min · 10 duels gagnés", 75, "lemmens"], formations: ["4-1-4-1", "4-3-3"] });
+add(5, "BL", "fin", "Fin", "SCF", "TSG", 1, 1, { xg: ["1,95", "1,49"] });
+add(6, "PL", "pre", "15:00", "EVE", "FUL", null, null, { p: [48, 25, 27] });
+add(6, "SA", "pre", "15:00", "LAZ", "ATA", null, null, { p: [44, 26, 30] });
+add(6, "L1", "pre", "15:00", "TRO", "OL", null, null, { p: [21, 24, 55] });
+add(6, "LL", "pre", "16:15", "ATH", "RMA", null, null, { p: [11, 17, 72] });
+add(6, "L1", "pre", "17:15", "REN", "B29", null, null, { p: [45, 26, 29] });
+add(6, "PL", "pre", "17:30", "TOT", "ARS", null, null, { p: [12, 19, 69] });
+add(6, "L1", "pre", "20:45", "OM", "NIC", null, null, { p: [54, 24, 22] });
+add(6, "LL", "pre", "21:00", "ATM", "BET", null, null, { p: [50, 25, 25] });
+add(7, "SA", "pre", "18:30", "VEN", "SAS", null, null, { p: [46, 26, 28] });
+add(7, "SA", "pre", "20:45", "FIO", "CAG", null, null, { p: [48, 25, 27] });
+add(7, "L2", "pre", "20:45", "ROD", "REI", null, null, { p: [32, 26, 42] });
+add(7, "LL", "pre", "21:00", "SEV", "MAL", null, null, { p: [60, 22, 18] });
+add(7, "LP", "pre", "21:15", "ALV", "MOR", null, null, { p: [41, 26, 33] });
+add(8, "LDC", "pre", "18:45", "VIK", "FEY", null, null, { p: [42, 26, 32] });
+add(8, "LDC", "pre", "21:00", "FCB", "MCI", null, null, { p: [45, 26, 29] });
+add(8, "LDC", "pre", "21:00", "AVL", "PSG", null, null, { p: [29, 26, 45] });
+add(8, "LDC", "pre", "21:00", "ROM", "SCP", null, null, { p: [47, 25, 28] });
+add(8, "LDC", "pre", "21:00", "NAP", "BRU", null, null, { p: [39, 26, 35] });
+add(8, "LDC", "pre", "21:00", "MUN", "RBL", null, null, { p: [43, 26, 31] });
+add(8, "LDC", "pre", "21:00", "BAY", "SLA", null, null, { p: [86, 10, 4] });
+add(8, "LDC", "pre", "21:00", "AEK", "GAL", null, null, { p: [29, 26, 45] });
+
+const STANDINGS = { L1: [["PSG", 32, ""], ["PFC", 23, "−9"], ["LIL", 22, "−10"], ["OM", 21, "−11"], ["B29", 21, "−11"], ["NIC", 20, "−12"]] };
+const PLAYERS = {
+  raphinha: { name: "Raphinha", club: "FCB", goals: 23, xg: "14,9", apps: 18, rank: 2, diff: "+8,1" },
+  pavlidis: { name: "Vangelis Pavlidis", club: "SLB", goals: 24, apps: 23, rank: 1 },
+  mbappe: { name: "Kylian Mbappé", club: "RMA", goals: 20, xg: "20,6", apps: 20, rank: 3 },
+  malen: { name: "D. Malen", club: "ROM", goals: 18, xg: "16,3", apps: 18, rank: 4 },
+  schick: { name: "P. Schick", club: "LEV", goals: 18, apps: 20, rank: 5 },
+  lenglet: { name: "Clément Lenglet", club: "SLB", rating: 85, ratingText: "Benfica 4–0 Famalicão" },
+  bruno: { name: "Bruno Fernandes", club: "MUN", rating: 84, ratingText: "Man. United 3–1 Coventry · 1 but, 2 passes déc.", ratingMatch: "MUN-COV-5" },
+  mothersille: { name: "Malik Mothersille", club: "WYC", rating: 84, ratingText: "Wycombe 0–2 MK Dons" },
+  scheller: { name: "T. Scheller", club: "PAD", rating: 83, ratingText: "Bayern 1–0 Paderborn", ratingMatch: "BAY-PAD-4" },
+  ngoy: { name: "Nathan Ngoy", club: "LIL", rating: 80, ratingText: "Lille 1–1 Auxerre", ratingMatch: "LIL-AJA-5" },
+  gueye: { name: "Pape Gueye", club: "VIL", rating: 80, ratingText: "Villarreal 3–1 Real Sociedad · 1 passe déc." },
+  lemmens: { name: "Mats Lemmens", club: "WIL", rating: 75, ratingText: "Willem II 1–0 Feyenoord · 10 duels gagnés", ratingMatch: "WIL-FEY-5" },
+  varela: { name: "Gustavo Varela", club: "MNZ", goals: 14, xg: "7,1", diff: "+6,9" },
+  castro: { name: "Niklas Castro", club: "BRA", goals: 8, xg: "2,0", diff: "+6,0" },
+  petkovic: { name: "N. Petković", club: "ZAL", goals: 6, xg: "0,0", diff: "+6,0" },
+  brandt: { name: "J. Brandt", club: "AJX", goals: 9, xg: "3,4", diff: "+5,6" }
+};
+const SCORERS = ["pavlidis", "raphinha", "mbappe", "malen", "schick"];
+const RATINGS = ["lenglet", "bruno", "mothersille", "scheller", "ngoy", "gueye"];
+const CLINICAL = ["raphinha", "varela", "castro", "petkovic", "brandt"];
+const NATIONS = {
+  FR: { name: "France", flag: "linear-gradient(90deg,#1f4fa0 33.3%,#fff 33.3% 66.6%,#d0333a 66.6%)", titles: [["Coupe du monde", "2018, 1998"], ["Championnat d’Europe", "2000, 1984"]] },
+  ES: { name: "Espagne", flag: "linear-gradient(#c8323c 25%,#f1c232 25% 75%,#c8323c 75%)", titles: [["Coupe du monde", "2010"], ["Championnat d’Europe", "2024, 2012, 2008, 1964"]] },
+  EN: { name: "Angleterre", flag: "linear-gradient(90deg,transparent 43%,#c8102e 43% 57%,transparent 57%),linear-gradient(transparent 40%,#c8102e 40% 60%,transparent 60%),#fff", titles: [["Coupe du monde", "1966"]] },
+  DE: { name: "Allemagne", flag: "linear-gradient(#111 33.3%,#d0333a 33.3% 66.6%,#f1c232 66.6%)", titles: [["Coupe du monde", "2014, 1990, 1974, 1954"], ["Championnat d’Europe", "1996, 1980, 1972"]] },
+  IT: { name: "Italie", flag: "linear-gradient(90deg,#2e8b57 33.3%,#fff 33.3% 66.6%,#d0333a 66.6%)", titles: [["Coupe du monde", "2006, 1982, 1938, 1934"], ["Championnat d’Europe", "2020, 1968"]] },
+  PT: { name: "Portugal", flag: "linear-gradient(90deg,#2e7d32 40%,#d0333a 40%)", titles: [["Championnat d’Europe", "2016"]] },
+  NL: { name: "Pays-Bas", flag: "linear-gradient(#c8323c 33.3%,#fff 33.3% 66.6%,#1f4fa0 66.6%)", titles: [["Championnat d’Europe", "1988"]] }
+};
+
+/* ---------- Outils de rendu ---------- */
+const S = { tab: "home", stacks: {}, day: 5, live: false, season: "2026/27", scope: "Top 7 Europe + UEFA", theme: "dark", starred: new Set() };
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const pct = (n) => `${n} %`;
+const ic = (id, s = 22) => `<svg class="ic" width="${s}" height="${s}" aria-hidden="true"><use href="#i-${id}"></use></svg>`;
+const club = (c) => (CLUBS[c] ? { code: c, short: CLUBS[c][0], name: CLUBS[c][1], comp: CLUBS[c][2], tint: CLUBS[c][3] } : null);
+const crest = (c, s = 24) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true" style="flex:none"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z" fill="${club(c).tint}"/></svg>`;
+const initials = (name) => { const w = name.replace(/\./g, "").split(/\s+/).filter(Boolean); return (w.length > 1 ? w[0][0] + w[w.length - 1][0] : w[0][0]).toUpperCase(); };
+const norm = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+const brand = `<svg class="brand" viewBox="0 0 24 24" aria-label="Vega Sport" role="img"><g fill="var(--brand)">${[0, 60, 120, 180, 240, 300].map((r) => `<ellipse cx="12" cy="6.6" rx="2.3" ry="5" transform="rotate(${r} 12 12)"/>`).join("")}</g></svg>`;
+const chev = ic("chev-right", 16).replace('class="ic"', 'class="ic chev"');
+const matchesOf = (code) => M.filter((m) => m.h === code || m.a === code);
+const segment = (group, items, active) => `<div class="seg" role="tablist">${items.map(([id, label]) => `<button role="tab" data-seg="${group}" data-show="${id}" aria-selected="${id === active}">${label}</button>`).join("")}</div>`;
+const utabs = (group, items, active) => items.length < 2 ? "" : `<div class="utabs" role="tablist">${items.map(([id, label]) => `<button role="tab" data-seg="${group}" data-show="${id}" aria-selected="${id === active}">${label}</button>`).join("")}</div>`;
+const panel = (group, id, active, html, cls = "") => `<div data-panel="${group}:${id}" class="${cls}${id === active ? " on" : ""}">${html}</div>`;
+const pbar = (p) => `<span class="pbar"><i class="h" style="flex:${p[0]}"></i><i class="d" style="flex:${p[1]}"></i><i class="a" style="flex:${p[2]}"></i></span><span class="pnums num"><span>${pct(p[0])}</span><span>${pct(p[1])}</span><span>${pct(p[2])}</span></span>`;
+const cmp = (label, h, a, hv, av) => `<div class="cmp"><div class="cmp-top num"><b>${h}</b><span>${label}</span><b>${a}</b></div><div class="cmp-bar"><i class="h" style="flex:${hv}"></i><i class="a" style="flex:${av}"></i></div></div>`;
+const xgVal = (s) => parseFloat(s.replace(",", "."));
+
+function mrow(m) {
+  const h = club(m.h), a = club(m.a), fin = m.st === "fin", pre = m.st === "pre";
+  const clock = m.st === "live" ? `<span class="mclock live num"><i class="pulse"></i>${m.clock}</span>` : `<span class="mclock num">${m.clock}</span>`;
+  const right = pre ? `<span class="mright probs num"><span>${pct(m.p[0])}</span><span>${pct(m.p[2])}</span></span>` : `<span class="mright num"><span>${m.hs}</span><span>${m.as}</span></span>`;
+  return `<button class="mrow" data-push="match:${m.id}">${clock}<span class="mteams"><span class="mteam${fin && m.hs > m.as ? " win" : ""}">${crest(m.h, 18)}<span>${esc(h.short)}</span></span><span class="mteam${fin && m.as > m.hs ? " win" : ""}">${crest(m.a, 18)}<span>${esc(a.short)}</span></span></span>${right}</button>`;
+}
+const listByDay = (ms) => {
+  const days = [...new Set(ms.map((m) => m.day))].sort((x, y) => x - y);
+  return days.length ? days.map((d) => `<div class="day-h">${DAY_TITLE[d]}</div><div class="list">${ms.filter((m) => m.day === d).map(mrow).join("")}</div>`).join("") : `<p class="empty">Aucun match cette semaine</p>`;
+};
+const playerRow = (id, right, sub) => { const p = PLAYERS[id]; const c = club(p.club);
+  return `<button class="row" data-push="player:${id}"><span class="avatar">${initials(p.name)}</span><span class="t"><b>${esc(p.name)}</b><small>${esc(sub || c.name)}</small></span>${right}</button>`; };
+
+/* ---------- Écrans racines (un par onglet) ---------- */
+function homeScreen() {
+  const live = M.filter((m) => m.day === 5 && m.st === "live");
+  const f = M.find((m) => m.id === "FCB-ATM-2");
+  const lc = (m) => `<button class="lcard" data-push="match:${m.id}"><span class="lc-top"><span>${COMPS[m.comp].name}</span><span class="live-min num"><i class="pulse"></i>${m.clock}</span></span><span class="lc-team">${crest(m.h, 20)}<span>${esc(club(m.h).short)}</span><b class="num">${m.hs}</b></span><span class="lc-team">${crest(m.a, 20)}<span>${esc(club(m.a).short)}</span><b class="num">${m.as}</b></span>${pbar(m.p)}</button>`;
+  const table = STANDINGS.L1.slice(0, 3).map(([c, pts, gap], i) => `<button class="row" data-push="club:${c}"><span class="rank num">${i + 1}</span>${crest(c, 24)}<span class="t"><b>${esc(club(c).short)}</b><small>${gap ? gap + " pts" : "En tête"}</small></span><span class="val num">${pts}</span></button>`).join("");
+  return { title: "Accueil", root: true, brand: true, actions: ["search", "account"], html: `
+    <h1 class="large">Accueil</h1>
+    <div class="chips">
+      <button class="chip" data-sheet="season"><span data-bind="season">${S.season}</span>${ic("chev-down", 14)}</button>
+      <button class="chip" data-sheet="scope"><span data-bind="scope">${S.scope}</span>${ic("chev-down", 14)}</button>
+    </div>
+    <section class="sec" style="margin-top:14px">
+      <div class="sec-head"><span class="dot-live"></span><h2>En direct</h2><span class="count-pill num">${live.length}</span><button class="link-btn" data-goto="live">Tout</button></div>
+      <div class="hscroll">${live.map(lc).join("")}</div>
+    </section>
+    <section class="sec">
+      <div class="sec-head"><h2>Le choc de la semaine</h2></div>
+      <button class="card feat" data-push="match:${f.id}">
+        <span class="feat-meta">LaLiga · mer. 2 déc. · Terminé</span>
+        <span class="score-grid"><span class="hteam">${crest("FCB", 40)}Barcelona<small>1er</small></span><span class="fscore num">2–1</span><span class="hteam">${crest("ATM", 40)}Atlético<small>3e</small></span></span>
+        <span class="feat-foot num"><span>xG <b>2,20 – 0,42</b></span><span>Rodri <span class="rating">71</span></span></span>
+      </button>
+    </section>
+    <section class="sec">
+      <div class="sec-head"><h2>Joueur de la semaine</h2></div>
+      <div class="list">${playerRow("bruno", `<span class="rating num">84</span>`, "Man. United 3–1 Coventry")}</div>
+    </section>
+    <section class="sec">
+      <div class="sec-head"><h2>Course au titre</h2><small>Ligue 1</small><button class="link-btn" data-push="comp:L1:table">Tout</button></div>
+      <div class="list">${table}</div>
+    </section>
+    <section class="sec">
+      <div class="sec-head"><h2>Buteurs</h2><button class="link-btn" data-goto="players">Tout</button></div>
+      <div class="list">${SCORERS.slice(0, 3).map((id, i) => playerRow(id, `<span class="val num">${PLAYERS[id].goals}</span>`)).join("")}</div>
+    </section>` };
+}
+
+function datesHTML() {
+  return Object.keys(DAYS).map(Number).map((d) => `<button class="date${M.some((m) => m.day === d && m.st === "live") ? " has-live" : ""}" data-day="${d}" aria-pressed="${d === S.day}" aria-label="${DAY_TITLE[d]}"><small>${DAYS[d][0]}</small><b class="num">${d}</b></button>`).join("");
+}
+function feedHTML() {
+  let ms = M.filter((m) => m.day === S.day);
+  if (S.live) ms = ms.filter((m) => m.st === "live");
+  if (!ms.length) return `<p class="empty">${S.live ? "Aucun match en direct ce jour-là" : "Aucun match"}</p>`;
+  const comps = [...new Set(ms.map((m) => m.comp))].sort((x, y) => {
+    const lx = ms.some((m) => m.comp === x && m.st === "live"), ly = ms.some((m) => m.comp === y && m.st === "live");
+    return lx !== ly ? (lx ? -1 : 1) : COMP_ORDER.indexOf(x) - COMP_ORDER.indexOf(y);
+  });
+  return comps.map((c) => { const rows = ms.filter((m) => m.comp === c);
+    return `<section class="group"><div class="ghead"><button class="gtoggle" data-collapse aria-expanded="true"><span class="mark">${COMPS[c].mark}</span><b>${COMPS[c].name}</b><span class="count num">${rows.length}</span>${ic("chev-down", 16)}</button><button class="gopen" data-push="comp:${c}" aria-label="Ouvrir ${esc(COMPS[c].name)}">${ic("chev-right", 18)}</button></div><div class="gbody">${rows.map(mrow).join("")}</div></section>`;
+  }).join("");
+}
+function matchesScreen() {
+  return { title: "Matchs", root: true, actions: ["search", "scope"], html: `
+    <h1 class="large">Matchs</h1>
+    <div class="sticky-sub">
+      <div class="dates" role="group" aria-label="Jour" data-dates>${datesHTML()}</div>
+      <div class="chips" data-livechips>${liveChips()}</div>
+    </div>
+    <div data-feed>${feedHTML()}</div>` };
+}
+const liveChips = () => `<button class="chip" data-live="0" aria-pressed="${!S.live}">Tous</button><button class="chip" data-live="1" aria-pressed="${S.live}"><span class="dot-live" style="width:7px;height:7px"></span>En direct</button>`;
+
+function compsScreen() {
+  const row = (c) => `<button class="row" data-push="comp:${c}" data-name="${esc(norm(COMPS[c].name + " " + COMPS[c].sub))}"><span class="mark">${COMPS[c].mark}</span><span class="t"><b>${COMPS[c].name}</b><small>${COMPS[c].sub}</small></span>${chev}</button>`;
+  const group = (title, codes) => `<div class="fgroup"><div class="day-h">${title}</div><div class="list">${codes.map(row).join("")}</div></div>`;
+  return { title: "Compétitions", root: true, actions: ["search", "account"], html: `
+    <h1 class="large">Compétitions</h1>
+    <div class="field-wrap"><label class="field">${ic("search", 18)}<input data-filter placeholder="Filtrer" aria-label="Filtrer les compétitions"></label></div>
+    ${segment("comps", [["now", "Actuelles"], ["arch", "Archives"]], "now")}
+    ${panel("comps", "now", "now", group("Top 7 Europe", ["PL", "LL", "BL", "SA", "L1", "LP", "ERE"]) + group("UEFA", ["LDC", "UEL", "UECL"]) + group("Deuxième division", ["L2"]), "panel-pad")}
+    ${panel("comps", "arch", "now", group("Tournois", ["CM", "EURO", "COPA"]), "panel-pad")}` };
+}
+
+function teamsScreen() {
+  const byComp = ["L1", "PL", "LL", "BL", "SA", "LP", "ERE", "L2"].map((c) => {
+    const codes = Object.keys(CLUBS).filter((k) => CLUBS[k][2] === c).sort((x, y) => CLUBS[x][0].localeCompare(CLUBS[y][0], "fr"));
+    return `<div class="fgroup"><div class="day-h">${COMPS[c].name}</div><div class="list">${codes.map((k) => `<button class="row" data-push="club:${k}" data-name="${esc(norm(CLUBS[k][0] + " " + CLUBS[k][1]))}">${crest(k, 28)}<span class="t"><b>${esc(CLUBS[k][0])}</b><small>${esc(CLUBS[k][1])}</small></span>${chev}</button>`).join("")}</div></div>`;
+  }).join("");
+  const nations = `<div class="fgroup"><div class="list">${Object.keys(NATIONS).map((k) => `<button class="row" data-push="nation:${k}" data-name="${esc(norm(NATIONS[k].name))}"><span class="flag" style="background:${NATIONS[k].flag}"></span><span class="t"><b>${NATIONS[k].name}</b></span>${chev}</button>`).join("")}</div></div>`;
+  return { title: "Équipes", root: true, actions: ["search", "account"], html: `
+    <h1 class="large">Équipes</h1>
+    <div class="field-wrap"><label class="field">${ic("search", 18)}<input data-filter placeholder="Filtrer" aria-label="Filtrer les équipes"></label></div>
+    ${segment("teams", [["clubs", "Clubs"], ["nations", "Nations"]], "clubs")}
+    ${panel("teams", "clubs", "clubs", byComp, "panel-pad")}
+    ${panel("teams", "nations", "clubs", nations, "panel-pad")}` };
+}
+
+function playersScreen() {
+  const scorers = SCORERS.map((id, i) => { const p = PLAYERS[id];
+    return playerRow(id, `<span class="val num">${p.goals}</span>`, `${club(p.club).short} · ${p.apps} matchs${p.xg ? " · " + p.xg + " xG" : ""}`).replace('<span class="avatar">', `<span class="rank num">${i + 1}</span><span class="avatar">`); }).join("");
+  const ratings = RATINGS.map((id, i) => playerRow(id, `<span class="rating num">${PLAYERS[id].rating}</span>`, PLAYERS[id].ratingText.split(" · ")[0]).replace('<span class="avatar">', `<span class="rank num">${i + 1}</span><span class="avatar">`)).join("");
+  const clinical = CLINICAL.map((id, i) => { const p = PLAYERS[id];
+    return playerRow(id, `<span class="val num" style="color:var(--good)">${p.diff}</span>`, `${club(p.club).short} · ${p.goals} buts, ${p.xg} xG`).replace('<span class="avatar">', `<span class="rank num">${i + 1}</span><span class="avatar">`); }).join("");
+  return { title: "Joueurs", root: true, actions: ["search", "account"], html: `
+    <h1 class="large">Joueurs</h1>
+    ${segment("players", [["scorers", "Buteurs"], ["ratings", "Notes"], ["clinical", "Efficaces"]], "scorers")}
+    ${panel("players", "scorers", "scorers", `<div class="list">${scorers}</div>`, "panel-pad")}
+    ${panel("players", "ratings", "scorers", `<div class="day-h">30 nov. – 6 déc. · 60 min minimum</div><div class="list">${ratings}</div>`, "panel-pad")}
+    ${panel("players", "clinical", "scorers", `<div class="day-h">Buts marqués moins buts attendus</div><div class="list">${clinical}</div>`, "panel-pad")}` };
+}
+
+/* ---------- Fiches empilées ---------- */
+function matchPage(id) {
+  const m = M.find((x) => x.id === id), h = club(m.h), a = club(m.a);
+  const status = m.st === "live" ? `<span class="status live num"><i class="pulse"></i>${m.clock}</span>` : m.st === "fin" ? `<span class="status">Terminé</span>` : `<span class="status">${DAYS[m.day][1]}</span>`;
+  const center = m.st === "pre" ? `<span class="hscore pre num">${m.clock}</span>` : `<span class="hscore num">${m.hs}–${m.as}</span>`;
+  const team = (c, rank) => `<button class="hteam" data-push="club:${c}">${crest(c, 56)}${esc(club(c).short)}${rank ? `<small>${rank} en championnat</small>` : ""}${m.formations ? `<small>${m.formations[c === m.h ? 0 : 1]}</small>` : ""}</button>`;
+  const tabs = [["resume", "Résumé"]].concat(m.detail ? [["probas", "Probas"], ["stats", "Stats"], ["compos", "Compos"]] : []);
+  const g = "match";
+
+  const blocks = [];
+  if (m.goals) blocks.push(`<div class="card"><h3 class="card-title">Buts</h3><div class="goals num">${m.goals.map(([min, name, side, pid]) => { const who = pid ? `<button data-push="player:${pid}">${esc(name)}</button>` : esc(name);
+    return side === "h" ? `<span class="gh">${who}</span><span class="min">${min}′</span><span></span>` : `<span></span><span class="min">${min}′</span><span class="ga">${who}</span>`; }).join("")}</div></div>`);
+  if (m.best) { const [name, sub, rating, pid] = m.best;
+    blocks.push(`<${pid ? `button data-push="player:${pid}"` : "div"} class="card best"><span class="avatar">${initials(name)}</span><span class="t"><small>Meilleure note</small><b>${esc(name)}</b><small>${esc(sub)}</small></span><span class="rating num">${rating}</span></${pid ? "button" : "div"}>`); }
+  if (m.detail) blocks.push(`<div class="grid2"><div class="tile"><small>Le plus dangereux</small><b class="num">1,19</b><small>xG + xA · Sem Steijn</small></div><button class="tile" data-push="player:lemmens"><small>Le plus solide</small><b class="num">10</b><small>duels · Mats Lemmens</small></button></div>`);
+  if (m.p) blocks.push(`<div class="card"><h3 class="card-title">${m.st === "live" ? "Probabilités en direct" : "Probabilités"}</h3><div class="vstack" style="gap:8px">${pbar(m.p)}<div class="pnums" style="font-weight:600"><span>${esc(h.short)}</span><span>Nul</span><span>${esc(a.short)}</span></div></div></div>`);
+  if (m.xg) blocks.push(`<div class="card">${cmp("Buts attendus (xG)", m.xg[0], m.xg[1], xgVal(m.xg[0]), xgVal(m.xg[1]))}${m.detail ? cmp("Tirs", "18", "18", 18, 18) : ""}</div>`);
+  const resume = `<div class="vstack">${blocks.join("")}</div>`;
+
+  const probas = `<div class="vstack"><div class="card"><div class="prob-legend num"><div><b style="color:var(--home)">${pct(100)}</b><small>${esc(h.short)}</small></div><div><b style="color:var(--muted)">${pct(0)}</b><small>Nul</small></div><div><b style="color:var(--away-ink)">${pct(0)}</b><small>${esc(a.short)}</small></div></div>
+    <svg class="chart" viewBox="0 0 326 164" role="img" aria-label="Probabilités minute par minute : Willem II passe de 9 % à 100 %, Feyenoord de 75 % à 0 % après le but de la 37e minute">
+      <path d="M0 0H326M0 70H326M0 140H326" stroke="var(--line)" stroke-width="1"/><path d="M134 0V140" stroke="var(--border-strong)" stroke-dasharray="3 3"/>
+      <polyline points="0,117.6 133.9,106.4 133.9,99.4 217.2,98 271.5,100.8 307.7,113.4 325.8,140" fill="none" stroke="var(--muted-2)" stroke-width="2" stroke-dasharray="4 4"/>
+      <polyline points="0,35 36.2,37.8 72.4,40.6 108.6,44.8 133.9,47.6 133.9,86.8 162.9,91 217.2,105 271.5,120.4 307.7,131.6 325.8,140" fill="none" stroke="var(--away)" stroke-width="2.4" stroke-linejoin="round"/>
+      <polyline points="0,127.4 133.9,126 133.9,93.8 162.9,89.6 217.2,77 271.5,58.8 307.7,35 318.6,25.2 325.8,0" fill="none" stroke="var(--home)" stroke-width="2.4" stroke-linejoin="round"/>
+      <text x="0" y="158">0′</text><text x="126" y="158">1–0</text><text x="306" y="158">90′</text>
+    </svg></div>
+    <div class="card"><h3 class="card-title">Avant le coup d’envoi</h3><div class="vstack" style="gap:8px">${pbar([9, 16, 75])}</div></div></div>`;
+  const stats = `<div class="card">${cmp("Buts attendus (xG)", "1,06", "1,77", 106, 177)}${cmp("Tirs", "18", "18", 18, 18)}${cmp("Tirs cadrés", "6", "5", 6, 5)}${cmp("Possession", pct(32), pct(68), 32, 68)}${cmp("Cartons jaunes", "1", "1", 1, 1)}</div>`;
+  const dots = (pts, col) => pts.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="11" fill="${col}" stroke="var(--bg)" stroke-width="2"/>`).join("");
+  const compos = `<div class="card" style="padding:12px"><svg class="chart" style="margin:0" viewBox="0 0 334 420" role="img" aria-label="Willem II en 4-1-4-1 contre Feyenoord en 4-3-3">
+      <rect x="1" y="1" width="332" height="418" rx="14" fill="var(--pitch)" stroke="var(--pitch-line)"/><path d="M1 210H333" stroke="var(--pitch-line)"/><circle cx="167" cy="210" r="36" fill="none" stroke="var(--pitch-line)"/>
+      <rect x="97" y="1" width="140" height="52" fill="none" stroke="var(--pitch-line)"/><rect x="97" y="367" width="140" height="52" fill="none" stroke="var(--pitch-line)"/>
+      ${dots([[167, 22], [67, 66], [134, 66], [200, 66], [267, 66], [167, 104], [67, 140], [134, 140], [200, 140], [267, 140], [167, 176]], "var(--home)")}
+      ${dots([[167, 398], [67, 352], [134, 352], [200, 352], [267, 352], [84, 300], [167, 300], [251, 300], [84, 248], [167, 248], [251, 248]], "var(--away)")}
+      <text x="12" y="200" style="fill:var(--home);font-weight:700">Willem II · 4-1-4-1</text><text x="12" y="229" style="fill:var(--away-ink);font-weight:700">Feyenoord · 4-3-3</text>
+    </svg></div>`;
+  const score = m.st === "pre" ? `${h.short} – ${a.short}` : `${h.short} ${m.hs}–${m.as} ${a.short}`;
+  return { title: score, short: "Match", navTitle: score, actions: ["star", "share"], html: `
+    <div class="hero">
+      <div class="hero-meta"><button data-push="comp:${m.comp}">${COMPS[m.comp].name}</button><span>· ${DAYS[m.day][1]}</span></div>
+      <div class="score-grid">${team(m.h, m.ranks && m.ranks[0])}<div class="center-col">${center}${status}</div>${team(m.a, m.ranks && m.ranks[1])}</div>
+    </div>
+    ${utabs(g, tabs, "resume")}
+    <div class="panels">${panel(g, "resume", "resume", resume)}${m.detail ? panel(g, "probas", "resume", probas) + panel(g, "stats", "resume", stats) + panel(g, "compos", "resume", compos) : ""}</div>` };
+}
+
+function compPage(code, tab) {
+  const c = COMPS[code], ms = M.filter((m) => m.comp === code);
+  const tabs = c.eds ? [["eds", "Éditions"]] : [["matches", "Matchs"]].concat(STANDINGS[code] ? [["table", "Classement"]] : []);
+  const active = tabs.some(([id]) => id === tab) ? tab : tabs[0][0];
+  const table = STANDINGS[code] ? `<div class="list"><div class="table-h num"><span>#</span><span>Club</span><span class="r">Écart</span><span class="r">Pts</span></div>${STANDINGS[code].map(([k, pts, gap], i) => `<button class="table-r num" data-push="club:${k}"><span class="pos">${i + 1}</span><span class="club">${crest(k, 24)}<span>${esc(club(k).short)}</span></span><span class="gap">${gap}</span><span class="pts">${pts}</span></button>`).join("")}</div>` : "";
+  const eds = c.eds ? `<div class="list">${c.eds.map(([y, w]) => `<div class="row"><span class="mark num" style="width:52px">${y}</span><span class="t"><b>${w}</b><small>Vainqueur</small></span></div>`).join("")}</div>` : "";
+  return { title: c.name, actions: ["star"], html: `
+    <div class="hero"><div class="hero-id"><span class="big-mark">${c.mark}</span><h1>${c.name}</h1>${c.eds ? `<span class="hero-meta">${c.sub}</span>` : `<button class="chip" data-sheet="season">${c.sub} · <span data-bind="season">${S.season}</span>${ic("chev-down", 14)}</button>`}</div></div>
+    ${utabs("comp", tabs, active)}
+    <div class="panels">${c.eds ? panel("comp", "eds", active, eds) : panel("comp", "matches", active, listByDay(ms)) + (table ? panel("comp", "table", active, table) : "")}</div>` };
+}
+
+function clubPage(code) {
+  const c = club(code), squad = Object.keys(PLAYERS).filter((id) => PLAYERS[id].club === code);
+  const tabs = [["matches", "Matchs"]].concat(squad.length ? [["squad", "Joueurs"]] : []);
+  const pos = STANDINGS.L1.findIndex(([k]) => k === code);
+  return { title: c.short, actions: ["star"], html: `
+    <div class="hero"><div class="hero-id">${crest(code, 64)}<h1>${esc(c.name)}</h1>${c.comp ? `<button class="chip" data-push="comp:${c.comp}">${COMPS[c.comp].name}${pos >= 0 ? ` · ${pos + 1}${pos ? "e" : "er"}` : ""}${ic("chev-right", 14)}</button>` : ""}</div></div>
+    ${utabs("club", tabs, "matches")}
+    <div class="panels">${panel("club", "matches", "matches", listByDay(matchesOf(code)))}${squad.length ? panel("club", "squad", "matches", `<div class="list">${squad.map((id) => playerRow(id, chev, PLAYERS[id].goals ? `${PLAYERS[id].goals} buts` : `Note ${PLAYERS[id].rating}`)).join("")}</div>`) : ""}</div>` };
+}
+
+function playerPage(id) {
+  const p = PLAYERS[id], c = club(p.club), ms = matchesOf(p.club);
+  const tiles = [];
+  if (p.goals != null) tiles.push(`<div class="tile"><b class="num">${p.goals}</b><small>Buts${p.rank ? ` · ${p.rank}${p.rank > 1 ? "e" : "er"} buteur` : ""}</small></div>`);
+  if (p.xg) tiles.push(`<div class="tile"><b class="num">${p.xg}</b><small>xG</small></div>`);
+  if (p.apps) tiles.push(`<div class="tile"><b class="num">${p.apps}</b><small>Matchs</small></div>`);
+  if (p.diff) tiles.push(`<div class="tile"><b class="num good">${p.diff}</b><small>Buts au-dessus des xG</small></div>`);
+  const blocks = [];
+  if (p.rating) blocks.push(`<${p.ratingMatch ? `button data-push="match:${p.ratingMatch}"` : "div"} class="card best"><span class="t"><small>Note Vega de la semaine</small><b>${esc(p.ratingText.split(" · ")[0])}</b>${p.ratingText.includes(" · ") ? `<small>${esc(p.ratingText.split(" · ")[1])}</small>` : ""}</span><span class="rating num">${p.rating}</span></${p.ratingMatch ? "button" : "div"}>`);
+  if (tiles.length) blocks.push(`<div class="grid2">${tiles.join("")}</div>`);
+  if (p.goals != null && p.xg) { const max = Math.max(p.goals, xgVal(p.xg), 1) * 1.08, X = (v) => 8 + (v / max) * 310, gx = X(p.goals), xx = X(xgVal(p.xg));
+    blocks.push(`<div class="card"><h3 class="card-title">Devant le but</h3><svg class="chart" style="margin:0" viewBox="0 0 326 40" role="img" aria-label="${p.goals} buts pour ${p.xg} buts attendus"><path d="M8 20H318" stroke="var(--line)" stroke-width="2"/><path d="M${Math.min(gx, xx)} 20H${Math.max(gx, xx)}" stroke="var(--good)" stroke-width="4" stroke-linecap="round"/><circle cx="${xx}" cy="20" r="8" fill="var(--surface)" stroke="var(--muted)" stroke-width="2.5"/><circle cx="${gx}" cy="20" r="9" fill="var(--good)"/></svg><div class="pnums num" style="margin-top:8px"><span>○ ${p.xg} xG</span><span>● ${p.goals} buts</span></div></div>`); }
+  const tabs = [["season", "Saison"]].concat(ms.length ? [["matches", "Matchs"]] : []);
+  return { title: p.name, actions: ["star"], html: `
+    <div class="hero"><div class="hero-id"><span class="big-avatar">${initials(p.name)}</span><h1>${esc(p.name)}</h1>${c.comp ? `<button class="chip" data-push="club:${p.club}">${crest(p.club, 18)}${esc(c.short)}${ic("chev-right", 14)}</button>` : `<span class="hero-meta">${esc(c.name)}</span>`}</div></div>
+    ${utabs("player", tabs, "season")}
+    <div class="panels">${panel("player", "season", "season", `<div class="vstack">${blocks.join("")}</div>`)}${ms.length ? panel("player", "matches", "season", listByDay(ms)) : ""}</div>` };
+}
+
+function nationPage(code) {
+  const n = NATIONS[code];
+  return { title: n.name, actions: ["star"], html: `
+    <div class="hero"><div class="hero-id"><span class="big-flag" style="background:${n.flag}"></span><h1>${n.name}</h1></div></div>
+    <div class="panels"><div class="day-h">Palmarès</div><div class="list">${n.titles.map(([t, y]) => `<div class="row"><span class="mark">${ic("trophy", 18)}</span><span class="t"><b>${t}</b><small class="num">${y}</small></span></div>`).join("")}</div></div>` };
+}
+
+const ROOTS = { home: homeScreen, matches: matchesScreen, comps: compsScreen, teams: teamsScreen, players: playersScreen };
+const PAGES = { match: matchPage, comp: compPage, club: clubPage, player: playerPage, nation: nationPage };
+
+/* ---------- Navigation : une pile par onglet ---------- */
+const app = $("#app");
+const stackEl = (tab) => $(`[data-stack="${tab}"]`, app);
+const topOf = (tab = S.tab) => S.stacks[tab][S.stacks[tab].length - 1];
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+
+function actionBtn(a) {
+  if (a === "search") return `<button class="icon-btn" data-search aria-label="Rechercher">${ic("search")}</button>`;
+  if (a === "account") return `<button class="icon-btn" data-sheet="account" aria-label="Compte">${ic("user")}</button>`;
+  if (a === "scope") return `<button class="icon-btn" data-sheet="scope" aria-label="Compétitions affichées">${ic("sliders")}</button>`;
+  if (a === "star") return `<button class="icon-btn" data-star aria-pressed="false" aria-label="Suivre">${ic("star", 21)}</button>`;
+  if (a === "share") return `<button class="icon-btn" data-share aria-label="Partager">${ic("share", 21)}</button>`;
+  return "";
+}
+function makeScreen(page, back) {
+  const el = document.createElement("section");
+  el.className = "screen";
+  el.dataset.title = page.short || page.title;
+  el.setAttribute("aria-label", page.title);
+  const left = page.root ? (page.brand ? brand : "") : `<button class="back" data-back aria-label="Retour : ${esc(back)}">${ic("chev-left", 28)}<span>${esc(back)}</span></button>`;
+  el.innerHTML = `<header class="nav"><div class="nav-left">${left}</div><div class="nav-title">${esc(page.navTitle || page.title)}</div><div class="nav-actions">${(page.actions || []).map(actionBtn).join("")}</div></header><div class="scroll">${page.html}</div>`;
+  // Le titre passe dans la barre quand le grand titre (ou le grand score) glisse dessous.
+  const sc = $(".scroll", el), nav = $(".nav", el), hero = $(".hero", el);
+  const limit = () => (hero ? Math.max(40, hero.offsetHeight - nav.offsetHeight - 60) : 36);
+  sc.addEventListener("scroll", () => nav.classList.toggle("condensed", sc.scrollTop > limit()), { passive: true });
+  return el;
+}
+function after(el, cls, fn) {
+  let done = false;
+  const finish = () => { if (done) return; done = true; el.classList.remove(cls); fn && fn(); };
+  if (reduced.matches) return finish();
+  el.addEventListener("animationend", finish, { once: true });
+  setTimeout(finish, 450);
+}
+function push(spec) {
+  const [kind, id, tab] = spec.split(":");
+  const prev = topOf();
+  const el = makeScreen(PAGES[kind](id, tab), prev.dataset.title);
+  stackEl(S.tab).append(el);
+  S.stacks[S.tab].push(el);
+  prev.classList.add("covered");
+  prev.inert = true;
+  el.classList.add("enter");
+  after(el, "enter");
+  setMini(false);
+}
+function pop(fromDrag) {
+  const st = S.stacks[S.tab];
+  if (st.length < 2) return;
+  const el = st.pop(), prev = st[st.length - 1];
+  prev.inert = false;
+  prev.classList.remove("covered", "dragging");
+  prev.style.transform = "";
+  if (fromDrag != null) el.style.setProperty("--drag", fromDrag + "px");
+  el.classList.remove("dragging");
+  el.style.transform = "";
+  el.classList.add("leave");
+  after(el, "leave", () => el.remove());
+}
+function showTab(tab) {
+  if (tab === S.tab) {
+    const st = S.stacks[tab];
+    if (st.length > 1) { while (st.length > 2) st.splice(1, 1)[0].remove(); pop(); }
+    else $(".scroll", st[0]).scrollTo({ top: 0, behavior: reduced.matches ? "auto" : "smooth" });
+    return;
+  }
+  stackEl(S.tab).classList.remove("on");
+  S.tab = tab;
+  stackEl(tab).classList.add("on");
+  $$(".tab", app).forEach((b) => (b.dataset.tab === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
+  setMini(false);
+  placeLens(true);
+}
+function refreshMatches() {
+  const root = S.stacks.matches[0];
+  $("[data-dates]", root).innerHTML = datesHTML();
+  $("[data-livechips]", root).innerHTML = liveChips();
+  $("[data-feed]", root).innerHTML = feedHTML();
+}
+
+/* ---------- Feuilles du bas ---------- */
+const SHEETS = {
+  season: { title: "Saison", key: "season", opts: ["2026/27", "2025/26", "2024/25"] },
+  scope: { title: "Compétitions affichées", key: "scope", opts: ["Top 7 Europe + UEFA", "Top 5 Europe", "Toutes les compétitions"] }
+};
+const sheetLayer = $("#sheet-layer"), sheet = $(".sheet", sheetLayer);
+let sheetOpener = null;
+function openSheet(kind, opener) {
+  sheetOpener = opener;
+  const s = SHEETS[kind];
+  $("#sheet-title").textContent = s ? s.title : "Compte";
+  $("#sheet-body").innerHTML = s
+    ? `<div role="radiogroup">${s.opts.map((o) => `<button class="opt" role="radio" data-opt="${s.key}" data-val="${esc(o)}" aria-checked="${S[s.key] === o}">${esc(o)}${ic("check", 20)}</button>`).join("")}</div>`
+    : `<p class="sheet-label">Thème</p><div class="seg" role="radiogroup" aria-label="Thème">${[["dark", "Sombre"], ["light", "Clair"]].map(([v, l]) => `<button role="radio" data-theme-set="${v}" aria-selected="${S.theme === v}" aria-checked="${S.theme === v}">${l}</button>`).join("")}</div><div class="sheet-row"><span>Langue</span><span>Français</span></div><button class="primary" data-close-sheet>Se connecter</button>`;
+  sheetLayer.classList.add("open");
+  sheet.style.transform = "";
+  ($("[aria-checked=true]", sheet) || $("button", sheet)).focus({ preventScroll: true });
+}
+function closeSheet() {
+  sheetLayer.classList.remove("open");
+  sheetOpener && sheetOpener.focus({ preventScroll: true });
+}
+function setTheme(v) {
+  S.theme = v;
+  document.documentElement.dataset.theme = v;
+  $('meta[name="theme-color"]').content = v === "light" ? "#f6f8fb" : "#0e0f12";
+  $$("[data-theme-set]", sheet).forEach((b) => { b.setAttribute("aria-selected", b.dataset.themeSet === v); b.setAttribute("aria-checked", b.dataset.themeSet === v); });
+}
+
+/* ---------- Recherche ---------- */
+const searchLayer = $("#search-layer"), searchInput = $("#search-input"), searchBody = $("#search-body");
+let searchOpener = null;
+function renderResults(q) {
+  const nq = norm(q.trim());
+  if (!nq) {
+    searchBody.innerHTML = `<h2>Récents</h2><div class="recents">${["Raphinha", "Ligue 1", "Feyenoord"].map((r) => `<button class="chip" data-recent="${r}">${r}</button>`).join("")}</div>`;
+    return;
+  }
+  const hit = (s) => norm(s).includes(nq);
+  const groups = [
+    ["Joueurs", Object.keys(PLAYERS).filter((id) => hit(PLAYERS[id].name + " " + club(PLAYERS[id].club).name)).map((id) => playerRow(id, chev))],
+    ["Clubs", Object.keys(CLUBS).filter((k) => CLUBS[k][2] && hit(CLUBS[k][0] + " " + CLUBS[k][1])).map((k) => `<button class="row" data-push="club:${k}">${crest(k, 30)}<span class="t"><b>${esc(CLUBS[k][1])}</b><small>${COMPS[CLUBS[k][2]].name}</small></span>${chev}</button>`)],
+    ["Compétitions", Object.keys(COMPS).filter((k) => hit(COMPS[k].name + " " + COMPS[k].sub)).map((k) => `<button class="row" data-push="comp:${k}"><span class="mark">${COMPS[k].mark}</span><span class="t"><b>${COMPS[k].name}</b><small>${COMPS[k].sub}</small></span>${chev}</button>`)],
+    ["Nations", Object.keys(NATIONS).filter((k) => hit(NATIONS[k].name)).map((k) => `<button class="row" data-push="nation:${k}"><span class="flag" style="background:${NATIONS[k].flag}"></span><span class="t"><b>${NATIONS[k].name}</b></span>${chev}</button>`)],
+    ["Matchs", M.filter((m) => hit(club(m.h).name + " " + club(m.a).name + " " + club(m.h).short + " " + club(m.a).short)).map(mrow)]
+  ].filter(([, rows]) => rows.length);
+  searchBody.innerHTML = groups.length ? groups.map(([t, rows]) => `<h2>${t}</h2><div class="list">${rows.slice(0, 4).join("")}</div>`).join("") : `<p class="empty">Aucun résultat</p>`;
+}
+function openSearch(opener) {
+  searchOpener = opener;
+  searchInput.value = "";
+  renderResults("");
+  searchLayer.classList.add("open");
+  searchInput.focus();
+}
+function closeSearch(restore = true) {
+  searchLayer.classList.remove("open");
+  restore && searchOpener && searchOpener.focus({ preventScroll: true });
+}
+searchInput.addEventListener("input", () => renderResults(searchInput.value));
+
+/* ---------- Interactions ---------- */
+app.addEventListener("click", (e) => {
+  const t = e.target.closest("button, [data-close-sheet]");
+  if (!t || !app.contains(t)) return;
+  const d = t.dataset;
+  if (d.tab) { if (swallowTabClick) { swallowTabClick = false; return; } return showTab(d.tab); }
+  if (d.push) { const inSearch = searchLayer.contains(t); if (inSearch) closeSearch(false); return push(d.push); }
+  if ("back" in d) return pop();
+  if (d.sheet) return openSheet(d.sheet, t);
+  if (d.opt) { S[d.opt] = d.val; $$(`[data-bind="${d.opt}"]`, app).forEach((n) => (n.textContent = d.val)); return closeSheet(); }
+  if (d.themeSet) return setTheme(d.themeSet);
+  if ("closeSheet" in d) return closeSheet();
+  if ("search" in d) return openSearch(t);
+  if ("closeSearch" in d) return closeSearch();
+  if (d.recent) { searchInput.value = d.recent; renderResults(d.recent); return searchInput.focus(); }
+  if (d.day) { S.day = +d.day; return refreshMatches(); }
+  if (d.live) { S.live = d.live === "1"; return refreshMatches(); }
+  if (d.goto === "live") { S.day = 5; S.live = true; refreshMatches(); if (S.tab !== "matches") showTab("matches"); return; }
+  if (d.goto) return showTab(d.goto);
+  if ("collapse" in d) { const g = t.closest(".group"); g.classList.toggle("collapsed"); return t.setAttribute("aria-expanded", !g.classList.contains("collapsed")); }
+  if ("star" in d) return t.setAttribute("aria-pressed", t.getAttribute("aria-pressed") !== "true");
+  if ("share" in d) { if (navigator.share) navigator.share({ title: document.title }).catch(() => {}); return; }
+  if (d.seg) {
+    const screen = t.closest(".screen") || app;
+    $$(`[data-seg="${d.seg}"]`, screen).forEach((b) => b.setAttribute("aria-selected", b === t));
+    $$(`[data-panel^="${d.seg}:"]`, screen).forEach((p) => p.classList.toggle("on", p.dataset.panel === `${d.seg}:${d.show}`));
+    const tabsBar = t.closest(".utabs");
+    if (tabsBar) {
+      const sc = $(".scroll", screen), hero = tabsBar.previousElementSibling;
+      const stuck = hero.offsetTop + hero.offsetHeight - $(".nav", screen).offsetHeight;
+      if (sc.scrollTop > stuck) sc.scrollTop = stuck;
+    }
+  }
+});
+app.addEventListener("input", (e) => {
+  if (!("filter" in e.target.dataset)) return;
+  const screen = e.target.closest(".screen"), q = norm(e.target.value.trim());
+  $$("[data-name]", screen).forEach((r) => (r.hidden = q && !r.dataset.name.includes(q)));
+  $$(".fgroup", screen).forEach((g) => (g.hidden = !$$("[data-name]", g).some((r) => !r.hidden)));
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (searchLayer.classList.contains("open")) closeSearch();
+  else if (sheetLayer.classList.contains("open")) closeSheet();
+  else pop();
+});
+
+/* Glisser depuis le bord gauche : retour. Glisser la feuille vers le bas : fermer. */
+let drag = null;
+app.addEventListener("touchstart", (e) => {
+  const x = e.touches[0].clientX - app.getBoundingClientRect().left;
+  if (x > 24 || e.target.closest(".tabbar") || S.stacks[S.tab].length < 2 || sheetLayer.classList.contains("open") || searchLayer.classList.contains("open")) return;
+  const el = topOf(), prev = S.stacks[S.tab][S.stacks[S.tab].length - 2];
+  drag = { x0: e.touches[0].clientX, dx: 0, el, prev, w: app.clientWidth };
+  el.classList.add("dragging"); prev.classList.add("dragging");
+}, { passive: true });
+app.addEventListener("touchmove", (e) => {
+  if (!drag) return;
+  drag.dx = Math.max(0, e.touches[0].clientX - drag.x0);
+  drag.el.style.transform = `translateX(${drag.dx}px)`;
+  drag.prev.style.transform = `translateX(${-26 + (drag.dx / drag.w) * 26}%)`;
+}, { passive: true });
+app.addEventListener("touchend", () => {
+  if (!drag) return;
+  const { dx, el, prev, w } = drag; drag = null;
+  if (dx > w * 0.3) return pop(dx);
+  el.classList.remove("dragging"); prev.classList.remove("dragging");
+  el.style.transform = ""; prev.style.transform = "";
+});
+let sdrag = null;
+$("[data-grab]", sheet).addEventListener("pointerdown", (e) => { sdrag = { y0: e.clientY, dy: 0 }; sheet.classList.add("dragging"); e.target.setPointerCapture(e.pointerId); });
+$("[data-grab]", sheet).addEventListener("pointermove", (e) => { if (!sdrag) return; sdrag.dy = Math.max(0, e.clientY - sdrag.y0); sheet.style.transform = `translateY(${sdrag.dy}px)`; });
+$("[data-grab]", sheet).addEventListener("pointerup", () => { if (!sdrag) return; const close = sdrag.dy > 80; sdrag = null; sheet.classList.remove("dragging"); sheet.style.transform = ""; if (close) closeSheet(); });
+
+/* ---------- Barre d'onglets en verre liquide ---------- */
+const bar = $(".tabbar", app), lens = $(".lens", bar), tabs = $$(".tab", bar);
+const isGlass = () => document.documentElement.classList.contains("lg");
+let tdrag = null, swallowTabClick = false;
+
+function placeLens(squish) {
+  const cur = $(".tab[aria-current]", bar);
+  if (!isGlass() || !cur || bar.classList.contains("mini")) return;
+  lens.style.width = cur.offsetWidth + "px";
+  lens.style.transform = `translateX(${cur.offsetLeft}px)`;
+  if (squish && !reduced.matches) { lens.classList.remove("squish"); void lens.offsetWidth; lens.classList.add("squish"); }
+}
+function setMini(on) {
+  if (!isGlass() && on) return;
+  if (bar.classList.contains("mini") === on) return;
+  bar.classList.toggle("mini", on);
+  if (on) return;
+  // Pendant la réouverture, la lentille reste cachée puis se pose sous l'onglet actif.
+  bar.classList.add("expanding");
+  let done = false;
+  const onEnd = (e) => e.propertyName === "right" && settle();
+  const settle = () => {
+    if (done) return;
+    done = true;
+    bar.removeEventListener("transitionend", onEnd);
+    placeLens();
+    requestAnimationFrame(() => bar.classList.remove("expanding"));
+  };
+  bar.addEventListener("transitionend", onEnd);
+  setTimeout(settle, reduced.matches ? 0 : 520);
+}
+const tabAt = (x) => tabs.reduce((best, t) => { const r = t.getBoundingClientRect(), d = Math.abs(x - (r.left + r.width / 2)); return d < best.d ? { t, d } : best; }, { t: tabs[0], d: Infinity }).t;
+function followLens(x) {
+  const under = tabAt(x), w = under.offsetWidth, left = bar.getBoundingClientRect().left;
+  const lx = Math.min(bar.clientWidth - 4 - w, Math.max(4, x - left - w / 2));
+  lens.style.width = w + "px";
+  lens.style.transform = `translateX(${lx}px)`;
+  tabs.forEach((t) => t.classList.toggle("under", t === under));
+}
+function swallowNextTabClick() { swallowTabClick = true; setTimeout(() => (swallowTabClick = false), 60); }
+bar.addEventListener("pointerdown", (e) => {
+  if (!isGlass() || e.button > 0) return;
+  if (bar.classList.contains("mini")) { tdrag = { mini: true }; return; }
+  tdrag = { x0: e.clientX, moved: false };
+  bar.setPointerCapture(e.pointerId);
+  lens.classList.add("lifted");
+  followLens(e.clientX);
+});
+bar.addEventListener("pointermove", (e) => {
+  if (!tdrag || tdrag.mini) return;
+  if (!tdrag.moved && Math.abs(e.clientX - tdrag.x0) > 5) { tdrag.moved = true; lens.classList.add("dragging"); }
+  if (tdrag.moved) followLens(e.clientX);
+});
+function endTabPress(e, cancel) {
+  if (!tdrag) return;
+  const d = tdrag;
+  tdrag = null;
+  lens.classList.remove("lifted", "dragging");
+  tabs.forEach((t) => t.classList.remove("under"));
+  swallowNextTabClick();
+  if (d.mini) return setMini(false);
+  if (cancel) return placeLens();
+  const target = d.moved ? tabAt(e.clientX) : e.target.closest(".tab") || tabAt(e.clientX);
+  showTab(target.dataset.tab);
+  placeLens();
+}
+bar.addEventListener("pointerup", (e) => endTabPress(e, false));
+bar.addEventListener("pointercancel", (e) => endTabPress(e, true));
+
+/* Au défilement vers le bas la barre se réduit à l'onglet actif ; elle revient en remontant. */
+const lastY = new WeakMap();
+app.addEventListener("scroll", (e) => {
+  const sc = e.target;
+  if (!isGlass() || !sc.classList || !sc.classList.contains("scroll")) return;
+  const y = sc.scrollTop, dy = y - (lastY.get(sc) ?? 0);
+  lastY.set(sc, y);
+  if (y < 60 || dy < -8) setMini(false);
+  else if (dy > 8 && y > 140) setMini(true);
+}, true);
+
+/* Réfraction des bords (Chromium) : carte de déplacement calculée pour la taille de la barre. */
+function buildRefraction() {
+  const root = document.documentElement;
+  if (!isGlass() || !navigator.userAgentData) return root.classList.remove("refract");
+  const W = Math.round(app.clientWidth - 24), H = 62, r = H / 2, band = 16;
+  if (W < 100) return;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d"), img = g.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const cx = Math.min(Math.max(x + 0.5, r), W - r), dx = x + 0.5 - cx, dy = y + 0.5 - r, dist = Math.hypot(dx, dy), inside = r - dist;
+    let ox = 0, oy = 0;
+    if (inside > 0 && inside < band && dist > 0) { const k = (1 - inside / band) ** 2; ox = (dx / dist) * k; oy = (dy / dist) * k; }
+    const i = (y * W + x) * 4;
+    img.data[i] = 128 + ox * 127; img.data[i + 1] = 128 + oy * 127; img.data[i + 2] = 128; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const map = document.getElementById("lg-map");
+  map.setAttribute("width", W);
+  map.setAttribute("height", H);
+  map.setAttribute("href", c.toDataURL());
+  root.classList.add("refract");
+}
+function applyMode() {
+  document.documentElement.classList.toggle("lg", location.hash !== "#barre-pleine");
+  setMini(false);
+  buildRefraction();
+  placeLens();
+}
+addEventListener("hashchange", applyMode);
+let resizeRaf = 0;
+new ResizeObserver(() => { cancelAnimationFrame(resizeRaf); resizeRaf = requestAnimationFrame(() => { buildRefraction(); placeLens(); }); }).observe(app);
+
+/* Démarrage */
+for (const tab of Object.keys(ROOTS)) {
+  const el = makeScreen(ROOTS[tab]());
+  stackEl(tab).append(el);
+  S.stacks[tab] = [el];
+}
+applyMode();
+</script>
+</body>
+</html>
