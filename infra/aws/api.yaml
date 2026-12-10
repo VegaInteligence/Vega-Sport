@@ -44,6 +44,8 @@ Resources:
   RuntimeRole:
     Type: AWS::IAM::Role
     Properties:
+      # The most this role may do (deploy-roles.yaml WorkloadBoundary; infra/aws/README.md, The workload boundary).
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/vega-v2-workload-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
@@ -251,9 +253,11 @@ Resources:
           AccessControlAllowOrigins: {Items: ['*']}
           OriginOverride: true
   # The family of each request in the access logs (FAILURE_MODES_OPTIMISATIONS.md GH149; edge-logs.yaml): its route,
-  # each identifier written id, else other. Never the path, an identifier, the query, a cookie or a header; the request
-  # goes on unchanged (no cache key, header, path or origin changes). backend/api/test/edge-logs.test.mjs runs this code
-  # as CloudFront does and fails when a route of the read API has no family here, or a family no route.
+  # each identifier written id, else other. Never the path, an identifier, the query, a cookie or a header. The request
+  # goes on with its path, headers, cookies and origin; on /api/ but /api/ops/*, its query, so the cache key, is made
+  # canonical (canonicalizeQuery): tracking parameters dropped, names sorted (GH148), the manifest's `v` dropped
+  # (security review). backend/api/test/edge-logs.test.mjs runs this code as CloudFront does and fails when a route of
+  # the read API has no family here, or a family no route.
   EdgeFamily:
     Type: AWS::CloudFront::Function
     Properties:
@@ -303,14 +307,21 @@ Resources:
           return FAMILIES[name] === true ? name : 'other';
         }
         const DROP_PARAM = /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|_ga$|_gl$)/i;
+        // The manifest is the current one whatever `v` a page adds (FootballContext.jsx): there `v` goes, in any form the
+        // API reads as v (CloudFront gives the names as sent, %76 too), so that every value shares one cache entry.
+        const MANIFEST = '/api/dashboard/manifest';
+        function decodedName(key) {
+          try { return decodeURIComponent(key); } catch (e) { return key; }
+        }
         function canonicalizeQuery(req) {
           const qs = req.querystring;
           if (!qs || req.uri.indexOf('/api/') !== 0 || req.uri.indexOf('/api/ops/') === 0) return;
           const keys = Object.keys(qs);
           if (keys.length === 0) return;
+          const manifest = req.uri === MANIFEST;
           const kept = [];
           for (let i = 0; i < keys.length; i++) {
-            if (!DROP_PARAM.test(keys[i])) kept.push(keys[i]);
+            if (!DROP_PARAM.test(keys[i]) && !(manifest && decodedName(keys[i]) === 'v')) kept.push(keys[i]);
           }
           kept.sort();
           let changed = kept.length !== keys.length;
@@ -391,7 +402,8 @@ Resources:
             CachePolicyId: !Ref LiveCache
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
             ResponseHeadersPolicyId: !Ref ViewerHeaders
-          # Operations reads of the private status page (managed CachingDisabled policy).
+          # Operations reads of the private status page (managed CachingDisabled policy), with the API's security headers:
+          # the page reads them from its server only (Vega-Status, lib/ops.ts), where none of them applies.
           - PathPattern: api/ops/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -401,6 +413,7 @@ Resources:
             CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
             OriginRequestPolicyId: !Ref OpsHeaders
+            ResponseHeadersPolicyId: !Ref ViewerHeaders
           # The archived seasons: the default behaviour, kept up to an hour (LeagueHistoryCache). This path only.
           - PathPattern: api/league-history
             TargetOriginId: api

@@ -48,6 +48,7 @@ NEON = {
     "/vega/v2/site-origins": "https://vegasport.vercel.app",
 }
 SWITCH = "/vega/v2/account-deploy"
+BOUNDARY = f"arn:aws:iam::{ACCOUNT}:policy/vega-v2-workload-boundary"
 TEMPLATE = (ROOT / "infra/aws/account.yaml").read_text()
 EVIDENCE = Path(os.environ.get("VEGA_ACCOUNT_DEPLOY_EVIDENCE") or Path(tempfile.gettempdir()) / "vega-account-deploy" / time.strftime("%Y%m%dT%H%M%S"))
 
@@ -74,7 +75,9 @@ def base_state():
         "taskdefs": {f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/vega-v2-migrate:1": "ab" * 20},
         "faults": {},
         "stacks": {
-            "vega-v2-deploy-roles": stack({"DeployRoleArn": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-deploy", "DeployGrants": "2"}),
+            # WorkloadBoundary: the permissions boundary the stacks' roles name, which a run that deploys roles requires.
+            "vega-v2-deploy-roles": stack({"DeployRoleArn": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-deploy", "DeployGrants": "2",
+                                           "WorkloadBoundary": BOUNDARY}),
             "vega-v2-database": stack({"DatabaseEndpoint": ENDPOINT, "WorkerSecurityGroup": "sg-0worker", "ApiSecurityGroup": "sg-0api"},
                                       {"InstanceClass": "db.t4g.medium"}),
             "vega-v2-worker": {**stack({"MigrationTaskDefinition": f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/vega-v2-migrate:1"}, worker),
@@ -246,7 +249,7 @@ LIVE_BRANCH = [
      "LivePollInterval", "LiveMaxRpm", "LiveDailyBudget", "LiveQuotaReserve", "LiveStream", "LiveRolloverAt"),
 ]
 API_WAF_BRANCH = [
-    ("npm", "ci --prefix backend/api"),
+    ("npm", "ci --ignore-scripts --prefix backend/api"),
     ("python3", "infra/aws/package_api.py <tmp>/api-package"),
     ("s3 cp", f"s3://{RELEASES}/releases/v2-api/{hashlib.sha256(b'api').hexdigest()}.zip"),
     ("deploy", "vega-v2-waf", "SiteKey"),
@@ -515,7 +518,7 @@ class AccountDeployTest(unittest.TestCase):
         wave2_end = max(index(s) for s in ("vega-v2-edge-logs", "vega-v2-alerts", "vega-v2-alerts-edge"))
         tail = writes[wave2_end + 1:]
         assert_stages(self, tail, [
-            ("npm", "ci --prefix backend/account"),
+            ("npm", "ci --ignore-scripts --prefix backend/account"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-front"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-store"),
             ("s3 cp", f"s3://{RELEASES}/releases/v2-account/{front}.zip"),
@@ -663,6 +666,42 @@ class AccountDeployTest(unittest.TestCase):
         self.assertEqual(run.writes(), [])
         self.assertIn("DeployGrants is not 2", run.log)
 
+    # --- the workload boundary (infra/aws/README.md, The workload boundary): the roles stack's output WorkloadBoundary ---
+    # The templates name vega-v2-workload-boundary on their roles: a run that deploys a stack holding roles (all, api,
+    # worker; auto, which may become any of them) needs the roles stack that creates it and lets vega-v2-cloudformation
+    # set it, which says so in its output WorkloadBoundary; the alerts alone hold no role and do not ask for it.
+
+    def bounded(self, value, mode):
+        state = base_state()
+        outputs = state["stacks"]["vega-v2-deploy-roles"]["outputs"]
+        outputs["DeployGrants"] = "3"  # what every mode accepts (a worker-only run, 3 alone): the boundary is asked apart
+        if value is None:
+            del outputs["WorkloadBoundary"]
+        else:
+            outputs["WorkloadBoundary"] = value
+        return self.deploy(state, extra={"DEPLOY_COMPONENTS": mode, "WORKER_DESIRED_COUNT": "keep" if mode != "all" else "1"})
+
+    def test_boundary_a_roles_stack_without_the_boundary_stops_every_run_that_deploys_roles(self):
+        for mode in ("all", "api", "worker", "auto"):
+            for value in (None, f"arn:aws:iam::{ACCOUNT}:policy/another-policy"):
+                with self.subTest(mode=mode, output=value):
+                    run = self.bounded(value, mode)
+                    self.assertNotEqual(run.code, 0, run.log)
+                    self.assertEqual(run.writes(), [])
+                    self.assertEqual(run.aws("s3api", "put-object"), [], "refused before the Deploy state is taken")
+                    self.assertIn("its output WorkloadBoundary is not the policy vega-v2-workload-boundary", run.log)
+                    self.assertIn("nothing is changed", run.log)
+
+    def test_boundary_the_roles_stack_with_the_boundary_deploys_as_today(self):
+        run = self.bounded(BOUNDARY, "all")
+        self.assert_today(run, f"account: off (no SSM parameter {SWITCH}): the account API is not deployed (backend/account/DEPLOYMENT.md, section 3)")
+        self.assertNotIn("WorkloadBoundary", run.log)
+
+    def test_boundary_the_alerts_alone_do_not_ask_for_it(self):
+        run = self.bounded(None, "alerts")
+        self.assertNotIn("WorkloadBoundary", run.log)
+        self.assertIn("deploy: the Deploy state is this run's", run.log, "past the preflight, the state taken")
+
     def test_w10_a_failed_migration_stops_before_the_account_stack(self):
         state = prepared(base_state())
         state["migrate"] = {"default": 1}
@@ -790,7 +829,7 @@ class AccountDeployTest(unittest.TestCase):
         self.assertEqual(fb.code, 0, fb.log)
         self.assertTrue(fb.out.rstrip().endswith("done"), fb.out)
         npm_calls = [c["argv"] for c in fb.calls if c["tool"] == "npm"]
-        self.assertEqual(npm_calls, [["ci", "--prefix", "backend/account"]], "partial account corruption must rebuild account locally while api/live stay reused")
+        self.assertEqual(npm_calls, [["ci", "--ignore-scripts", "--prefix", "backend/account"]], "partial account corruption must rebuild account locally while api/live stay reused")
         front_fb, store_fb = (hashlib.sha256(k.encode()).hexdigest() for k in ("account-front", "account-store"))
         given_fb, _ = fb.overrides("vega-v2-account")
         self.assertEqual(given_fb["FrontReleaseKey"], f"releases/v2-account/{front_fb}.zip")

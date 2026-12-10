@@ -136,10 +136,28 @@ const ERRORS = {
   413: ["PAGE_TOO_LARGE", false],
 };
 
+/**
+ * A refused parameter (400 of the API's own validation): the same request is refused again, so the distribution may
+ * answer it for ten seconds and junk sent over and over reaches the function once per ten seconds (security review of
+ * 23 November 2026). CloudFront keeps a 400 only when the origin says max-age or s-maxage, for the longer of that and
+ * the error's ErrorCachingMinTTL (0, infra/aws/api.yaml), within the behaviour's MaxTTL. No browser keeps it
+ * (max-age=0), and no one longer while the function fails: stale-if-error=0, where transport.mjs gives every public
+ * answer that names none a day. Every 400 of the read API checks the request alone; one that depends on time or state
+ * passes `ttl: 0` and is kept by no one, as 401, 405, 409, 413 and 5xx (a 404 keeps its own minute).
+ */
+export const KEPT_REFUSAL = "public, max-age=0, s-maxage=10, stale-if-error=0";
+const keptRefusal = { "Cache-Control": KEPT_REFUSAL, "CDN-Cache-Control": KEPT_REFUSAL, "Vercel-CDN-Cache-Control": KEPT_REFUSAL };
+
 export function errorResponse(req, error) {
   const status = error.status >= 400 && error.status <= 599 ? error.status : 503;
   const [code, retry] = ERRORS[status] || ["DATA_UNAVAILABLE", true];
-  const cacheOpt = status === 404 && error instanceof ApiError && !retry ? { ttl: error.ttl ?? 60 } : {};
+  const own = error instanceof ApiError;
+  const cacheOpt =
+    status === 404 && own && !retry
+      ? { ttl: error.ttl ?? 60 }
+      : status === 400 && own && error.ttl !== 0
+        ? { headers: keptRefusal }
+        : {};
   return send(
     req,
     {

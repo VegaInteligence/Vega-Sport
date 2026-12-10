@@ -435,6 +435,16 @@ else
        exit 1 ;;
   esac
 fi
+# The stacks' roles carry the permissions boundary vega-v2-workload-boundary (infra/aws/README.md, The workload boundary),
+# which the roles stack creates and lets vega-v2-cloudformation set, and names in its output WorkloadBoundary. A run that
+# deploys a stack holding roles needs it: all, api, worker, and auto, which may become any of them; the alerts hold none.
+if [ "$COMPONENTS" != alerts ]; then
+  case "$(output vega-v2-deploy-roles WorkloadBoundary)" in
+    arn:aws:iam::*:policy/vega-v2-workload-boundary) ;;
+    *) echo "deploy: stack vega-v2-deploy-roles: its output WorkloadBoundary is not the policy vega-v2-workload-boundary: the roles of the stacks this run deploys carry that permissions boundary, which the roles stack creates and lets vega-v2-cloudformation set; the owner updates the stack from the Mac with infra/aws/deploy-roles.yaml (infra/aws/README.md, The workload boundary); nothing is changed" >&2
+       exit 1 ;;
+  esac
+fi
 # Who deploys: a GitHub run (its run and attempt), else a workstation's: host:<this machine>:<its process>:<a token of its
 # own, 32 random hex digits>. A workstation's run holds, from here, a lock every command it starts inherits (descriptor 9
 # on <DEPLOY_LOCK_DIR, /tmp>/vega-deploy-<token>.lock, infra/aws/run_lock.py): while any process of the run lives, it is
@@ -2139,7 +2149,7 @@ deploy_api_pkg_and_waf() {
   if zip=$(prebuilt_package api); then
     echo "read API package $(basename "$zip"): reused from CI artifact"
   else
-    npm ci --prefix backend/api >/dev/null
+    npm ci --ignore-scripts --prefix backend/api >/dev/null
     zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/api-package" | tail -1)
   fi
   local_key="releases/v2-api/$(basename "$zip")"
@@ -2318,7 +2328,7 @@ if [ "$COMPONENTS" = all ] && [ "$ACCOUNT" = on ]; then
   if front_zip=$(prebuilt_package account-front) && store_zip=$(prebuilt_package account-store); then
     echo "account packages $(basename "$front_zip"), $(basename "$store_zip"): reused from CI artifact"
   else
-    npm ci --prefix backend/account >/dev/null
+    npm ci --ignore-scripts --prefix backend/account >/dev/null
     account_dir="${RUNNER_TEMP:-$(mktemp -d)}/account-package"
     front_zip=$(python3 infra/aws/package_api.py "$account_dir" account-front | tail -1)
     store_zip=$(python3 infra/aws/package_api.py "$account_dir" account-store | tail -1)

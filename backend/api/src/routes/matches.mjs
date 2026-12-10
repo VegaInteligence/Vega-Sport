@@ -22,7 +22,7 @@
 import { editionArtworkFields } from "../edition-artwork.mjs";
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
-import { editionsVersion, versionGate, versionParam } from "../publication.mjs";
+import { editionsVersion, generationParam, versionGate, versionParam } from "../publication.mjs";
 
 const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
@@ -207,6 +207,10 @@ export async function fixturePage(req, p, read) {
     q.length > 200
   )
     reject(400, "Filtres invalides.");
+  // A search by text reads every fixture of its scope through a LIKE no index serves: without a league, a season or
+  // two clubs, every fixture of the base, under the 8 s timeout. Refused before any query (security review of
+  // 23 November 2026); the site always sends a season with it (match-pages.js, calendar-week.js).
+  if (q && !leagues.length && !seasons.length && !teams.length) reject(400, "Une recherche demande une compétition, une saison ou deux clubs.");
   const args = pageArgs(p, 50, ["fixtures", leagues, seasons, status, from, to, q, ...(order === "desc" ? [order] : []), ...(teams.length ? [{ teams }] : [])]),
     binds = [],
     terms = [];
@@ -261,7 +265,12 @@ export async function fixturePage(req, p, read) {
   const direction = order.toUpperCase();
   const rows = `SELECT ${FIXTURE_COLUMNS},${FORECAST_COLUMN} FROM api.fixtures f ${terms.length ? "WHERE " + terms.join(" AND ") : ""}
  ORDER BY f.day ${direction} NULLS LAST,f.id ${direction} LIMIT ${bind(args.limit + 1)}`;
-  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${fixturePublication}) g`, binds);
+  // A search by text is given 3 s, not the reader's 8 (db.mjs, PLANNER_SETTINGS.searchTimeout); a list, its one statement.
+  const [r] = await read(
+    `SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${fixturePublication}) g`,
+    binds,
+    q ? { plan: ["searchTimeout"] } : {},
+  );
   if (!r) reject(503, "Publication indisponible.");
   const pagination = nextPage(r.rows, r, args);
   return send(req, { data: { matches: r.rows.slice(0, args.limit).map(fixture) }, pagination }, 200, {
@@ -330,11 +339,11 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
   validateParams(p, ["league", "season", "generation", "detail", "v"]);
   const league = p.get("league"),
     season = p.get("season"),
-    pinned = p.get("generation"),
     detail = p.get("detail") || "full";
   if (!LEAGUE.test(league || "") || !SEASON.test(season || "")) reject(400, "Filtres invalides.");
   if (!["full", "nav"].includes(detail)) reject(400, "Détail invalide.");
-  if (pinned !== null && !/^\d{1,18}$/.test(pinned)) reject(400, "Filtres invalides.");
+  // The publication's own text, or a 400 before any query (publication.mjs).
+  const pinned = generationParam(p);
   if (detail !== "nav" && p.has("v")) reject(400, "Filtres invalides.");
   const isNav = detail === "nav";
   // Edition-versioned 304 fast-path for detail=nav (GH #394 SP-5): matches the exact

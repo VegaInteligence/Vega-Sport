@@ -166,7 +166,7 @@ export function createReader(connectionString, { max = 4, timeoutMs = 8000, role
 }
 
 /**
- * What a statement may ask of the planner, by name.
+ * What a statement may ask of the planner and of its transaction, by name.
  *
  * hashJoins: no nested loop. The players list read on the appearances joins small
  * tables it has just computed, which the planner expects to hold one row: it compared
@@ -175,5 +175,11 @@ export function createReader(connectionString, { max = 4, timeoutMs = 8000, role
  * answered 503 at the 8 s limit). Without nested loops: 1.5 s and 2.4 s at most, the
  * same players and totals (the decimal sums are added in another order: they differ
  * at their last digit).
+ *
+ * searchTimeout: 3 s instead of the session's 8 (createReader, timeoutMs), for the
+ * statement's own transaction. A search by text (`q` on /api/fixtures) reads every
+ * fixture of its scope through a LIKE no index serves: a stranger sending new words each
+ * time holds a connection 3 s at most, not 8 (security review of 23 November 2026).
+ * Lower only: backend/AGENTS.md A3 forbids raising the read API's timeout.
  */
-export const PLANNER_SETTINGS = { hashJoins: "enable_nestloop = off" };
+export const PLANNER_SETTINGS = { hashJoins: "enable_nestloop = off", searchTimeout: "statement_timeout = 3000" };
