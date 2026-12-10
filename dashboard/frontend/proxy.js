@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  LANG_ASK_COOKIE,
   LANG_COOKIE,
   LANG_HEADER,
   LANG_SOURCE_HEADER,
@@ -212,6 +213,21 @@ export function proxy(request) {
     response.cookies.set(LANG_COOKIE, lang, {
       path: "/",
       maxAge: 31536000,
+      sameSite: "lax",
+      secure: request.nextUrl?.protocol === "https:",
+    });
+  }
+
+  // A cookie written before 10 December 2026 came from the address's country alone and lasts a year. The proxy
+  // cannot tell it from a choice (the stored copy is the browser's): when the browser asks for another of the 8
+  // languages, it says so and the page decides (languageToAdopt). Only where the hosting names a country, as for
+  // the browser's language above: a local run and the E2E suites keep the cookie they seed.
+  const asked =
+    existingCookie && rawIpCountry.trim() !== "" && !isRsc ? browserLanguage(acceptLanguage) : null;
+  if (asked && asked !== existingCookie) {
+    response.cookies.set(LANG_ASK_COOKIE, asked, {
+      path: "/",
+      maxAge: 300,
       sameSite: "lax",
       secure: request.nextUrl?.protocol === "https:",
     });

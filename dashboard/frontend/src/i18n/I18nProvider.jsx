@@ -2,10 +2,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_LANGUAGE,
+  LANG_ASK_COOKIE,
   LANG_COOKIE,
   LANG_EVENT,
   LANGUAGE_META,
-  browserLanguage,
+  languageToAdopt,
   localeOf,
   normalizeLanguage,
 } from "./config.js";
@@ -54,16 +55,31 @@ const fallbackContext = {
 
 const I18nContext = createContext(fallbackContext);
 
-function hasValidLanguageCookie() {
-  if (typeof document === "undefined" || !document.cookie) return false;
-  const escaped = LANG_COOKIE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function languageCookie(name) {
+  if (typeof document === "undefined" || !document.cookie) return null;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]+)`));
-  if (!match) return false;
+  if (!match) return null;
   try {
-    return Boolean(normalizeLanguage(decodeURIComponent(match[1])));
+    return normalizeLanguage(decodeURIComponent(match[1]));
   } catch {
-    return Boolean(normalizeLanguage(match[1]));
+    return normalizeLanguage(match[1]);
   }
+}
+
+function hasValidLanguageCookie() {
+  return Boolean(languageCookie(LANG_COOKIE));
+}
+
+// The language the proxy says the browser asks for (vega.lang.ask), read once: the note is dropped with the read.
+function takeAskedLanguage() {
+  const asked = languageCookie(LANG_ASK_COOKIE);
+  if (asked) {
+    try {
+      document.cookie = `${LANG_ASK_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax`;
+    } catch {}
+  }
+  return asked;
 }
 
 // Whether a choice of language can be kept here: where it cannot (storage refused), a cookie says nothing about
@@ -173,17 +189,16 @@ export function I18nProvider({
 
   // Reconcile stored visitor choice from localStorage when no vega.lang cookie accompanied the request
   // (e.g. cookie expired or cleared), deferred past SSR streaming & Suspense hydration to avoid mismatch.
-  // A cookie the proxy wrote for a browser that asks for another language is corrected here too, by a reload.
+  // A cookie nobody chose, for a browser the proxy says asks for another language, is corrected here too, by a reload.
   useEffect(() => {
     const stored = readStoredLanguage();
+    const asked = takeAskedLanguage();
     if (!stored) {
-      // A cookie without the stored copy was written by the proxy, never by a choice (applyLanguage writes both):
-      // until 10 December 2026 from the address's country alone. When the browser asks for another language, that
-      // one is kept and the page is asked again, once: switching in place while the page still hydrates raised
-      // React #418 one load in two (tests/e2e/i18n.e2e.mjs, L4).
-      const asked =
-        hasValidLanguageCookie() && storageKeepsLanguage() ? browserLanguage(navigator.languages) : null;
-      if (asked && asked !== safeInitial && applyLanguage(asked, { emit: false }) && readStoredLanguage() === asked) {
+      // A cookie nobody chose, and a browser that asks for another language (config.js, languageToAdopt): that one
+      // is kept, as a choice is, and the page is asked again, once. Switching in place while the page still
+      // hydrates raised React #418 one load in two (tests/e2e/i18n.e2e.mjs, L4).
+      const adopted = languageToAdopt({ asked, current: safeInitial, stored, canStore: storageKeepsLanguage() });
+      if (adopted && applyLanguage(adopted, { emit: false }) && readStoredLanguage() === adopted) {
         window.location.reload();
       }
       return undefined;

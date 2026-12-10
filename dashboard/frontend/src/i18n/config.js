@@ -14,6 +14,9 @@ export const DEFAULT_LANGUAGE = "fr";
 export const UNMAPPED_IP_FALLBACK_LANGUAGE = "en";
 export const LANG_COOKIE = "vega.lang";
 export const LANG_STORAGE_KEY = "statarena.language";
+// Written by the proxy for 5 minutes, next to a page served in the cookie's language, when the browser asks for
+// another of the 8: the page reads it to correct a cookie nobody chose (languageToAdopt).
+export const LANG_ASK_COOKIE = "vega.lang.ask";
 export const LANG_HEADER = "x-vega-lang";
 export const LANG_SOURCE_HEADER = "x-vega-lang-source";
 export const LANG_EVENT = "vega:language";
@@ -98,6 +101,17 @@ export function browserLanguage(preferences) {
     return null;
   }
   return parseAcceptLanguages(preferences)[0] || null;
+}
+
+/** The language a page takes in place of its cookie's, or null. Until 10 December 2026 the proxy wrote the cookie
+ *  from the address's country alone, for a year; a choice made in the site writes the cookie AND a stored copy
+ *  (applyLanguage). So a cookie with nothing stored was never chosen, and the language the browser asks for
+ *  (`asked`, the proxy's vega.lang.ask) replaces it. Where nothing can be stored a choice could not be told from
+ *  the proxy's cookie, and the cookie is left alone. */
+export function languageToAdopt({ asked = null, current = null, stored = null, canStore = false } = {}) {
+  if (stored || !canStore) return null;
+  const lang = normalizeLanguage(asked);
+  return lang && lang !== normalizeLanguage(current) ? lang : null;
 }
 
 /** Resolves an ISO-3166-1 alpha-2 IP country to one of the 8 languages (fallback EN for unmapped countries). */
