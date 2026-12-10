@@ -173,15 +173,23 @@ export function I18nProvider({
 
   // Reconcile stored visitor choice from localStorage when no vega.lang cookie accompanied the request
   // (e.g. cookie expired or cleared), deferred past SSR streaming & Suspense hydration to avoid mismatch.
-  // Same path for a cookie the proxy wrote for a browser that asks for another language (tests/e2e/i18n.e2e.mjs, L4).
+  // A cookie the proxy wrote for a browser that asks for another language is corrected here too, by a reload.
   useEffect(() => {
-    const kept = readStoredLanguage();
-    // A cookie without the stored copy was written by the proxy, never by a choice (applyLanguage writes both):
-    // until 10 December 2026 from the address's country alone. The browser's own language corrects it, once.
-    const stored =
-      kept || (hasValidLanguageCookie() && storageKeepsLanguage() ? browserLanguage(navigator.languages) : null);
-    if (kept && (initialSource === "cookie" || hasValidLanguageCookie())) return undefined;
-    if (!stored || stored === safeInitial) return undefined;
+    const stored = readStoredLanguage();
+    if (!stored) {
+      // A cookie without the stored copy was written by the proxy, never by a choice (applyLanguage writes both):
+      // until 10 December 2026 from the address's country alone. When the browser asks for another language, that
+      // one is kept and the page is asked again, once: switching in place while the page still hydrates raised
+      // React #418 one load in two (tests/e2e/i18n.e2e.mjs, L4).
+      const asked =
+        hasValidLanguageCookie() && storageKeepsLanguage() ? browserLanguage(navigator.languages) : null;
+      if (asked && asked !== safeInitial && applyLanguage(asked, { emit: false }) && readStoredLanguage() === asked) {
+        window.location.reload();
+      }
+      return undefined;
+    }
+    if (initialSource === "cookie" || hasValidLanguageCookie()) return undefined;
+    if (stored === safeInitial) return undefined;
     let cancelled = false;
     let raf1 = 0;
     let raf2 = 0;

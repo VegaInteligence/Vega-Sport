@@ -5,8 +5,8 @@
 //  L1-L5 The browser's language before the country (10 December 2026; failure modes B1-B7 in tests/i18n-core.test.mjs):
 //     L1 browser fr-FR at a Dutch address -> French, vega.lang=fr. L2 browser en-US at a French address -> English.
 //     L3 browser ja-JP at a Dutch address -> Dutch (the country still answers a browser outside the 8).
-//     L4 a cookie the old rule wrote (vega.lang=nl, nothing stored) with a browser fr-FR -> the page turns French once,
-//        cookie and storage say fr, and the next load is served French. L5 a choice made (cookie nl + stored nl) with
+//     L4 a cookie the old rule wrote (vega.lang=nl, nothing stored) with a browser fr-FR -> the page is asked again
+//        once and comes back French, cookie and storage say fr, and the next load is served French. L5 a choice made (cookie nl + stored nl) with
 //        a browser fr-FR -> stays Dutch.
 //  E2 Visit with cookie vega.lang=fr + x-vercel-ip-country: RU -> stays <html lang="fr">, French nav & footer, cookie stays fr.
 //  E3 First visit with x-vercel-ip-country: JP (no cookie), browser ja-JP -> <html lang="en">, English nav & footer, vega.lang=en cookie.
