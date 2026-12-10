@@ -55,7 +55,9 @@ function Icon({ kind }) {
     return (
       <i
         className={`wcm-card wcm-card-${kind}`}
-        aria-label={NOTE_KEYS[kind] ? td(NOTE_KEYS[kind]) : td("match.wcm.yellow")}
+        aria-label={
+          NOTE_KEYS[kind] ? td(NOTE_KEYS[kind]) : td("match.wcm.yellow")
+        }
       />
     );
   if (kind === "off")
@@ -71,7 +73,12 @@ function Icon({ kind }) {
       </i>
     );
   return (
-    <i className="wcm-ico" aria-label={NOTE_KEYS[kind] ? td(NOTE_KEYS[kind]) : td("match.legendGoal")}>
+    <i
+      className="wcm-ico"
+      aria-label={
+        NOTE_KEYS[kind] ? td(NOTE_KEYS[kind]) : td("match.legendGoal")
+      }
+    >
       ⚽
     </i>
   );
@@ -197,7 +204,11 @@ export default function WorldCupArchiveMatch({ matchKey }) {
     edition,
     view: "tableau",
   });
-  const stage = localizeRoundLabel(stageLabel(match.stage, match.group), td, locale);
+  const stage = localizeRoundLabel(
+    stageLabel(match.stage, match.group),
+    td,
+    locale,
+  );
   const result = match.penalties
     ? `${td("match.shootoutTitle")} ${match.penalties[0]}–${match.penalties[1]}`
     : match.extraTime
@@ -240,7 +251,9 @@ export default function WorldCupArchiveMatch({ matchKey }) {
                   className="wcm-big-flag"
                 />
                 <div>
-                  <strong>{localizeCountry(nationalTeamLabel(match[side].name), lang)}</strong>
+                  <strong>
+                    {localizeCountry(nationalTeamLabel(match[side].name), lang)}
+                  </strong>
                   {match[side].manager && <small>{match[side].manager}</small>}
                 </div>
               </div>
@@ -284,7 +297,12 @@ export default function WorldCupArchiveMatch({ matchKey }) {
                 <>
                   {match.referee.name}
                   {match.referee.country && (
-                    <small>{localizeCountry(nationalTeamLabel(match.referee.country), lang)}</small>
+                    <small>
+                      {localizeCountry(
+                        nationalTeamLabel(match.referee.country),
+                        lang,
+                      )}
+                    </small>
                   )}
                 </>
               ) : (
@@ -319,7 +337,11 @@ export default function WorldCupArchiveMatch({ matchKey }) {
                         <div key={i} className="wcm-kick">
                           <i
                             className={k.converted ? "wcm-in" : "wcm-out"}
-                            aria-label={k.converted ? td("match.wcm.convertedLower") : td("match.kickMissed")}
+                            aria-label={
+                              k.converted
+                                ? td("match.wcm.convertedLower")
+                                : td("match.kickMissed")
+                            }
                           >
                             {k.converted ? "✓" : "✕"}
                           </i>
@@ -345,8 +367,12 @@ export default function WorldCupArchiveMatch({ matchKey }) {
       {match.credit && (
         <p className="wcm-credit">
           {td("match.wcm.creditLead")}{" "}
-          {source ? <a href={source}>The Fjelstul World Cup Database</a> : "The Fjelstul World Cup Database"}, © 2023
-          Joshua C. Fjelstul, Ph.D., {td("match.wcm.creditLicense")}{" "}
+          {source ? (
+            <a href={source}>The Fjelstul World Cup Database</a>
+          ) : (
+            "The Fjelstul World Cup Database"
+          )}
+          , © 2023 Joshua C. Fjelstul, Ph.D., {td("match.wcm.creditLicense")}{" "}
           <a href="https://creativecommons.org/licenses/by-sa/4.0/legalcode">
             CC-BY-SA 4.0
           </a>

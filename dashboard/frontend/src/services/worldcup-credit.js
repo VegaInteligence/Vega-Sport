@@ -8,7 +8,13 @@ export function creditHref(url) {
   if (typeof url !== "string") return null;
   try {
     const u = new URL(url);
-    return u.protocol === "https:" && u.hostname === "github.com" && !u.port && !u.username && !u.password ? u.href : null;
+    return u.protocol === "https:" &&
+      u.hostname === "github.com" &&
+      !u.port &&
+      !u.username &&
+      !u.password
+      ? u.href
+      : null;
   } catch {
     return null;
   }

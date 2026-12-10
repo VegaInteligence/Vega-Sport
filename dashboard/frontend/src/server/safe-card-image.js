@@ -77,7 +77,9 @@ export async function fetchCardImageDataUrl(
       signal: AbortSignal.timeout(timeoutMs),
       redirect: "error",
     });
-    const type = (response.headers.get("content-type") || "").split(";")[0].trim();
+    const type = (response.headers.get("content-type") || "")
+      .split(";")[0]
+      .trim();
     if (!response.ok || !IMAGE_TYPES.test(type)) {
       await response.body?.cancel().catch(() => {});
       return null;

@@ -54,9 +54,15 @@ export async function upstreamFetch(url, options, fetchImpl = fetch) {
       const response = await fetchImpl(url, options);
       if (!safe || response.status !== 429 || attempt >= 2) return response;
       const after = response.headers.get("retry-after");
-      const parsed = after === null ? NaN : /^\d+(?:\.\d+)?$/.test(after)
-        ? Number(after) * 1000 : Date.parse(after) - Date.now();
-      const wait = Number.isFinite(parsed) ? Math.max(0, parsed) : 500 * 2 ** attempt;
+      const parsed =
+        after === null
+          ? NaN
+          : /^\d+(?:\.\d+)?$/.test(after)
+            ? Number(after) * 1000
+            : Date.parse(after) - Date.now();
+      const wait = Number.isFinite(parsed)
+        ? Math.max(0, parsed)
+        : 500 * 2 ** attempt;
       // Do not retry earlier than a longer server-requested backoff.
       if (wait > 2000) return response;
       await response.body?.cancel();
@@ -74,14 +80,23 @@ export async function proxy(request) {
   const url = new URL(request.url);
   if (process.env.NEXT_PUBLIC_API_ORIGIN) {
     if (url.pathname.startsWith("/data/"))
-      return new Response(null, { status: 410, headers: { "Cache-Control": "no-store" } });
+      return new Response(null, {
+        status: 410,
+        headers: { "Cache-Control": "no-store" },
+      });
     const { apiUrl } = await import("../data-url.js");
     return Response.redirect(apiUrl(url.pathname + url.search), 307);
   }
   if (url.pathname.startsWith("/data/"))
-    return new Response(null, { status: 410, headers: { "Cache-Control": "no-store" } });
-  const origin = process.env.ORION_API_ORIGIN ||
-    (process.env.NODE_ENV === "development" ? "http://127.0.0.1:8765" : API_ORIGIN);
+    return new Response(null, {
+      status: 410,
+      headers: { "Cache-Control": "no-store" },
+    });
+  const origin =
+    process.env.ORION_API_ORIGIN ||
+    (process.env.NODE_ENV === "development"
+      ? "http://127.0.0.1:8765"
+      : API_ORIGIN);
   try {
     const validator = request.headers.get("if-none-match");
     const upstream = await upstreamFetch(origin + url.pathname + url.search, {
