@@ -1,7 +1,7 @@
 // The owner's facts on the legal pages (src/content/legal-identity.js, LegalField in src/components/Legal.jsx).
 // Failure modes and expected outcomes, written before the code:
 //  F1 The module holds exactly the four facts the pages use: publisherName, publisherAddress, contactEmail,
-//     applicableLaw (nothing left over from phase 1), all null until the owner answers.
+//     applicableLaw. No publisher fact is missing once the notice is completed.
 //  F2 null: the field shows « [À compléter : <label>] » (a no-break space before the colon), marked `data-legal-field`, and a separator given with
 //     `before` (« , ») is kept in front of it.
 //  F3 false (publisherAddress only: the owner may decide not to publish a postal address): nothing at all is
@@ -46,15 +46,15 @@ const sentence = (Legal) =>
     ".",
   );
 
-test("F1: exactly the four facts the pages use, all null", () => {
+test("F1: exactly the four publisher facts the pages use, all completed", () => {
   assert.deepEqual(Object.keys(identity.legalIdentity).sort(), ["applicableLaw", "contactEmail", "publisherAddress", "publisherName"]);
   assert.deepEqual(Object.keys(identity.legalFieldLabels).sort(), Object.keys(identity.legalIdentity).sort());
-  for (const value of Object.values(identity.legalIdentity)) assert.equal(value, null);
+  assert.deepEqual(identity.missingLegalFields(), []);
   assert.equal(identity.legalFieldLabels.publisherAddress, "adresse postale de l’éditeur");
 });
 
 test("F2: null shows the bracketed field after its separator", async () => {
-  const html = await render({}, sentence);
+  const html = await render({ publisherAddress: null }, sentence);
   assert.match(html, /data-legal-field="publisherAddress"/);
   assert.match(html, /, <span[^>]*data-legal-field="publisherAddress"[^>]*>\[À compléter : adresse postale de l’éditeur\]<\/span>\.<\/p>$/);
 });

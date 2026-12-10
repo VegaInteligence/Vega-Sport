@@ -28,20 +28,16 @@
 //     accounts on, the check is recorded as not run, never as passed.
 //  L10 (phone) At 390 px, neither page scrolls sideways; a table scrolls inside its own box at most
 //     (a drawing clipped by its box, as the banner's, is inside it).
-//  L11 (placeholders) Every value the owner has not supplied yet shows as a field marked
-//     `[data-legal-field]`, reading « [À compléter : … »], visible (a box, a dashed underline or a
-//     tinted background); while one is shown, the line « Version provisoire : les champs entre
-//     crochets restent à compléter. » ([data-legal-provisional]) is under the banner.
+//  L11 (placeholders) The two completed notices have no bracketed fields or provisional line,
+//     on desktop or phone. The pending sales facts still have visibly marked fields and a draft
+//     notice on the sales terms page.
 //  L12 (en bref) The privacy page shows 4 « En bref » tiles, the terms 3, the sales terms 4, each with its
 //     label and sentence, each a link to the section it sums up (named by its title).
 //  L13 (references) Every « section N » written in the text is a link to the section that really has
 //     the number N on the page — a section added or moved later must not leave a reference pointing
 //     to the wrong place.
-//  L14 (fields) The privacy page and the terms use exactly four owner fields: publisherName, publisherAddress,
-//     contactEmail, applicableLaw; the sales terms use the owner's fields and the seven sales facts
-//     (legal-identity.js `legalSale`: companyId, vatStatus, mediator and the four prices), and nothing else.
-//     No « [À compléter » text stands outside a field element, and a punctuation mark right after a field
-//     stays on the field's line (never alone at the start of a line).
+//  L14 (fields) The only pending fields are the seven sales facts, on the sales terms page.
+//     No bracketed placeholder stands outside a marked field element, and punctuation stays with its field.
 //  L15 (final text) None of phase 1's sample strings is left (« Exemple à confirmer », « Cette section
 //     décrira », …); the owner's note « Champs à compléter » is not on the page.
 //  L16 (typography) In the text: typographic apostrophes only (no '), and no ordinary breaking space
@@ -88,7 +84,7 @@ const SITE = "https://vegasport.vercel.app";
 const PAGES = [
   {
     path: "/confidentialite", title: "Confidentialité", sections: 12, siblings: ["/conditions-utilisation", "/conditions-generales-de-vente"], refs: 5, tables: 3,
-    fields: ["applicableLaw", "contactEmail", "publisherAddress", "publisherName"],
+    fields: [],
     facts: [
       ["Sans compte", "Vos choix restent dans votre navigateur.", "Sans compte : ce que le site traite"],
       ["Avec un compte", "E-mail et mot de passe chez Neon Auth, préférences et listes chez AWS.", "Avec un compte : ce qui s’ajoute"],
@@ -98,7 +94,7 @@ const PAGES = [
   },
   {
     path: "/conditions-utilisation", title: "Conditions d’utilisation", sections: 12, siblings: ["/confidentialite", "/conditions-generales-de-vente"], refs: 0, tables: 0,
-    fields: ["applicableLaw", "contactEmail", "publisherAddress", "publisherName"],
+    fields: [],
     facts: [
       ["Gratuit", "Tout le site est gratuit, avec ou sans compte.", "Offres payantes"],
       ["Informations", "Notes, probabilités et prévisions sont données à titre d’information, sans garantie.", "Données, notes et prévisions"],
@@ -107,7 +103,7 @@ const PAGES = [
   },
   {
     path: "/conditions-generales-de-vente", title: "Conditions générales de vente", sections: 18, siblings: ["/confidentialite", "/conditions-utilisation"], refs: 4, tables: 1,
-    fields: ["companyId", "contactEmail", "mediator", "pricePlusMonthly", "pricePlusYearly", "priceProMonthly", "priceProYearly", "publisherAddress", "publisherName", "vatStatus"],
+    fields: ["companyId", "mediator", "pricePlusMonthly", "pricePlusYearly", "priceProMonthly", "priceProYearly", "vatStatus"],
     facts: [
       ["Pas encore ouvert", "Aucun abonnement payant n’est proposé aujourd’hui.", "Objet et champ d’application"],
       ["Sans engagement", "Résiliable à tout moment depuis « Mon compte ».", "Résiliation"],
@@ -116,7 +112,7 @@ const PAGES = [
     ],
   },
 ];
-// Every field the pages use together: the owner's four and the seven sales facts.
+// The set of sales fields that still need owner input.
 const FIELDS = [...new Set(PAGES.flatMap((p) => p.fields))].sort();
 const SAMPLES = ["Exemple à confirmer", "Cette section décrira", "Cette section indiquera", "Cette section précisera", "Cette section listera", "Champs à compléter"];
 // Compare text whatever the kind of space (ordinary, no-break, narrow no-break).
@@ -254,9 +250,14 @@ try {
       const note = document.querySelector("[data-legal-provisional]");
       return { list, note: note ? { text: note.textContent.replace(/\s+/g, " ").trim(), shown: note.getBoundingClientRect().height > 0 } : null };
     });
-    check(`L11 ${p.path} fields`, "at least one field « [À compléter : … »] marked and visible",
-      fields.list.slice(0, 4), fields.list.length > 0 && fields.list.every((f) => /^\[À compléter : .+\]$/.test(f.text) && f.shown && f.marked));
-    check(`L11 ${p.path} note`, `the line « ${PROVISIONAL} » is shown`, fields.note, fields.note?.shown && fields.note.text === PROVISIONAL);
+    if (p.fields.length) {
+      check(`L11 ${p.path} fields`, "at least one field « [À compléter : … »] marked and visible",
+        fields.list.slice(0, 4), fields.list.length > 0 && fields.list.every((f) => /^\[À compléter : .+\]$/.test(f.text) && f.shown && f.marked));
+      check(`L11 ${p.path} note`, `the line « ${PROVISIONAL} » is shown`, fields.note, fields.note?.shown && fields.note.text === PROVISIONAL);
+    } else {
+      const complete = fields.list.length === 0 && fields.note === null;
+      check(`L11 ${p.path}`, "no placeholder or provisional line", fields, complete);
+    }
     // L12 – L17: the text itself.
     const text = await desk.evaluate(() => {
       const main = document.querySelector("main");
@@ -329,7 +330,7 @@ try {
     text.fields.forEach((name) => usedFields.add(name));
     check(`L14 ${p.path}`, "fields are owner fields only, no loose « [À compléter », punctuation stays with its field",
       { fields: text.fields, loose: text.loose, detached: text.detached },
-      text.fields.length > 0 && text.fields.every((f) => p.fields.includes(f)) && text.loose.length === 0 && text.detached.length === 0);
+      text.fields.length === p.fields.length && text.fields.every((f) => p.fields.includes(f)) && text.loose.length === 0 && text.detached.length === 0);
     const left = SAMPLES.filter((sample) => text.body.includes(sample));
     check(`L15 ${p.path}`, "no phase 1 sample text, no owner's note", left.length ? left : "none", left.length === 0);
     check(`L16 ${p.path}`, "typographic apostrophes, no-break spaces before : ; ! ? and inside « »", text.breaking.length ? text.breaking : "none", text.breaking.length === 0);
@@ -342,7 +343,7 @@ try {
       accountsOff ? facts.h1s[0] === p.title && facts.sections.length === p.sections : null);
   }
 
-  check("L14 all", "the three pages together use exactly the owner's four fields and the seven sales facts", [...usedFields].sort(), [...usedFields].sort().join() === FIELDS.join());
+  check("L14 all", "only the seven pending sales facts appear as placeholders", [...usedFields].sort(), [...usedFields].sort().join() === FIELDS.join());
 
   // ---- L19 (desktop), L20 and L21: the tables' captions, the consent text, the sales terms
   for (const p of PAGES) {
@@ -447,6 +448,10 @@ try {
     }));
     check(`L10 ${p.path}`, "390 px: no sideways scroll, nothing wider than the screen outside its own scroll box", sideways,
       sideways.overflow <= 0 && sideways.wide.length === 0);
+    if (!p.fields.length) {
+      const placeholders = await phone.locator("main [data-legal-field], [data-legal-provisional]").count();
+      check(`L11 phone ${p.path}`, "no placeholder or provisional line", placeholders, placeholders === 0);
+    }
     await phone.screenshot({ path: path.join(out, `${p.path.slice(1)}-phone.png`) });
     if (p.tables) {
       const captions = await phone.evaluate(() => [...document.querySelectorAll("main table caption")].map((c) => {
@@ -455,7 +460,7 @@ try {
       }));
       check(`L19 phone ${p.path}`, `390 px: the ${p.tables} caption(s) hidden visually`, captions, captions.length === p.tables && captions.every((c) => c.w <= 1 && c.h <= 1));
     }
-    // L18: the Sommaire's first link, then the first field of that section between the bars.
+    // L18: the Sommaire's first link brings the section heading or its pending field between the bars.
     let reached = { missing: true };
     const toggle = phone.locator(".legal-toc-toggle");
     if (await toggle.count()) {
@@ -463,15 +468,16 @@ try {
       await phone.locator('nav[aria-label="Sommaire"] a').first().click();
       await phone.waitForTimeout(900);
       reached = await phone.evaluate(() => {
-        const field = document.querySelector("main [data-legal-field]");
-        if (!field) return { field: null };
-        const box = field.getBoundingClientRect();
+        const heading = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+        const content = document.querySelector("main [data-legal-field]") ?? heading;
+        if (!content) return { missing: true };
+        const box = content.getBoundingClientRect();
         const toc = document.querySelector(".legal-toc")?.getBoundingClientRect();
         const bar = document.querySelector(".tabbar")?.getBoundingClientRect();
         return { top: Math.round(box.top), bottom: Math.round(box.bottom), tocBottom: Math.round(toc?.bottom ?? 0), tabbarTop: Math.round(bar?.top ?? innerHeight) };
       });
     }
-    check(`L18 ${p.path}`, "phone: after the Sommaire's first link, the section's first field is fully visible between the bars", reached,
+    check(`L18 ${p.path}`, "phone: after the Sommaire's first link, the heading or pending field is fully visible between the bars", reached,
       !reached.missing && reached.top >= reached.tocBottom && reached.bottom <= reached.tabbarTop);
   }
   await phone.context().close();
