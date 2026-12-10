@@ -2149,7 +2149,7 @@ deploy_api_pkg_and_waf() {
   if zip=$(prebuilt_package api); then
     echo "read API package $(basename "$zip"): reused from CI artifact"
   else
-    npm ci --prefix backend/api >/dev/null
+    npm ci --ignore-scripts --prefix backend/api >/dev/null
     zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/api-package" | tail -1)
   fi
   local_key="releases/v2-api/$(basename "$zip")"
@@ -2328,7 +2328,7 @@ if [ "$COMPONENTS" = all ] && [ "$ACCOUNT" = on ]; then
   if front_zip=$(prebuilt_package account-front) && store_zip=$(prebuilt_package account-store); then
     echo "account packages $(basename "$front_zip"), $(basename "$store_zip"): reused from CI artifact"
   else
-    npm ci --prefix backend/account >/dev/null
+    npm ci --ignore-scripts --prefix backend/account >/dev/null
     account_dir="${RUNNER_TEMP:-$(mktemp -d)}/account-package"
     front_zip=$(python3 infra/aws/package_api.py "$account_dir" account-front | tail -1)
     store_zip=$(python3 infra/aws/package_api.py "$account_dir" account-store | tail -1)

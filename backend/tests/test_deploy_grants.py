@@ -458,5 +458,36 @@ class AlertResourcesTest(unittest.TestCase):
             self.assertFalse(granted(policy, action, f"arn:aws:cloudwatch::{ACCOUNT}:dashboard/someone-else"), f"{action}: that dashboard only")
 
 
+# --- The Deploy's package installs run no install script (security port, 10 December 2026) ----------------------------
+
+class PackageInstallTest(unittest.TestCase):
+    """npm runs a package's install scripts by default, and deploy.sh installs the Lambda packages' dependencies inside
+    the AWS session of vega-v2-deploy when CI's prebuilt packages are missing: every install it runs passes
+    --ignore-scripts, so a dependency's script never runs with the role's credentials (none of backend/api's and
+    backend/account's packages has one)."""
+
+    def installs(self):
+        found = []
+        for name in ("deploy.sh", "ci/secrets.sh"):
+            for number, line in enumerate(SCRIPTS[name].read_text().splitlines(), 1):
+                code = shell_code(line.split(" #", 1)[0]) if not line.lstrip().startswith("#") else ""
+                if re.search(r"\bnpm\s+(?:ci|install|i)\b", code):
+                    found.append((f"{name}:{number}", code.strip()))
+        return found
+
+    def test_every_npm_install_of_the_deploy_ignores_install_scripts(self):
+        installs = self.installs()
+        self.assertTrue(installs, "deploy.sh installs the packages' dependencies with npm ci")
+        self.assertEqual([where for where, code in installs if "--ignore-scripts" not in code.split()], [])
+
+    def test_the_lambda_packages_need_no_install_script(self):
+        for package in ("backend/api", "backend/account"):
+            lock = json.loads((ROOT / package / "package-lock.json").read_text())
+            scripted = [name for name, entry in lock.get("packages", {}).items() if entry.get("hasInstallScript")]
+            self.assertEqual(scripted, [], f"{package}: a dependency with an install script would break --ignore-scripts")
+            own = json.loads((ROOT / package / "package.json").read_text()).get("scripts", {})
+            self.assertFalse({"preinstall", "install", "postinstall", "prepare"} & set(own), f"{package}: its own install scripts")
+
+
 if __name__ == "__main__":
     unittest.main()

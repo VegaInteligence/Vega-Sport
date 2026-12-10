@@ -249,7 +249,7 @@ LIVE_BRANCH = [
      "LivePollInterval", "LiveMaxRpm", "LiveDailyBudget", "LiveQuotaReserve", "LiveStream", "LiveRolloverAt"),
 ]
 API_WAF_BRANCH = [
-    ("npm", "ci --prefix backend/api"),
+    ("npm", "ci --ignore-scripts --prefix backend/api"),
     ("python3", "infra/aws/package_api.py <tmp>/api-package"),
     ("s3 cp", f"s3://{RELEASES}/releases/v2-api/{hashlib.sha256(b'api').hexdigest()}.zip"),
     ("deploy", "vega-v2-waf", "SiteKey"),
@@ -518,7 +518,7 @@ class AccountDeployTest(unittest.TestCase):
         wave2_end = max(index(s) for s in ("vega-v2-edge-logs", "vega-v2-alerts", "vega-v2-alerts-edge"))
         tail = writes[wave2_end + 1:]
         assert_stages(self, tail, [
-            ("npm", "ci --prefix backend/account"),
+            ("npm", "ci --ignore-scripts --prefix backend/account"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-front"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-store"),
             ("s3 cp", f"s3://{RELEASES}/releases/v2-account/{front}.zip"),
@@ -829,7 +829,7 @@ class AccountDeployTest(unittest.TestCase):
         self.assertEqual(fb.code, 0, fb.log)
         self.assertTrue(fb.out.rstrip().endswith("done"), fb.out)
         npm_calls = [c["argv"] for c in fb.calls if c["tool"] == "npm"]
-        self.assertEqual(npm_calls, [["ci", "--prefix", "backend/account"]], "partial account corruption must rebuild account locally while api/live stay reused")
+        self.assertEqual(npm_calls, [["ci", "--ignore-scripts", "--prefix", "backend/account"]], "partial account corruption must rebuild account locally while api/live stay reused")
         front_fb, store_fb = (hashlib.sha256(k.encode()).hexdigest() for k in ("account-front", "account-store"))
         given_fb, _ = fb.overrides("vega-v2-account")
         self.assertEqual(given_fb["FrontReleaseKey"], f"releases/v2-account/{front_fb}.zip")
