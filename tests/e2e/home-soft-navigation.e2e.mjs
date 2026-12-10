@@ -419,6 +419,6 @@ await writeFile(
     1,
   ),
 );
-console.log(`${failedCells.length ? "FAIL" : "PASS"} ${results.length - failedCells.length} of ${results.length} checks; evidence: ${path.join(out, "evidence.json")}`);
+console.log(`${failedCells.length ? "FAIL" : "PASS"} ${results.length - failedCells.length} of ${results.length} checks passed; evidence: ${path.join(out, "evidence.json")}`);
 await browser.close();
 process.exit(exitCode);
