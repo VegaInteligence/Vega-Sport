@@ -49,7 +49,8 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
                       "agg.match_forecast_log", "core.match_redirects", "ops.reep_links",
                       "ops.position_repair_212", "core.match_highlights", "core.match_ties",
-                      "agg.match_forecast_terms"}
+                      "agg.match_forecast_terms",
+                      "agg.match_forecast_v5", "agg.match_forecast_v5_log"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -246,7 +247,9 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "223_match_preview_bundle_perf.sql",
                     "224_match_preview_league_detection.sql",
                     "225_vega_models_v11_schema.sql",
-                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql")
+                    "226_club_elo_runs.sql",
+                    "227_ctthssm_shadow.sql",
+                    "231_match_forecast_terms.sql")
 
 
 class Refusal(RuntimeError):
