@@ -114,6 +114,18 @@ export function languageToAdopt({ asked = null, current = null, stored = null, c
   return lang && lang !== normalizeLanguage(current) ? lang : null;
 }
 
+/** The language a page must come back to once it runs in the browser, or null. A stored choice that is not the
+ *  page's language: the choice (its cookie was lost and the proxy wrote another, or none came with the request);
+ *  a choice writes the cookie and the stored copy together, so they only differ that way. Nothing stored: the
+ *  adoption rule above. */
+export function languageCorrection({ current = null, stored = null, asked = null, canStore = false } = {}) {
+  if (stored) {
+    const choice = normalizeLanguage(stored);
+    return choice && choice !== normalizeLanguage(current) ? choice : null;
+  }
+  return languageToAdopt({ asked, current, stored: null, canStore });
+}
+
 /** Resolves an ISO-3166-1 alpha-2 IP country to one of the 8 languages (fallback EN for unmapped countries). */
 export function countryToLanguage(ipCountry, acceptLanguage = "") {
   if (typeof ipCountry !== "string") return null;
@@ -132,8 +144,8 @@ export function countryToLanguage(ipCountry, acceptLanguage = "") {
  *   1. Signed-in account preference (accountLanguage)
  *   2. Persisted visitor cookie / local choice (cookieLanguage) — preserved across IP/country changes
  *   3. First visit: the browser's own language (acceptLanguage), when it names one of the 8. A French speaker
- *      at a Dutch address reads French. Only where the hosting gives a country header (ipCountry, even one it
- *      could not fill): without any, see 5.
+ *      at a Dutch address reads French. Only where the request is hosted: `hosted` when the caller says so,
+ *      else a country header (ipCountry, even one the hosting could not fill). Otherwise, see 5.
  *   4. First visit, browser silent or in another language: IP country mapping (unmapped countries -> EN)
  *   5. Default FR when no IP country header is present (local dev / automated test runs, whatever their browser)
  */
@@ -142,13 +154,15 @@ export function resolveLanguage({
   cookieLanguage = null,
   ipCountry = null,
   acceptLanguage = "",
+  hosted = null,
 } = {}) {
   const fromAccount = normalizeLanguage(accountLanguage);
   if (fromAccount) return fromAccount;
   const fromCookie = normalizeLanguage(cookieLanguage);
   if (fromCookie) return fromCookie;
-  const hosted = typeof ipCountry === "string" && ipCountry.trim() !== "";
-  const fromBrowser = hosted ? browserLanguage(acceptLanguage) : null;
+  // `hosted`: said by the caller (the proxy knows the hosting's own request id), else read from the country header.
+  const isHosted = typeof hosted === "boolean" ? hosted : typeof ipCountry === "string" && ipCountry.trim() !== "";
+  const fromBrowser = isHosted ? browserLanguage(acceptLanguage) : null;
   if (fromBrowser) return fromBrowser;
   const fromIp = countryToLanguage(ipCountry, acceptLanguage);
   if (fromIp) return fromIp;

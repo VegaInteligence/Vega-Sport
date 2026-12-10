@@ -177,13 +177,18 @@ export function proxy(request) {
   const validIpCountry = /^[A-Z]{2}$/.test(trimmedCountry) && !/^(XX|T1)$/.test(trimmedCountry);
   const acceptLanguage = request.headers.get("accept-language") || "";
 
+  // Hosted: the hosting's own request id, or a country header (what a local run and the E2E suites send to stand
+  // for it). An address the hosting cannot place may come with no country at all.
+  const hosted = Boolean(request.headers.get("x-vercel-id")) || rawIpCountry.trim() !== "";
+
   const lang = resolveLanguage({
     cookieLanguage: existingCookie,
     ipCountry: rawIpCountry,
     acceptLanguage,
+    hosted,
   });
-  // The browser's language decides before the country, wherever the hosting names one (src/i18n/config.js).
-  const fromBrowser = !existingCookie && rawIpCountry.trim() !== "" && browserLanguage(acceptLanguage) === lang;
+  // The browser's language decides before the country, wherever the request is hosted (src/i18n/config.js).
+  const fromBrowser = !existingCookie && hosted && browserLanguage(acceptLanguage) === lang;
   const langSource = existingCookie ? "cookie" : fromBrowser ? "browser" : validIpCountry ? "ip" : "default";
 
   const isRsc = Boolean(request.headers.get("rsc"));
@@ -220,10 +225,9 @@ export function proxy(request) {
 
   // A cookie written before 10 December 2026 came from the address's country alone and lasts a year. The proxy
   // cannot tell it from a choice (the stored copy is the browser's): when the browser asks for another of the 8
-  // languages, it says so and the page decides (languageToAdopt). Only where the hosting names a country, as for
-  // the browser's language above: a local run and the E2E suites keep the cookie they seed.
-  const asked =
-    existingCookie && rawIpCountry.trim() !== "" && !isRsc ? browserLanguage(acceptLanguage) : null;
+  // languages, it says so and the page decides (languageToAdopt). Only where the request is hosted, as for the
+  // browser's language above: a local run and the E2E suites keep the cookie they seed.
+  const asked = existingCookie && hosted && !isRsc ? browserLanguage(acceptLanguage) : null;
   if (asked && asked !== existingCookie) {
     response.cookies.set(LANG_ASK_COOKIE, asked, {
       path: "/",

@@ -6,7 +6,7 @@ import {
   LANG_COOKIE,
   LANG_EVENT,
   LANGUAGE_META,
-  languageToAdopt,
+  languageCorrection,
   localeOf,
   normalizeLanguage,
 } from "./config.js";
@@ -80,6 +80,15 @@ function takeAskedLanguage() {
     } catch {}
   }
   return asked;
+}
+
+// Whether this document is itself a reload: such a page is never asked again by the code.
+function documentWasReloaded() {
+  try {
+    return window.performance?.getEntriesByType?.("navigation")?.[0]?.type === "reload";
+  } catch {
+    return false;
+  }
 }
 
 // Whether a choice of language can be kept here: where it cannot (storage refused), a cookie says nothing about
@@ -187,24 +196,29 @@ export function I18nProvider({
     if (notifySync) preferencesChanged();
   }, []);
 
-  // Reconcile stored visitor choice from localStorage when no vega.lang cookie accompanied the request
-  // (e.g. cookie expired or cleared), deferred past SSR streaming & Suspense hydration to avoid mismatch.
-  // A cookie nobody chose, for a browser the proxy says asks for another language, is corrected here too, by a reload.
+  // The page's language against what this browser keeps (config.js, languageCorrection): a stored choice whose
+  // cookie was lost comes back, and a cookie nobody chose gives way to the language the proxy says the browser
+  // asks for. Where the page was served by a cookie, the cookie is rewritten and the page asked again, once:
+  // switching in place while it still hydrates raised React #418 one load in two (tests/e2e/i18n.e2e.mjs, L4).
+  // Otherwise the stored choice is applied in place, deferred past SSR streaming and Suspense hydration.
   useEffect(() => {
     const stored = readStoredLanguage();
     const asked = takeAskedLanguage();
-    if (!stored) {
-      // A cookie nobody chose, and a browser that asks for another language (config.js, languageToAdopt): that one
-      // is kept, as a choice is, and the page is asked again, once. Switching in place while the page still
-      // hydrates raised React #418 one load in two (tests/e2e/i18n.e2e.mjs, L4).
-      const adopted = languageToAdopt({ asked, current: safeInitial, stored, canStore: storageKeepsLanguage() });
-      if (adopted && applyLanguage(adopted, { emit: false }) && readStoredLanguage() === adopted) {
+    const target = languageCorrection({ current: safeInitial, stored, asked, canStore: storageKeepsLanguage() });
+    if (!target) return undefined;
+    if (hasValidLanguageCookie() && !documentWasReloaded()) {
+      applyLanguage(target, { emit: false });
+      // Asked again only when both took the language: no second reload can follow.
+      if (languageCookie(LANG_COOKIE) === target && readStoredLanguage() === target) {
         window.location.reload();
+        return undefined;
       }
+    }
+    // A language that is not a stored choice and could not be kept is not shown either.
+    if (!stored) {
+      if (document.documentElement.lang !== safeInitial) document.documentElement.lang = safeInitial;
       return undefined;
     }
-    if (initialSource === "cookie" || hasValidLanguageCookie()) return undefined;
-    if (stored === safeInitial) return undefined;
     let cancelled = false;
     let raf1 = 0;
     let raf2 = 0;

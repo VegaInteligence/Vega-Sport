@@ -166,7 +166,13 @@ export function applyLanguage(lang, { emit = true } = {}) {
   }
   try {
     window.localStorage.setItem(LANG_STORAGE_KEY, normalized);
-  } catch {}
+  } catch {
+    // The copy could not be written: an older one must not stay, it would be taken for the choice on the next
+    // page and bring the former language back (I18nProvider, languageCorrection).
+    try {
+      window.localStorage.removeItem(LANG_STORAGE_KEY);
+    } catch {}
+  }
   if (emit && typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(LANG_EVENT, { detail: normalized }));
   }
