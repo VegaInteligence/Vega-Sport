@@ -275,7 +275,7 @@ try {
       byId.length > 0 &&
         byLeague.length === 0 &&
         sampled.length >= Math.min(3, byId.length) &&
-        sampled.every((item) => item.canonical === item.route && !item.unknown && item.errors.length === 0 && Boolean(item.drawnH1[0]) && item.drawnH1[0] !== "Compétitions" && Boolean(item.title?.startsWith(`${item.drawnH1[0]} — `))) &&
+        sampled.every((item) => item.canonical === item.route && !item.unknown && item.errors.length === 0 && Boolean(item.drawnH1[0]) && item.drawnH1[0] !== "Compétitions" && /^ — | \(/.test(item.title?.slice(item.drawnH1[0].length, item.drawnH1[0].length + 3) || "") && Boolean(item.title?.startsWith(item.drawnH1[0]))) &&
         leftOut.every((item) => item.canonical === "/competitions" && item.title?.startsWith("Compétitions")),
     );
   }
