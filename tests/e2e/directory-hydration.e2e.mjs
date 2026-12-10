@@ -40,9 +40,15 @@
 // follow the default the server draws). They stay red on VI-228's branch until VI-229 is merged. VI-228 reads
 // /nations' id itself (N4), as VI-229 left it (Linear, 6 December 2026).
 //
+// A language other than French is seeded as a choice leaves it (applyLanguage): the vega.lang cookie and its stored
+// copy (localStorage statarena.language, written only when nothing is stored yet). A cookie alone is one the proxy
+// wrote, which a hosted request may correct to the browser's language (tests/e2e/i18n.e2e.mjs, L4).
+//
 // Run against a production build (next build && next start; NEXT_PUBLIC_API_ORIGIN = the public API), with
 // Playwright's Chromium and WebKit installed:
 //   PLAYWRIGHT_CORE=<playwright-core> node tests/e2e/directory-hydration.e2e.mjs <base url> <evidence dir>
+// Where WebKit cannot launch, its steps (N2, C2, the WebKit loads of N3 and P1) are recorded SKIP with the reason,
+// the Chromium steps still run and are judged, and the summary counts the skips: such a run proves nothing for Safari.
 // It writes evidence.json (setup, inputs, expected, actual, console) and screenshots; exit code 1 when a check fails.
 // A development server cannot show the address defects: it renders every request with its query.
 import { createRequire } from "node:module";
@@ -71,8 +77,13 @@ const consoleLog = [];
 const inputs = {};
 let defaultTab = null; // the tab plain /power-ranking draws (P3), for P4
 const check = (id, expected, actual, pass) => {
-  results.push({ id, expected, actual, pass: Boolean(pass) });
+  results.push({ id, expected, actual, pass: Boolean(pass), status: pass ? "PASS" : "FAIL" });
   console.log(`${pass ? "PASS" : "FAIL"} ${id} — ${expected}\n      ${JSON.stringify(actual).slice(0, 900)}`);
+};
+// A step that could not run here (its engine is not installed): recorded, neither passed nor failed.
+const skip = (id, expected, reason) => {
+  results.push({ id, expected, actual: reason, pass: null, status: "SKIP" });
+  console.log(`SKIP ${id} — ${expected}\n      ${reason}`);
 };
 
 const pw = playwright();
@@ -86,6 +97,8 @@ for (const name of ["chromium", "webkit"]) {
     engines[name] = `unavailable: ${String(error).slice(0, 200)}`;
   }
 }
+const hasWebkit = Boolean(browsers.webkit);
+const webkitMissing = `WebKit cannot launch here (${engines.webkit})`;
 
 async function newPage(name, { engine = "chromium", lang = null } = {}) {
   const browser = browsers[engine];
@@ -101,6 +114,14 @@ async function newPage(name, { engine = "chromium", lang = null } = {}) {
   await page.addInitScript(() =>
     localStorage.setItem("vega.consent.v1", JSON.stringify({ measurement: false, at: "2026-11-25T12:00:00Z" })),
   );
+  // The language chosen: its stored copy beside the cookie, as a choice writes both (only when nothing is stored).
+  if (lang) {
+    await page.addInitScript((value) => {
+      try {
+        if (localStorage.getItem("statarena.language") === null) localStorage.setItem("statarena.language", value);
+      } catch {}
+    }, lang);
+  }
   page.__errors = [];
   const note = (line) => {
     page.__errors.push(line);
@@ -182,7 +203,8 @@ try {
   }
 
   // ------------------------------------------------------------------ N2: /nations in WebKit
-  {
+  if (!hasWebkit) skip("N2", "/nations in WebKit: no error; served rows = drawn rows", webkitMissing);
+  else {
     const page = await newPage("nations-webkit", { engine: "webkit" });
     const html = await load(page, "/nations", "main tbody tr");
     const rows = await compareRows(page, html);
@@ -198,8 +220,10 @@ try {
   // ------------------------------------------------------------------ N3: /nations in four other languages, both engines
   {
     const runs = [];
+    const n3Engines = hasWebkit ? ["chromium", "webkit"] : ["chromium"];
+    if (!hasWebkit) skip("N3-webkit", "/nations in en, it, pt and ru, WebKit: no error; served rows = drawn rows", webkitMissing);
     for (const lang of ["en", "it", "pt", "ru"])
-      for (const engine of ["chromium", "webkit"]) {
+      for (const engine of n3Engines) {
         const page = await newPage(`nations-${lang}`, { engine, lang });
         const html = await load(page, "/nations", "main tbody tr");
         const rows = await compareRows(page, html);
@@ -209,7 +233,7 @@ try {
       }
     check(
       "N3",
-      "/nations in en, it, pt and ru, Chromium and WebKit: no error; served rows = drawn rows",
+      `/nations in en, it, pt and ru, ${n3Engines.join(" and ")}: no error; served rows = drawn rows`,
       runs,
       runs.every((r) => r.served === r.lang && r.errors.length === 0 && r.rows > 0 && r.differences.length === 0),
     );
@@ -252,7 +276,9 @@ try {
   }
 
   // ------------------------------------------------------------------ C2: its standings, in WebKit
-  {
+  if (!hasWebkit)
+    skip("C2", "/competitions?id=l_0ErfuF&view=classement in WebKit: no error; LaLiga, « Classement » pressed; address kept", webkitMissing);
+  else {
     const page = await newPage("competition-view-webkit", { engine: "webkit" });
     await load(page, "/competitions?id=l_0ErfuF&view=classement", "h1.edition-name");
     const drawn = await page.evaluate(() => ({
@@ -290,7 +316,9 @@ try {
   // ------------------------------------------------------------------ P1: the clubs' ranking by its address
   {
     const runs = [];
-    for (const engine of ["chromium", "chromium", "chromium", "webkit"]) {
+    const p1Engines = hasWebkit ? ["chromium", "chromium", "chromium", "webkit"] : ["chromium", "chromium", "chromium"];
+    if (!hasWebkit) skip("P1-webkit", "/power-ranking?tab=clubs, 1 load in WebKit: no error; « Clubs » pressed, the clubs' table shown", webkitMissing);
+    for (const engine of p1Engines) {
       const page = await newPage("ranking-clubs", { engine });
       await load(page, "/power-ranking?tab=clubs", ".power-tabs");
       const head = await tableHead(page);
@@ -300,7 +328,7 @@ try {
     }
     check(
       "P1",
-      "/power-ranking?tab=clubs, 3 loads in Chromium and 1 in WebKit: no error; « Clubs » pressed, the clubs' table shown",
+      `/power-ranking?tab=clubs, 3 loads in Chromium${hasWebkit ? " and 1 in WebKit" : ""}: no error; « Clubs » pressed, the clubs' table shown`,
       runs,
       runs.every((r) => r.errors.length === 0 && r.pressed === "Clubs" && r.head.includes("Pays")),
     );
@@ -426,7 +454,10 @@ try {
 } finally {
   check("X1", "no page error and no console error in the whole run (#418 included)", consoleLog, consoleLog.length === 0);
   for (const browser of Object.values(browsers)) await browser.close();
-  const failed = results.filter((r) => !r.pass);
+  const failed = results.filter((r) => r.status === "FAIL");
+  const skipped = results.filter((r) => r.status === "SKIP");
+  const judged = results.length - skipped.length;
+  const summary = `${judged - failed.length}/${judged} checks passed${skipped.length ? `, ${skipped.length} skipped (${skipped.map((r) => r.id).join(", ")}: ${webkitMissing})` : ""}`;
   await writeFile(
     path.join(out, "evidence.json"),
     JSON.stringify(
@@ -438,12 +469,12 @@ try {
           base,
           build: "next build && next start (production): a development server renders every request with its query",
           engines,
-          viewport: "1280×900, fr-FR, Europe/Paris, dark; N3: vega.lang cookie en / it / pt / ru",
+          viewport: "1280×900, fr-FR, Europe/Paris, dark; N3 and P5: language chosen (vega.lang cookie and stored copy) en / it / pt / ru / de",
           consent: "vega.consent.v1 stored (measurement off)",
         },
         inputs,
         rerun: `PLAYWRIGHT_CORE=<playwright-core> node tests/e2e/directory-hydration.e2e.mjs ${base} ${out}`,
-        summary: `${results.length - failed.length}/${results.length} checks passed`,
+        summary,
         results,
         console: consoleLog,
       },
@@ -451,6 +482,6 @@ try {
       1,
     ),
   );
-  console.log(`${results.length - failed.length}/${results.length} passed — ${out}`);
+  console.log(`${summary} — ${out}`);
   process.exitCode = failed.length ? 1 : 0;
 }
