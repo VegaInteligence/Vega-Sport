@@ -46,14 +46,14 @@ import { compile } from "./support/render-component.mjs";
 import * as i18nConfig from "../dashboard/frontend/src/i18n/config.js";
 import * as homePrefs from "../dashboard/frontend/src/services/home-bootstrap-preferences.js";
 import { publicPathname, routeEntitySegment } from "../dashboard/frontend/src/services/route-data.js";
+import { buildSitemapEntries } from "../dashboard/frontend/src/server/seo.js";
 import {
-  buildSitemapEntries,
   listingCanonical,
   listingDetails,
   listingMetadata,
   listingName,
   sitemapCompetitions,
-} from "../dashboard/frontend/src/server/seo.js";
+} from "../dashboard/frontend/src/server/seo-listing.js";
 import { SPORTSCORE_LEAGUES } from "../dashboard/frontend/src/services/sportscore-standings.js";
 
 const SITE = "https://vegasport.vercel.app";
@@ -249,6 +249,9 @@ test("SEO-L10: standings are promised only where the page asks for a table", () 
   assert.ok(SPORTSCORE_LEAGUES.l_3FJFUl && !SPORTSCORE_LEAGUES.l_v0000180, "the fixture's premise");
   assert.equal(listingDetails("competitions", "l_3FJFUl", withCups, "fr").standings, true);
   assert.equal(listingDetails("competitions", "l_v0000180", withCups, "fr").standings, false);
+  // The World Cup has groups and a bracket, and no clubs: the page's tabs are « Tableau | Groupes | Matchs ».
+  assert.ok(SPORTSCORE_LEAGUES.l_1XLtP0, "the fixture's premise: the map holds it");
+  assert.equal(listingDetails("competitions", "l_1XLtP0", withCups, "en").standings, false);
   const word = { fr: "classement", en: "standings", es: "clasificación", de: "tabelle", it: "classifica", nl: "stand", pt: "classificação", ru: "таблица" };
   const clubs = { fr: "clubs", en: "clubs", es: "clubes", de: "klubs", it: "club", nl: "clubs", pt: "clubes", ru: "клубы" };
   const titles = new Set();
@@ -280,6 +283,22 @@ test("SEO-L11: a name two competitions share carries its country", () => {
   assert.notEqual(english.title, russian.title);
   assert.notEqual(english.description, russian.description);
   assert.equal(english.alternates.canonical, "/competitions?id=l_4WFCIZ");
+  // The same competition under two sources (the collected cup, no country, and its archive) is not two
+  // competitions: a qualifier needs two different countries, and the competition's own.
+  const twice = {
+    state: { season: SEASON },
+    resources: {
+      manifest: {
+        competitions: [
+          { id: "l_v0000180", name: "Coupe de France", country: null },
+          { id: "l_3FJFUl", name: "Ligue 1", country: "FRA" },
+          { id: "l_9aaaaa", name: "Ligue 1", country: "FRA" },
+        ],
+      },
+    },
+  };
+  assert.equal(listingDetails("competitions", "l_v0000180", twice, "en").qualifier, null, "the archive's « Coupe de France » is the same cup");
+  assert.equal(listingDetails("competitions", "l_3FJFUl", twice, "en").qualifier, null, "the same country says nothing more");
   // Nothing known about the id: no qualifier, no table.
   assert.deepEqual(listingDetails("competitions", "l_000000", withCups, "en"), { standings: false, qualifier: null });
   assert.deepEqual(listingDetails("nations", "t_486gYN", withCups, "en"), { standings: false, qualifier: null });
