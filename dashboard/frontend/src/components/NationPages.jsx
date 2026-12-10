@@ -830,7 +830,8 @@ function NationHero({ nation, last }) {
           {
             key: "elo",
             label: td("nation.hero.vegaElo"),
-            value: fmtNum(r ? r.elo : nation.elo, 0, false, locale),
+            // Unranked this season (a team of the past): its last known Elo; `nation.elo` is the history.
+            value: fmtNum(r ? r.elo : nation.elo?.at?.(-1)?.elo, 0, false, locale),
             note:
               r?.eloChange != null
                 ? td("nation.hero.thisSeason", {
