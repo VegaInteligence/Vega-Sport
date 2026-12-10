@@ -1,6 +1,7 @@
 // The site's security headers (next.config.mjs, headers()). The content security policy
-// is report-only: it observes, it never blocks (tests/security-headers.test.mjs). Its
-// reports go to app/api/csp-report, which writes them to the function logs.
+// is report-only: it observes, it never blocks (tests/security-headers.test.mjs), except
+// for the few directives that cannot break a page (BLOCKING_DIRECTIVES). Its reports go to
+// app/api/csp-report, which writes them to the function logs.
 import { API_ORIGIN } from "./src/api-origin.js";
 import { allStadiumPlans } from "./src/services/stadium-plans.js";
 
@@ -47,7 +48,13 @@ const locating = origins(
     .map((plan) => new URL(plan.url).origin),
 );
 
-export function contentSecurityPolicy(env = process.env) {
+// Blocked whatever CSP_ENFORCE says, as the full policy writes them: no plugin, no <base>
+// from elsewhere, no framing by another site, no form sent to another site (each form of
+// the site is sent by script to the site itself; Google's sign-in is a navigation). The
+// rest, scripts first, only observes until nonces exist.
+export const BLOCKING_DIRECTIVES = ["object-src", "base-uri", "frame-ancestors", "form-action"];
+
+function cspDirectives(env) {
   const development = env.NODE_ENV === "development";
   const preview = env.VERCEL_ENV === "preview";
   const api = apiOrigins(env);
@@ -104,9 +111,20 @@ export function contentSecurityPolicy(env = process.env) {
     "report-uri": [CSP_REPORT_PATH],
     "report-to": ["csp"],
   };
-  return Object.entries(directives)
-    .map(([name, values]) => `${name} ${values.join(" ")}`)
-    .join("; ");
+  return directives;
+}
+
+const policy = (entries) => entries.map(([name, values]) => `${name} ${values.join(" ")}`).join("; ");
+
+export function contentSecurityPolicy(env = process.env) {
+  return policy(Object.entries(cspDirectives(env)));
+}
+
+/** The part of the policy that blocks by default (BLOCKING_DIRECTIVES), without reports:
+ * the full policy, observing, already reports what it would block. */
+export function blockingSecurityPolicy(env = process.env) {
+  const directives = cspDirectives(env);
+  return policy(BLOCKING_DIRECTIVES.map((name) => [name, directives[name]]));
 }
 
 export function securityHeaders(env = process.env) {
@@ -130,12 +148,12 @@ export function securityHeaders(env = process.env) {
         "browsing-topics=()",
       ].join(", "),
     },
-    {
-      key: enforceCsp
-        ? "Content-Security-Policy"
-        : "Content-Security-Policy-Report-Only",
-      value: contentSecurityPolicy(env),
-    },
+    ...(enforceCsp
+      ? [{ key: "Content-Security-Policy", value: contentSecurityPolicy(env) }]
+      : [
+          { key: "Content-Security-Policy", value: blockingSecurityPolicy(env) },
+          { key: "Content-Security-Policy-Report-Only", value: contentSecurityPolicy(env) },
+        ]),
     { key: "Reporting-Endpoints", value: `csp="${CSP_REPORT_PATH}"` },
   ];
 }

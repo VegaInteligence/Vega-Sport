@@ -4,9 +4,11 @@
 // Failure modes and expected outcomes:
 //  S1 (every route) The page, a static chunk, a public file, an app/api route and the 404
 //     carry Strict-Transport-Security, X-Content-Type-Options, Referrer-Policy,
-//     X-Frame-Options, Permissions-Policy, Content-Security-Policy-Report-Only and
-//     Reporting-Endpoints.
-//  S2 (observe only) No response carries a blocking Content-Security-Policy.
+//     X-Frame-Options, Permissions-Policy, Content-Security-Policy,
+//     Content-Security-Policy-Report-Only and Reporting-Endpoints.
+//  S2 (observe, block only what cannot break a page) The blocking Content-Security-Policy is
+//     exactly object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'
+//     (security port of 10 Dec 2026); scripts and every other directive only observe.
 //  S3 (nothing forgotten) Normal use — home, competition, club, player, match, and a search
 //     typed in the header — raises no violation of the policy, on a desktop (1365×900) and
 //     an iPhone 16 (393×852): the page's securitypolicyviolation events and the browser's
@@ -53,9 +55,11 @@ const HEADERS = [
   "referrer-policy",
   "x-frame-options",
   "permissions-policy",
+  "content-security-policy",
   "content-security-policy-report-only",
   "reporting-endpoints",
 ];
+const BLOCKING = "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
 const results = [],
   consoleLog = [],
   violations = {};
@@ -164,8 +168,8 @@ try {
     await response.arrayBuffer();
     const missing = HEADERS.filter((key) => !response.headers.get(key));
     headerSets[name] = Object.fromEntries(HEADERS.map((key) => [key, response.headers.get(key)]));
-    check(`S1 ${name}`, "all seven headers", missing.length ? `missing: ${missing.join(", ")} (${response.status})` : `all present (${response.status})`, !missing.length);
-    check(`S2 ${name}`, "no blocking Content-Security-Policy", String(response.headers.get("content-security-policy")), !response.headers.get("content-security-policy"));
+    check(`S1 ${name}`, `all ${HEADERS.length} headers`, missing.length ? `missing: ${missing.join(", ")} (${response.status})` : `all present (${response.status})`, !missing.length);
+    check(`S2 ${name}`, `blocking Content-Security-Policy: ${BLOCKING}`, String(response.headers.get("content-security-policy")), response.headers.get("content-security-policy") === BLOCKING);
   }
   check("S1 page document", "status 200", String(first?.status()), first?.status() === 200);
 

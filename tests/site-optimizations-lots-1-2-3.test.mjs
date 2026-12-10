@@ -156,8 +156,10 @@ test("OPT-1D: safe-card-image allowlists origins and blocks SSRF; CSP supports o
   const defaultHeaders = Object.fromEntries(
     securityHeaders({ NODE_ENV: "production" }).map(({ key, value }) => [key, value]),
   );
-  assert.equal(defaultHeaders["Content-Security-Policy"], undefined, "Default must remain Report-Only");
-  assert.ok(defaultHeaders["Content-Security-Policy-Report-Only"]);
+  // Security port of 10 Dec 2026: by default only what cannot break a page blocks; the script policy stays Report-Only.
+  assert.equal(defaultHeaders["Content-Security-Policy"], "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'", "Default blocks only the directives that cannot break a page");
+  assert.doesNotMatch(defaultHeaders["Content-Security-Policy"], /script-src|default-src/, "The script policy must remain Report-Only");
+  assert.match(defaultHeaders["Content-Security-Policy-Report-Only"], /script-src/);
 
   const enforcedHeaders = Object.fromEntries(
     securityHeaders({ NODE_ENV: "production", CSP_ENFORCE: "1" }).map(({ key, value }) => [key, value]),

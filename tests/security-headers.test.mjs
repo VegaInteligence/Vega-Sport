@@ -4,8 +4,14 @@
 // Failure modes, and what is expected:
 //  H1 A header missing on a kind of route (pages, app/api/*, /_next/static, public files):
 //     one rule, source "/:path*", without has/missing, carries every header.
-//  H2 A blocking policy sent by mistake: no Content-Security-Policy header, only
-//     Content-Security-Policy-Report-Only, until the observation period has ended.
+//  H2 A blocking policy sent by mistake: the full policy (scripts, styles, images, frames,
+//     connections) is only Content-Security-Policy-Report-Only until nonces exist; the
+//     blocking Content-Security-Policy holds only what cannot break a page (security port of
+//     10 Dec 2026): object-src 'none', base-uri 'self', frame-ancestors 'none' and
+//     form-action 'self' (every form of the site is sent by script to the site itself: the
+//     account's and the feedback's, Neon Auth through fetch, Google's sign-in a navigation),
+//     each as the full policy says it.
+//  H6 CSP_ENFORCE=1 still blocks with the full policy, with nothing left report-only.
 //  H3 HSTS without includeSubDomains (or preloaded without a decision): two years,
 //     includeSubDomains, never preload.
 //  H4 Framing: X-Frame-Options DENY, and frame-ancestors 'none' in the policy.
@@ -63,6 +69,7 @@ test("H1 one rule carries every header on every path", async () => {
     "Referrer-Policy",
     "X-Frame-Options",
     "Permissions-Policy",
+    "Content-Security-Policy",
     "Content-Security-Policy-Report-Only",
     "Reporting-Endpoints",
   ])
@@ -73,10 +80,32 @@ test("H1 one rule carries every header on every path", async () => {
       assert.ok(!(key in byKey(all[0].headers)), `${rule.source} overrides ${key}`);
 });
 
-test("H2 the policy only observes", () => {
-  const headers = production();
-  assert.equal(headers["Content-Security-Policy"], undefined);
-  assert.ok(headers["Content-Security-Policy-Report-Only"]);
+const BLOCKING = "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
+test("H2 the full policy observes; only what cannot break a page blocks", () => {
+  for (const env of [{}, { VERCEL_ENV: "preview" }, { VERCEL_ENV: "production" }, { CSP_ENFORCE: "0" }]) {
+    const headers = byKey(securityHeaders({ NODE_ENV: "production", NEXT_PUBLIC_API_ORIGIN: API, ...env }));
+    assert.equal(headers["Content-Security-Policy"], BLOCKING, JSON.stringify(env));
+    assert.equal(headers["Content-Security-Policy-Report-Only"], contentSecurityPolicy({ NODE_ENV: "production", NEXT_PUBLIC_API_ORIGIN: API, ...env }));
+    // Each blocking directive as the full policy says it; nothing that loads or runs anything.
+    const full = parse(headers["Content-Security-Policy-Report-Only"]);
+    for (const [name, values] of Object.entries(parse(headers["Content-Security-Policy"]))) assert.deepEqual(values, full[name], name);
+    assert.doesNotMatch(headers["Content-Security-Policy"], /default-src|script-src|style-src|img-src|connect-src|frame-src|report/);
+  }
+  // In development too: React's eval stays allowed, by the observing policy alone.
+  const development = byKey(securityHeaders({ NODE_ENV: "development" }));
+  assert.equal(development["Content-Security-Policy"], BLOCKING);
+  assert.match(development["Content-Security-Policy-Report-Only"], /'unsafe-eval'/);
+});
+
+test("H6 CSP_ENFORCE=1 blocks with the full policy, as before", () => {
+  for (const value of ["1", "true"]) {
+    const env = { NODE_ENV: "production", NEXT_PUBLIC_API_ORIGIN: API, CSP_ENFORCE: value };
+    const headers = byKey(securityHeaders(env));
+    assert.equal(headers["Content-Security-Policy"], contentSecurityPolicy(env), value);
+    assert.equal(headers["Content-Security-Policy-Report-Only"], undefined, value);
+    assert.equal(securityHeaders(env).filter(({ key }) => key === "Content-Security-Policy").length, 1, value);
+  }
 });
 
 test("H3 HSTS: two years, subdomains, no preload", () => {
