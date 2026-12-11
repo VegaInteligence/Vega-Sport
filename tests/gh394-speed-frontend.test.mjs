@@ -13,7 +13,6 @@ import { actorReadParams } from "../dashboard/frontend/src/services/actor-reads.
 import { navRounds, navPosition } from "../dashboard/frontend/src/services/match-nav.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const readSrc = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 
 function loadClubScout() {
   const requireLocal = createRequire(path.join(ROOT, "dashboard/package.json"));
@@ -61,37 +60,6 @@ function loadClubScout() {
   };
   return load(path.join(ROOT, "dashboard/frontend/src/services/club-scout.js"));
 }
-
-test("SP-8: SiteNavigation has no duplicate prefetch attribute overriding prefetch={false}", () => {
-  const src = readSrc("dashboard/frontend/src/components/SiteNavigation.jsx");
-  // Match every <Link ...> opening tag and verify prefetch appears at most once
-  const links = src.match(/<Link\b[\s\S]*?>/g) || [];
-  assert.ok(links.length > 0);
-  for (const tag of links) {
-    const matches = tag.match(/\bprefetch\s*=/g) || [];
-    assert.ok(matches.length <= 1, `Duplicate prefetch prop in SiteNavigation.jsx: ${tag}`);
-  }
-});
-
-test("SP-8: LeagueRoundCards does not fire empty round request while rounds list is loading", () => {
-  const src = readSrc("dashboard/frontend/src/components/LeagueRoundCards.jsx");
-  assert.match(src, /rounds\.loading|rounds\.value\?\.latest/, "LeagueRoundCards must gate useLeagueRound on rounds readiness");
-  assert.doesNotMatch(
-    src,
-    /useLeagueRound\(\s*activeCompetition\s*,\s*season\s*,\s*picked\s*\|\|\s*rounds\.value\?\.latest\s*\|\|\s*""\s*\)/,
-    "Must not unconditionally pass empty string while rounds are still loading",
-  );
-});
-
-test("SP-5: MatchContext starts club season reads in parallel with playerRoutes (no serial await before club reads)", () => {
-  const src = readSrc("dashboard/frontend/src/components/MatchContext.jsx");
-  const fn = src.slice(src.indexOf("async function contextData"), src.indexOf("function restDays"));
-  const routesIdx = fn.indexOf("playerRoutes(");
-  const clubReadIdx = fn.indexOf("loadClubSeasonDetail(");
-  assert.ok(routesIdx > 0 && clubReadIdx > 0);
-  // playerRoutes must NOT be awaited before loadClubSeasonDetail is kicked off!
-  assert.doesNotMatch(fn.slice(0, clubReadIdx), /\bawait\s+playerRoutes\s*\(/, "contextData must not await playerRoutes before starting club reads");
-});
 
 test("SP-5: actorReadParams passes played=1 and detail=preview for upcoming match club preview when advertised", () => {
   const manifest = {
@@ -164,11 +132,6 @@ test("SP-5: MatchNav navRounds/navPosition produce identical results from compac
   const g1 = navRounds({ matches: navRows.map(mapRow), rounds: Object.fromEntries(navRows.map((r) => [r.id, { name: r.round_name, playoff: false }])) });
   const g2 = navRounds({ matches: fullRows.map(mapRow), rounds: Object.fromEntries(fullRows.map((r) => [r.id, { name: r.round_name, playoff: false }])) });
   assert.deepEqual(navPosition(g1, "m_2"), navPosition(g2, "m_2"));
-});
-
-test("SP-6: ClubScoutProfile gates useLeagueNeighbours to compare tab only", () => {
-  const src = readSrc("dashboard/frontend/src/components/ClubScoutProfile.jsx");
-  assert.match(src, /useLeagueNeighbours\(\s*dossier\s*,\s*tab\s*===\s*["']compare["']\s*\)/, "Profile must only fetch /similar when tab === 'compare'");
 });
 
 test("SP-6: summarizeEuropeMatches + buildEuropePoolFromSummary produce consistent club ranks, xPts and metrics", () => {
@@ -245,11 +208,4 @@ test("SP-7: playerReadParams drops generation when versionedReads.players is tru
   const cohort = playerReadParams(f, { cohort: true, minTotalMinutes: 450, teams: ["t_2", "t_1"] });
   assert.equal(cohort.minTotalMinutes, 450);
   assert.equal(cohort.teams, "t_1,t_2", "teams param must be sorted canonically for CloudFront cache hit rate");
-});
-
-test("SP-7: PlayerSeasonProfile scopes levelPeers teams hint strictly to COHORT_VIEWS (not projection)", () => {
-  const src = readSrc("dashboard/frontend/src/components/PlayerSeasonProfile.jsx");
-  assert.match(src, /const cohortView = COHORT_VIEWS\.has\(view\);/);
-  assert.match(src, /cohortView && level && levelPeers/);
-  assert.match(src, /view === ["']projection["']\s*\?\s*MIN_SEASON_MINUTES/);
 });

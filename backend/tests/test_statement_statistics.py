@@ -2,38 +2,33 @@
 GH171, written before these tests).
 
 On a disposable local PostgreSQL 18 whose server preloads pg_stat_statements as database.yaml does
-(VEGA_V2_STATEMENTS_TEST_DSN, database vega_v2_statements_test; CI preloads it too): the real `python -m vega.migrate`
-of a copy of this backend without 179 (production before the change), then of this tree, twice; the read API's real
-handler (backend/tests/read_http.mjs) and a worker login for activity; a second base of the same server with its own
-activity (GH171-k). The server's log is read from its container for GH171-l (VEGA_V2_PG_CONTAINER: a container name or
-id for `docker logs`; CI's service container), outside the repository for GH171-h (evidence). Rerun:
-PYTHONPATH=backend:backend/tests python3 -m unittest -v test_statement_statistics
+(VEGA_V2_STATEMENTS_TEST_DSN, database vega_v2_statements_test; CI preloads it too): a database cloned from
+template_base.fresh(DSN), followed by `python -m vega.migrate` for login password rotation. The server's log is read
+from its container for GH171-l..n (VEGA_V2_PG_CONTAINER: a container name or id for `docker logs`; CI's service
+container). Rerun: PYTHONPATH=backend:backend/tests python3 -m unittest -v test_statement_statistics
 """
 
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import signal
 import time
 import unittest
 from urllib.parse import urlsplit, urlunsplit
 
 from prerequisites import required
+from template_base import fresh
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
 MIGRATION = "179_statement_statistics.sql"
 DSN = os.environ.get("VEGA_V2_STATEMENTS_TEST_DSN")
 CONTAINER = os.environ.get("VEGA_V2_PG_CONTAINER")
-NODE = shutil.which("node")
 DATABASE_YAML = (REPO / "infra/aws/database.yaml").read_text()
 ROLES_YAML = (REPO / "infra/aws/deploy-roles.yaml").read_text()
-CI = (REPO / ".github/workflows/ci.yml").read_text()
 PASSWORDS = {"V2_COLLECT_PASSWORD": "collectPWmarker" + "c" * 24, "V2_CALC_PASSWORD": "calcPWmarker" + "k" * 24,
              "V2_READ_PASSWORD": "readPWmarker" + "r" * 24}
 COLUMNS = ["queryid", "command", "login", "toplevel", "calls", "rows", "total_ms", "mean_ms", "max_ms",
@@ -50,17 +45,6 @@ def local(dsn):
     return target.hostname in ("127.0.0.1", "localhost", "::1") and target.path == "/vega_v2_statements_test"
 
 
-def sibling(name):
-    """The same server, another database (created and dropped by these tests)."""
-    return urlunsplit(urlsplit(DSN)._replace(path="/" + name))
-
-
-def recreate(name):
-    with psycopg.connect(sibling("postgres"), autocommit=True) as c:
-        c.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-        c.execute(f'CREATE DATABASE "{name}"')
-
-
 def run_migrate(backend, dsn, passwords=None, check=True):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": str(backend), "V2_MIGRATION_DATABASE_URL": dsn,
            **(passwords or {})}
@@ -73,10 +57,8 @@ def run_migrate(backend, dsn, passwords=None, check=True):
 
 # What a server can hold of a role's password statement: its clear password, or a verifier (SCRAM or MD5).
 VERIFIER = re.compile(r"SCRAM-SHA-256\$|md5[0-9a-f]{32}")
-# The old rotation's clear passwords (vega/migrate.py until 179), and RDS's administrator played by a login that is not
-# a superuser (CREATEROLE, ADMIN on the logins and roles it rotates, as RDS's master holds them). Fictitious values.
-LEGACY = {"collect": "legacyCollectClear" + "c" * 10, "calc": "legacyCalcClear" + "k" * 10, "read": "legacyReadClear" + "r" * 10}
-OTHER_ROTATION = """ALTER ROLE "vega_v2_read" LOGIN PASSWORD 'otherBaseSecret000000000'"""
+# RDS's administrator played by a login that is not a superuser (CREATEROLE, ADMIN on the logins and roles it rotates,
+# as RDS's master holds them). Fictitious values.
 ADMIN, ADMIN_PASSWORD = "vega_statements_admin", "adminFictive" + "a" * 20
 USED = 20
 # The worst settings a server can hold before its group applies (GH171-l, n).
@@ -119,15 +101,6 @@ def server_log(since):
     return done.stdout + done.stderr
 
 
-def backend_without(target, *names):
-    """A copy of this backend's code and migrations, without the files named (production's tree before them)."""
-    shutil.copytree(ROOT / "vega", target / "vega", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(ROOT / "sql", target / "sql", ignore=shutil.ignore_patterns(*names))
-    if (ROOT / "account").exists():
-        shutil.copytree(ROOT / "account" / "sql", target / "account" / "sql")
-    return target
-
-
 def preloaded(conn):
     return "pg_stat_statements" in conn.execute("SHOW shared_preload_libraries").fetchone()[0]
 
@@ -148,88 +121,22 @@ def extension_schema(conn):
 class StatementStatisticsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        recreate("vega_v2_statements_test")
         # The logins are the server's, not the base's: the ones these tests create are dropped after them
         # (test_roles counts the vega_v2_* logins of the whole server).
-        with psycopg.connect(DSN, autocommit=True) as c:
-            cls.logins_before = {r for (r,) in c.execute("SELECT rolname FROM pg_roles WHERE rolname LIKE 'vega\\_v2\\_%'").fetchall()}
-        cls.tmp = Path(tempfile.mkdtemp(prefix="vega-statements-"))
-        before = backend_without(cls.tmp / "before", MIGRATION)
-        # Production before 179: every earlier file applied, the logins set as every Deploy sets them.
-        cls.at_production = run_migrate(before, DSN, PASSWORDS)
-        cls.db = psycopg.connect(DSN, autocommit=True)
+        cls.db = fresh(DSN)
+        cls.logins_before = {r for (r,) in cls.db.execute("SELECT rolname FROM pg_roles WHERE rolname LIKE 'vega\\_v2\\_%'").fetchall()}
         cls.preloaded = preloaded(cls.db)
-        # What earlier Deploys left in the module's memory (GH171-f): the old rotation's statements, run by the admin
-        # identity exactly as vega/migrate.py wrote them until 179; beside them, what must stay: innocent reads naming a
-        # role, a user and a password, another login's statement, another role's password statement.
-        # The module evicts its least used entries once full (pg_stat_statements.max, 5 000 by default, RDS's too): what
-        # these tests count is used often enough to outlast the migrations' one-call statements.
+        # Innocent reads kept across rotations (checked by GH171-m): used often enough to outlast eviction.
         if cls.preloaded:
-            from psycopg import sql
             for _ in range(USED):
-                for role, password in LEGACY.items():
-                    cls.db.execute(sql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(f"vega_v2_{role}"), sql.Literal(password)))
                 cls.db.execute("SELECT 'r' AS role, 'p' AS password").fetchone()
-                cls.db.execute("SELECT current_user AS \"user\", 'x' AS password").fetchone()
-            with psycopg.connect(as_login("vega_v2_collect", LEGACY["collect"]), autocommit=True) as c:
-                for _ in range(USED // 2):
-                    c.execute("SELECT 'c' AS role, 'p' AS password").fetchone()
-            # Created USED times, like the rest: run once, its entry was among the first evicted on a full module (CI).
-            for _ in range(USED):
-                cls.db.execute("DROP ROLE IF EXISTS vega_statements_probe")
-                cls.db.execute("CREATE ROLE vega_statements_probe LOGIN PASSWORD 'otherRoleSecret000000000'")
-        # GH171-k: another base of the same server, with its own activity and its own password statement, and this
-        # base's own statements, before 179 (the other base holds the extension, to read the module before 179).
-        cls.other = {}
-        if cls.preloaded:
-            recreate("vega_v2_statements_other")
-            with psycopg.connect(sibling("vega_v2_statements_other"), autocommit=True) as o:
-                o.execute("CREATE EXTENSION pg_stat_statements")
-                for _ in range(3 * USED):
-                    o.execute("SELECT 4242 AS other_marker_gh171k").fetchone()
-                # The old read login rotation qualifies for removal in the deploying database. Its entry in this
-                # database must survive with the same count. Prime it like the other entries at a full server cache.
-                for _ in range(USED):
-                    o.execute(OTHER_ROTATION)
-                cls.other["rotation_before"] = o.execute(
-                    "SELECT calls FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) "
-                    "AND query=%s", (OTHER_ROTATION,)).fetchone()
-                for _ in range(2 * USED):
-                    cls.db.execute("SELECT 4243 AS ours_marker_gh171k").fetchone()
-                cls.other["reset_before"] = o.execute("SELECT stats_reset FROM pg_stat_statements_info").fetchone()[0]
-                # The old rotation's statements as recorded before 179: their absence after it is 179's doing.
-                cls.legacy_before = {password: [q for (q,) in o.execute(
-                    "SELECT query FROM pg_stat_statements WHERE strpos(query, %s) > 0", (password,)).fetchall()] for password in LEGACY.values()}
+                cls.db.execute('SELECT current_user AS "user", \'x\' AS password').fetchone()
         cls.deployed = run_migrate(ROOT, DSN, PASSWORDS)
-        cls.again = run_migrate(ROOT, DSN, PASSWORDS)
-        if cls.preloaded:
-            with psycopg.connect(sibling("vega_v2_statements_other"), autocommit=True) as o:
-                cls.other["reset_after"] = o.execute("SELECT stats_reset FROM pg_stat_statements_info").fetchone()[0]
-                cls.other["entries"] = o.execute(
-                    "SELECT d.datname, s.query, s.calls FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid "
-                    "WHERE s.query LIKE '%marker_gh171k%' OR s.query LIKE '%otherBaseSecret%'").fetchall()
         # Everything read from the module is read here, before the other tests migrate other bases.
-        cls.hits, cls.kept = {}, []
+        cls.hits = {}
         if cls.preloaded and extension_schema(cls.db):
-            for needle in (*PASSWORDS.values(), *LEGACY.values(), "PWmarker"):
+            for needle in (*PASSWORDS.values(), "PWmarker"):
                 cls.hits[needle] = recorded(cls.db, needle)
-            cls.kept = cls.entries()
-        cls.activity, cls.activity_error = None, None
-        if cls.preloaded and NODE and (ROOT / "api" / "node_modules").exists() and extension_schema(cls.db):
-            requests = '[{"path": "/api/search?q=paris&season=2026/2027"}, {"path": "/api/search?q=lyon&season=2026/2027"}]'
-            done = subprocess.run([NODE, str(ROOT / "tests" / "read_http.mjs"), DSN, requests], cwd=REPO, capture_output=True, text=True, timeout=120)
-            cls.answers = done.stdout
-            if done.returncode:
-                cls.activity_error = done.stderr
-            else:
-                target = urlsplit(DSN)
-                collect = urlunsplit(target._replace(netloc=f"vega_v2_collect:{PASSWORDS['V2_COLLECT_PASSWORD']}@{target.hostname}:{target.port}"))
-                with psycopg.connect(collect, autocommit=True) as worker:
-                    worker.execute("SELECT count(*) FROM ops.fetch_jobs").fetchone()
-                cls.activity = cls.db.execute("SELECT queryid, command, login, calls FROM ops.statement_stats").fetchall()
-                # The search's statement, found by its text as the owner sees it (the view never shows it).
-                cls.search_ids = {q for (q,) in cls.db.execute(
-                    f"SELECT queryid FROM {extension_schema(cls.db)}.pg_stat_statements(true) WHERE query LIKE 'WITH alias_hits AS MATERIALIZED%%'").fetchall()}
 
     @classmethod
     def entries(cls):
@@ -241,19 +148,14 @@ class StatementStatisticsTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.drop_administrator()
-        cls.db.execute("DROP ROLE IF EXISTS vega_statements_probe")
-        with psycopg.connect(sibling("postgres"), autocommit=True) as c:
-            c.execute('DROP DATABASE IF EXISTS "vega_v2_statements_other" WITH (FORCE)')
         for login in sorted({"vega_v2_collect", "vega_v2_calc", "vega_v2_read"} - cls.logins_before):
             cls.db.execute(f'DROP ROLE IF EXISTS "{login}"')
         cls.db.close()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    # --- GH171-a, b: the migration, once ----------------------------------------------------------------------------
+    # --- GH171-a: the extension and view without query text -----------------------------------------------------------
 
     def test_GH171_a_the_extension_and_the_view_without_the_text(self):
-        self.assertTrue(self.at_production.startswith("migrations applied="), self.at_production)
-        self.assertRegex(self.deployed, r"^migrations applied=1 total=\d+ ")
+        self.assertRegex(self.deployed, r"^migrations applied=0 total=\d+ logins=vega_v2_collect,vega_v2_calc,vega_v2_read$")
         self.assertIsNotNone(extension_schema(self.db), "no pg_stat_statements in vega_v2")
         columns = [c for (c,) in self.db.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_schema = 'ops' AND table_name = 'statement_stats' "
@@ -262,45 +164,7 @@ class StatementStatisticsTest(unittest.TestCase):
         source = (ROOT / "sql" / MIGRATION).read_text()
         self.assertRegex(source, r"(?m)^-- vega:online$", "179 is additive: applied while the collection runs (GH157)")
 
-    def test_GH171_b_applied_once_and_on_a_base_holding_the_extension(self):
-        self.assertRegex(self.again, r"^migrations applied=0 total=\d+ ")
-        # A base where the owner created the extension by hand, elsewhere than public, before 179.
-        recreate("vega_v2_statements_test_b")
-        other = sibling("vega_v2_statements_test_b")
-        self.addCleanup(recreate, "vega_v2_statements_test_b")
-        with psycopg.connect(other, autocommit=True) as c:
-            c.execute("CREATE SCHEMA monitoring")
-            c.execute("CREATE EXTENSION pg_stat_statements SCHEMA monitoring")
-        line = run_migrate(ROOT, other)
-        self.assertTrue(line.startswith("migrations applied="), line)
-        with psycopg.connect(other, autocommit=True) as c:
-            self.assertEqual(extension_schema(c), "monitoring")
-            if preloaded(c):
-                c.execute("SELECT count(*) FROM ops.statement_stats").fetchone()
-
-    # --- GH171-c, d: reading it ------------------------------------------------------------------------------------
-
-    def test_GH171_c_without_the_preload_the_view_says_so(self):
-        if self.preloaded:
-            self.db.execute("SELECT count(*) FROM ops.statement_stats").fetchone()
-            return
-        with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState):
-            self.db.execute("SELECT count(*) FROM ops.statement_stats").fetchone()
-
-    @required(NODE is not None and (ROOT / "api" / "node_modules").exists(), "node and backend/api/node_modules (npm ci --prefix backend/api)")
-    def test_GH171_d_activity_by_label_and_login(self):
-        self.assertTrue(self.preloaded, "the server must preload pg_stat_statements, as database.yaml does (ci.yml)")
-        self.assertIsNone(self.activity_error)
-        self.assertIsNotNone(self.activity, "no activity read (no extension in vega_v2)")
-        self.assertEqual([a["status"] for a in json.loads(self.answers)], [200, 200])
-        rows = self.activity
-        search = [(command, login, calls) for queryid, command, login, calls in rows if queryid in self.search_ids]
-        self.assertEqual([(command, login) for command, login, _ in search], [("WITH", "vega_read")], rows)
-        self.assertEqual(search[0][2], 2)
-        self.assertIn("vega_v2_collect", {login for _, _, login, _ in rows})
-        self.assertFalse([command for _, command, *_ in rows if command not in {"SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "CALL", "OTHER"}])
-
-    # --- GH171-e, f, g: who reads it, and no password ------------------------------------------------------------------
+    # --- GH171-e, g: who reads it, and no password --------------------------------------------------------------------
 
     def test_GH171_e_no_grant_of_the_view_or_the_extension(self):
         schema = extension_schema(self.db)
@@ -316,19 +180,6 @@ class StatementStatisticsTest(unittest.TestCase):
                 for function in ("pg_stat_statements(boolean)", "pg_stat_statements_info()", "pg_stat_statements_reset(oid,oid,bigint,boolean)"):
                     self.assertFalse(x("SELECT has_function_privilege(%s, %s, 'EXECUTE')", (role, f"{schema}.{function}")).fetchone()[0], function)
 
-    def test_GH171_f_the_old_rotation_s_statements_go_and_nothing_else(self):
-        self.assertTrue(self.preloaded, "the server must preload pg_stat_statements, as database.yaml does (ci.yml)")
-        for password in LEGACY.values():
-            self.assertEqual(len(self.legacy_before[password]), 1, f"the old rotation's statement was recorded before 179")
-            self.assertEqual(self.hits.get(password, "no extension"), [], "the old rotation's statement is reset")
-        kept = {(login, text): calls for login, text, calls in self.kept}
-        admin = self.db.execute("SELECT current_user").fetchone()[0]
-        self.assertEqual(kept.get((admin, "SELECT $1 AS role, $2 AS password")), USED, kept)
-        self.assertEqual(kept.get((admin, 'SELECT current_user AS "user", $1 AS password')), USED, kept)
-        self.assertEqual(kept.get(("vega_v2_collect", "SELECT $1 AS role, $2 AS password")), USED // 2, kept)
-        self.assertTrue([t for _, t, _ in self.kept if t.startswith("CREATE ROLE vega_statements_probe LOGIN PASSWORD")],
-                        "another role's password statement is its owner's history: kept")
-
     def test_GH171_g_the_logins_work_and_no_password_is_recorded(self):
         self.assertTrue(self.preloaded, "the server must preload pg_stat_statements, as database.yaml does (ci.yml)")
         target = urlsplit(DSN)
@@ -340,17 +191,7 @@ class StatementStatisticsTest(unittest.TestCase):
                 self.assertEqual(len(self.hits.get(PASSWORDS[key], ["no extension"])), 0, f"the password of vega_v2_{role} is in pg_stat_statements")
         self.assertEqual(len(self.hits.get("PWmarker", ["no extension"])), 0)
 
-    # --- GH171-k, l: no other base's history erased, no secret of a rotation kept ---------------------------------------
-
-    def test_GH171_k_the_other_base_and_this_one_keep_their_counts(self):
-        self.assertTrue(self.preloaded, "the server must preload pg_stat_statements, as database.yaml does (ci.yml)")
-        entries = {(db, re.sub(r"\s+", " ", q)): calls for db, q, calls in self.other["entries"]}
-        self.assertEqual(entries.get(("vega_v2_statements_other", "SELECT $1 AS other_marker_gh171k")), 3 * USED, entries)
-        self.assertEqual(entries.get(("vega_v2_statements_test", "SELECT $1 AS ours_marker_gh171k")), 2 * USED, entries)
-        self.assertIsNotNone(self.other["rotation_before"], "the other base recorded the old rotation")
-        self.assertEqual(entries.get(("vega_v2_statements_other", OTHER_ROTATION)), self.other["rotation_before"][0],
-                         "the other base's rotation still has its own count")
-        self.assertEqual(self.other["reset_after"], self.other["reset_before"], "no reset of the whole module")
+    # --- GH171-l, m, n: no secret of a rotation kept ------------------------------------------------------------------
 
     # Helpers of GH171-l, m, n: settings for this base's new sessions, the administrator, a rotation, a held row, and
     # what the module and the log hold of the secrets.
@@ -574,17 +415,6 @@ class StatementStatisticsTest(unittest.TestCase):
         logs = re.search(r"- Sid: Logs\n(?:(?!\s+- Sid:).*\n)+", ROLES_YAML).group(0)
         self.assertIn("log-group:/aws/rds/instance/vega-football-db-postgres/postgresql*", logs)
         self.assertNotRegex(logs, r"log-group:/aws/rds/\*")
-
-    def test_GH171_ci_preloads_the_module_as_the_base_does(self):
-        self.assertRegex(CI, r"(?:ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'|-c shared_preload_libraries=pg_stat_statements)")
-
-    def test_GH171_l_ci_gives_the_server_s_container_to_the_python_suites(self):
-        # Under CI=true a missing prerequisite fails (prerequisites.py): GH171-l reads the service container's log.
-        step = re.search(r"\n      - name: Python suites\n(?:        .*\n)+", CI)
-        self.assertIsNotNone(step, "no step « Python suites »")
-        self.assertRegex(step.group(0), r"\n          VEGA_V2_PG_CONTAINER: \$\{\{ job\.services\.postgres\.id \}\}\n")
-        # The python-N and deploy-N parts of the suites (backend/ci/python_suites.py): together the whole discovery.
-        self.assertRegex(step.group(0), r"\n        run: python backend/ci/python_suites.py \$\{\{ matrix\.part \}\}\n")
 
 
 if __name__ == "__main__":

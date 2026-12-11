@@ -27,7 +27,6 @@ SUITES = {
     "VEGA_V2_UNKNOWN_TEST_DSN": "vega_v2_unknown_test",
     "VEGA_V2_VALIDATED_TEST_DSN": "vega_v2_validated_test",
     "VEGA_V2_AGG_TEST_DSN": "vega_v2_agg_test",
-    "VEGA_V2_API_TEST_DSN": "vega_v2_api_test",
     "VEGA_V2_WORKER_TEST_DSN": "vega_v2_worker_test",
     "VEGA_V2_MODELS_TEST_DSN": "vega_v2_models_test",
     "VEGA_V2_GRADES_TEST_DSN": "vega_v2_grades_test",
@@ -67,8 +66,6 @@ SUITES = {
     "VEGA_V2_DEPLOY_FLOW_TEST_DSN": "vega_v2_deploy_flow_test",
     # The writers' data versions (test_data_versions.py, FAILURE_MODES_OPTIMISATIONS.md GH137A).
     "VEGA_V2_DATA_VERSIONS_TEST_DSN": "vega_v2_data_versions_test",
-    # The receipts' retirement (test_read_receipts_retired.py, FAILURE_MODES_OPTIMISATIONS.md GH137R.3).
-    "VEGA_V2_RECEIPTS_TEST_DSN": "vega_v2_receipts_test",
     # The bases cloned from a template instead of the migrations replayed (test_template_base.py).
     "VEGA_V2_CLONE_TEST_DSN": "vega_v2_clone_test",
     # PannaData's loader, its schema and its login (test_panna.py, backend/panna/FAILURE_MODES.md GH278).

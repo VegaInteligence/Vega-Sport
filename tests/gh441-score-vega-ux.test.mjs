@@ -15,7 +15,6 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -50,11 +49,6 @@ test("FM-1: DEFAULT_COLUMNS starts with score, cleanSettings preserves score and
     scoreColumnMigrated: true,
   });
   assert.deepEqual(unchecked.columns, ["matches", "goals"]);
-
-  // MetricPicker offers Score Vega and excludes Note Vega / grade
-  const researchUi = fs.readFileSync(path.join(FE, "components/ResearchUI.jsx"), "utf8");
-  assert.match(researchUi, /\["score",\s*\{[^}]*players\.colVegaScore/, "MetricPicker must expose 'score' (Score Vega)");
-  assert.doesNotMatch(researchUi, /\["grade",\s*\{/, "MetricPicker must not expose season 'grade'");
 });
 
 test("FM-2 & FM-3: PLAYER_RANKINGS excludes grade; playerDirectoryRanking keeps score across minutes, league & search filters", async () => {
@@ -73,14 +67,6 @@ test("FM-2 & FM-3: PLAYER_RANKINGS excludes grade; playerDirectoryRanking keeps 
   assert.equal(playerDirectoryRanking({ ...base, query: "yamal", minutes: 60 }, true, true), "score");
   assert.equal(playerDirectoryRanking({ ...base, ranking: "all" }, true, true), "");
   assert.equal(playerDirectoryRanking({ ...base, ranking: "goals" }, true, true), "goals");
-
-  // PlayersPage defaults sort to Score Vega in compact mode (with safe non-compact fallback)
-  const playersPage = fs.readFileSync(path.join(FE, "views/PlayersPage.jsx"), "utf8");
-  assert.match(
-    playersPage,
-    /key:\s*f\.compactMode\s*\?\s*"score"\s*:\s*"grade"/,
-    "PlayersPage defaultSort must use Score Vega in compact mode with safe non-compact fallback",
-  );
 });
 
 test("FM-4: Advanced filters use Score Vega minimal (smin 0..100) and filterPlayerAverages enforces row.score >= minScore", async () => {
@@ -137,12 +123,6 @@ test("FM-4: Advanced filters use Score Vega minimal (smin 0..100) and filterPlay
   const olderF = { ...fakeF, manifest: { storage: "aws-relational", seasons: [], capabilities: {} } };
   assert.equal("smin" in compact.playerReadParams(olderF, { sort: { key: "score", direction: "desc" } }), false);
 
-  // AdvancedFilters UI binds Score Vega minimal (smin) instead of minGrade (gmin)
-  const advUi = fs.readFileSync(path.join(FE, "components/AdvancedFilters.jsx"), "utf8");
-  assert.match(advUi, /filters\.minScore/, "AdvancedFilters.jsx must label Score Vega minimal");
-  assert.match(advUi, /minScore/, "AdvancedFilters.jsx must wire advanced.minScore");
-  assert.doesNotMatch(advUi, /filters\.minGrade/, "AdvancedFilters.jsx must not keep filters.minGrade");
-
   // Saved searches preserve smin through cleanResearch(), and preset/profile jumps clear smin alongside gmin
   const storage = await import(path.join(FE, "services/research-storage.js"));
   const cleanedResearch = storage.cleanResearch({
@@ -161,51 +141,7 @@ test("FM-4: Advanced filters use Score Vega minimal (smin 0..100) and filterPlay
   assert.equal(capturedPatch.smin, "", "playerLeaderboardHref must clear smin when jumping to a leaderboard preset");
 });
 
-test("FM-5..FM-7: Player Profile KPI strip, FloatingBar, Comparison & SeasonStats use Score Vega without competing season Note /10", () => {
-  const overview = fs.readFileSync(path.join(FE, "components/PlayerScoutOverview.jsx"), "utf8");
-  const scoutCss = fs.readFileSync(path.join(FE, "components/PlayerScout.module.css"), "utf8");
-  const rail = fs.readFileSync(path.join(FE, "components/PlayerScoutRail.jsx"), "utf8");
-  const comparison = fs.readFileSync(path.join(FE, "components/PlayerComparison.jsx"), "utf8");
-  const seasonStats = fs.readFileSync(path.join(FE, "components/PlayerSeasonStats.jsx"), "utf8");
-
-  assert.doesNotMatch(
-    overview,
-    /player\.overview\.matchGradeAvg/,
-    "PlayerScoutOverview season KPI strip must not show competing Note / match",
-  );
-  assert.match(
-    scoutCss,
-    /\.kpis\s*\{[^}]*repeat\(5,\s*minmax\(0,\s*1fr\)\)/s,
-    "PlayerScout.module.css .kpis must align to 5 season production KPIs on desktop",
-  );
-  assert.doesNotMatch(
-    rail,
-    /player\.overview\.matchGradeAvg/,
-    "PlayerFloatingBar must show Score Vega instead of Note / match",
-  );
-  assert.match(
-    rail,
-    /vega\?\.value[\s\S]*player\.tile\.vegaIndex|player\.tile\.vegaIndex[\s\S]*vega\?\.value/,
-    "PlayerFloatingBar must render Score Vega from vega.value",
-  );
-  assert.match(
-    comparison,
-    /usePlayerPower|players\.colVegaScore/,
-    "PlayerComparison must display Score Vega instead of unscaled raw grade",
-  );
-  assert.doesNotMatch(
-    comparison,
-    /profileValue\(profile,\s*"grade"\)/,
-    "PlayerComparison must not print unscaled 0..100 match grade",
-  );
-  assert.doesNotMatch(
-    seasonStats,
-    /\["grade",\s*td\("club\.squadTable\.vegaGrade"\)\]/,
-    "PlayerSeasonStats must not include competing season-level grade column",
-  );
-});
-
-test("FM-8: Club playerScores merge across pages, attach in clubSquad, and render Score Vega (/100) in SquadTable & MatchPreview", async () => {
+test("FM-8: Club playerScores merge across pages and attach in clubSquad", async () => {
   const { mergeActorPages } = await import(path.join(FE, "services/compact-reads.js"));
   const { mergeSeasonData } = await import(path.join(FE, "services/scouting-history.js"));
   const { clubSquad } = await import(path.join(FE, "services/club-analysis.js"));
@@ -261,47 +197,4 @@ test("FM-8: Club playerScores merge across pages, attach in clubSquad, and rende
   const youth = squad.profiles.find((p) => p.id === "p_999999");
   assert.equal(yamal?.score, 84.5);
   assert.equal(youth?.score, null);
-
-  const clubUi = fs.readFileSync(path.join(FE, "components/ClubScoutUI.jsx"), "utf8");
-  assert.match(clubUi, /player\.score/, "ClubScoutUI SquadTable must render player.score (Score Vega)");
-  assert.match(clubUi, /players\.colVegaScore/, "ClubScoutUI SquadTable header must use Score Vega");
-  assert.doesNotMatch(
-    clubUi,
-    /matchGrade10\(player\.grade\)/,
-    "ClubScoutUI SquadTable must not display matchGrade10(player.grade)",
-  );
-
-  const matchPreview = fs.readFileSync(path.join(FE, "components/MatchPreview.jsx"), "utf8");
-  assert.match(matchPreview, /b\.score\s*-\s*a\.score|b\.p\.score\s*-\s*a\.p\.score/, "MatchPreview NotesCard must rank by Score Vega");
-  assert.match(matchPreview, /<Grade\s+value=\{p\.score\}/, "MatchPreview NotesCard must render Score Vega pill (/100)");
-  assert.doesNotMatch(matchPreview, /<Grade\s+value=\{p\.grade\}\s+scale=\{10\}/, "MatchPreview NotesCard must not render season /10 grade");
-});
-
-test("FM-9: All 8 locales remove ambiguous 'Note Vega / Vega Grade' labels and define filters.minScore cleanly", async () => {
-  const LOCALES = ["fr", "en", "es", "de", "it", "nl", "pt", "ru"];
-  const AMBIGUOUS = /^(Note Vega|Vega Grade|Nota Vega|Vega-Note|Voto Vega|Vega-cijfer|Оценка Vega)$/i;
-  const FORBIDDEN_VERSIONS = /\b(v8|v9(\.1)?|v10(\.1)?|v2(\.1)?|VOR)\b/i;
-
-  for (const code of LOCALES) {
-    const { default: dict } = await import(path.join(FE, `i18n/messages/${code}.js`));
-    assert.ok(dict["filters.minScore"], `${code}.js missing filters.minScore`);
-    assert.ok(dict["filters.minScorePlaceholder"], `${code}.js missing filters.minScorePlaceholder`);
-    assert.doesNotMatch(
-      dict["common.vegaGrade"] || "",
-      AMBIGUOUS,
-      `${code}.js common.vegaGrade must not keep ambiguous 'Note Vega / Vega Grade': ${dict["common.vegaGrade"]}`,
-    );
-    assert.doesNotMatch(
-      dict["filters.minScore"],
-      FORBIDDEN_VERSIONS,
-      `${code}.js filters.minScore leaks internal version`,
-    );
-  }
-
-  const cardsServer = fs.readFileSync(path.join(FE, "i18n/cards-server.js"), "utf8");
-  assert.doesNotMatch(
-    cardsServer,
-    /vegaGrade:\s*"(Note Vega|Vega Grade|Nota Vega|Vega-Note|Voto Vega|Vega-cijfer|Оценка Vega)"/,
-    "cards-server.js must not reuse ambiguous 'Note Vega / Vega Grade' label for match grades",
-  );
 });

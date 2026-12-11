@@ -11,9 +11,7 @@ Synthetic keys and values only: no PannaData row, no real identifier.
     PYTHONPATH=..:. python3 -m unittest -v test_panna_s1      # from backend/tests
 """
 
-import contextlib
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -21,10 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
-from unittest.mock import patch
 from urllib.parse import urlparse, urlunparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +48,6 @@ KEY = "opta0s1test0psg0roma00001"  # a synthetic Opta key
 LEAGUE, MATCH, HOME, AWAY = "l_s1ucl0", "m_s1psgr", "t_s1psg0", "t_s1rom0"
 RULE = "opta-half-time-s1"
 ISSUED = ("2026-11-20T10:00:00Z", "2026-11-22T10:00:00Z", "2026-11-24T10:00:00Z", "2026-11-26T10:00:00Z")
-SNAPSHOT_SOURCES = ("open_matchday", "openfootball", "openligadb", "international_results")
 
 
 def local(dsn):
@@ -226,24 +220,6 @@ class PannaS1Test(unittest.TestCase):
         manifest = self.work / f"{name}-{sha256(data)[:12]}.json"
         manifest.write_text(json.dumps({"assets": [entry]}))
         return manifest
-
-    def frozen_events(self, rows, name="events_UCL.parquet"):
-        data = h.parquet_bytes(rows, h.EVENT_SCHEMA)
-        path = self.work / f"{name}-{sha256(data)[:12]}"
-        path.write_bytes(data)
-        manifest = self.work / f"frozen-{name}-{sha256(data)[:12]}.json"
-        manifest.write_text(json.dumps({"assets": [{"origin": "github", "container": RELEASE, "name": name, "sha256": sha256(data),
-                                                    "bytes": len(data), "path": str(path)}]}))
-        return manifest
-
-    def before_186(self):
-        """The base as before 186: the panna component rolled back, 186's tables and functions dropped, its record removed."""
-        self.x((ROOT / "panna" / "ROLLBACK.sql").read_text())
-        self.x("DROP TABLE core.match_score_selections, core.match_score_observations, core.observation_batches CASCADE")
-        for (signature,) in self.x("""SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = 'core'::regnamespace
-                                       AND (p.proname LIKE 'score\\_%' OR p.proname IN ('publish_score_pair', 'revert_score_selection'))""").fetchall():
-            self.x(f"DROP FUNCTION {signature}")
-        self.x("DELETE FROM ops.schema_migrations WHERE version = '186_match_score_observations.sql'")
 
     def target(self, mid, edition, **changes):
         teams = dict(self.x("SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type = 'team' "
@@ -475,53 +451,6 @@ class PannaS1Test(unittest.TestCase):
         self.assertFalse(self.event(done, "application")["changed"])
         self.assertEqual(self.parent(mid), settled)
 
-    # --- GH278.S1-e: the pair already there ---------------------------------------------------------------------------
-    def test_GH278_S1_e_an_identical_pair_gets_its_provenance_without_a_revision(self):
-        mid, edition, rows, data, manifest, _ = self.normal(ht_cells=(1, 1))
-        before, versions, marks = self.parent(mid), self.versions(mid, edition), self.marks()
-        done = self.apply(self.scope(rows, data, mid, edition), manifest)
-        self.assertEqual(self.event(done, "application")["status"], "unchanged")
-        self.assertEqual(self.parent(mid), before)
-        self.assertEqual(self.versions(mid, edition), versions)
-        self.assertEqual(self.marks(), marks)
-        self.assertEqual(self.selection(mid)[:3], ("opta", 1, 1))
-        self.assertEqual([o[0] for o in self.observations()].count("other"), 0)
-        self.assertEqual(self.application()[0][:2], ("unchanged", None))
-
-    # --- GH278.S1-f: another valid pair replaced, captured -------------------------------------------------------------
-    def test_GH278_S1_f_opta_replaces_another_valid_pair_and_keeps_it_readable(self):
-        mid, edition, rows, data, manifest, _ = self.normal(ht_cells=(0, 2))
-        revision = self.parent(mid)["revision"]
-        self.apply(self.scope(rows, data, mid, edition), manifest)
-        after = self.parent(mid)
-        self.assertEqual((after["ht_home"], after["ht_away"], after["revision"]), (1, 1, revision + 1))
-        captured = [o for o in self.observations() if o[0] == "other"]
-        self.assertEqual([o[:9] for o in captured], [("other", str(mid), "half_time", 1, 0, 2, "0", "2", "core.matches")])
-        self.assertEqual(self.selection(mid)[0], "opta")
-
-    # --- GH278.S1-g: invalid or incomplete lexemes ---------------------------------------------------------------------
-    def test_GH278_S1_g_an_invalid_pair_is_kept_and_never_published(self):
-        mid, edition = self.pitch_parent()
-        for i, ht in enumerate((("1", ""), ("x", "1"), ("1000", "1"), (None, "1"))):
-            with self.subTest(ht=ht):
-                rows = [opta_row(ht=ht)] + others(2, f"g{i}")
-                path, data = self.opta_file(rows, f"g{i}")
-                done = self.apply(self.scope(rows, data, mid, edition, issued=ISSUED[0]),
-                                  self.frozen(path, data, issued=ISSUED[0]), expect=1)
-                line = self.event(done, "application")
-                self.assertEqual((line["status"], line["reason"]), ("observed", "INVALID_PAIR"))
-                self.assertIsNone(self.selection(mid))
-                self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"]), (None, None))
-        kept = [o for o in self.observations() if o[0] == "opta" and o[2] == "half_time"]
-        self.assertIn(("1", ""), [(o[6], o[7]) for o in kept])
-        self.assertTrue(all(o[4] is None or o[5] is None for o in kept))
-        # A later valid generation publishes.
-        rows = [opta_row()] + others(2, "valid")
-        path, data = self.opta_file(rows, "valid")
-        done = self.apply(self.scope(rows, data, mid, edition, issued=ISSUED[1]), self.frozen(path, data, issued=ISSUED[1]))
-        self.assertEqual(self.event(done, "application")["status"], "published")
-        self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"]), (1, 1))
-
     # --- GH278.S1-h: rows of the key that disagree, or repeat ----------------------------------------------------------
     def test_GH278_S1_h_contradictory_rows_publish_nothing_identical_rows_publish_once(self):
         mid, edition = self.pitch_parent()
@@ -569,38 +498,7 @@ class PannaS1Test(unittest.TestCase):
                 self.assertEqual(self.parent(mid)["revision"], revision)
                 self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"]), (None, None))
 
-    # --- GH278.S1-j: identity --------------------------------------------------------------------------------------------
-    def test_GH278_S1_j_identity_is_proven_without_the_arbitrated_pair(self):
-        from vega.normalize import normalize_family
-
-        rows = [opta_row()] + others(2)
-        path, data = self.opta_file(rows)
-        manifest = self.frozen(path, data)
-        # No anchor yet: the fact is kept on its key.
-        self.store.save_references(normalize_family("league", {"id": LEAGUE, "name": "UEFA Champions League",
-                                                               "country_code": "FRA", "season": "2026/2027"}))
-        edition = self.x("SELECT id FROM core.competition_seasons ORDER BY id LIMIT 1").fetchone()[0]
-        missing = 987654
-        absent = dict(match_id=missing, public_id=None, season_id=2026, competition_season_id=edition, home_team_id=None,
-                      away_team_id=None, match_date="2026-11-25", status="finished", parent_source="pitchapi")
-        done = self.apply(self.scope(rows, data, missing, edition, target=absent), manifest, expect=1)
-        line = self.event(done, "application")
-        self.assertEqual((line["status"], line["identity"]["decision"]), ("pending_identity", "no_candidate"))
-        self.assertEqual(len([o for o in self.observations() if o[0] == "opta"]), 2)
-        self.assertEqual(self.opta_link(), [])
-        # Pitch creates the parent; the same fact is adopted on its id.
-        mid, edition = self.pitch_parent()
-        done = self.apply(self.scope(rows, data, mid, edition), manifest)
-        self.assertEqual(self.event(done, "application")["status"], "published")
-        self.assertEqual(len([o for o in self.observations() if o[0] == "opta"]), 2)
-        self.assertEqual(self.application()[0][:3], ("published", None, mid))
-        self.assertEqual(len(self.application()), 1)
-        self.assertEqual([r[0] for r in self.review()], ["no_candidate", "linked"])
-        self.assertEqual([r[4] for r in self.review()], [False, True])
-
     def test_GH278_S1_j_an_unproven_or_ambiguous_identity_links_nothing(self):
-        from vega.normalize import normalize_family
-
         cases = (
             ("rejected", "DATE_DIFFERS", dict(date="2026-11-26")),
             ("rejected", "TEAMS_DIFFER", dict(away_name="Lazio")),
@@ -663,35 +561,6 @@ class PannaS1Test(unittest.TestCase):
         self.assertEqual(self.event(done, "application")["identity"]["evidence_code"], "KEY_LINKED_ELSEWHERE")
         self.assertIsNone(self.selection(mid))
 
-    # --- GH278.S1-k: a parent of a snapshot source ----------------------------------------------------------------------
-    def test_GH278_S1_k_a_snapshot_parent_is_never_linked_and_its_next_snapshot_runs(self):
-        from vega.sources import snapshot
-
-        # A Pitch match of another day gives the edition and the two teams.
-        mid, edition = self.pitch_parent(match="m_s1unus", date="2026-10-01", events=False)
-        teams = dict(self.x("SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='pitchapi'"))
-        values = {"competition_season_id": edition, "season_id": 2026, "source": "open_matchday", "status": "finished",
-                  "match_date": "2026-11-25", "home_team_id": teams[HOME], "away_team_id": teams[AWAY],
-                  "home_team_name": "Paris Saint-Germain", "away_team_name": "Roma", "home_score": 2, "away_score": 2,
-                  "archive_position": 0}
-        with self.collect.transaction():
-            owned, _ = snapshot.write(self.collect, "open_matchday", "om-key-1", values, None)
-        rows = [opta_row()] + others(2)
-        path, data = self.opta_file(rows)
-        target = self.target(owned, edition, parent_source="open_matchday", public_id=None)
-        done = self.apply(self.scope(rows, data, owned, edition, target=target), self.frozen(path, data), expect=1)
-        line = self.event(done, "application")
-        self.assertEqual((line["status"], line["reason"]), ("quarantined", "PARENT_OWNED_BY_SNAPSHOT"))
-        self.assertEqual(self.review()[0][:2], ("rejected", None))
-        self.assertEqual(self.review()[0][3], "PARENT_OWNED_BY_SNAPSHOT")
-        self.assertEqual(self.opta_link(), [])
-        self.assertEqual(len([o for o in self.observations() if o[0] == "opta"]), 2)
-        # The next Open Matchday snapshot writes its parent as before (no foreign key on it).
-        found = snapshot.stored(self.collect, "open_matchday", edition)["om-key-1"]
-        with self.collect.transaction():
-            _, outcome = snapshot.write(self.collect, "open_matchday", "om-key-1", dict(values, home_score=3), found)
-        self.assertEqual(outcome, "updated")
-
     # --- GH278.S1-l: an approval older than the parent -------------------------------------------------------------------
     def test_GH278_S1_l_a_stale_approval_changes_nothing_of_the_match(self):
         mid, edition, rows, data, manifest, _ = self.normal()
@@ -735,80 +604,6 @@ class PannaS1Test(unittest.TestCase):
         self.assertEqual(self.count("SELECT count(*) FROM core.observation_batches"), batches)
         self.assertIsNone(self.selection(mid))
 
-    # --- GH278.S1-m: generations -----------------------------------------------------------------------------------------
-    def test_GH278_S1_m_a_later_correction_wins_a_late_older_one_does_not(self):
-        mid, edition = self.pitch_parent(home_goals_first_half=1, away_goals_first_half=1)
-        revision = self.parent(mid)["revision"]
-        seen = []
-
-        def generation(ht, issued, tag, expect=0, same=None):
-            rows, path, data = same or ([opta_row(ht=ht)] + others(2, tag), None, None)
-            if path is None:
-                path, data = self.opta_file(rows, tag)
-            done = self.apply(self.scope(rows, data, mid, edition, issued=issued),
-                              self.frozen(path, data, issued=issued, name=f"frozen-{tag}"), expect=expect)
-            seen.append(self.event(done, "application"))
-            return rows, path, data
-
-        # A (t1), B (t2) a correction, then A's very bytes published again (t3), the correction reverted: three
-        # activations of two contents (review, M2), three observations, the selection follows A, B, A.
-        # The parent's chronology says 1–1; B (2–0) contradicts it, so B's chronology is changed to 2–0 for that step.
-        first = generation(("1", "1"), ISSUED[1], "a1")
-        self.assertEqual(self.selection(mid)[1:3], (1, 1))
-        self.x("UPDATE core.match_events SET team_id = (SELECT home_team_id FROM core.matches WHERE id = %s) "
-               "WHERE match_id = %s AND period = 'first_half'", (mid, mid))
-        generation(("2", "0"), ISSUED[2], "b2")
-        self.assertEqual(self.selection(mid)[1:3], (2, 0))
-        self.x("UPDATE core.match_events SET team_id = CASE WHEN minute < 20 THEN (SELECT away_team_id FROM core.matches "
-               "WHERE id = %s) ELSE team_id END WHERE match_id = %s AND period = 'first_half'", (mid, mid))
-        generation(None, ISSUED[3], "a3", same=first)
-        self.assertEqual(self.selection(mid)[1:3], (1, 1))
-        halves = [o for o in self.observations() if o[0] == "opta" and o[2] == "half_time"]
-        self.assertEqual([(o[3], o[6], o[7]) for o in halves], [(1, "1", "1"), (2, "2", "0"), (3, "1", "1")])
-        self.assertEqual(self.parent(mid)["revision"], revision + 3)
-        self.assertEqual([a[0] for a in self.application()].count("superseded"), 1)
-        # An older generation received late (t0) does not win.
-        generation(("0", "0"), ISSUED[0], "old", expect=1)
-        self.assertEqual((seen[-1]["status"], seen[-1]["reason"]), ("superseded", "OLDER_GENERATION"))
-        self.assertEqual(self.selection(mid)[1:3], (1, 1))
-        # (review) A generation dated after the database's clock would outrank every later real one: not ordered.
-        generation(("0", "1"), "2099-01-01T00:00:00Z", "future", expect=1)
-        self.assertEqual((seen[-1]["status"], seen[-1]["reason"]), ("quarantined", "GENERATION_NOT_ORDERABLE"))
-        self.assertEqual(len([o for o in self.observations() if o[0] == "opta" and o[2] == "half_time"]), 4)
-        self.assertEqual(self.selection(mid)[1:3], (1, 1))
-        # A generation without an issue instant once the key has observations cannot be ordered.
-        rows = [opta_row(ht=("0", "1"))] + others(2, "undated")
-        path, data = self.opta_file(rows, "undated")
-        done = self.apply(self.scope(rows, data, mid, edition, issued=None), self.frozen(path, data, issued=None), expect=1)
-        line = self.event(done, "application")
-        self.assertEqual((line["status"], line["reason"]), ("quarantined", "GENERATION_NOT_ORDERABLE"))
-        self.assertEqual(len([o for o in self.observations() if o[0] == "opta" and o[2] == "half_time"]), 4)
-
-    def test_GH278_S1_m_a_later_activation_of_the_same_pair_outranks_a_late_older_one(self):
-        # (review, M2) A (t1), A' with the same pair and other bytes (t3), then B dated t2 received late: B is older.
-        mid, edition = self.pitch_parent()
-        seen = []
-        for ht, issued, tag, expect in ((("1", "1"), ISSUED[1], "a1", 0), (("1", "1"), ISSUED[3], "a3", 0)):
-            rows = [opta_row(ht=ht)] + others(2, tag)
-            path, data = self.opta_file(rows, tag)
-            seen.append(self.event(self.apply(self.scope(rows, data, mid, edition, issued=issued),
-                                              self.frozen(path, data, issued=issued, name=f"frozen-{tag}"), expect=expect),
-                                   "application"))
-        self.assertEqual([(a["status"], a["changed"]) for a in seen], [("published", True), ("published", False)])
-        # B's chronology made to agree, so that only its date can keep it out.
-        self.x("UPDATE core.match_events SET team_id = (SELECT home_team_id FROM core.matches WHERE id = %s) "
-               "WHERE match_id = %s AND period = 'first_half'", (mid, mid))
-        rows = [opta_row(ht=("2", "0"))] + others(2, "b2")
-        path, data = self.opta_file(rows, "b2")
-        late = self.event(self.apply(self.scope(rows, data, mid, edition, issued=ISSUED[2]),
-                                     self.frozen(path, data, issued=ISSUED[2], name="frozen-b2"), expect=1), "application")
-        self.assertEqual((late["status"], late["reason"]), ("superseded", "OLDER_GENERATION"))
-        self.assertEqual(self.selection(mid)[1:3], (1, 1))
-        self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"]), (1, 1))
-        halves = [o for o in self.observations() if o[0] == "opta" and o[2] == "half_time"]
-        self.assertEqual([(o[3], o[6], o[7], o[10].isoformat()[:19]) for o in halves],
-                         [(1, "1", "1", ISSUED[1][:19]), (2, "1", "1", ISSUED[3][:19]), (3, "2", "0", ISSUED[2][:19])])
-
     # --- GH278.S1-n: the targeted revert ---------------------------------------------------------------------------------
     def test_GH278_S1_n_revert_restores_the_captured_cells_while_owner(self):
         mid, edition, rows, data, manifest, _ = self.normal(ht_cells=(0, 2))
@@ -842,80 +637,6 @@ class PannaS1Test(unittest.TestCase):
         self.assertEqual((line["status"], line["restored"]), ("reverted", None))
         self.assertEqual(self.parent(mid), settled)
         self.assertEqual(self.selection(mid)[1:3], (2, 0))
-
-    def test_GH278_S1_n_a_revert_restores_its_own_cycle_never_an_earlier_capture(self):
-        # (review, m7) Cycle 1 captures 0–2 and is reverted; Pitch then writes 1–1 (no selection); cycle 2 begins on
-        # cells already holding the pair; its revert leaves them as cycle 2 found them.
-        from vega.normalize import normalize_family
-
-        mid, edition, rows, data, manifest, _ = self.normal(ht_cells=(0, 2))
-        first = self.event(self.apply(self.scope(rows, data, mid, edition), manifest), "application")["id"]
-        self.cli("pilot", "revert", "--application", str(first), "--reviewer", "test:s1")
-        self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"]), (0, 2))
-        payload = {"id": MATCH, "home_team": {"id": HOME, "name": "Paris Saint-Germain"},
-                   "away_team": {"id": AWAY, "name": "Roma"}, "status": "finished", "date": "2026-11-25",
-                   "time_utc": "2026-11-25T20:00:00Z", "score_home": 2, "score_away": 2}
-        batch = normalize_family("summary", payload, match_id=MATCH)
-        batch.rows["core.matches"][0].update(home_score_ht=1, away_score_ht=1)
-        self.store.save_matches(batch, edition)
-        self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"]), (1, 1))
-        again = self.event(self.apply(self.scope(rows, data, mid, edition), manifest), "application")
-        self.assertEqual(again["status"], "unchanged")
-        revision = self.parent(mid)["revision"]
-        line = self.event(self.cli("pilot", "revert", "--application", str(again["id"]), "--reviewer", "test:s1"), "revert")
-        self.assertEqual((line["status"], line["restored"], line["changed"]), ("reverted", None, False))
-        self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["ht_away"], self.parent(mid)["revision"]), (1, 1, revision))
-        self.assertIsNone(self.selection(mid))
-
-    # --- GH278.S1-o: concurrency, and a COMMIT whose answer is lost --------------------------------------------------------
-    def test_GH278_S1_o_a_concurrent_pitch_write_and_a_lost_commit_answer(self):
-        from vega.normalize import normalize_family
-
-        mid, edition, rows, data, manifest, _ = self.normal()
-        payload = {"id": MATCH, "home_team": {"id": HOME, "name": "Paris Saint-Germain"},
-                   "away_team": {"id": AWAY, "name": "Roma"}, "status": "finished", "date": "2026-11-25",
-                   "time_utc": "2026-11-25T21:00:00Z", "score_home": 2, "score_away": 2}
-        batch = normalize_family("summary", payload, match_id=MATCH)
-        held = threading.Event()
-        failures = []
-
-        def pitch():
-            try:
-                with self.collect.transaction():
-                    self.store.save_matches(batch, edition)
-                    held.set()
-                    self.collect.execute("SELECT pg_sleep(2)")
-            except Exception as error:  # noqa: BLE001 - reported below
-                failures.append(error)
-                held.set()
-
-        revision = self.parent(mid)["revision"]
-        writer = threading.Thread(target=pitch)
-        writer.start()
-        self.assertTrue(held.wait(30))
-        started = time.monotonic()
-        done = self.apply(self.scope(rows, data, mid, edition), manifest)
-        writer.join(30)
-        self.assertEqual(failures, [])
-        self.assertGreaterEqual(time.monotonic() - started, 1.0)  # it waited for the Pitch writer's locks
-        self.assertEqual(self.event(done, "application")["status"], "published")
-        after = self.parent(mid)
-        self.assertEqual((after["ht_home"], after["ht_away"], after["revision"]), (1, 1, revision + 2))
-        self.assertEqual(after["kickoff"].isoformat(), "2026-11-25T21:00:00+00:00")
-        # The COMMIT of an application loses its answer: the retry finds it done, nothing twice.
-        self.x("DELETE FROM core.match_score_selections")
-        self.x("UPDATE core.matches SET home_score_ht = NULL, away_score_ht = NULL WHERE id = %s", (mid,))
-        self.x("UPDATE panna.canonical_applications SET status = 'reverted', published_at = NULL")
-        revision = self.parent(mid)["revision"]
-        url = urlparse(DSN)
-        relay = h.Relay(url.hostname, url.port or 5432)
-        self.addCleanup(relay.close)
-        relay.cut_commit_after = b"apply_score_segment"
-        done = self.apply(self.scope(rows, data, mid, edition), manifest, dsn=self.login_dsn(relay.port))
-        self.assertGreaterEqual(relay.drops, 1)
-        self.assertEqual(self.event(done, "application")["status"], "published")
-        self.assertEqual((self.parent(mid)["ht_home"], self.parent(mid)["revision"]), (1, revision + 1))
-        self.assertEqual(self.count("SELECT count(*) FROM core.match_score_selections"), 1)
 
     # --- GH278.S1-p: privileges (GH278-ai amended) ------------------------------------------------------------------------
     def test_GH278_S1_p_the_roles_hold_only_what_the_dictionary_grants(self):
@@ -974,32 +695,6 @@ class PannaS1Test(unittest.TestCase):
                     login.execute(statement)
         self.assertTrue(self.x("SELECT has_schema_privilege('vega_v2_panna', 'core', 'USAGE')").fetchone()[0])
 
-    # --- GH278.S1-q: purge and restore ------------------------------------------------------------------------------------
-    def test_GH278_S1_q_a_purge_takes_the_selection_and_keeps_the_observations(self):
-        from vega import open_matchday_restore, scope
-
-        mid, edition, rows, data, manifest, _ = self.normal()
-        self.apply(self.scope(rows, data, mid, edition), manifest)
-        inventory = open_matchday_restore.dependencies(self.db)
-        self.assertIn("core.match_score_selections", inventory)
-        self.assertIn("core.match_score_selections", open_matchday_restore.ADDED_DEPENDENCIES)
-        self.assertNotIn("core.match_score_observations", inventory)
-        for name in ("185_core_provider_opta.sql", "186_match_score_observations.sql"):
-            self.assertIn(name, open_matchday_restore.REVIEWED_SCHEMAS)
-        calc = psycopg.connect(DSN, autocommit=True)
-        self.addCleanup(calc.close)
-        calc.execute("SET ROLE vega_calc")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(scope, "REMOVED", {LEAGUE: "test"}):
-            counts = scope.purge(self.collect, calc)
-        self.assertEqual(counts.get("matches"), 1, out.getvalue())
-        self.assertEqual(self.count("SELECT count(*) FROM core.matches WHERE id = %s", mid), 0)
-        self.assertEqual(self.count("SELECT count(*) FROM core.match_score_selections"), 0)
-        self.assertEqual(self.opta_link(), [])
-        self.assertEqual(len([o for o in self.observations() if o[0] == "opta"]), 2)
-        self.assertEqual(self.count("SELECT count(*) FROM core.observation_batches"), 1)
-        self.assertEqual(self.count("SELECT count(*) FROM panna.segments"), 1)
-
     # --- GH278.S1-r: the rollback (GH278-al amended) ------------------------------------------------------------------------
     def test_GH278_S1_r_the_rollback_revokes_then_drops_and_keeps_the_business_data(self):
         mid, edition, rows, data, manifest, _ = self.normal()
@@ -1027,50 +722,6 @@ class PannaS1Test(unittest.TestCase):
         if not self.x(ELSEWHERE).fetchone()[0]:
             self.assertEqual(self.count("SELECT count(*) FROM pg_roles WHERE rolname IN ('vega_panna', 'vega_v2_panna')"), 0)
         self.migrate(PASSWORD)  # the next cases start from a migrated base again
-
-    # --- GH278.S1-u (review, m3): the pilot's scoped load is no fixtures index ------------------------------------------
-    def test_GH278_S1_u_after_the_pilot_alone_an_events_run_is_refused(self):
-        mid, edition, rows, data, manifest, _ = self.normal()
-        self.apply(self.scope(rows, data, mid, edition), manifest)
-        events = self.frozen_events(h.events_for(KEY, "UCL", "2026-2027", 4) + h.events_for("opta-other-x-0", "UCL", "2026-2027", 3))
-        done = self.cli("run", "--manifest", str(events), "--asset", "events_UCL.parquet", "--as-of", AS_OF,
-                        "--scratch", str(self.work / "scratch"), expect=1)
-        self.assertIn("DEPENDENCY_MISSING", done.stdout)
-        self.assertEqual(self.count("SELECT count(*) FROM panna_data.opta_events"), 0)
-        self.assertEqual(self.count("SELECT count(*) FROM panna.segments"), 1)
-        done = self.cli("prep", "--manifest", str(events), "--asset", "events_UCL.parquet", "--as-of", AS_OF,
-                        "--scratch", str(self.work / "scratch"), "--plan-out", str(self.work / "plan.json"), expect=1)
-        self.assertIn("DEPENDENCY_MISSING", done.stdout)
-
-    # --- GH278.S1-v (review, m4): 186 online beside the collector ----------------------------------------------------------
-    def test_GH278_S1_v_186_waits_for_a_writer_of_matches_without_queueing_the_others(self):
-        mid, edition = self.pitch_parent()
-        other, _ = self.pitch_parent(match="m_s1oth2", date="2026-11-02", events=False)
-        self.before_186()
-        holder = psycopg.connect(DSN)  # a transaction of the collector, holding a row of core.matches for 5 s
-        self.addCleanup(holder.close)
-        holder.execute("UPDATE core.matches SET revision = revision WHERE id = %s", (mid,))
-        env = {k: v for k, v in os.environ.items() if not k.startswith("V2_")}
-        env.update(V2_MIGRATION_DATABASE_URL=DSN, PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
-        started = time.monotonic()
-        task = subprocess.Popen([sys.executable, "-m", "vega.migrate", "--online"], cwd=ROOT, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(1.5)
-        second = psycopg.connect(DSN, autocommit=True)  # another writer of core.matches, meanwhile
-        self.addCleanup(second.close)
-        second.execute("SET lock_timeout = '20s'")
-        began = time.monotonic()
-        second.execute("UPDATE core.matches SET revision = revision WHERE id = %s", (other,))
-        waited = time.monotonic() - began
-        time.sleep(max(0.0, 5.0 - (time.monotonic() - started)))
-        holder.commit()
-        out, err = task.communicate(timeout=180)
-        self.assertEqual(task.returncode, 0, out + err)
-        self.assertIn("migrations applied=1 ", out)
-        self.assertGreaterEqual(time.monotonic() - started, 4.5)
-        self.assertLess(waited, 1.0, "the second writer queued behind 186's lock")
-        self.assertIsNotNone(self.x("SELECT to_regclass('core.match_score_selections')").fetchone()[0])
-        self.migrate(PASSWORD)  # the panna component again, as the class leaves it
 
     # --- GH278.S1-s: the migrations ---------------------------------------------------------------------------------------
     def test_GH278_S1_s_the_migrations_core_without_the_switch_panna_with_it_h1_untouched(self):

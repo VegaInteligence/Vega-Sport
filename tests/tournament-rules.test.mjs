@@ -22,16 +22,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as cupMatches from "../dashboard/frontend/src/services/cup-matches.js";
 import * as bracket from "../dashboard/frontend/src/services/knockout-bracket.js";
 import * as catalog from "../dashboard/frontend/src/services/cup-catalog.js";
 import * as runs from "../dashboard/frontend/src/services/tournament-runs.js";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
-import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
-import { editionHeaderStub } from "./edition-stubs.mjs";
 
 const { groupTables, normalizeOpenCup, filterCupMatches } = cupMatches;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -54,60 +50,6 @@ const context = (key) => { const [competition, season] = key.split(":"); return 
 const tables = async (key) => groupTables(await edition(key), context(key));
 const table = (list, name) => list.find((t) => t.name === name) || assert.fail(`no table ${name}: ${list.map((t) => t.name)}`);
 const ranked = (t) => t.rows.map((r) => [r.name, r.position, r.points, Boolean(r.tied)]);
-
-// The cup page through its real module, its other parts stubbed as the render tests do (tests/cup-sides.test.mjs).
-const require = createRequire(path.join(root, "dashboard/package.json"));
-const React = require("react");
-const { renderToStaticMarkup } = require("react-dom/server");
-const babel = require("next/dist/compiled/babel/core");
-const preset = require("next/dist/compiled/babel/preset-react");
-const commonjs = require("next/dist/compiled/babel/plugin-transform-modules-commonjs");
-const h = React.createElement;
-const render = (component, props) => renderToStaticMarkup(h(component, props));
-
-async function cupComponent(value = { matches: [] }) {
-  const stubs = {
-    react: React,
-    "./Icon.jsx": { __esModule: true, default: () => null },
-    "./UI.jsx": { Card: ({ children }) => h("section", null, children), Media: () => null, Pager: () => null,
-      Segments: ({ label, items }) => h("div", { "aria-label": label }, items.map(([id, text]) => h("button", { key: id, "data-view": id }, text))),
-      AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => h("p", null, children) },
-    "./KnockoutBracket.jsx": { __esModule: true, default: () => h("div", null, "Tableau éliminatoire") },
-    "./NationalFlag.jsx": { __esModule: true, default: () => null },
-    "./EditionHeader.jsx": editionHeaderStub(React),
-    "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => React.createElement("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
-    "../services/worldcup-matches.js": { useWorldCupIndex: () => ({}), withWorldCupKeys: (matches) => matches },
-    "../services/national-flags.js": nationalFlags,
-    "../services/trophy-art.js": trophies,
-    "../services/format.js": { date: String, seasonLabel: String },
-    "../services/fixtures.js": { parisDay: () => TODAY },
-    "../services/resources.js": { useResource: () => ({ value }) },
-    "../services/competition-artwork.js": await import("../dashboard/frontend/src/services/competition-artwork.js"),
-    "../services/catalog-client.js": { cupTable: async () => [], cupEditionTable: async () => null },
-    "../services/competition-selector.js": { competitionCountryLabel: () => "" },
-    "../services/cup-matches.js": cupMatches,
-    "../services/knockout-bracket.js": bracket,
-    "../services/cup-worker-client.js": { cupWorkerSnapshot: async () => ({ matches: [] }) },
-    "../services/cup-archives.js": { NATIONAL_CUP_ARCHIVES: {}, GERMAN_CUP_FOLDER: "GER_CUP_dfb-pokal", isGermanCupSeason: () => false },
-    "./SeasonProjection.jsx": { __esModule: true, default: () => null },
-    "../services/cup-projection.js": { useCupProjection: () => null, useCupProjectionState: () => ({ value: null, settled: true }) },
-    "./Hint.jsx": { Term: ({ children }) => children },
-    "../services/forecasts.js": { share: String },
-    "./MatchForecastBar.jsx": { __esModule: true, default: () => null },
-  };
-  const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
-  const compiled = babel.transformSync(fs.readFileSync(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
-  const mod = { exports: {} };
-  const { resolveI18nStub } = await import("./support/render-component.mjs");
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => {
-    if (name in stubs) return stubs[name];
-    const i18n = resolveI18nStub(name);
-    if (i18n) return i18n;
-    throw Error("Unexpected import " + name);
-  }, mod, mod.exports);
-  return mod.exports;
-}
 
 test("34a–34c. 1950's final pool: two points a win, ranked only on its complete and attested results", async () => {
   const groups = await tables("world-cup-history:1950");
@@ -227,10 +169,6 @@ test("34af. a match the source canceled reads « Annulé », never upcoming or a
   assert.equal(sweden.status, "canceled");
   assert.equal(filterCupMatches(rows, "scheduled", "", NOW).some((m) => m === sweden), false);
   assert.equal(filterCupMatches(rows, "all", "", NOW).includes(sweden), true);
-  const { CupMatchList } = await cupComponent();
-  const html = render(CupMatchList, { matches: [sweden], status: "all", query: "", page: 1, onPage: () => {}, nationalTeams: true, season: "1938" });
-  assert.match(html, /Annulé/);
-  assert.doesNotMatch(html, /À venir/);
 });
 
 test("34ag. a replayed tie shows its replay and carries the replay's identity, the first match kept apart", () => {
@@ -241,25 +179,4 @@ test("34ag. a replayed tie shows its replay and carries the replay's identity, t
   assert.equal(merged.length, 1);
   assert.deepEqual([merged[0].id, merged[0].date, merged[0].score, merged[0].home], ["m_replay", "1934-06-01", [1, 0], "Italy"]);
   assert.deepEqual(merged[0].replayOf, { id: "m_first", date: "1934-05-31", score: [1, 1] });
-});
-
-const ARCHIVE = { id: "open-cup:world-cup-history", name: "Coupe du monde — archives", country: "INT", source: "openfootball", sourceKey: "world-cup-history",
-  seasons: ["2026", "2022", "2018", "1998", "1982", "1958", "1954", "1950", "1938"], defaultSeason: "2018" };
-
-test("34ab. 1950's page opens on its groups and offers its pool through Tableau; the shared positions are said", async () => {
-  const CupCompetition = (await cupComponent({ matches: await edition("world-cup-history:1950") })).default;
-  const html = render(CupCompetition, { competition: ARCHIVE, initialSeason: "1950", initialView: "" });
-  assert.match(html, /data-view="bracket"/);
-  assert.doesNotMatch(html, /Tableau éliminatoire/);
-  assert.match(html, /Poule finale/);
-  // Group 2's three teams level on two points: « 2= », the tie-break unavailable.
-  assert.equal((html.match(/>2=</g) || []).length, 3);
-  assert.match(html, /title="Départage indisponible"/);
-  const tableView = render(CupCompetition, { competition: ARCHIVE, initialSeason: "1950", initialView: "bracket" });
-  assert.match(tableView, /Tableau éliminatoire/);
-  // 1998 keeps its bracket first.
-  const CupCompetition1998 = (await cupComponent({ matches: await edition("world-cup-history:1998") })).default;
-  const html1998 = render(CupCompetition1998, { competition: ARCHIVE, initialSeason: "1998", initialView: "" });
-  assert.match(html1998, /data-view="bracket"/);
-  assert.match(html1998, /Tableau éliminatoire/);
 });

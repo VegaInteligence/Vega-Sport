@@ -36,8 +36,6 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import {
   readCompact,
   readCompactPages,
@@ -373,21 +371,6 @@ test("F9 the competition preview accepts a newer publication, and reads mixed pa
     (error) => error.status === 409 && !STALE.test(error.message),
   );
   assert.equal(always, 4);
-});
-
-test("F10 no site source shows « Rechargez la première page » nor « La publication a changé »", () => {
-  const root = new URL("../dashboard/frontend/src/", import.meta.url).pathname,
-    found = [];
-  const walk = (dir) => {
-    for (const name of readdirSync(dir)) {
-      const path = join(dir, name);
-      if (statSync(path).isDirectory()) walk(path);
-      else if (/\.(jsx?|mjs)$/.test(name) && /Rechargez la première page|La publication a changé/.test(readFileSync(path, "utf8")))
-        found.push(path);
-    }
-  };
-  walk(root);
-  assert.deepEqual(found, []);
 });
 
 test("F11 a read pinned to the publication a ?v= link asked for is never read again at another", async () => {

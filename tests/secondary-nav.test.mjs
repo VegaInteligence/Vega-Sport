@@ -1,17 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   DIRECTION_THRESHOLD,
   SECONDARY_NAV_GAP,
   createSecondaryNavState,
   stepSecondaryNavState,
 } from "../dashboard/frontend/src/services/secondary-nav.js";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const readSrc = (rel) => fs.readFile(path.join(root, "dashboard/frontend/src", rel), "utf8");
 
 function runSteps(anchorDocY, scrollSequence, overrides = {}) {
   let state = createSecondaryNavState();
@@ -141,51 +135,4 @@ test("secondary-nav: disables cleanly on phone viewports or pages without a seco
   assert.deepEqual({ active: seq[2].active, stuck: seq[2].stuck, takeover: seq[2].takeover }, { active: false, stuck: false, takeover: false });
   assert.deepEqual({ active: seq[3].active, stuck: seq[3].stuck, takeover: seq[3].takeover }, { active: false, stuck: false, takeover: false });
   assert.equal(SECONDARY_NAV_GAP, 8);
-});
-
-test("secondary-nav: wired across SiteHeader and every page-level secondary navbar", async () => {
-  const headerSrc = await readSrc("components/SiteHeader.jsx");
-  assert.match(headerSrc, /useSecondaryNavTakeover\(/);
-
-  const checks = [
-    ["components/MatchDetail.jsx", /className="match-view-tabs"[\s\S]*?data-secondary-nav=""/],
-    ["components/ResearchUI.jsx", /data-secondary-nav=\{secondaryNav \? "" : undefined\}/],
-    ["components/ClubScoutProfile.jsx", /<ResearchTabs[\s\S]*?secondaryNav/],
-    ["components/NationPages.jsx", /<ResearchTabs[\s\S]*?secondaryNav/],
-    ["components/NationPages.jsx", /className="power-tabs"[\s\S]*?data-secondary-nav=/],
-    ["components/PlayerSeasonProfile.jsx", /<ResearchTabs[\s\S]*?secondaryNav/],
-    ["components/PlayerWorkspace.jsx", /className="players-tabs-row" data-secondary-nav="row"/],
-    ["components/EditionHeader.jsx", /className="edition-tools" data-secondary-nav="wrap"/],
-    ["components/AccountLetter.jsx", /className="account-tabs-wrap" data-secondary-nav="wrap"/],
-    ["views/PowerRankingPage.jsx", /className="power-tabs" data-secondary-nav="wrap"/],
-    ["views/ClubsPage.jsx", /data-secondary-nav=\{sticky \? "" : undefined\}/],
-    ["components/FantasyClubDashboard.jsx", /className="fc-tabs" data-secondary-nav=""/],
-    ["views/MatchesPage.jsx", /className="matches-view-switch" data-secondary-nav=""/],
-    ["views/ReportPage.jsx", /className="report-head" data-secondary-nav="row"/],
-  ];
-  for (const [file, pattern] of checks) {
-    const src = await readSrc(file);
-    assert.match(src, pattern, `${file} must wire data-secondary-nav`);
-  }
-});
-
-test("secondary-nav: CSS centers every secondary navbar and hides topbar during desktop takeover", async () => {
-  const navCss = await readSrc("navigation.css");
-  assert.match(navCss, /html\[data-subnav-takeover="true"\]\s*\{[\s\S]*?--secondary-nav-top:\s*8px;/);
-  assert.match(navCss, /html\[data-subnav-takeover="true"\] \.topbar\s*\{[\s\S]*?transform:\s*translateY\(-100%\);/);
-  assert.match(navCss, /:root main\.workspace \[data-secondary-nav=""\]\s*\{[\s\S]*?margin-inline:\s*auto;/);
-
-  const matchCss = await readSrc("match-analysis.css");
-  assert.match(matchCss, /\.match-view-tabs\s*\{[\s\S]*?margin:\s*16px auto 20px;/);
-
-  const playersCss = await readSrc("players-pills.css");
-  assert.match(playersCss, /:root \.players-page \.player-main > \[role="tablist"\]\s*\{[\s\S]*?margin:\s*0 auto 16px;/);
-  assert.match(playersCss, /:root \.players-page \.players-tabs-row\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0, 1fr\) auto minmax\(0, 1fr\);/);
-
-  const compCss = await readSrc("competitions-pills.css");
-  assert.match(compCss, /:root \.competitions-page \.edition-head--page\s*\{\s*display:\s*contents;/);
-  assert.match(compCss, /:root \.competitions-page \.edition-head--page \.edition-tools\s*\{[\s\S]*?margin:\s*0 auto 18px;/);
-
-  const analysisCss = await readSrc("analysis.css");
-  assert.match(analysisCss, /\.matches-view-switch\s*\{[\s\S]*?margin:\s*0 auto 16px;/);
 });

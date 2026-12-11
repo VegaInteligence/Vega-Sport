@@ -14,10 +14,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const KEY = "k".repeat(16) + "_-" + "0123456789abcdef";
 const HEADER = "x-vega-edge-key";
-const site = new URL("../dashboard/frontend/", import.meta.url).pathname;
+const site = fileURLToPath(new URL("../dashboard/frontend/", import.meta.url));
 
 function withEnv(values, run) {
   const prior = Object.fromEntries(Object.keys(values).map((k) => [k, process.env[k]]));

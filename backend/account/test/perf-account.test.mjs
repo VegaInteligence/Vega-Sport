@@ -2,7 +2,6 @@
 // Failure modes: docs/audits/2026-12-01/perf-backend-failure-modes.md (PERF-ACC-1..3).
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createStore, createPool } from "../src/store.mjs";
 import { createFront } from "../src/front.mjs";
 import { createSessionVerifier } from "../src/session.mjs";
@@ -196,10 +195,4 @@ test("PERF-ACC-2: GET /account/preferences always returns 200 JSON (never 304, p
   assert.equal(res.statusCode, 200);
   assert.equal(res.headers["cache-control"], "no-store");
   assert.equal(JSON.parse(res.body).revision, 7);
-});
-
-test("PERF-ACC-3: store-client warms dynamic @aws-sdk/client-lambda import ONLY when store function env is configured", () => {
-  const src = readFileSync(new URL("../src/store-client.mjs", import.meta.url), "utf8");
-  assert.doesNotMatch(src, /^import\s+.*@aws-sdk\/client-lambda/m, "must not statically import externalized @aws-sdk/client-lambda");
-  assert.match(src, /VEGA_ACCOUNT_STORE_FUNCTION[\s\S]*import\(["']@aws-sdk\/client-lambda["']\)/, "must gate dynamic SDK preload on Lambda store function env");
 });

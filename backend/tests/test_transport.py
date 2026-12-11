@@ -105,7 +105,11 @@ class TransportTest(unittest.TestCase):
             raise OSError("secret")
 
         c = PitchClient(
-            "pk_test_secret", interval=0, transport=bad, on_attempt=calls.append
+            "pk_test_secret",
+            interval=0,
+            transport=bad,
+            sleep=lambda _: None,
+            on_attempt=calls.append,
         )
         with self.assertRaises(PitchError):
             c.fetch("/leagues")
@@ -278,6 +282,7 @@ class TransportTest(unittest.TestCase):
             interval=0.25,
             transport=lambda *_: next(responses),
             sleep=lambda _: None,
+            monotonic=lambda: 0.0,
         )
         client.fetch("/leagues")
         self.assertEqual(client.interval, 1.0)

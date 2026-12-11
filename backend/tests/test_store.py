@@ -2,7 +2,8 @@
 
 import os, sys, unittest
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 from urllib.parse import urlparse
 from template_base import fresh
 
@@ -44,7 +45,10 @@ class StoreTest(unittest.TestCase):
         ):
             raise RuntimeError("test DB must be empty")
         cls.db = fresh(DSN, cls.db)
-        cls.store = Store(cls.db)
+
+    def setUp(self):
+        type(self).db = fresh(DSN, self.db)
+        self.store = self.Store(self.db)
 
     @classmethod
     def tearDownClass(cls):
@@ -294,3 +298,75 @@ class StoreTest(unittest.TestCase):
         combined.rows["core.player_match_stats"].reverse()
         self.assertFalse(self.store.save_family(mid, "player_stats", combined))
         self.assertEqual(rev(), ordered)
+
+    def test_retired_keys_freshness_postponed_rewind_and_save_family(self):
+        with self.db.transaction():
+            self.store.season("2025/2026")
+            self.db.execute(
+                "INSERT INTO core.countries(code, name_fr) VALUES ('ENG', 'ENG') ON CONFLICT DO NOTHING"
+            )
+            c_epl = self.store.entity(
+                "competition", "l_r2epl", {"name": "Premier League", "country_code": "ENG", "kind": "league", "tier": 1}
+            )
+            ed_epl, _ = self.store.edition(c_epl, "2025/2026")
+            tid = self.store.entity("team", "t_r2ars", {"name": "Arsenal", "country_code": "ENG", "is_national": False})
+            t_che = self.store.entity("team", "t_r2che", {"name": "Chelsea", "country_code": "ENG", "is_national": False})
+            pid = self.store.entity("player", "p_r2sak", {"name": "Bukayo Saka", "shirt_number": 7})
+            mid = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                                            home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-26', 'finished', %s, %s, 3, 1, 'pitchapi') RETURNING id""",
+                (ed_epl, tid, t_che),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_r2ac1',%s,true)",
+                (mid,),
+            )
+            self.db.execute("INSERT INTO core.match_coverage(season_id, match_id) VALUES (2025, %s)", (mid,))
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','pitchapi','p_exp99',%s,false)", (pid,))
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('team','pitchapi','t_exp99',%s,false)", (tid,))
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_exp99',%s,false)", (mid,))
+
+        # Retired PitchAPI player & team keys resolve without overwriting core entities.
+        with self.db.transaction():
+            self.assertEqual(self.store.entity("player", "p_exp99", {"name": "Obsolete Source Profile", "height_cm": 199}), pid)
+            self.assertEqual(self.store.entity("team", "t_exp99", {"name": "Obsolete Team Name"}), tid)
+        self.assertEqual(self.db.execute("SELECT name, height_cm FROM core.players WHERE id=%s", (pid,)).fetchone(), ("Bukayo Saka", None))
+        self.assertEqual(self.db.execute("SELECT name FROM core.teams WHERE id=%s", (tid,)).fetchone(), ("Arsenal",))
+
+        def _write_match(data):
+            return self.store.save_matches(
+                SimpleNamespace(rows={"core.matches": [data]}, references=[], unknown_paths=[], coverage="ok"),
+                ed_epl,
+            )
+
+        with self.db.transaction():
+            self.db.execute("UPDATE core.matches SET match_date='2025-12-02', status='postponed', home_score=NULL, away_score=NULL, first_finished_at=NULL WHERE id=%s", (mid,))
+        self.assertEqual(_write_match({"id": "m_exp99", "status": "finished"}), [mid])
+        self.assertEqual(self.db.execute("SELECT status::text FROM core.matches WHERE id=%s", (mid,)).fetchone()[0], "postponed")
+        self.assertEqual(self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s AND is_current", (mid,)).fetchone()[0], "m_r2ac1")
+
+        self.assertEqual(_write_match({"id": "m_exp99", "status": "finished", "match_date": "2025-09-01"}), [mid])
+        self.assertEqual(self.db.execute("SELECT status::text FROM core.matches WHERE id=%s", (mid,)).fetchone()[0], "postponed")
+
+        self.assertEqual(_write_match({"id": "m_r2ac1", "status": "in_play", "match_date": "2025-09-01"}), [mid])
+        self.assertEqual(self.db.execute("SELECT match_date, status::text FROM core.matches WHERE id=%s", (mid,)).fetchone(), (date(2025, 12, 2), "postponed"))
+        self.assertEqual(_write_match({"id": "m_r2ac1", "status": "finished"}), [mid])
+        self.assertEqual(self.db.execute("SELECT match_date, status::text FROM core.matches WHERE id=%s", (mid,)).fetchone(), (date(2025, 12, 2), "postponed"))
+
+        self.assertEqual(_write_match({"id": "m_r2ac1", "status": "finished", "match_date": "2025-12-10", "home_score": 2, "away_score": 0}), [mid])
+        self.assertEqual(self.db.execute("SELECT match_date, status::text, home_score, away_score FROM core.matches WHERE id=%s", (mid,)).fetchone(), (date(2025, 12, 10), "finished", 2, 0))
+
+        with self.db.transaction():
+            m_ret_only = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, source) VALUES (%s, 2025, '2025-12-12', 'finished', %s, %s, 'pitchapi') RETURNING id",
+                (ed_epl, tid, t_che),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_retonly99',%s,false)", (m_ret_only,))
+        self.assertFalse(
+            self.store.save_family(
+                m_ret_only,
+                "shots",
+                SimpleNamespace(rows={"core.shots": []}, references=[], unknown_paths=[], coverage="ok"),
+            )
+        )

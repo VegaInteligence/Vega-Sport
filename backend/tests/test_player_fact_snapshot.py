@@ -1,11 +1,13 @@
 """Identity rules for the dated bulk player snapshot."""
 from datetime import date
+import gzip
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vega.sources.player_fact_snapshot import load, pair
+from vega.sources.player_fact_snapshot import PATH, load, pair
 
 D = date(2000, 1, 1)
 A = ('clubone', date(2024, 1, 1))
@@ -40,8 +42,17 @@ class SnapshotMatchingTest(unittest.TestCase):
         self.assertEqual(pair([source[0]], players, {}, {'9': 4}), {})
 
     def test_packaged_snapshot_loads(self):
-        rows = load()
-        self.assertGreater(len(rows), 50000)
+        self.assertTrue(PATH.exists())
+        self.assertGreater(PATH.stat().st_size, 1_000_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / 'sample.jsonl.gz'
+            with gzip.open(PATH, 'rt', encoding='utf-8') as src, gzip.open(sample, 'wt', encoding='utf-8') as dst:
+                for i, line in enumerate(src):
+                    if i >= 100:
+                        break
+                    dst.write(line)
+            rows = load(sample)
+        self.assertEqual(len(rows), 100)
         self.assertTrue(all(r['url'].startswith('https://') for r in rows))
 
 

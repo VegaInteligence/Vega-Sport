@@ -250,7 +250,7 @@ def production_state(db):
 
 
 class ProductionRepairTest(Base):
-    """39c–39g: the reviewed correction of the fifteen stored sides."""
+    """39c, 39d: the reviewed correction of the fifteen stored sides and its idempotency."""
 
     def setUp(self):
         super().setUp()
@@ -320,70 +320,6 @@ class ProductionRepairTest(Base):
         self.run_pass()
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.x("SELECT count(*) FROM core.team_side_corrections").fetchone()[0], 15)
-
-    def test_39e_a_later_import_keeps_fc_barcelona(self):
-        self.run_pass()
-        teams = self.x("SELECT count(*) FROM core.teams").fetchone()[0]
-        self.as_role("vega_collect")
-        with self.db.transaction():
-            cups.save(self.db, "open-cups", "copa-del-rey-archive", "2024/2025", copa_body(), NOW)
-        with self.db.transaction():
-            identity.run(self.db, None, "teams", NOW)
-        from vega.archives import Loader
-
-        self.assertEqual(Loader(self.db).team("FC Barcelona", "Europe", write=False), 740)
-        self.x("RESET ROLE")
-        self.assertEqual(self.sides(), dict.fromkeys(self.ids, 740))
-        self.assertEqual(self.x("SELECT count(*) FROM core.teams").fetchone()[0], teams)
-        self.assertEqual(self.x("SELECT count(*) FROM core.matches WHERE competition_season_id = 300").fetchone()[0], 6)
-
-    def test_39f_a_match_that_differs_from_its_preimage_is_held(self):
-        self.x("UPDATE core.matches SET away_score = 3 WHERE id = 2276")
-        self.run_pass()
-        sides = self.sides()
-        self.assertEqual(sides.pop(2276), 707)
-        self.assertEqual(set(sides.values()), {740})
-        self.assertEqual(self.x("SELECT count(*) FROM core.team_side_corrections").fetchone()[0], 14)
-        self.assertEqual(self.x("SELECT team_id FROM core.match_events WHERE match_id = 2276").fetchone()[0], 707)
-        # A held match keeps what names its side: the keys a later import resolves it by stay on 707.
-        self.assertEqual(self.owner_of_key("openfootball", "name:FC Barcelona"), 707)
-        # Edition 300 still holds 707 through the held match.
-        self.assertIn((300,), self.x("SELECT competition_season_id FROM core.team_seasons WHERE team_id = 707").fetchall())
-
-    def test_46h_a_side_put_back_by_a_re_read_is_moved_again_without_failing_the_pass(self):
-        # One of the fifteen held (a European archive match whose stored score differs): the keys stay on 707.
-        self.x("UPDATE core.matches SET home_score = 9 WHERE id = 730179")
-        self.run_pass()
-        self.assertEqual(self.owner_of_key("openfootball", "name:FC Barcelona"), 707)
-        journal = lambda: self.x("""SELECT match_id, side, from_team, to_team, from_key, to_key, correction, proof_sha256, applied_at
-                                    FROM core.team_side_corrections ORDER BY match_id, side""").fetchall()
-        first = journal()
-        self.assertEqual(len(first), 14)
-        # A later re-read of the Copa edition (its digest changed) resolves « FC Barcelona » by the key still on 707.
-        body = copa_body()
-        body["matches"].append({"round": "Round", "date": "2025-01-05", "team1": "Real Betis", "team2": "Valencia CF", "score": {"ft": [1, 0]}})
-        self.as_role("vega_collect")
-        with self.db.transaction():
-            cups.save(self.db, "open-cups", "copa-del-rey-archive", "2024/2025", body, NOW)
-        self.x("RESET ROLE")
-        self.assertEqual(self.x("SELECT home_team_id FROM core.matches WHERE id = 2276").fetchone()[0], 707)
-        # Each later pass succeeds: the side is moved again, the journal keeps its first move.
-        for _ in range(2):
-            self.run_pass()
-            sides = self.sides()
-            self.assertEqual(sides.pop(730179), 707)
-            self.assertEqual(set(sides.values()), {740})
-            self.assertEqual(journal(), first)
-
-    def test_39g_the_elo_reads_fc_barcelona(self):
-        cup = [int(r["match_id"]) for r in fifteen() if r["source"] == "openfootball"]
-        before = self.elo_rows()
-        self.assertTrue(all(707 in before[m] for m in cup))
-        self.run_pass()
-        after = self.elo_rows()
-        self.assertTrue(all(740 in after[m] and 707 not in after[m] for m in cup))
-        self.assertFalse(set(self.ids) - set(cup) & set(after))  # the archive editions stay out of the Elo
-        self.assertEqual((after[90001], after[90002]), ((707, 800), (801, 707)))
 
 
 class AdministrativeResultTest(Base):

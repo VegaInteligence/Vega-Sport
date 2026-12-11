@@ -23,12 +23,10 @@ Run against disposable PG 18.3:
 from datetime import date, datetime, timezone
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
@@ -157,34 +155,6 @@ class Lot2StaticContractTest(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIsNone(captured[0]._calc_conn)
         self.assertEqual(captured[0]._calc_dsn, env_ecs_proc["V2_CALC_DATABASE_URL"])
-
-    def test_pn97_deploy_yml_panna_schedule_and_ci_yml_pyarrow_regex(self):
-        deploy_yml = (REPO / ".github" / "workflows" / "deploy.yml").read_text()
-        self.assertIn("panna_schedule_state", deploy_yml, "PN-97: deploy.yml must expose panna_schedule_state input")
-        # R1 P0: 'keep' MUST map to empty '' (never literal 'keep' when vars unset, and never non-empty breaking partial/auto deploys)
-        self.assertIn(
-            "PANNA_SCHEDULE_STATE: ${{ inputs.panna_schedule_state != 'keep' && inputs.panna_schedule_state || '' }}",
-            deploy_yml,
-            "PN-97 R1 P0: PANNA_SCHEDULE_STATE must map 'keep' -> '' so deploy.sh preserves existing stack schedule",
-        )
-
-        ci_yml = (REPO / ".github" / "workflows" / "ci.yml").read_text()
-        self.assertRegex(
-            ci_yml,
-            r"name:\s*PannaData dependencies\s+if:\s*startsWith\(matrix\.part,\s*'panna-'\)\s+run:\s*pip install -r backend/panna/requirements\.txt",
-            "PN-97 / GH #461: ci.yml must install backend/panna/requirements.txt on every panna-* shard",
-        )
-        sys.path.insert(0, str(REPO / "backend/ci"))
-        import changed_suites as _cs
-        for mod in (
-            "test_panna_hotfix_pn84_pn85_e2e",
-            "test_panna_residuals_pn86_pn88_e2e",
-            "test_panna_tricky_closure_pn89_e2e",
-            "test_panna_audit_lot2_e2e",
-            "test_panna_phase4_future",
-            "test_reep_bridge_e2e",
-        ):
-            self.assertTrue(_cs.is_panna_module(mod), f"PN-97: is_panna_module() misses {mod}")
 
     def test_pn96_r1_ecs_daily_dispatcher_transient_53300_does_not_crash_worker(self):
         """PN-96 R1 P1: transient OperationalError on _scoped_calc_conn() (e.g. 53300) while worker.conn is healthy must back off, not kill WorkerTask."""

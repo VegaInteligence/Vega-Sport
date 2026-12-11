@@ -32,8 +32,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import pg from "pg";
 import { context, heldTag, skip } from "./context.mjs";
 import { createHandler } from "../src/handler.mjs";
@@ -236,7 +237,8 @@ test("GH137A-i, z: another migration recorded: unknown until it is tracked, then
   }
 });
 
-test("GH137A-i: another release, another check; a tag of another release is answered by its content", { skip }, () => {
+test("GH137A-i: another release, another check; a tag of another release is answered by its content", { skip }, async () => {
+  const execFileAsync = promisify(execFile);
   const script = `
     const { createReader } = await import(${JSON.stringify(new URL("../src/db.mjs", import.meta.url).href)});
     const { createHandler } = await import(${JSON.stringify(new URL("../src/handler.mjs", import.meta.url).href)});
@@ -245,30 +247,33 @@ test("GH137A-i: another release, another check; a tag of another release is answ
     const r = await handle(new Request("https://api.test/api/competitions", { headers: process.env.HELD ? { "if-none-match": process.env.HELD } : {} }));
     console.log(JSON.stringify({ status: r.status, etag: r.headers.get("etag"), timing: r.headers.get("server-timing") }));
     await reader.end();`;
-  const run = (release, held = "") => {
+  const run = async (release, held = "") => {
     const env = { ...process.env, VEGA_RELEASE: release, HELD: held };
     if (release === null) delete env.VEGA_RELEASE;
-    const out = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
       encoding: "utf8", cwd: fileURLToPath(new URL("..", import.meta.url)), env,
     });
-    assert.equal(out.status, 0, out.stderr);
-    return JSON.parse(out.stdout.trim().split("\n").at(-1));
+    return JSON.parse(stdout.trim().split("\n").at(-1));
   };
-  const a = run("releases/v2-api/" + "a".repeat(64) + ".zip"), a2 = run("releases/v2-api/" + "a".repeat(64) + ".zip");
-  const b = run("releases/v2-api/" + "b".repeat(64) + ".zip");
-  assert.equal(a.etag, a2.etag, "the same release, the same tag");
+  const [a, b, local] = await Promise.all([
+    run("releases/v2-api/" + "a".repeat(64) + ".zip"),
+    run("releases/v2-api/" + "b".repeat(64) + ".zip"),
+    process.env.VEGA_RELEASE ? run(null) : fresh().ask("/api/competitions"),
+  ]);
+  const [crossed, same, local2] = await Promise.all([
+    run("releases/v2-api/" + "b".repeat(64) + ".zip", a.etag),
+    run("releases/v2-api/" + "a".repeat(64) + ".zip", a.etag),
+    run(null, local.etag),
+  ]);
   assert.notEqual(a.etag, b.etag, "another release, another check");
   assert.equal(V2.exec(a.etag)[3], V2.exec(b.etag)[3], "the same content");
-  const crossed = run("releases/v2-api/" + "b".repeat(64) + ".zip", a.etag);
-  assert.deepEqual([crossed.status, crossed.etag], [200, b.etag], "another release's tag: a 200 with the current tag, once");
+  assert.deepEqual([crossed.status, crossed.etag], [200, b.etag], "another release's tag: a 200 with the new release's tag, once");
   assert.match(crossed.timing, /desc="([2-9]|\d{2,}) quer/, "built: never a 304 by a check across releases");
   // GH137A-t: a fresh process of the same release answers the tag of another in one statement.
-  const same = run("releases/v2-api/" + "a".repeat(64) + ".zip", a.etag);
-  assert.deepEqual([same.status, same.etag], [304, a.etag]);
+  assert.deepEqual([same.status, same.etag], [304, a.etag], "the same release, the same tag");
   assert.match(same.timing, /desc="1 query"/, "one statement: the version");
   // No release named (a local run, the end-to-end suites that start one process per request): the code itself is the
   // release, so every process of this tree agrees, and none of them takes a named release's tag for its own.
-  const local = run(null), local2 = run(null, local.etag);
   assert.deepEqual([local2.status, local2.etag], [304, local.etag], "two processes of one tree, no release named: one tag");
   assert.match(local2.timing, /desc="1 query"/);
   assert.notEqual(local.etag, a.etag);

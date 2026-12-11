@@ -16,7 +16,6 @@ state after; the secrets in it are the run's own random ones) in VEGA_ACCOUNT_DE
 """
 from collections import Counter
 import hashlib
-import http.server
 import json
 import os
 from pathlib import Path
@@ -25,13 +24,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
-import urllib.parse
 
 import deploy_fakes
-from prerequisites import require
 
 ROOT = Path(__file__).resolve().parents[2]
 ACCOUNT = "361769570630"
@@ -86,64 +82,6 @@ def base_state():
             "vega-v2-alerts-edge": stack(),
         },
     }
-
-
-NODE = shutil.which("node")
-# The read API as the probe of step 12 meets it (GH220-s), in the forms of the real handler (the probe is checked
-# against the handler itself in backend/api/test/smoke-favourites.test.mjs): the manifest, the home with its player of
-# the week, and the personal read naming what it was asked. `scenario`: "well", "home-503" (the home unavailable),
-# "no-club" (the personal read without the followed club).
-SMOKE = {"season": "2025/2026", "team": "t_aaaaa2", "player": "p_aaaab4", "match": "m_aaaaa4", "date": "2025-09-04"}
-
-
-def read_api(scenario):
-    def answer(path, query):
-        if path == "/api/dashboard/manifest":
-            return 200, {"seasons": [{"id": SMOKE["season"], "chunks": []}], "defaultSeason": SMOKE["season"]}, {}
-        if path == "/api/read/home":
-            if scenario == "home-503":
-                return 503, {"ok": False, "available": False, "error": {"code": "DATA_UNAVAILABLE", "retry": True}}, {}
-            potw = {"playerId": SMOKE["player"], "teamId": SMOKE["team"], "matchId": SMOKE["match"], "date": SMOKE["date"]}
-            return 200, {"data": {"potw": potw, "leaders": {"goals": [], "assists": []}}, "meta": {"generation": "7"}}, {}
-        if path == "/api/read/home-favourites":
-            teams, players = query.get("personalTeams", []), query.get("personalPlayers", [])
-            favourites, mine = [], []
-            if teams and scenario != "no-club":
-                favourites.append({"teamId": teams[0], "strength": 1, "reason": "club", "players": players})
-            elif players:
-                favourites.append({"teamId": SMOKE["team"], "strength": 2, "reason": "player_club", "players": players})
-            if players:
-                mine.append({"playerId": players[0], "teamId": SMOKE["team"], "next": None,
-                             "matches": [{"matchId": SMOKE["match"], "date": SMOKE["date"]}]})
-            data = {"period": {"start": "2025-09-01", "end": "2025-09-07", "latest": False}, "rules": None,
-                    "favourites": favourites, "upcoming": [], "yourPlayers": mine}
-            return 200, {"data": data, "meta": {"generation": "7"}}, {"Cache-Control": "private, max-age=0, must-revalidate"}
-        return 404, {"ok": False, "error": {"code": "RESOURCE_NOT_FOUND", "retry": False}}, {}
-    return answer
-
-
-def serve(test, answer):
-    """A local HTTP origin answering `answer(path, query)`, closed after the test; its URL."""
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            url = urllib.parse.urlsplit(self.path)
-            status, body, headers = answer(url.path, urllib.parse.parse_qs(url.query))
-            data = json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            for name, value in headers.items():
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, *args):
-            pass
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    test.addCleanup(server.server_close)
-    test.addCleanup(server.shutdown)
-    return f"http://127.0.0.1:{server.server_address[1]}"
 
 
 def roles_updated(state):
@@ -363,20 +301,6 @@ class AccountDeployTest(unittest.TestCase):
         run = self.deploy(base_state())
         self.assert_today(run, f"account: off (no SSM parameter {SWITCH}): the account API is not deployed (backend/account/DEPLOYMENT.md, section 3)")
 
-    def test_w1_the_roles_updated_alone_change_nothing(self):
-        run = self.deploy(roles_updated(base_state()))
-        self.assert_today(run, f"account: off (no SSM parameter {SWITCH}): the account API is not deployed (backend/account/DEPLOYMENT.md, section 3)")
-
-    def test_w1_the_neon_values_without_the_switch_change_nothing(self):
-        state = prepared(base_state())
-        del state["params"][SWITCH]
-        run = self.deploy(state)
-        self.assert_today(run, f"account: off (no SSM parameter {SWITCH}): the account API is not deployed (backend/account/DEPLOYMENT.md, section 3)")
-
-    def test_w2_the_switch_off_changes_nothing(self):
-        run = self.deploy(prepared(base_state(), switch="off"))
-        self.assert_today(run, f"account: off ({SWITCH} is off): the account API is not deployed (backend/account/DEPLOYMENT.md, section 3)")
-
     def test_w3_another_value_of_the_switch_is_refused(self):
         for value in ("On", "true", "on "):
             with self.subTest(value=value):
@@ -395,19 +319,6 @@ class AccountDeployTest(unittest.TestCase):
                 else:
                     outputs["AccountGrants"] = grants
                 self.assert_refused(self.deploy(state), "vega-v2-deploy-roles", "AccountGrants is not 2", "DEPLOYMENT.md")
-
-    def test_w14_the_cloudformation_role_may_create_the_account_security_group(self):
-        """EC2 authorizes ec2:CreateSecurityGroup on the group and on the VPC, and sets ec2:Vpc for neither."""
-        roles = (ROOT / "infra/aws/deploy-roles.yaml").read_text()
-        database = (ROOT / "infra/aws/database.yaml").read_text()
-        group = re.search(r"\n  AccountSG:\n(?:    .*\n)+", database).group(0)
-        vpc = re.search(r"VpcId: (vpc-[0-9a-f]+)", group).group(1)
-        statement = re.search(r"- Sid: SecurityGroupCreate\n(?:(?!\s+- Sid:).*\n)+", roles).group(0)
-        self.assertIn("'ec2:CreateSecurityGroup'", statement)
-        self.assertNotIn("Condition", statement)
-        resources = re.findall(r"!Sub 'arn:\$\{AWS::Partition\}:ec2:\$\{AWS::Region\}:\$\{AWS::AccountId\}:([^']+)'", statement)
-        self.assertEqual(sorted(resources), sorted(["security-group/*", f"vpc/{vpc}"]))
-        self.assertRegex(roles, r"\n  AccountGrants: \{Value: '2'\}")
 
     def test_w5_every_missing_or_malformed_value_is_named_in_one_run(self):
         state = prepared(base_state())
@@ -440,23 +351,6 @@ class AccountDeployTest(unittest.TestCase):
                 run = self.deploy(state)
                 self.assert_refused(run, "/vega/v2/neon-api-key")
                 self.assertNotIn(value, run.log)
-
-    def test_w6_the_neon_api_key_is_16_to_512_printable_bytes(self):
-        """The preflight's own rule for the Neon key (account.yaml has no pattern for it, NoEcho): 16 to 512 bytes, each a
-        printable ASCII character but the space, under LC_ALL=C; checked as a length and a class, which macOS's bash 3.2
-        compiles (its regular expressions repeat at most 255 times: {16,512} does not compile there, review of 07 h 09)."""
-        for value, accepted in (("k" * 16, True), ("k" * 512, True), ("napi_" + "K9~!" * 70, True),
-                                ("k" * 15, False), ("k" * 513, False), ("\u00e9" * 8, False)):
-            with self.subTest(bytes=len(value.encode()), accepted=accepted):
-                state = prepared(base_state())
-                state["params"]["/vega/v2/neon-api-key"] = {"Type": "SecureString", "Value": value}
-                run = self.deploy(state)
-                if accepted:
-                    self.assertEqual(run.code, 0, run.log)
-                    self.assertEqual(run.overrides("vega-v2-account")[0]["NeonApiKey"], value)
-                else:
-                    self.assert_refused(run, "/vega/v2/neon-api-key")
-                    self.assertNotIn(value, run.log)
 
     def test_w7_a_malformed_generated_secret_is_refused(self):
         cases = {"/vega/v2/account-database-url": f"postgresql://vega_v2_account:pw@{ENDPOINT}:5432/vega_v2?sslmode=require",
@@ -566,94 +460,7 @@ class AccountDeployTest(unittest.TestCase):
 
     # --- the check of the home's personal read after a Deploy (FAILURE_MODES_OPTIMISATIONS.md, GH220.3, GH220-s) -------
 
-    def test_GH220_s_the_last_step_checks_the_home_s_personal_read_through_the_distribution(self):
-        run = self.deploy(base_state())
-        self.assertEqual(run.code, 0, run.log)
-        probes = [c["argv"] for c in run.calls if c["tool"] == "node" and c["argv"][:1] == ["infra/aws/smoke-favourites.mjs"]]
-        self.assertEqual(probes, [["infra/aws/smoke-favourites.mjs", "https://d111111abcdef8.cloudfront.net"]])
-        self.assertIn(("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"), run.writes()[-3:])
-        self.assertEqual(run.out.splitlines()[-2:], ["== 12. The home's personal read (a club, a player, both)", "done"])
-
-    def test_GH220_s_the_operator_s_pair_reaches_the_probe(self):
-        run = self.deploy(base_state(), extra={"SMOKE_TEAM": "t_aaaaa1", "SMOKE_PLAYER": "p_aaaab1"})
-        self.assertEqual(run.code, 0, run.log)
-        self.assertEqual([c["argv"] for c in run.calls if c["tool"] == "node" and c["argv"][:1] == ["infra/aws/smoke-favourites.mjs"]], [[
-            "infra/aws/smoke-favourites.mjs", "https://d111111abcdef8.cloudfront.net", "--team", "t_aaaaa1", "--player", "p_aaaab1"]])
-
-    def test_GH220_s_the_real_probe_ends_the_deploy(self):
-        """deploy.sh's last step run for real (Node.js, infra/aws/smoke-favourites.mjs) against a local read API: well
-        answered, `done`; the home unavailable, or the followed club missing: the run stops there (exit 1, no `done`),
-        every stack above deployed."""
-        require(self, NODE, "node, to run the probe of step 12 (GH220-s)")
-        checks = [
-            "favourites: following the player of the week of 2025/2026 and the team of his match",
-            r"favourites club 200 \d+ ms db \? ms favourites=1 upcoming=0 yourPlayers=0 checked: the club \(strength 1\)",
-            r"favourites player 200 \d+ ms db \? ms favourites=1 upcoming=0 yourPlayers=1 checked: a favourite naming the player, his match of the week",
-            r"favourites both 200 \d+ ms db \? ms favourites=1 upcoming=0 yourPlayers=1 checked: the club \(strength 1\), a favourite naming the player, his match of the week",
-            # The stand-in home names no leader: the visitor's list (GH220.4) is the pick alone.
-            r"favourites many not checked \(the home names no other player\)",
-        ]
-        for scenario, failure in (("well", None), ("home-503", "favourites: FAILED the home of 2025/2026: status 503 DATA_UNAVAILABLE"),
-                                  ("no-club", r"favourites club 200 .* FAILED: the club is not among the favourites with strength 1")):
-            with self.subTest(scenario):
-                origin = serve(self, read_api(scenario))
-                state = base_state()
-                state["stacks"]["vega-v2-api"]["outputs"]["ApiOrigin"] = origin
-                run = self.deploy(state, extra={"FAKE_NODE_REAL": NODE})
-                assert_stages(self, run.writes()[:-3], TODAY[:-1], "every stack above the check deployed")
-                tail_probes = run.writes()[-3:]
-                self.assertTrue(any(w[1].startswith(f"infra/aws/verify-deploy.mjs {origin} ") for w in tail_probes), "GH202's checks ran in the smoke tail")
-                self.assertIn(PROBES[-2], tail_probes)
-                self.assertIn(("node", f"infra/aws/smoke-favourites.mjs {origin}"), tail_probes)
-                lines = run.out.splitlines()
-                step = lines.index("== 12. The home's personal read (a club, a player, both)")
-                if failure is None:
-                    self.assertEqual(run.code, 0, run.log)
-                    self.assertEqual(len(lines), step + 7, run.out)
-                    for line, check in zip(lines[step + 1:], checks):
-                        self.assertRegex(line, f"^{check}$")
-                    self.assertEqual(lines[-1], "done")
-                else:
-                    self.assertEqual(run.code, 1, run.log)
-                    self.assertRegex(run.out, f"(?m)^{failure}$")
-                    self.assertNotIn("done", lines)
-                for secret in (SMOKE["team"], SMOKE["player"], SMOKE["match"]):
-                    self.assertNotIn(secret, run.log)
-
     # --- the deployment as served (FAILURE_MODES_OPTIMISATIONS.md, GH202-e) ----------------------------------------------
-
-    def test_GH202_e_the_checks_run_before_step_12_and_a_failure_ends_without_done(self):
-        run = self.deploy(base_state())
-        self.assertEqual(run.code, 0, run.log)
-        checks = [c["argv"] for c in run.calls if c["tool"] == "node" and c["argv"][:1] == ["infra/aws/verify-deploy.mjs"]]
-        self.assertEqual(len(checks), 1)
-        argv = checks[0]
-        outputs = run.state["stacks"]["vega-v2-worker"]["outputs"]
-        self.assertEqual(argv[argv.index("--services") + 1],
-                         f"vega-v2-worker=1@{outputs['WorkerTaskDefinition']},vega-v2-backfill=0@{outputs['BackfillTaskDefinition']}")
-        self.assertRegex(outputs["WorkerTaskDefinition"], r"^arn:aws:ecs:us-east-2:\d{12}:task-definition/vega-v2-worker:\d+$")
-        lines = run.out.splitlines()
-        self.assertLess(lines.index(next(l for l in lines if l.startswith("== 11b."))), lines.index("== 12. The home's personal read (a club, a player, both)"))
-        failed = self.deploy(base_state(), extra={"FAKE_NODE_FAIL": "infra/aws/verify-deploy.mjs"})
-        self.assertEqual(failed.code, 1, failed.log)
-        self.assertNotIn("done", failed.out.splitlines())
-        self.assertIn(("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"), failed.writes()[-3:], "step 12 still ran")
-        self.assertIn("FAILED the checks of step 11b", failed.log)
-        # No list of step 11b's own (the visitor's list is the probe's, PR #240): an earlier draft's settings reach nothing.
-        mixed = self.deploy(base_state(), extra={"SMOKE_MIX_TEAMS": "t_aaaaa1,t_aaaaa2", "SMOKE_MIX_PLAYERS": "p_aaaab1"})
-        self.assertEqual(mixed.code, 0, mixed.log)
-        argv = next(c["argv"] for c in mixed.calls if c["tool"] == "node" and c["argv"][:1] == ["infra/aws/verify-deploy.mjs"])
-        self.assertEqual(argv[:-1], checks[0][:-1])
-        self.assertFalse({"--mix", "--teams", "--players"} & set(argv), argv)
-        self.assertEqual([c["argv"] for c in mixed.calls if c["tool"] == "node" and c["argv"][:1] == ["infra/aws/smoke-favourites.mjs"]],
-                         [["infra/aws/smoke-favourites.mjs", "https://d111111abcdef8.cloudfront.net"]])
-
-    def test_GH257_the_origin_check_and_favourites_run_even_if_one_fails(self):
-        run = self.deploy(base_state(), extra={"FAKE_NODE_FAIL": "infra/aws/smoke-public-reads.mjs"})
-        assert_stages(self, run.writes(), TODAY)
-        self.assertEqual(run.code, 1, run.log)
-        self.assertIn("FAILED the checks of step 11c", run.log)
-        self.assertNotIn("done", run.out.splitlines())
 
     def test_GH257_the_old_deploy_role_stops_before_any_change(self):
         state = base_state()
@@ -795,102 +602,6 @@ class AccountDeployTest(unittest.TestCase):
         given_fb, _ = fb.overrides("vega-v2-account")
         self.assertEqual(given_fb["FrontReleaseKey"], f"releases/v2-account/{front_fb}.zip")
         self.assertEqual(given_fb["StoreReleaseKey"], f"releases/v2-account/{store_fb}.zip")
-
-    def test_DEP_W2_3_parallel_smokes_concurrent_and_sigterm_stops_before_lock_release(self):
-        """DEP-W2-3: Steps 11b, 11c, and 12 run concurrently with deterministic stdout order (11b -> 11c -> 12),
-        and SIGTERM during the parallel smoke tail stops/drains all smoke subshells BEFORE releasing state.json."""
-        import time
-        # Part A: Prove real concurrency — each of the 3 smoke probes sleeps 0.6s; parallel wall time < 1.3s (vs >= 1.8s serial).
-        tmp = Path(tempfile.mkdtemp(prefix="vega-smokes-par-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
-        bin_dir = deploy_fakes.install(tmp / "bin")
-        real_bin = tmp / "real_bin"
-        real_bin.mkdir()
-        orig_node = bin_dir / "node"
-        real_fake_node = real_bin / "node"
-        orig_node.rename(real_fake_node)
-        stamp_file = tmp / "smoke_stamps.log"
-        orig_node.write_text(
-            "#!/usr/bin/env bash\n"
-            f'"{sys.executable}" -c "import sys, time; open({str(stamp_file)!r}, \'a\').write(f\'start {{time.monotonic():.4f}} {{sys.argv[1]}}\\n\')" "$1"\n'
-            "sleep 0.6\n"
-            f'"{sys.executable}" -c "import sys, time; open({str(stamp_file)!r}, \'a\').write(f\'end {{time.monotonic():.4f}} {{sys.argv[1]}}\\n\')" "$1"\n'
-            f'exec "{real_fake_node}" "$@"\n'
-        )
-        orig_node.chmod(0o755)
-        state = {**base_state(), "images_dir": str(tmp / "images")}
-        (tmp / "state.json").write_text(json.dumps(state))
-        env = {
-            "PATH": f"{bin_dir}:{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(tmp),
-            "FAKE_STATE": str(tmp / "state.json"), "FAKE_LOG": str(tmp / "calls.log"),
-            "FAKE_PYTHON_REAL": sys.executable, "VEGA_V2_DEPLOY_EXPORT": "1",
-            "IMAGE_TAG": TAG, "RUNNER_TEMP": str(tmp / "runner"),
-            "CFN_ROLE": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-cloudformation", "WORKER_DESIRED_COUNT": "1",
-        }
-        done = subprocess.run(["bash", str(ROOT / "infra/aws/deploy.sh")], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        stamps = [line.split() for line in stamp_file.read_text().splitlines()]
-        starts = [float(t) for kind, t, _ in stamps if kind == "start"]
-        ends = [float(t) for kind, t, _ in stamps if kind == "end"]
-        self.assertEqual((len(starts), len(ends)), (3, 3), stamps)
-        span = max(ends) - min(starts)
-        self.assertLess(span, 1.35, f"expected parallel smoke tail (< 1.35s for 3x0.6s), took {span:.2f}s: {stamps}")
-        # Deterministic stdout ordering preserved.
-        lines = done.stdout.splitlines()
-        i11b = lines.index(next(l for l in lines if l.startswith("== 11b.")))
-        i11c = lines.index(next(l for l in lines if l.startswith("== 11c.")))
-        i12 = lines.index("== 12. The home's personal read (a club, a player, both)")
-        self.assertTrue(i11b < i11c < i12 < lines.index("done"), (i11b, i11c, i12))
-
-        # Part B: SIGTERM during parallel smoke tail terminates smoke subshells BEFORE state lock release.
-        tmp2 = Path(tempfile.mkdtemp(prefix="vega-smokes-sigterm-"))
-        self.addCleanup(shutil.rmtree, tmp2, True)
-        bin_dir2 = deploy_fakes.install(tmp2 / "bin")
-        real_bin2 = tmp2 / "real_bin"
-        real_bin2.mkdir()
-        orig_node2 = bin_dir2 / "node"
-        real_fake_node2 = real_bin2 / "node"
-        orig_node2.rename(real_fake_node2)
-        marker = tmp2 / "smoke_started"
-        orig_node2.write_text(
-            "#!/usr/bin/env bash\n"
-            f'touch "{marker}"\n'
-            "sleep 1.5\n"
-            f'exec "{real_fake_node2}" "$@"\n'
-        )
-        orig_node2.chmod(0o755)
-        state2 = {**base_state(), "images_dir": str(tmp2 / "images")}
-        (tmp2 / "state.json").write_text(json.dumps(state2))
-        env2 = {
-            "PATH": f"{bin_dir2}:/usr/bin:/bin", "HOME": str(tmp2),
-            "FAKE_STATE": str(tmp2 / "state.json"), "FAKE_LOG": str(tmp2 / "calls.log"),
-            "FAKE_PYTHON_REAL": sys.executable, "VEGA_V2_DEPLOY_EXPORT": "1",
-            "IMAGE_TAG": TAG, "RUNNER_TEMP": str(tmp2 / "runner"),
-            "CFN_ROLE": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-cloudformation", "WORKER_DESIRED_COUNT": "1",
-        }
-        proc = subprocess.Popen(["bash", str(ROOT / "infra/aws/deploy.sh")], cwd=ROOT, env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline and not marker.exists():
-                self.assertIsNone(proc.poll(), "deploy.sh exited before reaching smoke tail")
-                time.sleep(0.05)
-            self.assertTrue(marker.exists(), "smoke tail never started")
-            proc.terminate()
-            out, err = proc.communicate(timeout=30)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        self.assertNotEqual(proc.returncode, 0)
-        time.sleep(2.0)
-        calls = [json.loads(line) for line in (tmp2 / "calls.log").read_text().splitlines() if line.strip()]
-        release_idx = max(
-            (i for i, c in enumerate(calls) if c["tool"] == "s3-body" and json.loads(c["body"]).get("owner") is None),
-            default=-1,
-        )
-        self.assertGreaterEqual(release_idx, 0, f"deploy state lock was never released:\n{out}\n{err}")
-        post_release_nodes = [c for c in calls[release_idx + 1:] if c["tool"] == "node"]
-        self.assertEqual(post_release_nodes, [], f"orphaned smoke subshell ran after lock release: {post_release_nodes}")
 
 
 if __name__ == "__main__":

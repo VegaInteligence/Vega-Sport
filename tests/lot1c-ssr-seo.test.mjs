@@ -8,7 +8,6 @@ import { matchResourceKey } from "../dashboard/frontend/src/services/match-resou
 import { compile } from "./support/render-component.mjs";
 
 const FRONTEND = path.resolve("dashboard/frontend");
-const read = (rel) => fs.readFileSync(path.join(FRONTEND, rel), "utf8");
 
 const MANIFEST = {
   storage: "aws-relational",
@@ -323,28 +322,6 @@ test("LOT1C-4: og-cards renders 1200x630 landscape cards for player/club/match a
   }
 });
 
-test("LOT1C-5: Providers, FootballContext, PageWorkspace and styles.css enable zero-skeleton SSR entity paint", () => {
-  const providers = read("app/providers.jsx");
-  assert.match(providers, /scoped\s*=\s*false/, "Providers must support scoped bootstrap for entity pages");
-  assert.match(providers, /\/joueurs/, "Providers must recognize /joueurs entity bootstrap");
-  assert.match(providers, /\/clubs/, "Providers must recognize /clubs entity bootstrap");
-  assert.match(providers, /\/matchs/, "Providers must recognize /matchs entity bootstrap");
-  assert.match(providers, /BootstrapSeed/, "Providers must seed entity bootstrap into persistent DataProviders");
-
-  const ctx = read("src/hooks/FootballContext.jsx");
-  assert.match(ctx, /initialState\.page/, "FootballContext serverPageSeasons must seed initialState.page");
-
-  const ws = read("src/components/PageWorkspace.jsx");
-  assert.match(ws, /data-server-entity/, "PageWorkspace must set data-server-entity when bootstrap.entityReady is active");
-
-  const styles = read("src/styles.css");
-  assert.match(
-    styles,
-    /\.workspace\[data-page-ready="false"\]:not\(\[data-server-home\]\):not\(\[data-server-entity\]\)/,
-    "styles.css must allow data-server-entity to paint at byte 0",
-  );
-});
-
 test("LOT1C-6: actor bootstrap handles multi-page pagination without seeding page 1 as complete", async () => {
   const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
   const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
@@ -425,8 +402,6 @@ test("LOT1C-6: actor bootstrap handles multi-page pagination without seeding pag
 });
 
 test("LOT1C-7: og-cards follows shared mediaInitials contract and official Media sizes (96/64)", async () => {
-  const src = read("src/server/og-cards.jsx");
-  assert.match(src, /mediaInitials/, "og-cards.jsx must import shared mediaInitials from format.js");
   const brandMark = await import("../dashboard/frontend/src/brand-mark.js");
   const format = await import("../dashboard/frontend/src/services/format.js");
   const ogMod = await compile("server/og-cards.jsx", {

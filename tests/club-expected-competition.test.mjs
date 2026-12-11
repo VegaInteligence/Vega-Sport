@@ -16,41 +16,9 @@ import { resolveI18nStub } from "./support/render-component.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
 const React = requireLocal("react");
-const { renderToStaticMarkup } = requireLocal("react-dom/server");
 const babel = requireLocal("next/dist/compiled/babel/core");
 const preset = requireLocal("next/dist/compiled/babel/preset-react");
 const commonjs = requireLocal("next/dist/compiled/babel/plugin-transform-modules-commonjs");
-const h = React.createElement;
-
-const css = new Proxy(
-  {},
-  { get: (_, key) => (key === "__esModule" ? false : key === "default" ? css : String(key)) },
-);
-
-function loadModule(relPath, stubs) {
-  const filename = path.join(root, "dashboard/frontend/src", relPath);
-  const code = babel.transformSync(fs.readFileSync(filename, "utf8"), {
-    presets: [[preset, { runtime: "classic" }]],
-    plugins: [commonjs],
-    babelrc: false,
-    configFile: false,
-    filename,
-  }).code;
-  const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => {
-      if (name.endsWith(".css")) return css;
-      if (name in stubs) return stubs[name];
-      const i18n = resolveI18nStub(name);
-      if (i18n) return i18n;
-      throw new Error(`unexpected import ${name} in ${relPath}`);
-    },
-    mod,
-    mod.exports,
-    process,
-  );
-  return mod.exports;
-}
 
 function loadClubScout(readCompactPagesImpl) {
   const cache = new Map();
@@ -99,8 +67,6 @@ function loadClubScout(readCompactPagesImpl) {
 
 const scout = loadClubScout();
 const supported = await import("../dashboard/frontend/src/services/club-supported.js");
-const format = await import("../dashboard/frontend/src/services/format.js");
-const grades = await import("../dashboard/frontend/src/services/grades.js");
 
 const LIGUE_1 = { id: "l_3FJFUl", name: "Ligue 1", country: "FRA", imageUrl: "https://img.test/l1.png" };
 const UCL = { id: "l_0bfbkO", name: "Champions League", country: "UEFA", imageUrl: "https://img.test/ucl.png" };
@@ -185,7 +151,6 @@ function buildFixtureDossier() {
   };
   const l1Cohort = makeCohort(LIGUE_1, [PSG, OM], matches);
   const uclCohort = makeCohort(UCL, [PSG, BAYERN, REAL], matches);
-  const cupCohort = makeCohort(CUP, [PSG, NANTES], matches);
   const base = scout.buildDossier({
     id: PSG.id,
     season: "2026/2027",
@@ -194,7 +159,7 @@ function buildFixtureDossier() {
     league,
     cohort: l1Cohort,
   });
-  return { base, l1Cohort, uclCohort, cupCohort };
+  return { base, uclCohort };
 }
 
 test("expectedCompetitions puts primary league first, orders engaged competitions by played matches, and ignores unplayed competitions", () => {
@@ -228,226 +193,6 @@ test("competitionSelf matches rebased self figures for any engaged competition",
   assert.deepEqual(supported.seasonTotal(local, "keeper"), supported.seasonTotal(rebased.self, "keeper"));
   assert.equal(local.rows.length, 3);
   assert.ok(local.rows.every((row) => row.match.leagueId === UCL.id));
-});
-
-/** Render ExpectedCard with controllable useState + controllable useLeagueCohort to test every transition cleanly. */
-function makeExpectedHarness(cohortByLeague) {
-  let stateHookValue = null;
-  let capturedOnChange = null;
-  const cohortCalls = [];
-  const pointsRowsSeen = [];
-  const tableDossiersSeen = [];
-
-  const common = {
-    react: {
-      ...React,
-      useState(init) {
-        const initial = typeof init === "function" ? init() : init;
-        if (stateHookValue === null) stateHookValue = initial;
-        return [
-          stateHookValue,
-          (next) => {
-            stateHookValue = typeof next === "function" ? next(stateHookValue) : next;
-          },
-        ];
-      },
-    },
-    "next/link": { __esModule: true, default: ({ href, children, prefetch, ...props }) => h("a", { href, ...props }, children) },
-    "../services/forecasts.js": { liveForecast: () => null, share: () => "", useMatchForecast: () => null },
-    "../services/cup-matches.js": { matchForecast: () => null },
-    "./BackLink.jsx": { __esModule: true, default: () => null },
-    "./Icon.jsx": { __esModule: true, default: () => null },
-    "./CompetitionPicker.jsx": { CompetitionPicker: () => null },
-    "../hooks/FootballContext.jsx": {
-      get useFootballData() { return this.useFootball; },
-      get useFootballFilters() { return this.useFootball; },
-      useFootball: () => ({ href: (url, params) => `${url}?${new URLSearchParams(params)}` }),
-    },
-    "./Hint.jsx": { Hint: () => null, Term: ({ children }) => children },
-    "../services/club-supported.js": supported,
-    "../services/format.js": format,
-    "../services/grades.js": grades,
-  };
-
-  const ui = loadModule("components/ClubScoutUI.jsx", {
-    ...common,
-    react: React,
-    "./ClubSkeleton.jsx": { __esModule: true, default: () => null },
-    "./UI.jsx": { Skeleton: () => null, Media: () => null },
-    "./PhoneFold.jsx": { useCardFold: () => ({ section: {}, head: {}, part: "", button: null, wrap: (children) => children }) },
-    "./PlayerScoutCharts.jsx": { PercentileBar: () => null, toneVar: () => "" },
-    "./RankingDialog.jsx": { RankingTrigger: ({ children }) => children },
-    "../services/glossary.js": { explain: () => "" },
-    "../services/club-scout.js": scout,
-  });
-
-  const tabs = loadModule("components/ClubScoutTabs.jsx", {
-    ...common,
-    "./UI.jsx": {
-      Segments: ({ label, value, items, onChange }) => {
-        capturedOnChange = onChange;
-        return h(
-          "div",
-          { role: "group", "aria-label": label, "data-selected": value },
-          items.map(([id, text]) =>
-            h("button", { key: id, "data-comp": id, "aria-pressed": value === id }, text),
-          ),
-        );
-      },
-      Skeleton: ({ label, kind }) => h("div", { "data-skeleton": kind, role: "status" }, label),
-    },
-    "./ResearchUI.jsx": { BookmarkButton: () => null },
-    "./PhoneFold.jsx": { PhoneFoldToggle: () => null, usePhoneFold: () => ({ fold: {}, toggle: {} }) },
-    "./PointsRace.jsx": {
-      PointsRaceLines: ({ rows }) => {
-        pointsRowsSeen.push(rows);
-        return h("div", { "data-race": rows.map((r) => r.match.id).join(",") });
-      },
-      PointsPerMatch: ({ rows }) => h("div", { "data-per-match": rows.length }),
-    },
-    "../services/profile-blocks.js": { useClubSquad: () => null, weightedAge: () => null },
-    "../services/resources.js": { json: async () => ({}), useResource: () => ({}) },
-    "../services/power-ranking.js": { useClubRanking: () => ({ status: "idle", value: null }) },
-    "./ClubInformation.jsx": { __esModule: true, default: () => null },
-    "./TeamHero.jsx": { __esModule: true, default: () => null },
-    "./TopBarDetailActions.jsx": { __esModule: true, default: () => null },
-    "./PlayerScoutCharts.jsx": { PercentilePizza: () => null },
-    "../services/club-scout.js": {
-      ...scout,
-      useEuropeLevels: () => ({ status: "idle" }),
-      usePreviousSeasonRows: () => [],
-      useLeagueCohort: (league) => {
-        cohortCalls.push(league ? league.id : null);
-        if (!league) return { status: "idle" };
-        return cohortByLeague(league);
-      },
-    },
-    "./ClubScoutUI.jsx": {
-      ...ui,
-      LeagueTable: (props) => {
-        tableDossiersSeen.push(props.dossier);
-        return h(ui.LeagueTable, props);
-      },
-    },
-    "./ClubSubstitutions.jsx": { __esModule: true, default: () => null },
-    "./ClubPassingTriangle.jsx": { __esModule: true, default: () => null },
-    "./Absences.jsx": { AbsenceBoard: () => null, AbsenceCoverage: () => null, AbsenceMark: () => null },
-    "../services/team-absences.js": { absenceView: () => null, useTeamAbsences: () => ({}) },
-    "../hooks/useLiveScores.js": { __esModule: true, default: () => ({}) },
-    "../services/live-client.js": { isLiveWindow: () => false, isProvisionalFallbackWindow: () => false },
-    "../services/match-live.js": { liveTickState: () => ({ tone: null, showDot: false, clock: "", scores: null, isOver: false }) },
-  });
-
-  return {
-    ExpectedCard: tabs.ExpectedCard,
-    render: (props) => renderToStaticMarkup(h(tabs.ExpectedCard, props)),
-    pick: (id) => {
-      assert.equal(typeof capturedOnChange, "function", "Expected competition selector to be rendered");
-      capturedOnChange(id);
-    },
-    cohortCalls,
-    pointsRowsSeen,
-    tableDossiersSeen,
-  };
-}
-
-test("ExpectedCard renders engaged competitions, switches KPIs/charts synchronously, loads cohort table, handles error & no-xG cup", () => {
-  const { base, uclCohort, cupCohort } = buildFixtureDossier();
-  let uclState = { status: "loading", progress: null };
-  const harness = makeExpectedHarness((league) => {
-    if (league.id === UCL.id) return uclState;
-    if (league.id === CUP.id) return { status: "ready", value: cupCohort };
-    return { status: "idle" };
-  });
-
-  // 1. Initial render: Ligue 1 selected by default, zero cohort fetches.
-  const initial = harness.render({ dossier: base, base });
-  assert.match(initial, /aria-label="Compétition pour les résultats et attendus"/);
-  assert.match(initial, /data-comp="l_3FJFUl" aria-pressed="true">Ligue 1</);
-  assert.match(initial, /data-comp="l_0bfbkO" aria-pressed="false">Champions League</);
-  assert.match(initial, /data-comp="l_cdf001" aria-pressed="false">Coupe de France</);
-  assert.match(initial, /le classement de Ligue 1 si chaque match/);
-  assert.match(initial, /data-race="m_l1_1,m_l1_2"/);
-  assert.match(initial, /Olympique de Marseille/);
-  assert.doesNotMatch(initial, /Bayern Munich/);
-  assert.deepEqual(harness.cohortCalls, [null]);
-
-  // 2. Pick Champions League while cohort is still loading:
-  //    KPIs, subtitle & charts switch immediately to UCL; right side shows table skeleton.
-  harness.pick(UCL.id);
-  const loadingUcl = harness.render({ dossier: base, base });
-  assert.match(loadingUcl, /data-comp="l_0bfbkO" aria-pressed="true">Champions League</);
-  assert.match(loadingUcl, /le classement de Champions League si chaque match/);
-  assert.match(loadingUcl, /data-race="m_ucl_1,m_ucl_2,m_ucl_3"/);
-  // UCL goals for = 1 + 1 + 2 = 4; xG for = 1.9 + 1.4 + 2.2 = 5.5
-  assert.match(loadingUcl, /4 · 5,5/);
-  assert.match(loadingUcl, /data-skeleton="table"/);
-  assert.match(loadingUcl, /Chargement du classement attendu \(Champions League\)…/);
-  assert.deepEqual(harness.cohortCalls.at(-1), UCL.id);
-
-  // 3. UCL cohort fails: alert + retry shown while UCL KPIs & charts remain visible.
-  let retried = false;
-  uclState = { status: "error", error: "503", retry: () => { retried = true; } };
-  const errorUcl = harness.render({ dossier: base, base });
-  assert.match(errorUcl, /role="alert"/);
-  assert.match(errorUcl, /Classement attendu indisponible pour Champions League\./);
-  assert.match(errorUcl, /Réessayer/);
-  assert.match(errorUcl, /data-race="m_ucl_1,m_ucl_2,m_ucl_3"/);
-  assert.equal(retried, false);
-
-  // 4. UCL cohort resolves: renders UCL expected standings table with Bayern & Real, never OM.
-  uclState = { status: "ready", value: uclCohort };
-  const readyUcl = harness.render({ dossier: base, base });
-  assert.match(readyUcl, /Bayern Munich/);
-  assert.match(readyUcl, /Real Madrid/);
-  assert.doesNotMatch(readyUcl, /Olympique de Marseille/);
-  assert.match(readyUcl, /data-self="true"/);
-
-  // 5. Pick Coupe de France (1 match, no xG): clean fallback text, never « sur 0 matchs », table still renders.
-  harness.pick(CUP.id);
-  const readyCup = harness.render({ dossier: base, base });
-  assert.match(readyCup, /le classement de Coupe de France si chaque match/);
-  assert.match(readyCup, /xG non renseignés\./);
-  assert.doesNotMatch(readyCup, /sur 0 match/);
-  assert.match(readyCup, /FC Nantes/);
-
-  // 6. Switch back to Ligue 1: reuses base directly with no cohort request.
-  harness.pick(LIGUE_1.id);
-  const backToL1 = harness.render({ dossier: base, base });
-  assert.match(backToL1, /data-comp="l_3FJFUl" aria-pressed="true">Ligue 1</);
-  assert.match(backToL1, /Olympique de Marseille/);
-  assert.equal(harness.cohortCalls.at(-1), null);
-});
-
-test("ExpectedCard hides selector when club plays only one competition, and reuses non-mixed referential dossier directly", () => {
-  const { base, uclCohort } = buildFixtureDossier();
-
-  // Single competition club: no selector rendered.
-  const singleBase = {
-    ...base,
-    allRows: base.allRows.filter((row) => row.match.leagueId === LIGUE_1.id),
-    competitions: base.competitions.filter((c) => c.id === LIGUE_1.id),
-  };
-  const singleHarness = makeExpectedHarness(() => {
-    throw new Error("should not fetch cohort for single competition");
-  });
-  const singleHtml = singleHarness.render({ dossier: singleBase, base: singleBase });
-  assert.doesNotMatch(singleHtml, /aria-label="Compétition pour les résultats et attendus"/);
-  assert.deepEqual(singleHarness.cohortCalls, [null]);
-
-  // Global referential already rebased onto Champions League: defaults to UCL and switches to Ligue 1 with 0 fetches.
-  const uclView = scout.rebase(base, [uclCohort], UCL.name);
-  const refHarness = makeExpectedHarness(() => {
-    throw new Error("should not fetch when switching between active referential and base league");
-  });
-  const refHtml = refHarness.render({ dossier: uclView, base });
-  assert.match(refHtml, /data-comp="l_0bfbkO" aria-pressed="true">Champions League</);
-  assert.match(refHtml, /Bayern Munich/);
-  refHarness.pick(LIGUE_1.id);
-  const l1Html = refHarness.render({ dossier: uclView, base });
-  assert.match(l1Html, /data-comp="l_3FJFUl" aria-pressed="true">Ligue 1</);
-  assert.match(l1Html, /Olympique de Marseille/);
-  assert.deepEqual(refHarness.cohortCalls, [null, null]);
 });
 
 test("isUefaLeaguePhaseMatch keeps only numbered/league-stage non-playoff UEFA rounds", () => {

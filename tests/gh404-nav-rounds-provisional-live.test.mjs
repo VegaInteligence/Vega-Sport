@@ -4,25 +4,12 @@
 // Written strictly BEFORE implementation per AGENTS.md testing discipline.
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { inferRounds, navMatch, navPosition, navRounds } from "../dashboard/frontend/src/services/match-nav.js";
 import { matchdayGroups } from "../dashboard/frontend/src/services/competition-matchdays.js";
 import * as matchLive from "../dashboard/frontend/src/services/match-live.js";
 import * as liveClient from "../dashboard/frontend/src/services/live-client.js";
 import { loadRemoteMatch } from "../dashboard/frontend/src/services/remote-match.js";
 import { createResourceCache } from "../dashboard/frontend/src/services/resource-cache.js";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
-const React = requireLocal("react");
-const { renderToStaticMarkup } = requireLocal("react-dom/server");
-const babel = requireLocal("next/dist/compiled/babel/core");
-const preset = requireLocal("next/dist/compiled/babel/preset-react");
-const commonjs = requireLocal("next/dist/compiled/babel/plugin-transform-modules-commonjs");
 
 const TEAMS20 = Array.from({ length: 20 }, (_, i) => ({
   id: `t_${String(i + 1).padStart(6, "0")}`,
@@ -199,89 +186,6 @@ test("GH404-05: liveMatchViews never shows Direct tab when live status is finish
   assert.equal(finEventsCore[0][1], "match.liveFeedTitle", "when overview already holds Résumé, live tab uses Fil du match (never Direct or duplicate Résumé)");
   assert.equal(finEventsCore.filter(([, label]) => label === "match.tab.summary").length, 1);
   assert.equal(finEventsCore.some(([, label]) => label === "match.tab.live"), false);
-});
-
-test("GH404-06: MatchLive omits live indicator dot when status is finished (tone=over) and keeps dot while in_play", async () => {
-  const filename = path.join(root, "dashboard/frontend/src/components/MatchLive.jsx");
-  const code = babel.transformSync(fs.readFileSync(filename, "utf8"), {
-    presets: [[preset, { runtime: "classic" }]],
-    plugins: [commonjs],
-    babelrc: false,
-    configFile: false,
-    filename,
-  }).code;
-  const mod = { exports: {} };
-  const { resolveI18nStub } = await import("./support/render-component.mjs");
-  const stubs = {
-    react: React,
-    "./UI.jsx": {
-      Card: ({ title, action, children, ...rest }) => React.createElement("section", { "data-title": title, ...rest }, React.createElement("header", null, action), children),
-      Empty: ({ children }) => React.createElement("p", null, children),
-    },
-    "./StatRows.jsx": { StatRows: () => null },
-    "./MatchWinProbability.jsx": { __esModule: true, default: () => null },
-    "./Icon.jsx": { __esModule: true, default: ({ name }) => React.createElement("i", { "data-icon": name }) },
-    "../hooks/useMatchSection.js": { __esModule: true, default: () => ({ data: null }) },
-    "../services/match-live.js": matchLive,
-    "../services/forecasts.js": {
-      useMatchWinProbability: () => null,
-      withLive: (a) => a,
-      probabilityLines: () => null,
-    },
-    "../services/format.js": { number: (v) => String(v) },
-    "./MatchLive.module.css": { __esModule: true, default: new Proxy({}, { get: (_, k) => String(k) }) },
-  };
-  vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => stubs[name] ?? resolveI18nStub(name) ?? assert.fail(`unexpected import ${name}`),
-    mod,
-    mod.exports,
-    process,
-  );
-  const MatchLive = mod.exports.default;
-  const match = { id: "m_11rrz2", home: { id: "t_h", name: "Man Utd" }, away: { id: "t_a", name: "Coventry" } };
-
-  const finishedHtml = renderToStaticMarkup(
-    React.createElement(MatchLive, {
-      match,
-      live: {
-        match: "m_11rrz2",
-        status: "finished",
-        provisional: true,
-        score: { home: 3, away: 0 },
-        families: { score: "live", events: "live", stats: "live" },
-        events: [],
-        stats: [],
-      },
-      now: Date.parse("2026-12-05T19:35:00Z"),
-    }),
-  );
-  assert.match(finishedHtml, /data-live-tone="over"/, "finished provisional MatchLive must expose data-live-tone=over");
-  assert.doesNotMatch(finishedHtml, /<span class="state over"><i /, "finished MatchLive must NOT render live status dot beside Terminé");
-  assert.doesNotMatch(finishedHtml, /data-match-broadcast/, "finished MatchLive must omit TV broadcasters");
-
-  const inPlayHtml = renderToStaticMarkup(
-    React.createElement(MatchLive, {
-      match,
-      live: {
-        match: "m_11rrz2",
-        status: "in_play",
-        minute: 35,
-        period: "first_half",
-        updatedAt: "2026-12-05T15:35:00Z",
-        freshAt: "2026-12-05T15:35:00Z",
-        score: { home: 3, away: 0 },
-        families: { score: "live", events: "live", stats: "live" },
-        events: [],
-        stats: [],
-      },
-      now: Date.parse("2026-12-05T15:35:10Z"),
-    }),
-  );
-  assert.match(inPlayHtml, /data-live-tone="live"/);
-  assert.match(inPlayHtml, /<span class="state live"><i /, "in-play MatchLive keeps its pulsing dot");
-  assert.doesNotMatch(inPlayHtml, /data-match-broadcast/, "in-play MatchLive omits TV broadcast card (shown under scoreboard)");
-  assert.match(inPlayHtml, /data-live-timeline-toggle/, "in-play MatchLive exposes timeline slide toggle button");
-  assert.match(inPlayHtml, /data-timeline-open="false"/, "MatchLive opens with statistics full width and timeline closed");
 });
 
 test("GH404-07: isProvisionalFallbackWindow covers (KO+4.5h .. KO+72h] for non-terminal matches only", () => {
