@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,12 @@ try:
     import psycopg
 except ImportError:
     psycopg = None
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ImportError:
+    pa = None
+    pq = None
 
 from template_base import fresh, is_disposable_local_dsn  # noqa: E402
 
@@ -1302,6 +1309,214 @@ class IdentityCliAndDeHardcodeE2ETest(unittest.TestCase):
             self.db.execute("SELECT count(*) FROM agg.team_elo WHERE match_id=%s", (m_sch_am,)).fetchone()[0],
             0,
         )
+
+    def test_repair_false_dob_merges_split_roles_and_idempotent(self):
+        """Split-role (vega_collect + vega_calc) E2E test for `--mode repair-false-dob-merges`."""
+        if pa is None or pq is None:
+            self.skipTest("pyarrow required for repair-false-dob-merges parquet fixture")
+        self._reset()
+        self.db.execute(
+            "INSERT INTO core.countries(code) VALUES ('SEN'), ('MTN'), ('BRA') ON CONFLICT DO NOTHING"
+        )
+        from psycopg.conninfo import make_conninfo
+        from vega.panna.__main__ import main as panna_main
+        from vega.panna.ownership import repair_false_dob_merges
+
+        sid = 2025
+        comp_id = self.db.execute(
+            "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('Intl Cup', 'FRA', 'cup', 1) RETURNING id"
+        ).fetchone()[0]
+        ed = self.db.execute(
+            "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, %s) RETURNING id",
+            (comp_id, sid),
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition','opta','Intl_Cup',%s,true)",
+            (comp_id,),
+        )
+
+        def _mk_team(name, cc, okey, *, is_nat=False):
+            tid = self.db.execute(
+                "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s,%s,%s) RETURNING id",
+                (name, cc, is_nat),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('team','opta',%s,%s,true)",
+                (okey, tid),
+            )
+            return tid
+
+        def _mk_player(name, dob, cc, *, pkey=None, okey=None, tmkey=None, merged_into=None):
+            pid = self.db.execute(
+                "INSERT INTO core.players(name, birth_date, country_code, merged_into) VALUES (%s,%s,%s,%s) RETURNING id",
+                (name, dob, cc, merged_into),
+            ).fetchone()[0]
+            for prov, key in (("pitchapi", pkey), ("opta", okey), ("transfermarkt", tmkey)):
+                if key:
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player',%s,%s,%s,true)",
+                        (prov, key, pid),
+                    )
+            return pid
+
+        def _mk_match(home_tid, away_tid, mdate, omid):
+            mid = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, home_team_id, away_team_id,
+                                            match_date, status, home_score, away_score, source)
+                   VALUES (%s,%s,%s,%s,%s,'finished',1,0,'opta') RETURNING id""",
+                (ed, sid, home_tid, away_tid, mdate),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','opta',%s,%s,true)",
+                (omid, mid),
+            )
+            for fam in ("summary", "lineups", "player_stats", "events", "shots", "advanced_players", "player_halves"):
+                self.db.execute(
+                    "INSERT INTO ops.family_provenance(match_id, family, provider) VALUES (%s,%s,'opta') ON CONFLICT (match_id, family) DO UPDATE SET provider='opta'",
+                    (mid, fam),
+                )
+            self.db.execute(
+                "INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (%s,%s,%s,'home',true),(%s,%s,%s,'away',true) ON CONFLICT DO NOTHING",
+                (sid, mid, home_tid, sid, mid, away_tid),
+            )
+            return mid
+
+        t_mtn = _mk_team("Mauritania", "MTN", "ot_mtn", is_nat=True)
+        t_sun = _mk_team("Sunderland AFC", "ENG", "ot_sun")
+        t_opp = _mk_team("Opponent FC", "FRA", "ot_opp")
+        t_bah = _mk_team("EC Bahia", "BRA", "ot_bah")
+
+        # Genuine false merge (two distinct Opta players with >365d DOB gap)
+        p_abdoullah = _mk_player("Abdoullah Ba", date(2003, 7, 31), "SEN", pkey="p_abdoullah", okey="op_abdoullah", tmkey="654412")
+        p_adama = _mk_player("Adama Ba", date(1993, 8, 27), None, merged_into=p_abdoullah)
+        # Single-player DOB-typo control (same Opta key -> MUST remain merged)
+        p_luizao_s = _mk_player("Luizão", date(1987, 1, 3), "BRA", pkey="p_luizao", okey="op_luizao", tmkey="381032")
+        p_luizao_l = _mk_player("Luizão", date(1998, 2, 20), "BRA", merged_into=p_luizao_s)
+
+        m_sun = _mk_match(t_sun, t_opp, date(2025, 9, 10), "om_sun")
+        m_mtn = _mk_match(t_mtn, t_opp, date(2025, 9, 15), "om_mtn")
+        m_bah = _mk_match(t_bah, t_opp, date(2025, 9, 20), "om_bah")
+        m_third = _mk_match(t_mtn, t_opp, date(2025, 9, 25), "om_third")
+
+        for mid, tid, pid, okey_db, src_key in (
+            (m_sun, t_sun, p_abdoullah, "op_abdoullah", "op_abdoullah"),
+            (m_mtn, t_mtn, p_abdoullah, None, "op_adama"),
+            (m_bah, t_bah, p_luizao_s, None, None),
+            (m_third, t_mtn, p_abdoullah, "op_third_stamped", "op_third_stamped"),
+        ):
+            self.db.execute(
+                "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (%s,%s,%s,%s,true,7)",
+                (sid, mid, tid, pid),
+            )
+            self.db.execute(
+                "INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, position, minutes_played, opta_player_key) VALUES (%s,%s,%s,%s,'Midfielder',80,%s)",
+                (sid, mid, tid, pid, okey_db),
+            )
+            self.db.execute(
+                "INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played, goals, total_shots) VALUES (%s,%s,%s,%s,80,1,2)",
+                (sid, mid, tid, pid),
+            )
+            self.db.execute(
+                "INSERT INTO core.match_events(season_id, match_id, team_id, seq, event_type, minute, player_id) VALUES (%s,%s,%s,1,'goal',42,%s)",
+                (sid, mid, tid, pid),
+            )
+            self.db.execute(
+                "INSERT INTO core.shots(season_id, match_id, team_id, shot_no, player_id, provider_shot_key, minute, x, y, outcome) VALUES (%s,%s,%s,1,%s,%s,42,95.0,34.0,'goal')",
+                (sid, mid, tid, pid, f"900{mid}"),
+            )
+            self.db.execute(
+                "INSERT INTO core.match_actions(season_id, match_id, ordinal, team_id, player_id, type_code, minute, event_id, source_player_key) VALUES (%s,%s,1,%s,%s,1,15,%s,%s)",
+                (sid, mid, tid, pid, mid * 100 + 1, src_key),
+            )
+
+        run_id = self.db.execute(
+            """INSERT INTO agg.power_runs(
+                 kind, season_id, method_version, elo_initial, elo_k, elo_home_advantage,
+                 regularisation_minutes, eligibility_minutes, total_weight, rate_weight, min_reference_matches, status)
+               VALUES ('elo', %s, 'pn89_split', 1500, 20, 60, 450, 900, 0.5, 0.5, 10, 'published') RETURNING id""",
+            (sid,),
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO agg.player_match_grades(season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, run_id) VALUES (%s,%s,%s,%s,%s,'midfielder',80,0.5,0.5,%s)",
+            (sid, m_mtn, p_abdoullah, sid, t_mtn, run_id),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="pn89_split_") as td:
+            td_p = Path(td)
+            lu = {
+                k: [] for k in (
+                    "match_id", "team_id", "team_position", "player_id", "player_name",
+                    "position", "shirt_number", "is_starter", "minutes_played",
+                    "sub_on_minute", "sub_off_minute", "formation_place",
+                )
+            }
+            for omid, htid, opid, pname in (
+                ("om_sun", "ot_sun", "op_abdoullah", "Abdoullah Ba"),
+                ("om_mtn", "ot_mtn", "op_adama", "Adama Ba"),
+                ("om_bah", "ot_bah", "op_luizao", "Luizão"),
+                ("om_third", "ot_mtn", "op_adama", "Adama Ba"),
+            ):
+                for side_label, tid_s, row_p in (("home", htid, (opid, pname)), ("away", "ot_opp", (f"op_a_{omid}", "Opp"))):
+                    lu["match_id"].append(omid)
+                    lu["team_id"].append(tid_s)
+                    lu["team_position"].append(side_label)
+                    lu["player_id"].append(row_p[0])
+                    lu["player_name"].append(row_p[1])
+                    lu["position"].append("Midfielder")
+                    lu["shirt_number"].append(7.0)
+                    lu["is_starter"].append(True)
+                    lu["minutes_played"].append(80.0)
+                    lu["sub_on_minute"].append(0.0)
+                    lu["sub_off_minute"].append(None)
+                    lu["formation_place"].append("1")
+            lu_path = td_p / "opta_lineups.parquet"
+            pl_path = td_p / "opta_players.parquet"
+            pq.write_table(pa.table(lu), lu_path)
+            pq.write_table(
+                pa.table({
+                    "player_id": ["op_abdoullah", "op_adama", "op_luizao"],
+                    "player_name": ["A. Ba", "Adama Ba", "Luizão"],
+                    "first_name": ["Abdoullah", "Adama", "Luiz"],
+                    "last_name": ["Ba", "Ba", "Palhares"],
+                    "dob": ["2003-07-31", "1993-08-27", "1998-02-20"],
+                    "nationality": ["Senegal", "Mauritania", "Brazil"],
+                }),
+                pl_path,
+            )
+
+            collect_dsn = make_conninfo(DSN, options="-c role=vega_collect")
+            calc_dsn = make_conninfo(DSN, options="-c role=vega_calc")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = panna_main([
+                    "--mode", "repair-false-dob-merges",
+                    "--database-url", collect_dsn,
+                    "--calc-database-url", calc_dsn,
+                    "--opta-lineups", str(lu_path),
+                    "--opta-players", str(pl_path),
+                ])
+            self.assertEqual(rc, 0, buf.getvalue())
+            live = json.loads(buf.getvalue())
+            self.assertEqual(live["pairs_unmerged"], 1, live)
+            self.assertEqual(live["matches_moved"], 1, live)
+            self.assertEqual(live["agg_rows_deleted"], 1, live)
+
+            # Adama Ba unmerged; Luizão single-player typo stays merged.
+            self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_adama,)).fetchone()[0])
+            self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_luizao_l,)).fetchone()[0], p_luizao_s)
+            for tbl in ("lineup_players", "opta_lineup_details", "player_match_stats", "match_events", "shots", "match_actions"):
+                self.assertEqual(self.db.execute(f"SELECT player_id FROM core.{tbl} WHERE match_id=%s", (m_mtn,)).fetchone()[0], p_adama, tbl)
+                self.assertEqual(self.db.execute(f"SELECT player_id FROM core.{tbl} WHERE match_id=%s", (m_sun,)).fetchone()[0], p_abdoullah, tbl)
+                self.assertEqual(self.db.execute(f"SELECT player_id FROM core.{tbl} WHERE match_id=%s", (m_bah,)).fetchone()[0], p_luizao_s, tbl)
+                self.assertEqual(self.db.execute(f"SELECT player_id FROM core.{tbl} WHERE match_id=%s", (m_third,)).fetchone()[0], p_abdoullah, tbl)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_match_grades WHERE match_id=%s AND player_id=%s", (m_mtn, p_abdoullah)).fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.dirty_scopes WHERE scope_kind='competition_season'").fetchone()[0], 0)
+
+            # Rerun is an idempotent no-op.
+            rerun = repair_false_dob_merges(
+                self.db, opta_lineups_path=lu_path, opta_players_path=pl_path, calc_conn=self.db, dry_run=False,
+            )
+            self.assertEqual((rerun["pairs_unmerged"], rerun["matches_moved"]), (0, 0), rerun)
 
 
 if __name__ == "__main__":

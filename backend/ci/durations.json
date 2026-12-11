@@ -157,6 +157,7 @@
 "test_deploy_flow.DeployFlowTest.test_GH158_d_same_image_reconciles_counts_and_a_rotated_password": 19.4,
 "test_deploy_flow.DeployFlowTest.test_GH202_e_the_real_checks_after_a_deploy": 11.3,
 "test_deploy_flow.DeployFlowTest.test_GH203_C7_wave2_prebuilt_packages_fallback_and_waf_probes": 14.0,
+"test_deploy_flow.DeployFlowTest.test_TrackA_F12_blocking_migration_disables_drains_and_restores_panna_schedule": 18.0,
 "test_deploy_flow.DeployFlowTest.test_VI135_b_the_worker_alone_its_image_a_no_op_and_its_counts": 22.5,
 "test_deploy_flow.DeployFlowTest.test_VI135_i_api_only_deploy_and_guards": 16.7,
 "test_deploy_flow.DeployFlowTest.test_VI135_j_alerts_only_deploy_preserves_stack_state_and_guards": 12.4,

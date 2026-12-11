@@ -255,8 +255,9 @@ test("GH137A-i: another release, another check; a tag of another release is answ
     });
     return JSON.parse(stdout.trim().split("\n").at(-1));
   };
-  const [a, local] = await Promise.all([
+  const [a, b, local] = await Promise.all([
     run("releases/v2-api/" + "a".repeat(64) + ".zip"),
+    run("releases/v2-api/" + "b".repeat(64) + ".zip"),
     process.env.VEGA_RELEASE ? run(null) : fresh().ask("/api/competitions"),
   ]);
   const [crossed, same, local2] = await Promise.all([
@@ -264,9 +265,9 @@ test("GH137A-i: another release, another check; a tag of another release is answ
     run("releases/v2-api/" + "a".repeat(64) + ".zip", a.etag),
     run(null, local.etag),
   ]);
-  assert.notEqual(a.etag, crossed.etag, "another release, another check");
-  assert.equal(V2.exec(a.etag)[3], V2.exec(crossed.etag)[3], "the same content");
-  assert.equal(crossed.status, 200, "another release's tag: a 200 with the current tag, once");
+  assert.notEqual(a.etag, b.etag, "another release, another check");
+  assert.equal(V2.exec(a.etag)[3], V2.exec(b.etag)[3], "the same content");
+  assert.deepEqual([crossed.status, crossed.etag], [200, b.etag], "another release's tag: a 200 with the new release's tag, once");
   assert.match(crossed.timing, /desc="([2-9]|\d{2,}) quer/, "built: never a 304 by a check across releases");
   // GH137A-t: a fresh process of the same release answers the tag of another in one statement.
   assert.deepEqual([same.status, same.etag], [304, a.etag], "the same release, the same tag");

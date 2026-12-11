@@ -40,6 +40,7 @@ PROTECTED_FILES = frozenset({
     "backend/tests/test_deploy_grants.py",
     "backend/tests/test_open_matchday.py",
     "backend/api/test/route-neutrality.test.mjs",
+    "backend/api/test/gh374-home-scale.test.mjs",
     "backend/api/test/public-cold-reads.test.mjs",
     "backend/api/test/smoke-public-reads.test.mjs",
     "backend/account/test/schema.test.mjs",
@@ -71,13 +72,50 @@ RETIRED_RE = re.compile(
     re.I,
 )
 CSS_RE = re.compile(r"""\.css\b|styles\.css|globals\.css|var\(--|@media|grid-template|font-size|padding:|margin:""")
-DOC_RE = re.compile(r"""\.md\b|README\.md|FAILURE_MODES|WORKLOG\.md""")
+DOC_RE = re.compile(r"""\.md\b|README\.md|WORKLOG\.md""")
+JS_COMMENT_RE = re.compile(r"""/\*.*?\*/|(?<![:\\"'])//[^\n]*""", re.S)
+BROWSER_EXEC_RE = re.compile(r"""playwright|chromium\.launch|\bpage\.goto\b|\bnewContext\b""")
 RENDER_RE = re.compile(r"""renderToStaticMarkup|renderToString|createElement|jsx|react-dom/server""")
 DB_RE = re.compile(r"""psycopg|VEGA_V2_[A-Z0-9_]+_DSN|startApi|createApiContext|seed\.py|openDb|withDb|context\.mjs""")
 MOCK_RE = re.compile(r"""\b(?:mock|stub|fake|spy|monkeypatch|patch\(|MagicMock|SimpleNamespace)\b""", re.I)
 CFN_POLICY_RE = re.compile(r"""yaml\.safe_load|infra/aws/[a-z0-9_-]+\.ya?ml""", re.I)
-PURE_VM_SVC_RE = re.compile(r"""(?:transformSync|@babel/core|render-component\.mjs)""")
+PURE_VM_SVC_RE = re.compile(r"""(?:transformSync|@babel/core|render-component\.mjs|vm\.runInNewContext|vm\.createContext)""")
 JSON_FIXTURE_ONLY_RE = re.compile(r"""JSON\.parse\s*\(\s*(?:fs\.)?readFileSync""")
+
+
+def strip_comments(text: str, is_python: bool) -> str:
+    """Return executable code with comments (and Python docstrings) stripped."""
+    if not is_python:
+        return JS_COMMENT_RE.sub("", text)
+    lines = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        lines.append(line.split(" #", 1)[0])
+    code = "\n".join(lines)
+    try:
+        tree = ast.parse(text)
+        doc_lines: set[int] = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                start = getattr(node.body[0], "lineno", 0)
+                end = getattr(node.body[0], "end_lineno", start)
+                doc_lines.update(range(start, end + 1))
+        if doc_lines:
+            code = "\n".join(
+                line for idx, line in enumerate(text.splitlines(), 1)
+                if idx not in doc_lines and not line.lstrip().startswith("#")
+            )
+    except SyntaxError:
+        pass
+    return code
 
 
 @dataclass
@@ -265,28 +303,40 @@ def score_file(
         tags.append("PROTECTED")
         return tags, -100
 
+    is_python = rel.endswith(".py")
+    code_only = strip_comments(text, is_python)
+
     if suite == "e2e":
         tags.append("UNWIRED_E2E")
         score += 35
 
-    is_cfn_policy = bool(CFN_POLICY_RE.search(text)) and suite == "python"
-    is_json_fixture_only = read_calls > 0 and read_calls == len(JSON_FIXTURE_ONLY_RE.findall(text))
-    executes_vm_svc = bool(PURE_VM_SVC_RE.search(text)) and not uses_render
+    is_cfn_policy = bool(CFN_POLICY_RE.search(code_only)) and suite == "python"
+    is_json_fixture_only = read_calls > 0 and read_calls == len(JSON_FIXTURE_ONLY_RE.findall(code_only))
+    executes_vm_or_render = bool(PURE_VM_SVC_RE.search(code_only)) or uses_render
+    executes_browser = suite == "e2e" or bool(BROWSER_EXEC_RE.search(code_only))
 
     if is_cfn_policy:
         tags.append("CFN_INFRA_POLICY")
-    elif read_calls > 0 and not imports_prod and not uses_db and not is_json_fixture_only and not executes_vm_svc:
+    elif (
+        read_calls > 0
+        and src_assert_hits > 0
+        and not imports_prod
+        and not uses_db
+        and not is_json_fixture_only
+        and not executes_vm_or_render
+        and not executes_browser
+    ):
         tags.append("PURE_SRC_GREP")
         score += 55
-    elif read_calls > 0 and src_assert_hits >= 3 and not is_json_fixture_only:
+    elif read_calls > 0 and src_assert_hits >= 3 and not is_json_fixture_only and not executes_browser:
         tags.append("SRC_GREP")
         score += 25
 
-    if CSS_RE.search(text) and read_calls > 0:
+    if CSS_RE.search(code_only) and read_calls > 0 and not executes_browser:
         tags.append("CSS_STYLE_LOCK")
         score += 25
 
-    if DOC_RE.search(text) and read_calls > 0:
+    if DOC_RE.search(code_only) and read_calls > 0 and not executes_browser:
         tags.append("DOC_COPY_LOCK")
         score += 20
 
@@ -332,7 +382,8 @@ def collect_all() -> list[FileAudit]:
         audits.append(analyze_js(p, rel, "site", 0.0))
 
     if (ROOT / "tests/e2e").exists():
-        for p in sorted((ROOT / "tests/e2e").rglob("*.mjs")):
+        # Discover standalone browser workflow entrypoints (*.e2e.mjs) separately from support/stand-in helpers.
+        for p in sorted((ROOT / "tests/e2e").rglob("*.e2e.mjs")):
             rel = p.relative_to(ROOT).as_posix()
             audits.append(analyze_js(p, rel, "e2e", 0.0))
 
@@ -381,8 +432,9 @@ def main() -> int:
             continue
         hi = sum(1 for a in items if a.low_value_score >= 40)
         med = sum(1 for a in items if a.low_value_score >= 25)
+        tests_col = f"{len(items):>5d}w" if s == "e2e" else f"{sum(a.test_count for a in items):6d}"
         print(
-            f"{s:10s} {len(items):6d} {sum(a.test_count for a in items):6d} "
+            f"{s:10s} {len(items):6d} {tests_col} "
             f"{sum(a.lines for a in items):8d} {sum(a.ci_seconds for a in items):8.1f} "
             f"{hi:10d} {med:10d}"
         )
@@ -394,9 +446,10 @@ def main() -> int:
     print(f"\n=== Top {args.top} Highest Low-Value Score Files ===")
     ranked = sorted(audits, key=lambda a: (-a.low_value_score, -a.ci_seconds, -a.lines))
     for a in ranked[: args.top]:
+        t_label = " e2e" if a.suite == "e2e" else f"{a.test_count:3d}t"
         print(
             f"  score={a.low_value_score:3d} | {a.suite:7s} | {a.ci_seconds:6.1f}s | "
-            f"{a.test_count:3d}t {a.lines:4d}L | {a.path} | {','.join(a.tags)}"
+            f"{t_label} {a.lines:4d}L | {a.path} | {','.join(a.tags)}"
         )
     return 0
 

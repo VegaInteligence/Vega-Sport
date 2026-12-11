@@ -45,7 +45,10 @@ class StoreTest(unittest.TestCase):
         ):
             raise RuntimeError("test DB must be empty")
         cls.db = fresh(DSN, cls.db)
-        cls.store = Store(cls.db)
+
+    def setUp(self):
+        type(self).db = fresh(DSN, self.db)
+        self.store = self.Store(self.db)
 
     @classmethod
     def tearDownClass(cls):
@@ -297,8 +300,6 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(rev(), ordered)
 
     def test_retired_keys_freshness_postponed_rewind_and_save_family(self):
-        type(self).db = fresh(DSN, self.db)
-        type(self).store = self.Store(self.db)
         with self.db.transaction():
             self.store.season("2025/2026")
             self.db.execute(

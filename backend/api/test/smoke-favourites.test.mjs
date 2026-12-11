@@ -163,31 +163,31 @@ test("GH220-o the manifest or the home answering badly, the origin closed: exit 
     ["/api/read/home", unavailable, /^favourites: FAILED the home of 2025\/2026: status 503 DATA_UNAVAILABLE$/m],
     ["/api/read/home", () => json(200, { data: null }), /^favourites: FAILED the home of 2025\/2026: not its form \(data\)$/m],
   ];
-  const free = http.createServer();
-  await new Promise((done) => free.listen(0, "127.0.0.1", done));
-  const port = free.address().port;
-  await new Promise((done) => free.close(done));
-
-  const results = await mapLimit([
-    ...cases.map(([path, answer, reason]) => async () => {
+  const results = await mapLimit(
+    cases.map(([path, answer, reason]) => async () => {
       const url = await origin(at(path, answer));
       return { path, reason, url, r: await probe(url) };
     }),
-    async () => ({ closed: true, r: await probe(`http://127.0.0.1:${port}`) }),
-  ], (run) => run());
+    (run) => run(),
+  );
 
   for (const item of results) {
-    if (item.closed) {
-      assert.equal(item.r.code, 1, item.r.out);
-      assert.match(item.r.out, /^favourites: FAILED the manifest: network \(ECONNREFUSED\)$/m);
-      continue;
-    }
     assert.equal(item.r.code, 1, `${item.path}: ${item.r.out}`);
     assert.match(item.r.out, item.reason);
     assert.doesNotMatch(item.r.out, /skipped/);
     assert.deepEqual(asked(item.url.seen), [], "the favourites are not asked");
     for (const secret of NAMES) assert.ok(!item.r.out.includes(secret), secret);
   }
+
+  // Reserve and release an ephemeral port only after concurrent origin() servers are listening,
+  // so none of them can reclaim this port before the closed-origin ECONNREFUSED probe runs.
+  const free = http.createServer();
+  await new Promise((done) => free.listen(0, "127.0.0.1", done));
+  const port = free.address().port;
+  await new Promise((done) => free.close(done));
+  const closed = await probe(`http://127.0.0.1:${port}`);
+  assert.equal(closed.code, 1, closed.out);
+  assert.match(closed.out, /^favourites: FAILED the manifest: network \(ECONNREFUSED\)$/m);
 });
 
 test("GH220-p answers that miss what was followed, fail, or are shared: exit 1, the case and what is missing named", { skip }, async () => {

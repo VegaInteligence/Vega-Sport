@@ -1234,6 +1234,43 @@ class DeployFlowTest(unittest.TestCase):
         self.assertNotEqual(worker_probes.code, 0)
         self.assertIn("WAF_PROBES", worker_probes.log)
 
+    def test_TrackA_F12_blocking_migration_disables_drains_and_restores_panna_schedule(self):
+        """Blocking DDL disables PannaScheduleState, refuses to migrate while vega-v2-panna-sync is
+        RUNNING or STOPPING, and restores PannaScheduleState=ENABLED once clear."""
+        first = self.deployed()
+        self.assert_done(first)
+        enabled = self.deploy(first.state, {"PANNA_SCHEDULE_STATE": "ENABLED"})
+        self.assert_done(enabled)
+        self.assertEqual(enabled.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
+
+        self.repo.write("backend/sql/199_f12_blocking.sql", "CREATE TABLE ops.f12_blocking (id integer);\n")
+        self.repo.commit("F12 blocking migration")
+        running_panna = json.loads(json.dumps(enabled.state))
+        running_panna.setdefault("tasks", {})["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/panna-running"] = {
+            "family": "vega-v2-panna-sync",
+            "desiredStatus": "RUNNING",
+            "lastStatus": "RUNNING",
+            "exit": None,
+        }
+        aborted_run = self.deploy(running_panna, {"PANNA_STOP_WAIT_SECONDS": "1", "PANNA_STOP_POLL_SECONDS": "1"})
+        self.assertNotEqual(aborted_run.code, 0, aborted_run.log)
+        self.assertEqual(aborted_run.tasks(), [], "blocking migration must not run while vega-v2-panna-sync is RUNNING")
+        self.assertEqual(aborted_run.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
+
+        stopping_panna = json.loads(json.dumps(aborted_run.state))
+        stopping_panna["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/panna-running"]["desiredStatus"] = "STOPPED"
+        stopping_panna["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/panna-running"]["lastStatus"] = "STOPPING"
+        aborted_stop = self.deploy(stopping_panna, {"PANNA_STOP_WAIT_SECONDS": "1", "PANNA_STOP_POLL_SECONDS": "1"})
+        self.assertNotEqual(aborted_stop.code, 0, aborted_stop.log)
+        self.assertEqual(aborted_stop.tasks(), [], "blocking migration must not run while vega-v2-panna-sync is STOPPING")
+
+        migrated = self.deploy(json.loads(json.dumps(enabled.state)))
+        self.assert_done(migrated)
+        self.assertEqual(migrated.tasks(), [([], 0)])
+        worker_ops = [(given.get("DesiredCount"), given.get("PannaScheduleState")) for _, _, given in migrated.worker_changes()]
+        self.assertEqual(worker_ops, [("0", "DISABLED"), ("1", "ENABLED")], worker_ops)
+        self.assertEqual(migrated.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
+
 
 class Wave2DeployPackageAndSsmTest(unittest.TestCase):
     """Offline tests for D10 package_api.py bundle/verify & DEP-W2-1 ssm_versions boto3/parallel path."""

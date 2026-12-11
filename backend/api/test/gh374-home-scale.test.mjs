@@ -5,7 +5,7 @@ import test from "node:test";
 import pg from "pg";
 import { createReader } from "../src/db.mjs";
 import { createHandler } from "../src/handler.mjs";
-import { homeReadQuery } from "../src/routes/home.mjs";
+import { createHomeReadRoute, homeReadQuery } from "../src/routes/home.mjs";
 import { context, get, skip } from "./context.mjs";
 
 async function withAdminDb(fn) {
@@ -24,6 +24,40 @@ function collectNodes(plan, out = []) {
   for (const child of plan.Plans || []) collectNodes(child, out);
   return out;
 }
+
+test("GH374-budget: /api/read/home runs <= 2 queries on cold miss and 1 query on warm conditional 304", async () => {
+  const now = Date.parse("2026-12-06T12:00:00Z");
+  const queries = [];
+  const params = [];
+  const read = async (sql, values) => {
+    queries.push(sql);
+    params.push(values);
+    if (sql.includes("/*vega:v2:home*/")) {
+      return [{ generation: "1", published_at: "2026-12-06T00:00:00Z", records: {} }];
+    }
+    return [{ editions: [], extra: [], season_id: 2026, ids: [1] }];
+  };
+  const route = createHomeReadRoute(read, () => now);
+  const first = await route(
+    new Request("https://api.test/api/read/home?season=2026/2027&leagues=l_3FJFUl"),
+    "/api/read/home",
+    new URLSearchParams("season=2026/2027&leagues=l_3FJFUl"),
+  );
+  assert.equal(first.status, 200);
+  assert.equal(queries.length, 2, "cold /api/read/home must resolve editions inside homeVersion (<= 2 queries)");
+
+  const second = await route(
+    new Request("https://api.test/api/read/home?season=2026/2027&leagues=l_3FJFUl", {
+      headers: { "if-none-match": first.headers.get("etag") },
+    }),
+    "/api/read/home",
+    new URLSearchParams("season=2026/2027&leagues=l_3FJFUl"),
+  );
+  assert.equal(second.status, 304, "warm conditional /api/read/home must match exact ETag");
+  assert.equal(queries.length, 3, "conditional 304 must execute exactly 1 query");
+  assert.match(queries[2], /m\.season_id=\$1::smallint/, "warm homeVersion must bind season_id as $1::smallint");
+  assert.equal(params[2][0], 2026);
+});
 
 test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL raceOpen, empty scope and generation fence", { skip }, async () => {
   const baseAll = await get("/api/read/home?season=2025/2026&leagues=all");
