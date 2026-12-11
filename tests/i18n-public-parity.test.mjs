@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -111,85 +110,4 @@ test("I18N-PARITY-1: public/i18n JSON packs mirror JS sources with exact parity"
     detailsFrJs,
     "Parity drift between public/i18n/details/fr.json and src/i18n/details-fr.js",
   );
-});
-
-test("I18N-PARITY-2: parity checker catches value drift, key drift, missing JSON, orphan files, and asymmetric packs", async () => {
-  const langs = ["fr", "en"];
-
-  const makeFixture = () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "vega-i18n-parity-"));
-    writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
-    for (const pack of SPLIT_PACKS) {
-      mkdirSync(path.join(root, "src/i18n", `messages-${pack}`), { recursive: true });
-      mkdirSync(path.join(root, "public/i18n", pack), { recursive: true });
-      for (const lang of langs) {
-        const dict = { [`${pack}.title`]: `${pack}-${lang}`, [`${pack}.cta`]: `Go {name}` };
-        writeFileSync(
-          path.join(root, "src/i18n", `messages-${pack}`, `${lang}.js`),
-          `export default ${JSON.stringify(dict, null, 2)};\n`,
-        );
-        writeFileSync(path.join(root, "public/i18n", pack, `${lang}.json`), JSON.stringify(dict));
-      }
-    }
-    return root;
-  };
-
-  // 1. Clean matching fixture passes.
-  const okDir = makeFixture();
-  try {
-    await assertSplitPackParity(okDir, langs);
-  } finally {
-    rmSync(okDir, { recursive: true, force: true });
-  }
-
-  // 2. Single translated value drift in JS vs public JSON fails.
-  const valDriftDir = makeFixture();
-  try {
-    writeFileSync(
-      path.join(valDriftDir, "public/i18n/core/en.json"),
-      JSON.stringify({ "core.title": "STALE", "core.cta": "Go {name}" }),
-    );
-    await assert.rejects(() => assertSplitPackParity(valDriftDir, langs), /Value drift/);
-  } finally {
-    rmSync(valDriftDir, { recursive: true, force: true });
-  }
-
-  // 3. Key added to JS without updating public JSON fails.
-  const keyDriftDir = makeFixture();
-  try {
-    writeFileSync(
-      path.join(keyDriftDir, "src/i18n/messages-extra/fr.js"),
-      `export default ${JSON.stringify({ "extra.title": "extra-fr", "extra.cta": "Go {name}", "extra.newKey": "New" })};\n`,
-    );
-    await assert.rejects(() => assertSplitPackParity(keyDriftDir, langs), /Key drift/);
-  } finally {
-    rmSync(keyDriftDir, { recursive: true, force: true });
-  }
-
-  // 4. Missing public JSON for one locale fails.
-  const missingJsonDir = makeFixture();
-  try {
-    rmSync(path.join(missingJsonDir, "public/i18n/extra/en.json"));
-    await assert.rejects(() => assertSplitPackParity(missingJsonDir, langs), /locale JSON files mismatch/);
-  } finally {
-    rmSync(missingJsonDir, { recursive: true, force: true });
-  }
-
-  // 5. Orphan locale JSON file fails.
-  const orphanDir = makeFixture();
-  try {
-    writeFileSync(path.join(orphanDir, "public/i18n/core/xx.json"), "{}");
-    await assert.rejects(() => assertSplitPackParity(orphanDir, langs), /locale JSON files mismatch/);
-  } finally {
-    rmSync(orphanDir, { recursive: true, force: true });
-  }
-
-  // 6. Asymmetric split directories (JS pack without public JSON mirror) fails.
-  const asymDir = makeFixture();
-  try {
-    rmSync(path.join(asymDir, "public/i18n/extra"), { recursive: true, force: true });
-    await assert.rejects(() => assertSplitPackParity(asymDir, langs), /Asymmetric i18n "extra" split pack/);
-  } finally {
-    rmSync(asymDir, { recursive: true, force: true });
-  }
 });

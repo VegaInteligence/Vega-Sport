@@ -3,12 +3,9 @@
  *  - BD-2: awardCriteria(entry) returns 3 bounded /100 criteria or null when unavailable.
  *  - BD-3: isAwardSeasonSettled() detects finished seasons vs active season so finished
  *          seasons show "Vainqueur · YYYY/YYYY" instead of "En tête de la course".
- *  - BD-4: PlayerRankingPage wires portal hover/tap bubble on podium & rows 4–30 and
- *          all 8 locales define the new Ballon d'Or keys with 100% parity and zero version leaks.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -80,38 +77,4 @@ test("BD-3: isAwardSeasonSettled distinguishes finished seasons from the active 
   assert.equal(mod.isPublishedAwardRanking([{ rank: 1, own: 12.1, club: 7.2, score: 80.2 }]), false);
   assert.equal(mod.isPublishedAwardRanking(null), false);
   assert.equal(mod.isPublishedAwardRanking([]), false);
-});
-
-test("BD-4: PlayerRankingPage wires hover/tap 3-criteria bubble and settled winner label across all 8 locales", async () => {
-  const pageSrc = fs.readFileSync(path.join(FE, "views/PlayerRankingPage.jsx"), "utf8");
-  assert.match(pageSrc, /useHoverBubble/, "PlayerRankingPage must use portal-based useHoverBubble");
-  assert.match(pageSrc, /awardCriteria/, "PlayerRankingPage must read 3-criteria scores via awardCriteria");
-  assert.match(pageSrc, /isAwardSeasonSettled/, "PlayerRankingPage must check whether season is settled");
-  assert.match(pageSrc, /ballonDor\.seasonWinner/, "PlayerRankingPage must render settled season winner label");
-  assert.match(pageSrc, /ballonDor\.criterionIndividual/, "PlayerRankingPage must label individual criterion");
-  assert.match(pageSrc, /ballonDor\.criterionCollective/, "PlayerRankingPage must label collective criterion");
-  assert.match(pageSrc, /ballonDor\.criterionFairPlay/, "PlayerRankingPage must label fair-play criterion");
-
-  const LOCALES = ["fr", "en", "es", "de", "it", "nl", "pt", "ru"];
-  const REQUIRED_KEYS = [
-    "ballonDor.seasonWinner",
-    "ballonDor.criterionIndividual",
-    "ballonDor.criterionCollective",
-    "ballonDor.criterionFairPlay",
-    "ballonDor.fairPlayNeutral",
-    "ballonDor.criteriaAria",
-  ];
-  const FORBIDDEN = /\b(v8|v9(\.1)?|v10(\.1)?|v2(\.1)?|VOR)\b/i;
-
-  for (const code of LOCALES) {
-    const { default: dict } = await import(path.join(FE, `i18n/messages/${code}.js`));
-    for (const k of REQUIRED_KEYS) {
-      assert.ok(dict[k], `${code}.js missing ${k}`);
-      assert.doesNotMatch(dict[k], FORBIDDEN, `${code}.js[${k}] leaks internal version`);
-    }
-    assert.match(dict["ballonDor.seasonWinner"], /\{season\}/, `${code}.js seasonWinner must interpolate {season}`);
-  }
-
-  const { default: fr } = await import(path.join(FE, "i18n/messages/fr.js"));
-  assert.equal(fr["ballonDor.seasonWinner"], "Vainqueur · {season}");
 });

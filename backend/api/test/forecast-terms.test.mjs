@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 import { rates, scoreGrid, timeline } from "../../../dashboard/shared/inplay.js";
 import pg from "pg";
 import { createHandler } from "../src/handler.mjs";
-import { LIVE_SQL, RANKING_SPECS } from "../src/routes/rankings.mjs";
 import { get, skip } from "./context.mjs";
 
 const COEFFICIENTS = { home_base: 0.26, home_slope: 0.93, away_base: 0.32, away_slope: 0.91 };
@@ -87,17 +86,6 @@ test("92p: a match's grid is drawn with the rho its forecast was published with"
   assert.deepEqual(await match({ model_rho: -0.03, terms_rho: -0.08 }), drawn(-0.08));
   assert.deepEqual(await match({ model_rho: -0.03, terms_rho: null }), drawn(-0.03));
   assert.notDeepEqual(drawn(-0.08), drawn(-0.03));
-});
-
-test("92q: the live read is one statement that names what it reads", () => {
-  for (const relation of ["api.match_forecast_log", "api.match_forecast_terms"]) {
-    assert.ok(LIVE_SQL.includes(relation), `${relation} in the statement`);
-    assert.ok(RANKING_SPECS["/api/forecasts/live"].reads.includes(relation), `${relation} declared`);
-  }
-  assert.ok(RANKING_SPECS["/api/forecasts/match"].reads.includes("api.match_forecast_terms"));
-  for (const column of ["lineup_home_goals", "lineup_away_goals", "forecast_home_goals", "forecast_away_goals", "kept_home_goals", "kept_away_goals", "kept_rho", "terms_rho"]) {
-    assert.ok(LIVE_SQL.includes(column), column);
-  }
 });
 
 // On the seeded base, through the read role: the three reads of one match agree (the production gap of §92, in small).

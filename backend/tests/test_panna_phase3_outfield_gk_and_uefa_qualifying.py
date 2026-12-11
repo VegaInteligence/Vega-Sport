@@ -18,7 +18,6 @@ import pyarrow.parquet as pq
 
 from vega import calculator, forecast, level, power
 from vega.panna import ingest, reconcile
-from vega.store import migrate as apply_migrations
 
 
 TEST_DSN = os.environ.get("VEGA_V2_PANNADATA_E2E_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
@@ -106,14 +105,11 @@ class TestOutfieldGkAndUefaQualifyingE2E(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from template_base import is_disposable_local_dsn
+        from template_base import fresh, is_disposable_local_dsn
 
         if not is_disposable_local_dsn(TEST_DSN):
             raise RuntimeError("Disposable local test database required")
-        cls.conn = psycopg.connect(TEST_DSN, autocommit=True)
-        with cls.conn.cursor() as cur:
-            cur.execute("DROP SCHEMA IF EXISTS core, agg, api, ops CASCADE")
-        apply_migrations(cls.conn)
+        cls.conn = fresh(TEST_DSN)
         cls.conn.autocommit = False
 
     @classmethod

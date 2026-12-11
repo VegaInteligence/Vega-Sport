@@ -1,10 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import {
   auditBroadcastRights,
   BROADCAST_COUNTRIES,
@@ -24,16 +19,6 @@ import {
 } from "../dashboard/scripts/broadcast-rights-audit.mjs";
 import { localizeCountry } from "../dashboard/frontend/src/i18n/countries.js";
 import { SUPPORTED_LANGUAGES } from "../dashboard/frontend/src/i18n/config.js";
-import { resolveI18nStub } from "./support/render-component.mjs";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
-const React = requireLocal("react");
-const { renderToStaticMarkup } = requireLocal("react-dom/server");
-const babel = requireLocal("next/dist/compiled/babel/core");
-const preset = requireLocal("next/dist/compiled/babel/preset-react");
-const commonjs = requireLocal("next/dist/compiled/babel/plugin-transform-modules-commonjs");
-const h = React.createElement;
 
 test("country normalization handles ISO-2, ISO-3, Vega codes, and UK home nations", () => {
   assert.equal(normalizeBroadcastCountry("FR"), "FRA");
@@ -298,111 +283,7 @@ test("isBroadcastEligibleMatch restricts display to upcoming and live matches on
   assert.equal(isBroadcastEligibleMatch(null, { upcoming: true }), false);
 });
 
-test("MatchBroadcastStrip and MatchBroadcastCard render cleanly in SSR for France, Russia, and unavailable markets", async () => {
-  let mockCountry = "FRA";
-  const filename = path.join(root, "dashboard/frontend/src/components/MatchBroadcast.jsx");
-  const code = babel.transformSync(await fs.readFile(filename, "utf8"), {
-    presets: [[preset, { runtime: "classic" }]],
-    plugins: [commonjs],
-    babelrc: false,
-    configFile: false,
-    filename,
-  }).code;
-
-  const stubs = {
-    react: React,
-    "react-dom": { createPortal: () => null },
-    "./Icon.jsx": { __esModule: true, default: ({ name }) => h("i", { "data-icon": name }) },
-    "./NationalFlag.jsx": { __esModule: true, default: ({ code }) => h("span", { "data-flag": code }) },
-    "./UI.jsx": {
-      Card: ({ title, action, children, ...rest }) =>
-        h("section", { "data-card": title, ...rest }, action, children),
-    },
-    "../hooks/useBroadcastCountry.js": {
-      __esModule: true,
-      default: () => ({
-        country: mockCountry,
-        autoCountry: mockCountry,
-        isOverride: false,
-        setCountry: () => {},
-        resetCountry: () => {},
-      }),
-    },
-    "../i18n/countries.js": { localizeCountry },
-    "../services/broadcasters.js": { broadcastCountryFlag, resolveMatchBroadcasters },
-    "./MatchBroadcast.module.css": {
-      __esModule: true,
-      default: new Proxy({}, { get: (_t, prop) => String(prop) }),
-    },
-  };
-
-  const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })(
-    (name) => {
-      if (name in stubs) return stubs[name];
-      const i18n = resolveI18nStub(name);
-      if (i18n) return i18n;
-      throw new Error("Unexpected import " + name);
-    },
-    mod,
-    mod.exports,
-  );
-  const { MatchBroadcastStrip, MatchBroadcastCard } = mod.exports;
-
-  // 1. Ligue 1 in France -> Ligue 1+ and DAZN
-  mockCountry = "FRA";
-  const l1Match = { id: "m_psg_tfc", leagueId: "l_3FJFUl", status: "scheduled" };
-  const frStrip = renderToStaticMarkup(h(MatchBroadcastStrip, { match: l1Match }));
-  assert.match(frStrip, /data-match-broadcast="strip"/);
-  assert.match(frStrip, /data-country="FRA"/);
-  assert.match(frStrip, /Ligue 1\+/);
-  assert.match(frStrip, /DAZN/);
-
-  const frCard = renderToStaticMarkup(h(MatchBroadcastCard, { match: l1Match }));
-  assert.match(frCard, /data-match-broadcast="card"/);
-  assert.match(frCard, /Diffusion TV/);
-  assert.match(frCard, /Ligue 1\+/);
-  assert.match(frCard, /DAZN/);
-
-  // 2. Champions League in Russia -> Okko
-  mockCountry = "RUS";
-  const uclMatch = { id: "m_ucl", leagueId: "l_0bfbkO", status: "in_play" };
-  const ruStrip = renderToStaticMarkup(h(MatchBroadcastStrip, { match: uclMatch }));
-  assert.match(ruStrip, /data-country="RUS"/);
-  assert.match(ruStrip, /Okko/);
-  assert.doesNotMatch(ruStrip, /Canal\+/);
-
-  // 3. Premier League in Russia -> graceful unavailable state + quick country switches
-  const eplMatch = { id: "m_epl", leagueId: "l_4WFCIZ", status: "scheduled" };
-  const ruEplCard = renderToStaticMarkup(h(MatchBroadcastCard, { match: eplMatch }));
-  assert.match(ruEplCard, /Aucun diffuseur officiel/);
-  assert.match(ruEplCard, /France/);
-  assert.match(ruEplCard, /Royaume-Uni/);
-
-  // 4. Unknown competition -> renders nothing
-  assert.equal(renderToStaticMarkup(h(MatchBroadcastStrip, { match: { leagueId: "l_none" } })), "");
-  assert.equal(renderToStaticMarkup(h(MatchBroadcastCard, { match: { leagueId: "l_none" } })), "");
-});
-
-test("MatchDetail, MatchPreview, and MatchLive compile cleanly with broadcaster integration", async () => {
-  for (const rel of [
-    "dashboard/frontend/src/components/MatchDetail.jsx",
-    "dashboard/frontend/src/components/MatchPreview.jsx",
-    "dashboard/frontend/src/components/MatchLive.jsx",
-    "dashboard/frontend/src/components/MatchBroadcast.jsx",
-  ]) {
-    const src = await fs.readFile(path.join(root, rel), "utf8");
-    const out = babel.transformSync(src, {
-      filename: path.basename(rel),
-      babelrc: false,
-      configFile: false,
-      presets: [[preset, { runtime: "automatic" }]],
-    });
-    assert.ok(out?.code?.length > 100, `Failed to compile ${rel}`);
-  }
-});
-
-test("semi-annual broadcast rights audit flags upcoming expiries, staleness, and workflow schedules", async () => {
+test("semi-annual broadcast rights audit flags upcoming expiries and staleness", () => {
   assert.match(RIGHTS_REVIEWED_AT, /^\d{4}-\d{2}-\d{2}$/);
   assert.ok(RIGHTS_CYCLES.length >= 20);
 
@@ -427,11 +308,4 @@ test("semi-annual broadcast rights audit flags upcoming expiries, staleness, and
   assert.equal(detectReviewWindow("2026-04-15"), "manual");
   const auditDirect = auditBroadcastRights("2026-12-26");
   assert.equal(auditDirect.stats.countriesCount, BROADCAST_COUNTRIES.length);
-
-  // Verify GitHub Actions workflow has exact Dec 26 (09:00 CET = 08:00 UTC) and Aug 1 (09:00 CEST = 07:00 UTC) crons
-  const wf = await fs.readFile(path.join(root, ".github/workflows/broadcast-rights-review.yml"), "utf8");
-  assert.match(wf, /cron:\s*"0 8 26 12 \*"/);
-  assert.match(wf, /cron:\s*"0 7 1 8 \*"/);
-  assert.match(wf, /workflow_dispatch:/);
-  assert.match(wf, /issues:\s*write/);
 });

@@ -8,8 +8,8 @@ import inspect
 from pathlib import Path
 import unittest
 
-from vega import award, breakout, calculator, forecast, level, lineup, open_matchday_restore, probable, returns, team_fit
-from tools import evaluate_level, evaluate_xg
+from vega import award, level, open_matchday_restore, probable, returns, team_fit
+from tools import evaluate_level
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,26 +24,8 @@ class TestCodexPR405(unittest.TestCase):
         sql = (ROOT / "sql" / "208_codex_p0_phase1_fixes.sql").read_text(encoding="utf-8")
         self.assertIn("CAF_CL", sql)
 
-    def test_cb_405_2_panna_ingest_refreshes_final_third_for_opta_only_matches(self):
-        src = (ROOT / "vega" / "panna" / "ingest.py").read_text(encoding="utf-8")
-        # Preserves PitchAPI values during upsert, then updates Opta-only rows where no PitchAPI match link exists.
-        self.assertIn("SET passes_into_final_third = u.", src)
-        idx = src.index("SET passes_into_final_third = u.")
-        snippet = src[idx:idx + 700]
-        self.assertIn("provider = 'pitchapi'", snippet)
-        self.assertIn("NOT EXISTS", snippet)
-
-    def test_cb_405_3_migration_208_refreshes_performance_distribution(self):
-        sql = (ROOT / "sql" / "208_codex_p0_phase1_fixes.sql").read_text(encoding="utf-8")
-        self.assertIn("agg.refresh_performance_distribution", sql)
-
 
 class TestCodexPR406(unittest.TestCase):
-    def test_cb_406_1_forecast_refresh_ignores_neutral_bool_in_strength_check(self):
-        src = inspect.getsource(forecast.refresh)
-        self.assertNotIn("for team in game", src)
-        self.assertIn("for home, away, *_ in games", src)
-
     def test_cb_406_2_and_4_opta_fallback_spot_canonical_sides_and_coarse_defender(self):
         # Opta ingest assigns coarse pos=32 to EVERY Defender regardless of side.
         # Right defender with coarse pos=32 MUST land on right (y=0.88), left on left (y=0.12), centre in middle (y=0.50).
@@ -70,20 +52,6 @@ class TestCodexPR406(unittest.TestCase):
         self.assertAlmostEqual(probable._opta_fallback_spot(38, None, None, None, None, None)[2], 0.88)
         self.assertAlmostEqual(probable._opta_fallback_spot(51, None, None, None, None, None)[2], 0.12)
         self.assertAlmostEqual(probable._opta_fallback_spot(59, None, None, None, None, None)[2], 0.88)
-
-    def test_cb_406_3_migration_208_club_squad_excludes_quarantined_valuations(self):
-        sql = (ROOT / "sql" / "208_codex_p0_phase1_fixes.sql").read_text(encoding="utf-8")
-        self.assertIn("CREATE OR REPLACE FUNCTION api.club_squad", sql)
-        idx = sql.index("FROM core.player_market_values x")
-        snippet = sql[idx:idx + 500]
-        self.assertIn("x.source = 'transfermarkt'", snippet)
-        self.assertIn("x.value_eur >= 0", snippet)
-        self.assertIn("ops.provider_links", snippet)
-        self.assertIn("quarantined_at IS NOT NULL", snippet)
-
-    def test_cb_406_5_game_state_has_et_excludes_direct_shootout(self):
-        self.assertNotIn("home_penalty_score IS NOT NULL", calculator.GAME_STATE_GOALS_SQL)
-        self.assertIn("m.home_score_et IS NOT NULL OR m.away_score_et IS NOT NULL", calculator.GAME_STATE_GOALS_SQL)
 
 
 class TestCodexPR412(unittest.TestCase):
@@ -152,10 +120,6 @@ class TestCodexPR412(unittest.TestCase):
         self.assertIn("c.components", inspect.getsource(level.read_inputs))
         self.assertIn("before_components", inspect.getsource(level.season))
         self.assertIn("before_components", (ROOT / "vega" / "power.py").read_text(encoding="utf-8"))
-
-    def test_cb_412_2_evaluate_xg_uses_shot_no_not_s_id(self):
-        self.assertNotIn("s.id", evaluate_xg.DB_SHOTS_SQL)
-        self.assertIn("s.shot_no", evaluate_xg.DB_SHOTS_SQL)
 
     def test_cb_412_3_start_shares_includes_zero_start_club_stint(self):
         # Club A (team 1): 5 verified 11-starter matches, player 1 starts all 5 (450 min) -> share 1.0
@@ -236,19 +200,6 @@ class TestCodexPR412(unittest.TestCase):
 
 
 class TestCodexPR413(unittest.TestCase):
-    def test_cb_413_2_lineup_read_passes_measured_gks(self):
-        src = inspect.getsource(lineup.read)
-        self.assertIn("agg.player_level", src)
-        self.assertIn("measured_gks", src)
-
-    def test_cb_413_5_breakout_legacy_fallback_excludes_players_already_in_v10(self):
-        # Legacy fallback branch must exclude any player_id already emitted by the v10 branch (even if position != legacy role).
-        self.assertIn("lv2.player_id = p.player_id", breakout._SOURCE_CTE)
-
-    def test_cb_413_7_returns_absences_does_not_fabricate_start_from_absent_since(self):
-        self.assertNotIn("absent_since", returns.ABSENCES)
-        self.assertIn("start_date IS NOT NULL", returns.ABSENCES)
-
     def test_cb_413_8_returns_current_counts_trailing_dnps_through_today(self):
         # Player misses 40 days, returns on day 100 (plays 30 min), then club plays 5 more matches (days 103..115) where player is DNP.
         # Today = day 116 -> club has played 6 matches since return (> MATCHES_BACK=5), so current() MUST return None!

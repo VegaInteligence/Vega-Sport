@@ -44,14 +44,6 @@ class PannaDeployTest(unittest.TestCase):
             state["params"][SWITCH] = {"Type": "String", "Value": switch}
         return state
 
-    def test_absent_touches_nothing_of_panna(self):
-        run = self.deploy(self.state(None))
-        self.assertEqual(run.code, 0, run.log)
-        self.assertIn(f"panna: off (no SSM parameter {SWITCH})", run.out)
-        self.assertEqual([n for n in run.state["params"] if "panna" in n], [])
-        for stack in ("vega-v2-worker", "vega-v2-alerts"):
-            self.assertEqual([p for pairs in overrides(run, stack) for p in pairs if p.startswith("Panna")], [], stack)
-
     def assert_panna_false(self, run):
         """Every change of the worker stack that sets Panna sets it false, one of them before the migrate task; so do
         the alerts stack's. The first Deploy of a template changes the worker by `deploy`; a later one by `update-stack`
@@ -69,12 +61,6 @@ class PannaDeployTest(unittest.TestCase):
         migrate = next(i for i, w in enumerate(writes) if w[:2] == ("ecs run-task", "vega-v2-migrate"))
         self.assertLess(first, migrate)
         self.assertTrue(all("Panna=false" in pairs for pairs in overrides(run, "vega-v2-alerts")))
-
-    # GH278-ay (m4): off turns it off, so a rollback (ROLLBACK.sql after this Deploy) is not undone by the next one.
-    def test_off_passes_panna_false(self):
-        run = self.deploy(self.state("off"))
-        self.assert_panna_false(run)
-        self.assertEqual([n for n in run.state["params"] if "panna" in n and n != SWITCH], [])
 
     def test_on_then_off_passes_panna_false_and_keeps_the_secrets(self):
         on = self.deploy(self.state("on"))

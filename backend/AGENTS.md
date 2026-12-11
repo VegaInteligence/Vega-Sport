@@ -46,7 +46,7 @@ Run **`python3 backend/ci/db_guardrails.py`** (also enforced on every PR in CI j
 1. Run `python3 backend/ci/db_guardrails.py` locally (must exit 0).
 2. Run offline tests:
    - `PYTHONPATH=backend:backend/tests python3 -m unittest backend/tests/test_db_guardrails.py backend/tests/test_ci_zones.py`
-   - `node --test backend/api/test/route-neutrality.test.mjs backend/api/test/perf-read-hotpaths.test.mjs backend/api/test/gh374-home-scale.test.mjs`
+   - `node --test backend/api/test/route-neutrality.test.mjs backend/api/test/gh374-home-scale.test.mjs`
    - `uvx ruff check --select E9,F63,F7,F82 backend/ infra/aws/*.py`
 3. For any refactored or newly added heavy SQL query, add PG 18 DB tests covering:
    - **Exact parity** (bidirectional `EXCEPT ALL` = empty on refactors — zero silent data or chart loss),

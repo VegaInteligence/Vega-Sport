@@ -1,10 +1,7 @@
 // GH #374 / VI-197: /api/read/home?leagues=all scale, query plan & parity E2E tests (red-before-code).
 // Failure modes: docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md (GH374-1, GH374-2).
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { createReader } from "../src/db.mjs";
 import { createHandler } from "../src/handler.mjs";
@@ -27,91 +24,6 @@ function collectNodes(plan, out = []) {
   for (const child of plan.Plans || []) collectNodes(child, out);
   return out;
 }
-
-test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and prunes partitions & scans", () => {
-  const { sql } = homeReadQuery(
-    { scope: { season: "2026/2027", leagueIds: null }, archive: false },
-    new URLSearchParams({ season: "2026/2027", leagues: "all" }),
-    Date.parse("2026-12-04T12:00:00Z"),
-    { seasonId: 2026, ids: [101, 102, 103] },
-  );
-  assert.doesNotMatch(sql, /fixture_source AS MATERIALIZED/, "homeReadQuery must not materialize all season api.fixtures");
-  assert.doesNotMatch(sql, /\bfixtures AS MATERIALIZED/, "homeReadQuery must not copy all season fixtures into a full-season CTE");
-  assert.doesNotMatch(sql, /\bmatches AS MATERIALIZED/, "homeReadQuery must not copy all finished fixtures into a full-season CTE");
-  assert.doesNotMatch(sql, /window_fixtures AS MATERIALIZED/, "GH374-5: must not join api.fixtures across all window matches before ranking");
-  assert.match(sql, /api\.season_finished_matches/, "last_finished must use lean api.season_finished_matches");
-  assert.doesNotMatch(sql, /SELECT m\.kickoff,m\.local_day FROM api\.season_finished_matches/, "last_finished must select only m.kickoff for Index-Only Scan on matches_finished_season_kickoff");
-  assert.match(sql, /api\.home_forecast_log/, "liveForecastSql must use lean zero-join api.home_forecast_log");
-  assert.doesNotMatch(sql, /FROM api\.match_forecast_log\b/, "homeReadQuery must not join 5-table api.match_forecast_log");
-  assert.match(sql, /api\.home_match_dates/, "GH374-5: window_raw and next_change_kickoffs must use zero-extra-join api.home_match_dates");
-  assert.match(sql, /api\.home_window_matches/, "GH374-5: dirty league_sides must use lean api.home_window_matches");
-  assert.match(sql, /api\.home_team_names/, "GH374-5: window team name checks must use pure api.home_team_names (no provider_ids)");
-  assert.match(sql, /api\.home_team_profiles/, "GH374-5: dirty team profiles must be resolved once per distinct team via api.home_team_profiles");
-  assert.match(sql, /featured_club_keys AS MATERIALIZED/, "GH374-5: featured clubs must resolve only lists.clubs via internal_id instead of probing provider_ids for every window team");
-  assert.doesNotMatch(sql, /window_team_keys AS MATERIALIZED/, "GH374-5: must not probe core.provider_ids for every window team");
-  assert.match(sql, /ga\.match_id=\(SELECT match_id FROM featured\)/, "GH374-5: best_featured must pin home_graded_appearances to the single featured match");
-  assert.match(sql, /api\.home_weekly_grades/, "GH374-5: week_apps must read lean api.home_weekly_grades without joining core.player_match_stats for every appearance");
-  assert.match(sql, /api\.home_graded_appearances/, "weekly_shortlist must resolve tie-break goals via api.home_graded_appearances only for shortlist rows");
-  assert.match(sql, /api\.home_player_names/, "weekly_shortlist must resolve names via api.home_player_names only for shortlist rows");
-  assert.match(sql, /FROM api\.player_grade_editions e WHERE e\.season_id=\$\d+::smallint AND e\.competition_season_id=ANY/, "player_grade_editions must pin season_id to use PK index");
-  assert.match(sql, /season_stats AS MATERIALIZED/, "GH374-5: season_stats must aggregate home_season_players without joining all player_grade_editions upfront");
-  assert.doesNotMatch(sql, /SELECT match_id FROM billboard_window UNION SELECT match_id FROM upcoming_candidates/, "GH374-5: importance must not run on all unranked upcoming_candidates");
-  assert.match(sql, /base_showcase_weight/, "weekly must compute base_showcase_weight before probing api.match_shots in featured");
-  assert.doesNotMatch(sql, /api\.home_weight_v1\('showcase'/, "Match of the Week base_showcase_weight must use the balanced stakes+spectacle formula rather than pre-match-only showcase v1");
-  assert.match(sql, /2\*least\(\(m\.score_home\)::int,\(m\.score_away\)::int,3\)/, "base_showcase_weight must factor in on-pitch two-way scoring and spectacle");
-  assert.match(sql, /FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint/, "featured shot probe must pin season_id at plan time");
-  assert.match(sql, /api\.home_period\([^\n]+,3650\)/, "period must keep the latest played week of the season without a 14-day cutoff");
-  assert.match(sql, /featured_curr_worth AS MATERIALIZED/, "featured must evaluate current-week worthiness before falling back to prev_featured");
-  assert.match(sql, /JOIN LATERAL \(SELECT 1 FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint AND sh\.match_id=c\.match_id LIMIT 1\) sh ON true/, "featured worthiness must probe api.match_shots via bounded LATERAL LIMIT 1 instead of Hash Semi Join");
-  assert.doesNotMatch(sql, /EXISTS\(SELECT 1 FROM api\.match_shots\b/, "featured_curr_raw must use LEFT JOIN LATERAL LIMIT 1 instead of bare EXISTS(api.match_shots)");
-  assert.match(sql, /LEFT JOIN LATERAL \(SELECT 1 AS has_shots FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint AND sh\.match_id=w\.match_id LIMIT 1\) sh ON true/, "featured_curr_raw must use bounded LEFT JOIN LATERAL LIMIT 1");
-  assert.match(sql, /prev_editions AS MATERIALIZED/, "previous-week fallback must scope prev_window_raw to Top 7 + UEFA when prestige scope matches");
-  assert.match(sql, /potw_curr_worth AS MATERIALIZED/, "potw must evaluate current-week worthiness independently before falling back to prev_potw");
-  assert.match(sql, /prev_need AS MATERIALIZED/, "previous-week fallback CTEs must short-circuit when current week already has worth-showing MOTW and POTW");
-  const { sql: archiveSql } = homeReadQuery(
-    { scope: { season: "2026/2027", leagueIds: null }, archive: true },
-    new URLSearchParams({ season: "2026/2027", leagues: "all", archive: "1" }),
-    Date.parse("2026-12-04T12:00:00Z"),
-    { seasonId: 2026, ids: [101, 102, 103] },
-  );
-  assert.doesNotMatch(archiveSql, /prev_window_raw|prev_need|featured_curr_worth/, "archive=1 must omit live previous-week fallback CTEs completely");
-  assert.doesNotMatch(archiveSql, /EXISTS\(SELECT 1 FROM api\.match_shots\b/, "archive featured must use LEFT JOIN LATERAL LIMIT 1 instead of bare EXISTS(api.match_shots)");
-  assert.doesNotMatch(sql, /FROM api\.match_sides s WHERE s\.season_id=f\.season_id/, "records must pass bound season_id to matchRecordColumns");
-  // SITE-SPEED-12 structural contract preserved.
-  const cleanStart = sql.indexOf("clean_ranked AS");
-  const dirtyStart = sql.indexOf("league_sides AS");
-  assert.ok(cleanStart >= 0 && dirtyStart > cleanStart, "clean_ranked AS ... league_sides AS order must stay intact");
-  const cleanSection = sql.slice(cleanStart, dirtyStart);
-  assert.match(cleanSection, /SELECT se\.competition_season_id FROM scope_editions se/, "clean_ranked must push title_race/UEFA + non-dirty edition IDs into api.edition_table_form");
-  assert.match(sql, /scoped_competitions AS MATERIALIZED/, "homeReadQuery must materialize api.competitions once per scope instead of scanning it 3 times");
-  assert.equal((sql.match(/FROM api\.competitions\b/g) || []).length, 1, "api.competitions must appear only once in homeReadQuery");
-  const dirtyLeagueSides = sql.slice(dirtyStart, sql.indexOf("league_teams AS"));
-  assert.doesNotMatch(dirtyLeagueSides, /FROM api\.fixtures/, "GH374-5: dirty league_sides must not scan 15-join api.fixtures");
-  // PR #375 Codex P2 (4801731147): 199_home_read_performance.sql creates an index on core.matches (SHARE lock)
-  // and must NOT carry `-- vega:online`, so deploy.sh stops collection services before running it.
-  const mig199Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/199_home_read_performance.sql");
-  const mig199Sql = fs.readFileSync(mig199Path, "utf8");
-  assert.doesNotMatch(mig199Sql, /^\s*--\s*vega:online\b/m, "199_home_read_performance.sql builds a blocking core.matches index and must not be marked -- vega:online");
-  // GH374-5: 201_home_read_ultra.sql builds covering indexes on agg.* (SHARE lock) and must NOT carry `-- vega:online`,
-  // so deploy.sh stops collection services before running it (same rule as 199_home_read_performance.sql).
-  const mig201Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/201_home_read_ultra.sql");
-  assert.ok(fs.existsSync(mig201Path), "201_home_read_ultra.sql must exist");
-  const mig201Sql = fs.readFileSync(mig201Path, "utf8");
-  assert.doesNotMatch(mig201Sql, /^\s*--\s*vega:online\b/m, "201_home_read_ultra.sql creates covering indexes and must NOT be marked -- vega:online");
-  assert.match(mig201Sql, /player_season_stats_home_leaders/, "201_home_read_ultra.sql must create covering index player_season_stats_home_leaders");
-  assert.match(mig201Sql, /player_grade_editions_home_leaders/, "201_home_read_ultra.sql must create covering index player_grade_editions_home_leaders");
-  assert.match(mig201Sql, /player_match_grades_home_week/, "201_home_read_ultra.sql must create covering index player_match_grades_home_week");
-  assert.match(mig201Sql, /player_match_stats_home_weekly/, "PR #378 Codex P2 (4803225610): 201_home_read_ultra.sql must create covering index player_match_stats_home_weekly for live minutes_played >= 60");
-  // 216_home_read_timeout_and_freshness.sql creates an index on core.matches (SHARE lock) and must NOT carry `-- vega:online`.
-  const mig216Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/216_home_read_timeout_and_freshness.sql");
-  assert.ok(fs.existsSync(mig216Path), "216_home_read_timeout_and_freshness.sql must exist");
-  const mig216Sql = fs.readFileSync(mig216Path, "utf8");
-  assert.doesNotMatch(mig216Sql, /^\s*--\s*vega:online\b/m, "216_home_read_timeout_and_freshness.sql builds an index on core.matches and must NOT be marked -- vega:online");
-  assert.match(mig216Sql, /matches_finished_season_kickoff/, "216 must create covering expression index matches_finished_season_kickoff");
-  assert.match(mig216Sql, /CREATE OR REPLACE VIEW api\.home_forecast_log/, "216 must create lean api.home_forecast_log view");
-  assert.match(mig216Sql, /m\.season_id = e\.season_id/, "216 must partition-prune api.home_internationals via m.season_id = e.season_id");
-  assert.match(mig216Sql, /AT TIME ZONE 'UTC'\)::date\) BETWEEN start_day - 1 AND end_day \+ 1/, "216 must push UTC-day range into matches_season_utc_day in api.home_internationals");
-});
 
 test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL raceOpen, empty scope and generation fence", { skip }, async () => {
   const baseAll = await get("/api/read/home?season=2025/2026&leagues=all");

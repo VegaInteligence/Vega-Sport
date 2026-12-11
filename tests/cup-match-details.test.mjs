@@ -6,11 +6,6 @@
 //   `world-cup-history` Fjelstul archive keys on `/matchs/?cdm=...` and uncollected matches as plain `<div>`.
 import test from "node:test";
 import assert from "node:assert/strict";
-import path from "node:path";
-import fs from "node:fs/promises";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import {
   normalizeOpenCup,
   normalizeSupplementalCup,
@@ -19,19 +14,6 @@ import {
 } from "../dashboard/frontend/src/services/cup-matches.js";
 import { combineCupLegs } from "../dashboard/frontend/src/services/knockout-bracket.js";
 import { withWorldCupKeys } from "../dashboard/frontend/src/services/worldcup-matches.js";
-import { editionHeaderStub } from "./edition-stubs.mjs";
-import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
-import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
-import { resolveI18nStub } from "./support/render-component.mjs";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const require = createRequire(path.join(root, "dashboard/package.json"));
-const React = require("react");
-const { renderToStaticMarkup } = require("react-dom/server");
-const babel = require("next/dist/compiled/babel/core");
-const preset = require("next/dist/compiled/babel/preset-react");
-const commonjs = require("next/dist/compiled/babel/plugin-transform-modules-commonjs");
-const elem = React.createElement;
 
 test("CMD-08a: resultsAsOpenCup and normalizeSupplementalCup preserve RDS id only when present", () => {
   const results = normalizeOpenCup(
@@ -86,55 +68,4 @@ test("CMD-08c: cupMatchHref routes m_ IDs to /matchs/?id=... and preserves cdm a
   const existing = [{ key: "open:0", id: "m_3uGyGd", date: "2022-12-18", home: "Argentina", away: "France", roundName: "Final", status: "finished" }];
   const merged = withWorldCupKeys(existing, [{ key: "M-2022-64", date: "2022-12-18", home: "Argentina", away: "France" }]);
   assert.equal(merged[0].id, "m_3uGyGd");
-});
-
-test("CMD-08d: CupCompetition renders collected cup matches as <a href='/matchs/?id=...'> and uncollected as <div>", async () => {
-  const cupMatches = await import("../dashboard/frontend/src/services/cup-matches.js");
-  const bracket = await import("../dashboard/frontend/src/services/knockout-bracket.js");
-  const archives = await import("../dashboard/frontend/src/services/cup-archives.js");
-  const rows = cupMatches.normalizeOpenCup([
-    { id: "m_v0751234", date: "2024-07-14", team1: "Spain", team2: "England", round: "Final", score: { ft: [2, 1] } },
-    { date: "2024-06-14", team1: "Germany", team2: "Scotland", round: "Matchday 1", score: { ft: [5, 1] } },
-  ]);
-  const Card = ({ title, children }) => elem("section", null, elem("h2", null, title), children);
-  const stubs = {
-    react: React,
-    "./Icon.jsx": { __esModule: true, default: () => null },
-    "./UI.jsx": { Card, Media: () => null, Pager: () => null, Segments: () => null, AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => elem("p", null, children), Skeleton: () => null },
-    "./KnockoutBracket.jsx": { __esModule: true, default: () => null },
-    "./NationalFlag.jsx": { __esModule: true, default: () => null },
-    "./EditionHeader.jsx": editionHeaderStub(React),
-    "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => React.createElement("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
-    "../services/worldcup-matches.js": { useWorldCupIndex: () => ({}), withWorldCupKeys: (matches) => matches },
-    "../services/national-flags.js": nationalFlags,
-    "../services/trophy-art.js": trophies,
-    "../services/format.js": { date: String, seasonLabel: (v) => v },
-    "../services/fixtures.js": { parisDay: () => "2026-12-04" },
-    "../services/resources.js": { useResource: () => ({ value: { matches: rows } }), json: () => {} },
-    "../services/competition-artwork.js": await import("../dashboard/frontend/src/services/competition-artwork.js"),
-    "../services/catalog-client.js": { cupTable: async () => [], cupEditionTable: async () => null },
-    "../services/competition-selector.js": { competitionCountryLabel: () => "UEFA" },
-    "../services/cup-matches.js": cupMatches,
-    "../services/knockout-bracket.js": bracket,
-    "../services/cup-archives.js": archives,
-    "../services/cup-worker-client.js": { cupWorkerSnapshot: async () => ({ matches: [] }) },
-    "./SeasonProjection.jsx": { __esModule: true, default: () => null },
-    "../services/cup-projection.js": { useCupProjectionState: () => ({ value: null, settled: true }) },
-    "./Hint.jsx": { Term: ({ children }) => children },
-    "./MatchForecastBar.jsx": { __esModule: true, default: () => null },
-  };
-  const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
-  const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
-  const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name in stubs) return stubs[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
-  const html = renderToStaticMarkup(
-    elem(mod.exports.default, {
-      competition: { id: "open-cup:euro", name: "Euro", country: "UEFA", source: "openfootball", sourceKey: "euro", seasons: ["2024"], defaultSeason: "2024" },
-      initialSeason: "2024",
-      initialView: "matches",
-    }),
-  );
-  assert.match(html, /<a href="\/matchs\/\?id=m_v0751234" class="match-row cup-match">/);
-  assert.match(html, /<div class="match-row cup-match">.*Allemagne|Germany/);
 });

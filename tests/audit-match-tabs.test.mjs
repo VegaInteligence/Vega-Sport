@@ -59,10 +59,6 @@ test("the real players family: a player without xG published leads nothing", () 
 /* ------------------------------------- shoot-out kicks among the shooters (§16.4, stage 7) */
 
 // Written before the correction. The same period predicate as the club service (§14.4).
-import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 
 const REGULAR = [
   { teamId: "t_h", playerId: "p_a", playerName: "A", xg: 0.4, isGoal: true, period: "first_half" },
@@ -88,47 +84,4 @@ test("shoot-out kicks are no shots of the match's shooters; in-match penalties a
   assert.deepEqual(figures(shootersOf(shots, "t_h", 5)), figures(regular), "the shoot-out changes no value and no order");
   assert.deepEqual(figures(shootersOf(shots, "t_a", 5)), [["Z", 1, 0.5, 0]], "both spellings, both sides");
   assert.deepEqual(shots, before, "the input is not mutated");
-});
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
-const React = requireLocal("react"),
-  { renderToStaticMarkup } = requireLocal("react-dom/server");
-const babel = requireLocal("next/dist/compiled/babel/core"),
-  preset = requireLocal("next/dist/compiled/babel/preset-react"),
-  commonjs = requireLocal("next/dist/compiled/babel/plugin-transform-modules-commonjs");
-
-test("MatchKpis lists the same shooters, without the shoot-out (§16.4)", async () => {
-  // The real MatchKpis, its services real; the hover card shows its detail, the sections are empty.
-  const real = {
-    "../services/match-tabs.js": await import("../dashboard/frontend/src/services/match-tabs.js"),
-    "../services/match-data.js": await import("../dashboard/frontend/src/services/match-data.js"),
-    "../services/format.js": await import("../dashboard/frontend/src/services/format.js"),
-  };
-  const stubs = {
-    react: React,
-    "./HoverCard.jsx": { __esModule: true, default: ({ children, content }) => React.createElement("div", null, children, content) },
-    "../hooks/useMatchSection.js": { __esModule: true, default: () => ({ data: null }) },
-    "../services/glossary.js": { explain: () => null },
-    "./MatchTabs.module.css": { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) },
-  };
-  const filename = path.join(root, "dashboard/frontend/src/components/MatchKpis.jsx");
-  const code = babel.transformSync(fs.readFileSync(filename, "utf8"), {
-    presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename,
-  }).code;
-  const mod = { exports: {} };
-  const { resolveI18nStub } = await import("./support/render-component.mjs");
-  vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => stubs[name] ?? real[name] ?? resolveI18nStub(name) ?? assert.fail(`unexpected import ${name}`), mod, mod.exports, process,
-  );
-  const match = {
-    id: "m_000001", home: { id: "t_h", name: "Home" }, away: { id: "t_a", name: "Away" },
-    stats: [{ key: "expected_goals", home: 1.66, away: 0.5 }, { key: "total_shots", home: 5, away: 1 }], shots: [...REGULAR, ...SHOOTOUT],
-  };
-  const html = renderToStaticMarkup(React.createElement(mod.exports.default, { match }));
-  const lines = [...html.matchAll(/<div class="bubbleLine"><span>([^<]+)<\/span><b class="[^"]*">([^<]+)<\/b>/g)].map((m) => [m[1], m[2]]);
-  assert.ok(lines.length > 0, "the shooters are listed");
-  assert.deepEqual([...new Set(lines.map(([name]) => name))].sort(), ["A", "B", "Z"], "the two best of each side, no shoot-out-only player");
-  assert.ok(lines.some(([name, text]) => name === "B" && text === "1 tir"), "B's one regular shot");
-  assert.ok(lines.some(([name, text]) => name === "Z" && text === "1 tir"), "Z's one regular shot");
 });

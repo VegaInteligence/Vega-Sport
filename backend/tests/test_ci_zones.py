@@ -296,8 +296,8 @@ class ZonesTest(unittest.TestCase):
         self.assertEqual(
             changed_suites.outputs(everything),
             'suites=["python","panna","deploy","api"]\n'
-            'parts=["python-1","python-2","python-3","panna-1","panna-2","panna-3","panna-4",'
-            '"deploy-1","deploy-2","deploy-3","deploy-4","api-1","api-2"]\n'
+            'parts=["python-1","python-2","python-3","panna-1","panna-2",'
+            '"deploy-1","deploy-2","api-1","api-2"]\n'
             'site=true\ninfra=true\nimage=true\npackage=true',
         )
         self.assertEqual(needed(), everything)
@@ -362,8 +362,8 @@ class ZonesTest(unittest.TestCase):
         self.assertEqual(
             parts,
             ["python-1", "python-2", "python-3",
-             "panna-1", "panna-2", "panna-3", "panna-4",
-             "deploy-1", "deploy-2", "deploy-3", "deploy-4",
+             "panna-1", "panna-2",
+             "deploy-1", "deploy-2",
              "api-1", "api-2"],
         )
 
@@ -376,18 +376,8 @@ class ZonesTest(unittest.TestCase):
             for unit in {durations.unit(i) for i in found}:
                 # A method of UNIT_BY_METHOD, or a whole module elsewhere, is never split between two parts.
                 self.assertEqual(owner.setdefault(unit, name), name, unit)
-        self.assertIn("test_deploy_flow.DeployFlowTest.test_GH157_x_runtask_refused_lost_unknown_missing_and_past_its_window", owner)
-        for mod in (
-            "test_account_deploy",
-            "test_panna_deploy",
-            "test_panna",
-            "test_panna_s1",
-            "test_panna_phase2_ownership_r2_e2e",
-            "test_panna_phase3_and_track3_e2e",
-            "test_pannadata_native_e2e",
-            "test_panna_phase2_reconcile_r2_e2e",
-            "test_panna_phase2c_e2e",
-        ):
+        self.assertIn("test_deploy_flow.DeployFlowTest.test_GH157_a_production_then_the_same_commit_again", owner)
+        for mod in durations.UNIT_BY_METHOD:
             self.assertTrue(any(u.startswith(f"{mod}.") for u in owner), f"{mod} must be split by method")
 
     def test_i4_the_parts_are_balanced_by_measured_time_and_a_new_unit_weighs_the_median(self):

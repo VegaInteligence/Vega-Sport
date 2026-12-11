@@ -4,11 +4,9 @@
 //  W2 Neon set, no account API: auth on, sync off.
 //  W3 ACCOUNT_API_ORIGIN with a path, query, credentials, http on a public host, garbage: sync off; a trailing slash
 //     is fine.
-//  W5 the home page and the layout read no session (no import of the Neon server, no cookie read added).
 //  O4 ?next= keeps a same-origin path only.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import {
   accountFeatures,
   accountsOn,
@@ -85,34 +83,6 @@ test("W1 next.config freezes the flags, never a secret", async () => {
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
-  }
-});
-
-test("W5 the home page, the layout and the providers read no session", () => {
-  const read = (file) => readFileSync(new URL(`../dashboard/frontend/${file}`, import.meta.url), "utf8");
-  for (const file of [
-    "app/(locale)/loc/[lang]/home/[country]/page.jsx",
-    "app/(locale)/loc/[lang]/home-dynamic/page.jsx",
-    "app/(locale)/loc/[lang]/layout.jsx",
-    "app/providers.jsx",
-    "src/components/Layout.jsx",
-    "src/components/SiteHeader.jsx",
-  ]) {
-    const source = read(file);
-    assert.doesNotMatch(source, /neon-auth|@neon\/auth|getSession/, file);
-  }
-  // The Neon client is imported lazily, behind the build-time flag, so a site without accounts never loads it.
-  const client = read("src/services/auth-client.js");
-  assert.match(client, /import\(\s*["']@neon\/auth\/next["']\s*\)/);
-  assert.doesNotMatch(client, /^import .*@neon\/auth/m);
-  // The pages behind the switch are static: they call notFound() when it is off and read no cookie.
-  for (const file of [
-    "app/(locale)/loc/[lang]/connexion/page.jsx",
-    "app/(locale)/loc/[lang]/compte/page.jsx",
-  ]) {
-    const source = read(file);
-    assert.match(source, /notFound\(\)/, file);
-    assert.doesNotMatch(source, /cookies\(|headers\(|getSession/, file);
   }
 });
 

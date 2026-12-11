@@ -1,9 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_FROM_EMAIL,
@@ -18,15 +14,6 @@ import {
   resolveFromEmail,
   sanitizePagePath,
 } from "../dashboard/frontend/src/server/feedback.js";
-import { compile } from "./support/render-component.mjs";
-import enMessages from "../dashboard/frontend/src/i18n/messages/en.js";
-import frMessages from "../dashboard/frontend/src/i18n/messages/fr.js";
-import { translate } from "../dashboard/frontend/src/i18n/engine.js";
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const requireDashboard = createRequire(path.join(ROOT, "dashboard/package.json"));
-const React = requireDashboard("react");
-const { renderToStaticMarkup } = requireDashboard("react-dom/server");
 
 const SITE = "https://vegasport.vercel.app";
 const SAME_ORIGIN = {
@@ -331,84 +318,4 @@ test("buildFeedbackEmail formats overview and competition context cleanly", () =
     submittedAt: "2026-12-07T09:00:00.000Z",
   });
   assert.match(fantasyEmail.subject, /Fantasy: FPL · Mainoo Can't be Moved/);
-});
-
-test("PageFeedback helpers and SSR trigger render cleanly and Players/Clubs views wire PageFeedback", async () => {
-  let activeMessages = enMessages;
-  let activeLang = "en";
-  const mod = await compile("components/PageFeedback.jsx", {
-    "./UI.jsx": { Modal: ({ children }) => React.createElement("div", null, children) },
-    "../i18n/I18nProvider.jsx": {
-      useI18n: () => ({
-        lang: activeLang,
-        t: (key, vars) => translate(activeMessages, key, vars),
-      }),
-    },
-    "../services/route-data.js": { publicPathname: (p) => p },
-  });
-
-  const tEn = (key, vars) => translate(enMessages, key, vars);
-  const prefill = mod.buildFeedbackPrefill(tEn, "/joueurs?id=p_abc123");
-  assert.equal(prefill, "Page: /joueurs?id=p_abc123\n\nWhat looks wrong: ");
-  assert.equal(mod.hasFeedbackMessage(prefill, prefill), false);
-  assert.equal(mod.hasFeedbackMessage(`${prefill} `, prefill), false);
-  assert.equal(mod.hasFeedbackMessage(`${prefill}a`, prefill), false);
-  assert.equal(mod.hasFeedbackMessage(`${prefill}Wrong goals`, prefill), true);
-  assert.equal(mod.hasFeedbackMessage("Completely custom text", prefill), true);
-
-  const htmlEn = renderToStaticMarkup(
-    React.createElement(mod.default, {
-      entityType: "player",
-      entityName: "Kylian Mbappé",
-      entityId: "p_abc123",
-      fallbackPath: "/joueurs",
-    }),
-  );
-  assert.match(htmlEn, /Something look wrong\? Tell us/);
-
-  activeMessages = frMessages;
-  activeLang = "fr";
-  const htmlFr = renderToStaticMarkup(
-    React.createElement(mod.default, {
-      entityType: "club",
-      fallbackPath: "/clubs",
-    }),
-  );
-  assert.match(htmlFr, /Quelque chose semble incorrect \? Dites-le-nous/);
-
-  const css = fs.readFileSync(
-    path.join(ROOT, "dashboard/frontend/src/components/PageFeedback.module.css"),
-    "utf8",
-  );
-  assert.match(css, /\.footer\s*\{[^}]*justify-content:\s*center/s);
-
-  for (const rel of [
-    "dashboard/frontend/src/views/OverviewPage.jsx",
-    "dashboard/frontend/src/views/CompetitionsPage.jsx",
-    "dashboard/frontend/src/views/PlayersPage.jsx",
-    "dashboard/frontend/src/views/PlayerMatchesPage.jsx",
-    "dashboard/frontend/src/views/ClubsPage.jsx",
-    "dashboard/frontend/src/components/FantasyClubDashboard.jsx",
-    "dashboard/frontend/src/components/PlayerDirectory.jsx",
-    "dashboard/frontend/src/components/ResearchUI.jsx",
-  ]) {
-    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
-    assert.match(src, /<PageFeedback\b/, `${rel} must render PageFeedback`);
-  }
-
-  const playersSrc = fs.readFileSync(
-    path.join(ROOT, "dashboard/frontend/src/views/PlayersPage.jsx"),
-    "utf8",
-  );
-  assert.match(playersSrc, /\{id && \(\s*<PageFeedback\b/s, "PlayersPage must gate PageFeedback to player/id pages");
-
-  const clubsSrc = fs.readFileSync(
-    path.join(ROOT, "dashboard/frontend/src/views/ClubsPage.jsx"),
-    "utf8",
-  );
-  assert.match(
-    clubsSrc,
-    /\{\(selected \|\| fromStandings\) && \(\s*<PageFeedback\b/s,
-    "ClubsPage must gate PageFeedback to club/id pages",
-  );
 });

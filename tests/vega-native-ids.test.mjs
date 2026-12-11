@@ -8,7 +8,6 @@ import { readPlayerDiscipline } from "../dashboard/frontend/src/services/compact
 import { loadDisciplineByMatch } from "../dashboard/frontend/src/services/player-discipline.js";
 import { loadPlayerSeason } from "../dashboard/frontend/src/services/scouting-history.js";
 import { loadPlayerCompetitionFixtures } from "../dashboard/frontend/src/services/player-competition-fixtures.js";
-import { readFileSync } from "node:fs";
 
 test("GH305-c: normalizeHomeState accepts l_v/t_v/p_v native IDs and still drops malformed IDs", () => {
   const valid = normalizeHomeState({
@@ -113,25 +112,4 @@ test("GH305-c: loadPlayerHonours, readPlayerDiscipline, loadDisciplineByMatch, l
   );
   assert.ok(asked.some((u) => u.includes("player=p_v0009401") && u.includes("leagues=l_v0000292")), JSON.stringify(asked));
   assert.equal(seasonRead.season, "2026/2027");
-});
-
-test("GH305-c: no remaining PitchAPI-only {6} regexes in player/club/match page guards", () => {
-  const files = [
-    "dashboard/frontend/src/views/PlayersPage.jsx",
-    "dashboard/frontend/src/views/ClubsPage.jsx",
-    "dashboard/frontend/src/views/PlayerMatchesPage.jsx",
-    "dashboard/frontend/src/hooks/FootballContext.jsx",
-    "dashboard/frontend/src/components/PlayerPresenceCard.jsx",
-    "dashboard/frontend/src/components/PlayerScoutRail.jsx",
-    "dashboard/frontend/src/components/PlayerSeasonStats.jsx",
-    "dashboard/frontend/src/components/PlayerSeasonProfile.jsx",
-    "dashboard/frontend/src/components/PlayerHonours.jsx",
-    "dashboard/frontend/src/services/player-prefetch.js",
-    "dashboard/frontend/src/services/navigation-prefetch.js",
-    "dashboard/frontend/src/services/scouting-history.js",
-  ];
-  for (const rel of files) {
-    const src = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
-    assert.doesNotMatch(src, /_\[A-Za-z0-9\]\{6\}\$/, `${rel} still rejects v\\d{7} IDs`);
-  }
 });

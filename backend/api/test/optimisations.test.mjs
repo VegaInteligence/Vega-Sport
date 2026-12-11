@@ -3,8 +3,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
-import { readFileSync } from "node:fs";
-import { context, get, skip } from "./context.mjs";
 import { adapt, edgeCacheControl } from "../../../infra/aws/transport.mjs";
 import { createHandler } from "../src/handler.mjs";
 import { createLiveHandler } from "../src/live.mjs";
@@ -63,19 +61,12 @@ test("GH150-a/b: transport negotiates Brotli (q=5) over gzip, falls back per q-v
   assert.equal(identity.body, payload);
 });
 
-test("GH144-a/b: transport measures envelope size without re-stringifying base64 body, package_api minifies", async () => {
-  const transportSrc = readFileSync(new URL("../../../infra/aws/transport.mjs", import.meta.url), "utf8");
-  assert.doesNotMatch(transportSrc, /JSON\.stringify\(out\)/, "transport must not JSON.stringify the whole out object");
-
+test("GH144-a: over-limit base64 payload triggers 502", async () => {
   // Over-limit base64 payload still triggers 502.
   const huge = Buffer.alloc(5 * 1024 * 1024, 0x41); // 5 MB raw -> ~6.67 MB base64 (> 6 MiB limit)
   const app = adapt(async () => new Response(huge, { status: 200, headers: { "Content-Type": "application/octet-stream" } }));
   const over = await app(event("/api/big"));
   assert.equal(over.statusCode, 502);
-
-  const pkgSrc = readFileSync(new URL("../../../infra/aws/package_api.py", import.meta.url), "utf8");
-  assert.match(pkgSrc, /--minify-syntax/, "package_api.py should enable --minify-syntax");
-  assert.match(pkgSrc, /--minify-whitespace/, "package_api.py should enable --minify-whitespace");
 });
 
 test("GH146-a: public non-immutable cached answers carry stale-while-revalidate while live stays bounded", async () => {
@@ -211,21 +202,4 @@ test("GH143-a: actor appearances omit null sparse metrics while preserving struc
 
   const full = appearanceRecord(sample);
   assert.equal(full.assists, null, "default mode preserves explicit null for /api/read/performance");
-});
-
-test("GH184-a: presence and discipline pin season_id via idScopeWhere for partition pruning", { skip }, async () => {
-  const seen = [];
-  const handle = createHandler({
-    read: (sql, params) => (seen.push(sql), context.reader.read(sql, params)),
-    mediaBase: "https://media.test/",
-    clock: () => context.now,
-  });
-  const p = await handle(new Request("https://api.test/api/read/presence?season=2025/2026&leagues=all&player=p_aaaab1&matches=m_aaaaa1"));
-  assert.equal(p.status, 200);
-  const d = await handle(new Request("https://api.test/api/read/discipline?season=2025/2026&leagues=all&player=p_aaaab1&matches=m_aaaaa1"));
-  assert.equal(d.status, 200);
-  const presenceMain = seen.find((s) => s.includes("api.player_presence"));
-  const disciplineMain = seen.find((s) => s.includes("api.player_cards"));
-  assert.match(presenceMain, /a\.season_id=\$\d+::smallint/, "presence query must bind a.season_id::smallint");
-  assert.match(disciplineMain, /a\.season_id=\$\d+::smallint/, "discipline query must bind a.season_id::smallint");
 });

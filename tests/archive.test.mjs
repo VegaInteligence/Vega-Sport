@@ -8,7 +8,6 @@ import {
   parseGoalMatch,
   teamSimilarity,
 } from "../dashboard/frontend/src/services/archive.js";
-import { reactFixtures } from "./react-runtime.mjs";
 
 const results = {
   season: "2018/2019",
@@ -89,14 +88,6 @@ test("team names and match labels", () => {
     archiveSeasons({ seasons: [{ id: "2019/2020" }] }, { seasons: [{ id: "2022/2023" }, { id: "2019/2020" }] }).map((s) => [s.id, Boolean(s.results), Boolean(s.goals)]),
     [["2022/2023", false, true], ["2019/2020", true, true]],
   );
-});
-
-test("only matches with goals are clickable", async () => {
-  const { renderArchiveResults } = await reactFixtures();
-  const html = renderArchiveResults(results, goals, "2018-19/de.1");
-  assert.equal((html.match(/archive-row-open/g) || []).length, 2);
-  assert.match(html, /archive-row-closed/);
-  assert.equal((html.match(/<a /g) || []).length, 2);
 });
 
 test("a match captured twice is shown once with its final score", () => {

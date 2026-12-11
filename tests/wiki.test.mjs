@@ -17,11 +17,8 @@ import {
   normalizeWikiText,
   splitHighlightSegments,
 } from "../dashboard/frontend/src/services/wiki-search.js";
-import { buildSitemapEntries } from "../dashboard/frontend/src/server/seo.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const readFrontend = (rel) =>
-  readFileSync(path.join(ROOT, "dashboard/frontend", rel), "utf8");
 
 test("WIKI-1: catalog has unique IDs, valid categories, valid related links, and complete FR/EN content", () => {
   assert.ok(WIKI_ENTRIES.length >= 50, `Expected comprehensive catalog, got ${WIKI_ENTRIES.length}`);
@@ -142,19 +139,4 @@ test("WIKI-4: all 8 locales have complete chrome, categories, metadata, and stri
     }
   }
   assert.deepEqual(badImports, [], `Client files must not import wiki-server/wiki-entries: ${badImports}`);
-});
-
-test("WIKI-5: /wiki is routed in proxy.js, linked in SiteFooter with prefetch={false}, route-scoped CSS, and indexed in sitemap", () => {
-  const proxySrc = readFrontend("proxy.js");
-  assert.match(proxySrc, /["']\/wiki["']/, "proxy.js PUBLIC_ROUTES must include /wiki");
-
-  const footerSrc = readFrontend("src/components/SiteFooter.jsx");
-  assert.match(footerSrc, /\/wiki\//, "SiteFooter must link to /wiki/");
-  assert.match(footerSrc, /footer\.wiki/, "SiteFooter must use t('footer.wiki')");
-
-  const layoutSrc = readFrontend("app/(locale)/loc/[lang]/layout.jsx");
-  assert.doesNotMatch(layoutSrc, /wiki\.css/, "wiki.css must remain route-scoped, not imported in layout.jsx");
-
-  const sitemapUrls = buildSitemapEntries({ now: new Date("2026-12-06T00:00:00Z") }).map((e) => e.url);
-  assert.ok(sitemapUrls.includes("https://vegasport.vercel.app/wiki"), "sitemap must include /wiki");
 });

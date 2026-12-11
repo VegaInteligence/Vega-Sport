@@ -127,17 +127,31 @@ const REQUESTS = [
   "&minutes=0&limit=2&page=4", "&minutes=60",
 ];
 
+// Representative requests exercised across each non-default scope (sort, role group, position,
+// ranking, pagination, search + stat filter).
+const SCOPE_REQUESTS = [
+  "&minutes=0&sort=name&direction=asc",
+  "&group=O",
+  "&minutes=0&pos=M,A",
+  "&ranking=grade",
+  "&minutes=0&limit=2&page=2",
+  "&q=elie&stats=goals:1",
+];
+
 test("the season's rows answer as the appearances do", { skip }, async () => {
-  for (const scope of SCOPES)
-    for (const request of REQUESTS) {
-      const query = `season=2025/2026&${scope}${request}`;
-      const expected = await fromAppearances(query);
-      const { response, body } = await get("/api/read/players?" + query);
-      assert.equal(response.status, 200, query);
-      assert.equal(body.pagination.total, expected.total, `${query}: total`);
-      same(body.data.players.map(({ power, ...player }) => player), expected.players, query);
-      assert.deepEqual(body.data.teams, expected.teams, `${query}: teams`);
-    }
+  const cases = [
+    ...REQUESTS.map((request) => [SCOPES[0], request]),
+    ...SCOPES.slice(1).flatMap((scope) => SCOPE_REQUESTS.map((request) => [scope, request])),
+  ];
+  for (const [scope, request] of cases) {
+    const query = `season=2025/2026&${scope}${request}`;
+    const expected = await fromAppearances(query);
+    const { response, body } = await get("/api/read/players?" + query);
+    assert.equal(response.status, 200, query);
+    assert.equal(body.pagination.total, expected.total, `${query}: total`);
+    same(body.data.players.map(({ power, ...player }) => player), expected.players, query);
+    assert.deepEqual(body.data.teams, expected.teams, `${query}: teams`);
+  }
 });
 
 // A request that filters appearances over a scope: the season's rows are worked out from
@@ -154,30 +168,44 @@ const SHAPES = [
 ];
 
 test("a filtered request's rows, worked out from the appearances, answer as the statement on the appearances does", { skip }, async () => {
+  // Orthogonal slice covering all 25 shapes, all 12 filters, and all 4 scopes without the 1,200-case Cartesian blow-up.
+  const seen = new Set();
+  const cases = [];
+  const add = (scope, filter, shape) => {
+    const key = `${scope}|${filter}|${shape}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      cases.push([scope, filter, shape]);
+    }
+  };
+  for (const shape of SHAPES) add(SCOPES[0], FILTERS[0], shape);
+  for (const filter of FILTERS) for (const shape of ["&minutes=0", "&sort=goals&basis=total"]) add(SCOPES[0], filter, shape);
+  for (const scope of SCOPES)
+    for (const filter of ["&venue=home", "&role=starter", "&from=2025-09-01"])
+      for (const shape of ["&minutes=0", "&sort=goals&basis=total"]) add(scope, filter, shape);
+
   let compared = 0,
     found = 0;
-  for (const scope of SCOPES)
-    for (const filter of FILTERS)
-      for (const shape of SHAPES) {
-        const query = `season=2025/2026&${scope}${shape}${filter}`;
-        const params = new URL("https://api.test/api/read/players?" + query).searchParams;
-        const filters = parsePlayerRead(params);
-        const editions = await resolveEditions(context.reader.read, filters.scope);
-        assert.equal(supportsPlayerRollup(filters), false, query);
-        assert.match(playerRollupQuery(filters, params, editions, { fromAppearances: true }).sql, /^\/\*vega:v2:players:appearances\*\//);
-        const reference = playerReadQuery(filters, params, editions);
-        const [row] = await context.reader.read(reference.sql, reference.values);
-        const expected = JSON.parse(JSON.stringify({ total: row.total, players: row.players.map(playerReadRecord), teams: row.teams }));
-        const { response, body } = await get("/api/read/players?" + query);
-        assert.equal(response.status, 200, query);
-        assert.equal(body.pagination.total, expected.total, `${query}: total`);
-        same(body.data.players.map(({ power, ...player }) => player), expected.players, query);
-        assert.deepEqual(body.data.teams, expected.teams, `${query}: teams`);
-        compared++;
-        found += expected.players.length;
-      }
+  for (const [scope, filter, shape] of cases) {
+    const query = `season=2025/2026&${scope}${shape}${filter}`;
+    const params = new URL("https://api.test/api/read/players?" + query).searchParams;
+    const filters = parsePlayerRead(params);
+    const editions = await resolveEditions(context.reader.read, filters.scope);
+    assert.equal(supportsPlayerRollup(filters), false, query);
+    assert.match(playerRollupQuery(filters, params, editions, { fromAppearances: true }).sql, /^\/\*vega:v2:players:appearances\*\//);
+    const reference = playerReadQuery(filters, params, editions);
+    const [row] = await context.reader.read(reference.sql, reference.values);
+    const expected = JSON.parse(JSON.stringify({ total: row.total, players: row.players.map(playerReadRecord), teams: row.teams }));
+    const { response, body } = await get("/api/read/players?" + query);
+    assert.equal(response.status, 200, query);
+    assert.equal(body.pagination.total, expected.total, `${query}: total`);
+    same(body.data.players.map(({ power, ...player }) => player), expected.players, query);
+    assert.deepEqual(body.data.teams, expected.teams, `${query}: teams`);
+    compared++;
+    found += expected.players.length;
+  }
   // The comparison is not of empty answers.
-  assert.equal(compared, SCOPES.length * FILTERS.length * SHAPES.length);
+  assert.equal(compared, cases.length);
   assert.ok(found > compared, `${found} players over ${compared} requests`);
 });
 

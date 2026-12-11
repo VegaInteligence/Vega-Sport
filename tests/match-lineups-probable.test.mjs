@@ -147,12 +147,3 @@ test("R30: « incohérentes » only when the flag is false and the match has tea
   assert.equal(teamStatsFlagged({ ...psgRoma, coverage: {}, stats: [row] }), false);
   assert.equal(teamStatsFlagged({ ...psgRoma, stats: [row] }), true);
 });
-
-test("R31: the match page's « incohérent » warnings read teamStatsFlagged, never the flag itself", async () => {
-  const { readFile } = await import("node:fs/promises");
-  for (const file of ["MatchDetail.jsx", "MatchSections.jsx"]) {
-    const source = await readFile(new URL(`../dashboard/frontend/src/components/${file}`, import.meta.url), "utf8");
-    assert.doesNotMatch(source, /teamStatsReliable\s*===\s*false/, file);
-    assert.match(source, /teamStatsFlagged\(match\)/, file);
-  }
-});

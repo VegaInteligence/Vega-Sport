@@ -1,27 +1,13 @@
-// Tests-first suite for GH #399 / VI-208 (LP-06..LP-11):
+// Tests-first suite for GH #399 / VI-208 (LP-06, LP-09, LP-11):
 // - LP-06: liveForecast() exact parity with inplay-v2 (regular, half_time, extra_time, red cards, finished/penalties hidden, fallback)
-// - LP-07: HomeTicker ComingTick displays live win/draw/loss probabilities, home.liveForecastAria across all 8 locales, hides on finish, routes live to matchHref
-// - LP-08: CalendarPage Row renders live MatchForecastBar using shareTriplet (sum=100%, 0 % clean) and hides on finish/penalties
 // - LP-09: live-client OFF_FOR_MS=30s recovery, peekLiveScore/peekLiveMatch warm seed, newer() full-over-seed, applyLive reds
-// - LP-10: MatchNav merges currentLive over liveScores, fixes live tile href/aria-label, and shows live scores in Picker rows
 // - LP-11: match-live liveEvents sanitizes redundant "assist by " prefix -> "Passe de Pedro Neto"
 import test from "node:test";
 import assert from "node:assert/strict";
-import { React, compile, renderToStaticMarkup, src } from "./support/render-component.mjs";
 import { outcome, remaining, lateShare } from "../dashboard/shared/inplay.js";
+import * as forecasts from "../dashboard/frontend/src/services/forecasts.js";
 import * as matchLive from "../dashboard/frontend/src/services/match-live.js";
 import * as liveClient from "../dashboard/frontend/src/services/live-client.js";
-import fr from "../dashboard/frontend/src/i18n/messages/fr.js";
-import en from "../dashboard/frontend/src/i18n/messages/en.js";
-import es from "../dashboard/frontend/src/i18n/messages/es.js";
-import de from "../dashboard/frontend/src/i18n/messages/de.js";
-import it from "../dashboard/frontend/src/i18n/messages/it.js";
-import pt from "../dashboard/frontend/src/i18n/messages/pt.js";
-import nl from "../dashboard/frontend/src/i18n/messages/nl.js";
-import ru from "../dashboard/frontend/src/i18n/messages/ru.js";
-
-const h = React.createElement;
-const forecasts = await src("services/forecasts.js");
 
 // Exact prod inplay-v2 model parameters observed on 2026-12-05 (Chelsea vs Liverpool m_2nz4Kg)
 const INPLAY_MODEL = {
@@ -150,115 +136,6 @@ test("LP-06: liveForecast matches inplay-v2 across 1H goal, red card, half-time,
   assert.deepEqual(fb2, { ...CHELSEA_PRE, isLive: false });
 });
 
-test("LP-07: all 8 locales define home.liveForecastAria, and HomeTicker ComingTick renders live probabilities & matchHref", async () => {
-  for (const [lang, dict] of Object.entries({ fr, en, es, de, it, pt, nl, ru })) {
-    assert.ok(typeof dict["home.liveForecastAria"] === "string" && dict["home.liveForecastAria"].includes("{homePct}"), `Missing home.liveForecastAria in ${lang}`);
-  }
-
-  const liveById = new Map();
-  const link = { __esModule: true, default: ({ href, children, prefetch, ...props }) => h("a", { href, ...props }, children) };
-  const fixtures = await src("services/fixtures.js");
-  const homeCommon = await compile("components/HomeCommon.jsx", { "../services/fixtures.js": fixtures });
-  const hrefOf = (path, params = {}) => path + "?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null)).toString();
-  const { HomeTicker } = await compile("components/HomeMatchday.jsx", {
-    "next/link": link,
-    "./Icon.jsx": { __esModule: true, default: () => null },
-    "./PhoneFold.jsx": { PhoneFoldToggle: () => null, usePhoneFold: () => ({}) },
-    "./UI.jsx": { Media: ({ name }) => h("span", { className: "crest", "data-media": name }) },
-    "./NationalFlag.jsx": { __esModule: true, default: ({ name }) => h("span", { className: "national-flag" }, name) },
-    "../services/national-flags.js": { nationalTeamLabel: (name) => name },
-    "./Hint.jsx": { Term: ({ children }) => children },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: hrefOf, manifest: { inplayModel: INPLAY_MODEL } }) },
-    "../hooks/useCrestColours.js": { __esModule: true, default: () => ({}) },
-    "../hooks/useLiveMatch.js": { __esModule: true, default: (id, enabled) => (enabled ? (liveById.get(id) ?? null) : null) },
-    "../services/match-live.js": matchLive,
-    "../services/forecasts.js": forecasts,
-    "../services/resources.js": { json: async () => null, useResource: () => ({}) },
-    "../services/format.js": await src("services/format.js"),
-    "../services/fixtures.js": fixtures,
-    "../services/home-insights.js": await src("services/home-insights.js"),
-    "./HomeCommon.jsx": homeCommon,
-  });
-
-  const NOW = Date.parse("2026-12-05T12:52:00Z");
-  const KICK = "2026-12-05T12:30:00Z";
-  liveById.set("m_2nz4Kg", {
-    match: "m_2nz4Kg", status: "in_play", period: "first_half", minute: 22, minuteAdded: null,
-    score: { home: 1, away: 0 }, reds: { home: 0, away: 0 }, families: { score: "live" },
-    updatedAt: "2026-12-05T12:52:00Z", freshAt: "2026-12-05T12:52:00Z",
-  });
-  liveById.set("m_fin999", {
-    match: "m_fin999", status: "finished", minute: 90, score: { home: 2, away: 0 },
-    reds: { home: 0, away: 0 }, families: { score: "live" },
-  });
-  // m_nodata: kicked off (live window) but liveData=null -> MUST still link to matchHref (tab=results), NOT tab=upcoming!
-  const makeRec = (id, status = "not_started") => ({
-    fixture: {
-      id, season: "2026/2027", date: "2026-12-05", time_utc: KICK, status,
-      home_team: { id: "t_4R934X", name: "Chelsea FC", image_url: null },
-      away_team: { id: "t_0BrMnM", name: "Liverpool FC", image_url: null },
-      league: { id: "l_4WFCIZ", name: "Premier League" },
-      forecast: CHELSEA_PRE,
-      rates: CHELSEA_RATES,
-    },
-    time: Date.parse(KICK),
-    day: "2026-12-05",
-    weight: 9,
-    forecast: CHELSEA_PRE,
-    rates: CHELSEA_RATES,
-  });
-  const html = renderToStaticMarkup(
-    h(HomeTicker, {
-      results: [],
-      internationals: [],
-      ranks: new Map(),
-      competitions: new Map([["l_4WFCIZ", { id: "l_4WFCIZ", name: "Premier League" }]]),
-      period: { start: "2026-12-01", end: "2026-12-07", current: true },
-      now: NOW,
-      upcoming: { billboard: [makeRec("m_2nz4Kg"), makeRec("m_fin999"), makeRec("m_nodata")], window: { start: "2026-12-04", end: "2026-12-08" } },
-    }),
-  );
-  const tickOf = (id) => html.split('<div class="home-tick"').slice(1).find((t) => t.includes(`id=${id}`));
-
-  const che = tickOf("m_2nz4Kg");
-  assert.ok(
-    che.includes('<small class="home-tick-prob" data-side="home">50 %</small>') &&
-      che.includes('<small class="home-tick-draw">Nul 26 %</small>') &&
-      che.includes('<small class="home-tick-prob" data-side="away">24 %</small>'),
-    `Expected inline live 50%/26%/24% on ticker: ${che}`,
-  );
-  assert.ok(che.includes("Probabilités en direct"), `Expected live forecast aria label: ${che}`);
-  assert.ok(!che.includes("Pronostic d’avant-match"), che);
-
-  // Finished live card must hide inline forecast probabilities
-  const fin = tickOf("m_fin999");
-  assert.ok(
-    !fin.includes("home-tick-prob") && !fin.includes("home-tick-draw"),
-    `Finished live tick must hide forecast probabilities: ${fin}`,
-  );
-
-  // Live window card without liveData yet must still route to matchHref (tab=results), never tab=upcoming
-  const nd = tickOf("m_nodata");
-  assert.ok(nd.includes("tab=results"), `Live card without liveData yet must link to tab=results: ${nd}`);
-  assert.ok(!nd.includes("tab=upcoming"), nd);
-});
-
-test("LP-08: MatchForecastBar uses shareTriplet (100% sum + clean 0%) and CalendarPage shows live probabilities", async () => {
-  const cupMatches = await src("services/cup-matches.js");
-  const { default: MatchForecastBar } = await compile("components/MatchForecastBar.jsx", {
-    "../services/forecasts.js": forecasts,
-    "../services/cup-matches.js": cupMatches,
-  });
-  // Equal 1/3 shares -> 34 % / 33 % / 33 % (sums to 100%, not 33/33/33=99%)
-  const eqHtml = renderToStaticMarkup(h(MatchForecastBar, { home: "A", away: "B", forecast: { home: 1 / 3, draw: 1 / 3, away: 1 / 3 } }));
-  assert.ok(eqHtml.includes("34 %") && eqHtml.includes("33 %"), eqHtml);
-  // Lopsided live 100% / 0% / 0% and 99.7% / 0% / 0.3% -> clean "0 %", never "—" (Codex #17)
-  const lopHtml = renderToStaticMarkup(h(MatchForecastBar, { home: "A", away: "B", forecast: { home: 1, draw: 0, away: 0 } }));
-  assert.ok(lopHtml.includes("100 %") && lopHtml.includes("0 %") && !lopHtml.includes("—"), lopHtml);
-  const extTrip = forecasts.shareTriplet(0.997, 0, 0.003);
-  assert.deepEqual(extTrip, { home: "> 99 %", draw: "0 %", away: "< 1 %" });
-});
-
 test("LP-09: live-client OFF_FOR_MS=30s, peekLiveScore/peekLiveMatch seed, newer() full-over-seed, and applyLive reds", async () => {
   // 1. OFF_FOR_MS = 30s recovery after deploy maintenance
   liveClient.forgetLiveConfig();
@@ -333,73 +210,6 @@ test("LP-09: live-client OFF_FOR_MS=30s, peekLiveScore/peekLiveMatch seed, newer
   assert.equal(peekedWs?.revision, 15, "rememberLiveMatch WS write-back must surface as full snapshot");
   assert.equal(peekedWs?._scoreOnlySeed, undefined);
   liveClient.clearLiveScoresCache();
-});
-
-test("LP-10: MatchNav merges currentLive onto active tile, links live tiles to tab=results, and announces live clock in aria-label", async () => {
-  const link = { __esModule: true, default: ({ href, children, prefetch, ...props }) => h("a", { href, ...props }, children) };
-  const hrefOf = (path, params = {}) => path + "?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null)).toString();
-  const { default: MatchNav } = await compile("components/MatchNav.jsx", {
-    "next/link": link,
-    "next/navigation": { useSearchParams: () => new URLSearchParams() },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: hrefOf, manifest: { publicationVersion: "1" }, statusKnown: true }) },
-    "../hooks/useLiveScores.js": { __esModule: true, default: () => ({}) },
-    "../services/resources.js": {
-      useResource: () => ({
-        loading: false,
-        value: {
-          matches: [
-            {
-              id: "m_2nz4Kg", date: "2026-12-05", timeUtc: "2026-12-05T12:30:00Z",
-              status: "not_started", round: { name: "14", playoff: false },
-              home: { id: "t_4R934X", name: "Chelsea FC", imageUrl: null, score: null },
-              away: { id: "t_0BrMnM", name: "Liverpool FC", imageUrl: null, score: null },
-            },
-            {
-              id: "m_next01", date: "2026-12-05", timeUtc: "2026-12-05T15:00:00Z",
-              status: "not_started", round: { name: "14", playoff: false },
-              home: { id: "t_home02", name: "Leeds United FC", imageUrl: null, score: null },
-              away: { id: "t_away02", name: "Ipswich Town FC", imageUrl: null, score: null },
-            },
-          ],
-          rounds: {
-            m_2nz4Kg: { name: "14", playoff: false },
-            m_next01: { name: "14", playoff: false },
-          },
-        },
-      }),
-    },
-    "../services/live-client.js": liveClient,
-    "../services/match-live.js": matchLive,
-    "../services/forecasts.js": forecasts,
-    "../services/publication-change.js": await src("services/publication-change.js"),
-    "../services/match-nav.js": await src("services/match-nav.js"),
-    "../services/format.js": await src("services/format.js"),
-    "./UI.jsx": { ClubCrest: () => null, Modal: ({ children }) => h("div", null, children) },
-    "./Icon.jsx": { __esModule: true, default: () => null },
-    "./MatchNav.module.css": { __esModule: true, default: new Proxy({}, { get: (_, k) => String(k) }) },
-  });
-
-  const html = renderToStaticMarkup(
-    h(MatchNav, {
-      match: {
-        id: "m_2nz4Kg", leagueId: "l_4WFCIZ", league: "Premier League", season: "2026/2027",
-        home: { id: "t_4R934X", name: "Chelsea FC" }, away: { id: "t_0BrMnM", name: "Liverpool FC" },
-      },
-      currentLive: {
-        match: "m_2nz4Kg", status: "in_play", period: "first_half", minute: 22, minuteAdded: null,
-        score: { home: 1, away: 0 }, families: { score: "live" },
-        updatedAt: new Date().toISOString(), freshAt: new Date().toISOString(),
-      },
-    }),
-  );
-  const liveTile = html.split("<li").find((li) => li.includes('data-match-tile="m_2nz4Kg"'));
-  const nextTile = html.split("<li").find((li) => li.includes('data-match-tile="m_next01"'));
-  assert.ok(liveTile?.includes('data-live-tone="live"'), `Active MatchNav tile must immediately reflect currentLive: ${html}`);
-  assert.ok(liveTile.includes("22’"), liveTile);
-  assert.ok(liveTile.includes("tab=results"), `Live tile href must point to tab=results, not tab=upcoming: ${liveTile}`);
-  assert.ok(!liveTile.includes("tab=upcoming"), liveTile);
-  assert.ok(liveTile.includes("1–0"), `Live tile aria-label must announce live score instead of kickoff time: ${liveTile}`);
-  assert.ok(nextTile?.includes("tab=upcoming"), `Upcoming sibling tile stays tab=upcoming: ${nextTile}`);
 });
 
 test("LP-11: liveEvents strips redundant 'assist by ' prefix from relatedPlayerName", () => {

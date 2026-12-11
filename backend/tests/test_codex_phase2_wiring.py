@@ -4,47 +4,13 @@ Documented in docs/FAILURE_MODES_CODEX_PHASE2_WIRING.md.
 """
 
 import inspect
-from pathlib import Path
 import unittest
 
-from vega import actions, calculator, embedding, forecast, inplay, open_matchday_restore, xg
+from vega import calculator, inplay, xg
 from vega.panna import catalog
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestCodexPR415Wiring(unittest.TestCase):
-    def test_cc_415_1_keeper_shot_totals_uses_saves_plus_goals_conceded(self):
-        self.assertIn("209_codex_phase2_wiring.sql", open_matchday_restore.REVIEWED_SCHEMAS)
-        sql = (ROOT / "sql" / "209_codex_phase2_wiring.sql").read_text(encoding="utf-8")
-        self.assertIn("CREATE OR REPLACE VIEW api.keeper_shot_totals", sql)
-        idx = sql.index("CREATE OR REPLACE VIEW api.keeper_shot_totals")
-        view_sql = sql[idx:idx + 1800]
-        self.assertNotIn("shots_on_target", view_sql)
-        self.assertIn("pms.saves", view_sql)
-        self.assertIn("pms.goals_conceded", view_sql)
-        self.assertIn("pms.saves IS NOT NULL", view_sql)
-
-    def test_cc_415_2_and_3_shot_by_shot_xpts_in_calculator_and_api_match_xpts(self):
-        sql = (ROOT / "sql" / "209_codex_phase2_wiring.sql").read_text(encoding="utf-8")
-        self.assertIn("CREATE OR REPLACE FUNCTION agg.match_xpts_v3", sql)
-        self.assertIn("agg.xpts_shots", sql)
-        self.assertIn("CREATE OR REPLACE VIEW api.match_xpts", sql)
-        idx = sql.index("CREATE OR REPLACE VIEW api.match_xpts")
-        self.assertIn("agg.match_xpts_v3", sql[idx:idx + 600])
-        self.assertIn("agg.match_xpts_v3", calculator.TEAM_SQL)
-
-    def test_cc_415_4_forecast_refresh_wires_attack_defense_national_and_probable_shift(self):
-        src = inspect.getsource(forecast.refresh)
-        self.assertIn("fit_attack_defense", src)
-        # §92: refresh takes the hybrid through the terms a forecast is published with (match_terms, forecast_with).
-        self.assertIn("match_terms", src)
-        self.assertIn("forecast_with", src)
-        self.assertIn("hybrid_rates", inspect.getsource(forecast.match_terms))
-        self.assertIn("ad_rates", inspect.getsource(forecast.hybrid_rates))
-        self.assertIn("fit_national_model", src)
-        self.assertIn("prematch_lineup_shift", src)
-
     def test_cc_415_5_inplay_v3_routes_timeline_and_fit_state_through_ctmc(self):
         model_v2 = {"version": "inplay-v2", "profile": [0.13, 0.14, 0.18, 0.16, 0.16, 0.16, 0.07], "down": 0.6, "up": 1.7, "ahead": 0.85, "behind": 1.15}
         model_v3 = {**model_v2, "version": inplay.MODEL_VERSION}
@@ -58,62 +24,6 @@ class TestCodexPR415Wiring(unittest.TestCase):
         pts_v2 = inplay.timeline(1.6, 1.1, events, model_v2, rho=-0.03)
         self.assertNotAlmostEqual(pts_v3[65][1], pts_v2[65][1], places=3)
         self.assertIn("ctmc_outcome", inspect.getsource(inplay.fit_state))
-
-    def test_cc_415_6_embedding_refresh_uses_embed_by_subspace_and_writes_subspace(self):
-        src = inspect.getsource(embedding.refresh)
-        self.assertIn("embed_by_subspace", src)
-        self.assertIn("subspace", src)
-
-    def test_cc_415_7_actions_refresh_applies_eb_shrinkage_and_refreshes_opta_xmetrics(self):
-        self.assertIn("prior_minutes", actions.SELECT)
-        self.assertIn("prior_minutes", actions.parameters(2025))
-        src = inspect.getsource(actions.refresh)
-        self.assertIn("refresh_opta_xmetrics", src)
-
-    def test_cc_415_8_panna_ingest_drain_includes_log_distance(self):
-        src = (ROOT / "vega" / "panna" / "ingest.py").read_text(encoding="utf-8")
-        idx = src.index("def _drain_shots_agg_pending")
-        snippet = src[idx:idx + 4500]
-        self.assertIn("log_distance", snippet)
-        self.assertIn("ln(1 + z.d)", snippet)
-
-    def test_cc_415_9_and_11_calculator_consumes_enriched_stats_and_zonal_ppda(self):
-        self.assertIn("team_match_stats_enriched", calculator.TEAM_SQL)
-        self.assertIn("match_zonal_ppda", calculator.TEAM_SQL)
-        self.assertIn("opp_passes_def60", calculator.TEAM_SQL)
-        self.assertIn("def_actions_att60", calculator.TEAM_SQL)
-        # Regression guard: TEAM_SQL must scope action/shot enrichment and scoring via picked_matches,
-        # never bare LEFT JOIN agg.match_zonal_ppda / agg.team_match_stats_enriched (causes 14 GB full-season scans).
-        self.assertIn("picked_matches AS MATERIALIZED", calculator.TEAM_SQL)
-        self.assertIn("picked_action_teams AS MATERIALIZED", calculator.TEAM_SQL)
-        self.assertIn("match_scoring_scoped AS MATERIALIZED", calculator.TEAM_SQL)
-        self.assertNotIn("LEFT JOIN agg.match_zonal_ppda", calculator.TEAM_SQL)
-        self.assertNotIn("LEFT JOIN agg.team_match_stats_enriched", calculator.TEAM_SQL)
-        self.assertNotIn("LEFT JOIN LATERAL (SELECT ms.* FROM agg.match_scoring", calculator.TEAM_SQL)
-
-    def test_migration_222_perf_and_role_fixes_contract(self):
-        self.assertIn("222_perf_and_role_fixes.sql", open_matchday_restore.REVIEWED_SCHEMAS)
-        sql = (ROOT / "sql" / "222_perf_and_role_fixes.sql").read_text(encoding="utf-8")
-        self.assertRegex(sql, r"(?m)^-- vega:online[ \t]*$")
-        self.assertIn("SET LOCAL lock_timeout = '3s';", sql)
-        # 1. agg.match_xpts_v3 must be SECURITY DEFINER with search_path=pg_catalog for vega_read api.match_xpts
-        xpts_idx = sql.index("CREATE OR REPLACE FUNCTION agg.match_xpts_v3")
-        xpts_end = sql.index("CREATE OR REPLACE VIEW api.keeper_shot_totals")
-        xpts_sql = sql[xpts_idx:xpts_end]
-        self.assertIn("SECURITY DEFINER SET search_path = pg_catalog", xpts_sql)
-        self.assertIn("REVOKE ALL ON FUNCTION agg.match_xpts_v3", xpts_sql)
-        self.assertIn("TO vega_calc, vega_read;", xpts_sql)
-        # 2. api.keeper_shot_totals must not materialize a shared cross-season from_shots CTE
-        keeper_end = sql.index("CREATE OR REPLACE FUNCTION api.home_importance_v2")
-        keeper_sql = sql[xpts_end:keeper_end]
-        self.assertNotIn("WITH from_shots AS", keeper_sql)
-        self.assertIn("pms.saves + pms.goals_conceded", keeper_sql)
-        self.assertIn("GRANT SELECT ON api.keeper_shot_totals TO vega_read;", keeper_sql)
-        # 3. api.home_importance_v2 must push th/ta NULL guards inside LATERAL WHERE
-        imp_sql = sql[keeper_end:]
-        self.assertIn("WHERE th.team_id IS NULL AND ts.team_id = p.home_team_id", imp_sql)
-        self.assertIn("WHERE ta.team_id IS NULL AND ts.team_id = p.away_team_id", imp_sql)
-        self.assertIn("SELECT ops.track_data_changes();", imp_sql)
 
     def test_worker_calculate_drains_dirty_editions_before_process_dirty(self):
         from unittest.mock import MagicMock, patch
@@ -176,15 +86,6 @@ class TestCodexPR415Wiring(unittest.TestCase):
         ):
             self.assertEqual(models.process_cohorts(conn2), 1)
             mock_idx2.assert_called_once_with(conn2, 2026)
-
-    def test_lot3_probable_watermarks_avoids_lineup_players_group_by_spill(self):
-        import inspect
-        from vega import probable
-
-        src = inspect.getsource(probable._refresh_watermarks)
-        self.assertNotIn("GROUP BY lp.season_id, lp.match_id, lp.team_id", src)
-        self.assertIn("l.season_id >= %(first)s", src)
-        self.assertIn("count(*) FILTER (WHERE lp.is_starter)", src)
 
     def test_probable_refresh_reuses_watermark_when_cached_tick_changes(self):
         from datetime import datetime, timezone

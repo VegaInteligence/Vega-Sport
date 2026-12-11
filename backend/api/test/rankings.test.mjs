@@ -569,3 +569,31 @@ test("51m. a nation's row of the world ranking says whether it is provisional", 
   assert.equal(powerRow("nations", { ...row, provisional: false }, null).provisional, false);
   assert.equal("provisional" in powerRow("clubs", { ...row, provisional: false }, 1500), false);
 });
+
+test("/api/rankings/level/history returns multi-season level rows ordered by season and validates params", { skip }, async () => {
+  const { response, body } = await get("/api/rankings/level/history?player=p_aaaab1");
+  assert.equal(response.status, 200);
+  assert.equal(body.id, "p_aaaab1");
+  assert.equal(body.seasons.length, 1);
+  assert.deepEqual(body.seasons[0], {
+    season: "2025/2026",
+    score: 79.7,
+    rank: 1,
+    positionRank: 1,
+    roleRank: 1,
+    position: "Avant-centre",
+    positionKey: "centre_forward",
+    team: "Olympique Été",
+    minutes: 260,
+    provisional: false,
+    provisionalReason: null,
+  });
+
+  const keeper = (await get("/api/rankings/level/history?player=p_aaaab3")).body;
+  assert.equal(keeper.seasons[0].provisional, true);
+  assert.equal(keeper.seasons[0].provisionalReason, "keeper_data");
+
+  assert.equal((await get("/api/rankings/level/history?player=p_aaaab2")).response.status, 404);
+  assert.equal((await get("/api/rankings/level/history?player=bad")).response.status, 400);
+  assert.equal((await get("/api/rankings/level/history")).response.status, 400);
+});

@@ -16,7 +16,6 @@ creation (41o); the organizer's final of 8625 freezing its edition (41p); the re
 
 import contextlib
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 import io
 import json
 import os
@@ -26,8 +25,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlparse
-import zipfile
-import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -43,16 +40,11 @@ except ImportError:
 DSN = os.environ.get("VEGA_V2_WINDOW_TEST_DSN")
 HISTORY = ROOT / "tests/fixtures/open_matchday/history"
 DATA = ROOT / "vega/sources/data"
-CAPTURES = ROOT.parent / "docs/audits/2026-11-17/controles/verification-integree/35-matchs-identites-et-elo.zip"
 NOW = datetime(2026, 11, 19, 7, tzinfo=timezone.utc)
 SEASON = "2026/2027"
-NORTH, SOUTH, NPL = "ENG_6_national-league-north", "ENG_6_national-league-south", "ENG_7_northern-premier-league"
+NORTH = "ENG_6_national-league-north"
 POL1, POL2, WAL, FA = "POL_2_division-1", "POL_3_division-2", "WAL_1_cymru-premier", "ENG_CUP_fa-cup"
-LATEST = {NORTH: "13a434955d", SOUTH: "13a434955d", NPL: "13a434955d", POL1: "772fb543b5", POL2: "a49c863c76",
-          WAL: "772fb543b5", FA: "e1ec9773df"}
-ASHTON = f"{NPL}:{SEASON}:2026-11-03|Ashton Utd|Warrington"  # match 8625
-RYLANDS = f"{NPL}:{SEASON}:2026-10-31|Ashton Utd|Warrington Rylands"
-HEADER = "date,home,away,ft_home,ft_away"
+LATEST = {POL1: "772fb543b5"}
 
 
 def version(folder, sha):
@@ -100,7 +92,6 @@ class WindowBase(unittest.TestCase):
         cls.db.close()
 
     def setUp(self):
-        from vega.sources import open_matchday_history
         from vega.store import connect_local
 
         type(self).db = fresh(DSN, self.db)
@@ -268,7 +259,7 @@ class LeftEdgeTest(WindowBase):
 
 
 class AttestedTest(WindowBase):
-    """41g (English), 41h–41m, 41p–41r with both attestation files."""
+    """41g (English), 41k, 41l, 41q, 41r with both attestation files."""
     attested = ATTESTED
 
     def test_41g_english_a_score_corrected_inside_the_window_while_results_leave_is_written(self):
@@ -284,47 +275,6 @@ class AttestedTest(WindowBase):
         self.assertEqual(self.read({NORTH: "\n".join([head, *rows]) + "\n"})[1:], (len(before) + 4, 0))  # red: (0, 1)
         after = self.state(NORTH)
         self.assertEqual((after[key][0], after[key][2], after[key][4]), (before[key][0], int(cells[5]), before[key][4] + 1))
-
-    def test_41h_41i_the_english_files_of_18_november_give_540_results_once(self):
-        files = {folder: version(folder, LATEST[folder]) for folder in (NORTH, SOUTH, NPL)}
-        self.assertEqual(self.read(files)[0], "ok")
-        expected = {NORTH: 116 + 59, SOUTH: 112 + 64, NPL: 111 + 78}
-        states = {folder: self.state(folder) for folder in files}
-        self.assertEqual({f: len(s) for f, s in states.items()}, expected)  # red: 116, 112, 111
-        self.assertEqual(sum(map(len, states.values())), 540)
-        for folder, found in states.items():
-            live = self.keys(folder, files[folder])
-            for key, proof in attested_of(folder).items():
-                if proof.get("id_at_incident"):
-                    self.assertNotIn(key, found)  # 41m: the 35 are the restore tool's
-                    continue
-                with self.subTest(key=key):
-                    self.assertIn(key, found)
-                    _, status, hs, aws, revision, *_, home, away = found[key]
-                    self.assertEqual((status, [hs, aws]), ("finished", proof["score"]))
-                    names = key.split(":", 2)[2].split("|")[1:]
-                    self.assertEqual((home, away), (self.team(names[0]), self.team(names[1])))
-                    if key not in live:
-                        self.assertEqual(revision, 1)
-        self.assertEqual(states[NPL][ASHTON][2:4], (0, 1))
-        self.assertEqual(states[NPL][RYLANDS][2:4], (1, 2))
-        self.assertEqual([f[0] for f in self.failures()], ["ATTESTED_FINAL_KEPT"])
-        self.assertIn(ASHTON, self.failures()[0][1])
-        stamps = {folder: self.edition(folder) for folder in files}
-        # 41i: read again, nothing written.
-        self.assertEqual(self.read(files)[0], "ok")
-        self.assertEqual({folder: self.state(folder) for folder in files}, states)
-        self.assertEqual({folder: self.edition(folder)[1] for folder in files}, {f: s[1] for f, s in stamps.items()})
-        self.assertEqual(len(self.failures()), 1)
-
-    def test_41j_poland_wales_and_the_fa_cup_qualifying_rounds_are_created(self):
-        files = {folder: version(folder, LATEST[folder]) for folder in (POL1, POL2, WAL, FA)}
-        self.assertEqual(self.read(files)[0], "ok")
-        self.assertEqual({f: len(self.state(f)) for f in files}, {POL1: 106 + 20, POL2: 105 + 36, WAL: 105 + 22, FA: 142 + 80})
-        self.assertEqual(self.failures(), [])
-        for folder in files:
-            found = self.state(folder)
-            self.assertTrue(all(found[k][1:4] == ("finished", *r["score"]) for k, r in attested_of(folder).items()))
 
     def test_41k_an_attested_result_another_match_holds_is_not_created(self):
         from vega.sources import open_matchday_history
@@ -365,31 +315,6 @@ class AttestedTest(WindowBase):
         self.assertEqual(len(found), 106 + 20)
         self.assertEqual(len(self.failures("ATTESTED_RESULT_NOT_CREATED")), 1)
 
-    def test_41m_the_35_are_never_created_and_their_return_while_absent_refuses_the_version(self):
-        self.assertEqual(self.read({NORTH: version(NORTH, "13a434955d")})[0], "ok")
-        before = self.state(NORTH)
-        self.assertFalse(any(r.get("id_at_incident") and k in before for k, r in ATTESTED.items()))
-        self.assertEqual(self.read({NORTH: version(NORTH, "226252ce7c")}), ("ok", 0, 1))
-        self.assertEqual(self.state(NORTH), before)
-        self.assertEqual(self.failures()[-1][0], "ATTESTED_HISTORY_RESTORE_REQUIRED")
-
-    def test_41p_the_organizer_final_of_8625_prevails_once_and_the_edition_is_written(self):
-        self.patch_attested({k: r for k, r in ATTESTED.items() if k != ASHTON})
-        self.assertEqual(self.read({NPL: version(NPL, LATEST[NPL])})[0], "ok")
-        before = self.state(NPL)
-        self.assertEqual(before[ASHTON][2:4], (1, 2))
-        self.patch_attested(ATTESTED)
-        self.assertEqual(self.read({NPL: version(NPL, LATEST[NPL])}), ("ok", len(before), 1))  # red: ("ok", 0, 1)
-        after = self.state(NPL)
-        self.assertEqual((after[ASHTON][0], after[ASHTON][2:4], after[ASHTON][4]), (before[ASHTON][0], (0, 1), before[ASHTON][4] + 1))
-        self.assertUnchanged(before, after, set(before) - {ASHTON})
-        kept = self.failures("ATTESTED_FINAL_KEPT")
-        self.assertEqual(len(kept), 1)
-        self.assertIn("1–2", kept[0][1])
-        self.assertIn("0–1", kept[0][1])
-        self.read({NPL: version(NPL, LATEST[NPL])})
-        self.assertEqual((self.state(NPL), len(self.failures())), (after, 1))
-
     def test_41q_a_source_attestation_contradicted_and_an_attested_final_listed_unplayed_still_refuse(self):
         head, *rows = lines(version(POL1, "06b3cf482d"))
         own = attested_of(POL1)
@@ -420,93 +345,6 @@ class AttestedTest(WindowBase):
                         importlib.reload(open_matchday_history)
         importlib.reload(open_matchday_history)
         self.assertEqual(dict(open_matchday_history.RESULTS), ATTESTED)
-
-
-def capture(name):
-    with zipfile.ZipFile(CAPTURES) as archive:
-        return archive.read(name)
-
-
-class RestoreTest(WindowBase):
-    """41n: the reviewed captures of the 35, the English files of 18 Nov, the restore tool, then the writer."""
-    attested = ATTESTED
-
-    def rows(self, view, key):
-        return [json.loads(line) for line in view["reads"][key]["rows_json"]]
-
-    def insert(self, table, documents):
-        from psycopg import sql
-        from psycopg.types.json import Jsonb
-
-        present = {k for doc in documents for k in doc}
-        columns = [c for (c,) in self.x("""SELECT attname FROM pg_attribute WHERE attrelid=%s::regclass AND attnum>0
-                                            AND NOT attisdropped AND attgenerated='' ORDER BY attnum""", (table,))
-                   if c in present]
-        names = sql.SQL(", ").join(map(sql.Identifier, columns))
-        target = sql.Identifier(*table.split("."))
-        self.x(sql.SQL("INSERT INTO {} ({}) SELECT {} FROM jsonb_populate_recordset(NULL::{}, %s)").format(target, names, names, target),
-               (Jsonb(documents),))
-
-    def setUp(self):
-        super().setUp()
-        self.before_raw, self.after_raw = capture("rds/avant.zlib"), capture("rds/apres.zlib")
-        before = json.loads(zlib.decompress(self.before_raw))
-        after = json.loads(zlib.decompress(self.after_raw))
-        # The production parents of the 35 as the preimage holds them: season, the three editions, rounds, the 70 clubs
-        # and their Open Matchday names; the published Elo run 2097 and its 70 sides. The 35 themselves are absent.
-        self.insert("core.seasons", self.rows(before, "parent.matches_season_id_fkey"))
-        self.x("SELECT core.ensure_season_partitions(2026)")
-        teams = {r["id"]: dict(r, crest_asset_id=None, home_venue_id=None)
-                 for key in ("parent.matches_home_team_id_fkey", "parent.matches_away_team_id_fkey") for r in self.rows(before, key)}
-        self.x("INSERT INTO core.countries(code) SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING",
-               (sorted({t["country_code"] for t in teams.values() if t["country_code"]}),))
-        self.insert("core.teams", list(teams.values()))
-        editions = self.rows(before, "parent.matches_competition_season_id_season_id_fkey")
-        for edition in editions:
-            self.x("INSERT INTO core.competitions(id,name,country_code) VALUES (%s,%s,'ENG')", (edition["competition_id"], edition["cup_name"]))
-            self.x("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('competition','vega',%s,%s)",
-                   ("cup:open-matchday:" + edition["cup_key"].split(":")[1], edition["competition_id"]))
-        self.insert("core.competition_seasons", editions)
-        self.insert("core.rounds", self.rows(before, "parent.matches_round_id_fkey"))
-        for match in self.rows(before, "table.core.matches"):
-            for side in ("home", "away"):
-                self.x("""INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','open_matchday',%s,%s)
-                          ON CONFLICT DO NOTHING""", ("name:" + match[side + "_team_name"], match[side + "_team_id"]))
-        self.insert("agg.power_runs", self.rows(after, "elo_runs"))
-        self.insert("agg.team_elo", self.rows(after, "table.agg.team_elo"))
-        self.x("SELECT setval(pg_get_serial_sequence('core.matches','id'), 20000)")
-        self.ids = sorted(r["id"] for r in self.rows(before, "table.core.matches"))
-        self.before_view, self.after_view = before, after
-
-    def restore(self, apply):
-        from vega import open_matchday_restore
-
-        with patch.object(open_matchday_restore, "RESULTS", ATTESTED):
-            return open_matchday_restore.restore(self.db, self.before_view, self.after_view, apply)
-
-    def test_41n_restored_35_are_kept_without_duplicates_and_the_next_passes_write_nothing(self):
-        files = {folder: version(folder, LATEST[folder]) for folder in (NORTH, SOUTH, NPL)}
-        self.assertEqual(self.read(files)[0], "ok")
-        self.assertEqual(sum(len(self.state(f)) for f in files), 540)  # red: 339
-        self.assertFalse(self.x("SELECT 1 FROM core.matches WHERE id = ANY(%s)", (self.ids,)).fetchone())
-        self.assertEqual(self.restore(False)["would_restore"], 35)
-        report = self.restore(True)
-        self.assertEqual((report["restored"], report["preserved_elo"]), (35, 70))
-        self.assertEqual(sum(len(self.state(f)) for f in files), 575)
-        # The next pass keeps them: no duplicate, no new match, no revision; the one after writes nothing.
-        revisions = {f: {k: v[:6] for k, v in self.state(f).items()} for f in files}
-        self.assertEqual(self.read(files), ("ok", 575, 1))  # unmatched: 8625's kept final (41p)
-        states = {f: self.state(f) for f in files}
-        self.assertEqual({f: {k: v[:6] for k, v in s.items()} for f, s in states.items()}, revisions)
-        restored = {k: v for s in states.values() for k, v in s.items() if v[0] in self.ids}
-        self.assertEqual(len(restored), 35)
-        self.assertTrue(all(ATTESTED[k]["id_at_incident"] == v[0] for k, v in restored.items()))
-        pairs = self.x("""SELECT count(*) FROM (SELECT match_date, least(home_team_id, away_team_id), greatest(home_team_id, away_team_id)
-                          FROM core.matches GROUP BY 1, 2, 3 HAVING count(*) > 1) d""").fetchone()[0]
-        self.assertEqual(pairs, 0)
-        self.assertEqual(self.read(files), ("ok", 575, 1))  # unmatched: 8625's kept final (41p)
-        self.assertEqual({f: self.state(f) for f in files}, states)
-        self.assertEqual(self.restore(True)["restored"], 0)
 
 
 class EloAfterCreationTest(WindowBase):

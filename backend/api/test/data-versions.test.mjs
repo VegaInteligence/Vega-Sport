@@ -32,8 +32,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import pg from "pg";
 import { context, heldTag, skip } from "./context.mjs";
 import { createHandler } from "../src/handler.mjs";
@@ -236,7 +237,8 @@ test("GH137A-i, z: another migration recorded: unknown until it is tracked, then
   }
 });
 
-test("GH137A-i: another release, another check; a tag of another release is answered by its content", { skip }, () => {
+test("GH137A-i: another release, another check; a tag of another release is answered by its content", { skip }, async () => {
+  const execFileAsync = promisify(execFile);
   const script = `
     const { createReader } = await import(${JSON.stringify(new URL("../src/db.mjs", import.meta.url).href)});
     const { createHandler } = await import(${JSON.stringify(new URL("../src/handler.mjs", import.meta.url).href)});
@@ -245,30 +247,32 @@ test("GH137A-i: another release, another check; a tag of another release is answ
     const r = await handle(new Request("https://api.test/api/competitions", { headers: process.env.HELD ? { "if-none-match": process.env.HELD } : {} }));
     console.log(JSON.stringify({ status: r.status, etag: r.headers.get("etag"), timing: r.headers.get("server-timing") }));
     await reader.end();`;
-  const run = (release, held = "") => {
+  const run = async (release, held = "") => {
     const env = { ...process.env, VEGA_RELEASE: release, HELD: held };
     if (release === null) delete env.VEGA_RELEASE;
-    const out = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
       encoding: "utf8", cwd: fileURLToPath(new URL("..", import.meta.url)), env,
     });
-    assert.equal(out.status, 0, out.stderr);
-    return JSON.parse(out.stdout.trim().split("\n").at(-1));
+    return JSON.parse(stdout.trim().split("\n").at(-1));
   };
-  const a = run("releases/v2-api/" + "a".repeat(64) + ".zip"), a2 = run("releases/v2-api/" + "a".repeat(64) + ".zip");
-  const b = run("releases/v2-api/" + "b".repeat(64) + ".zip");
-  assert.equal(a.etag, a2.etag, "the same release, the same tag");
-  assert.notEqual(a.etag, b.etag, "another release, another check");
-  assert.equal(V2.exec(a.etag)[3], V2.exec(b.etag)[3], "the same content");
-  const crossed = run("releases/v2-api/" + "b".repeat(64) + ".zip", a.etag);
-  assert.deepEqual([crossed.status, crossed.etag], [200, b.etag], "another release's tag: a 200 with the current tag, once");
+  const [a, local] = await Promise.all([
+    run("releases/v2-api/" + "a".repeat(64) + ".zip"),
+    process.env.VEGA_RELEASE ? run(null) : fresh().ask("/api/competitions"),
+  ]);
+  const [crossed, same, local2] = await Promise.all([
+    run("releases/v2-api/" + "b".repeat(64) + ".zip", a.etag),
+    run("releases/v2-api/" + "a".repeat(64) + ".zip", a.etag),
+    run(null, local.etag),
+  ]);
+  assert.notEqual(a.etag, crossed.etag, "another release, another check");
+  assert.equal(V2.exec(a.etag)[3], V2.exec(crossed.etag)[3], "the same content");
+  assert.equal(crossed.status, 200, "another release's tag: a 200 with the current tag, once");
   assert.match(crossed.timing, /desc="([2-9]|\d{2,}) quer/, "built: never a 304 by a check across releases");
   // GH137A-t: a fresh process of the same release answers the tag of another in one statement.
-  const same = run("releases/v2-api/" + "a".repeat(64) + ".zip", a.etag);
-  assert.deepEqual([same.status, same.etag], [304, a.etag]);
+  assert.deepEqual([same.status, same.etag], [304, a.etag], "the same release, the same tag");
   assert.match(same.timing, /desc="1 query"/, "one statement: the version");
   // No release named (a local run, the end-to-end suites that start one process per request): the code itself is the
   // release, so every process of this tree agrees, and none of them takes a named release's tag for its own.
-  const local = run(null), local2 = run(null, local.etag);
   assert.deepEqual([local2.status, local2.etag], [304, local.etag], "two processes of one tree, no release named: one tag");
   assert.match(local2.timing, /desc="1 query"/);
   assert.notEqual(local.etag, a.etag);
@@ -332,29 +336,32 @@ test("GH137A-n: every base table PostgreSQL reads for a route is in its declared
      WHERE g.tgname IN ('vega_change_insert','vega_change_update','vega_change_delete','vega_change_truncate') AND NOT g.tgisinternal AND NOT c.relispartition
      GROUP BY 1 HAVING count(DISTINCT g.tgname) = 4`)).rows.map((r) => r.t));
   for (const set of sources.values()) for (const table of set) assert.ok(triggers.has(table), `${table}: the four triggers`);
-  for (const path of [...ANSWERS, ...ERRORS.map(([p]) => p)]) {
-    const client = new pg.Client({ connectionString: DSN });
-    await client.connect();
-    try {
+  const client = new pg.Client({ connectionString: DSN });
+  await client.connect();
+  try {
+    for (const path of [...ANSWERS, ...ERRORS.map(([p]) => p)]) {
       await client.query("BEGIN READ ONLY");
-      await client.query("SET LOCAL ROLE vega_read");
-      await client.query("SET LOCAL search_path = api");
-      const read = async (sql, values = []) => (await client.query(sql, values)).rows;
-      const { ask, served } = fresh(read);
-      await ask(path);
-      await client.query("RESET ROLE");
-      const seen = (await client.query(
-        `SELECT DISTINCT n.nspname||'.'||c.relname AS t FROM pg_stat_xact_user_tables s
-         JOIN pg_class c ON c.oid = coalesce(pg_partition_root(s.relid), s.relid) JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE s.seq_scan + coalesce(s.idx_scan, 0) > 0`)).rows.map((r) => r.t);
-      if (!served.length) continue; // a 400 before any read
-      const declared = new Set(served.flatMap((s) => s.reads).flatMap((relation) => [...(sources.get(relation) || [])]));
-      const outside = seen.filter((t) => !declared.has(t) && !t.startsWith("ops.data_") && t !== "ops.schema_migrations");
-      assert.deepEqual(outside, [], `${path}: read outside its declared closure`);
-    } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      await client.end();
+      try {
+        await client.query("SET LOCAL ROLE vega_read");
+        await client.query("SET LOCAL search_path = api");
+        const read = async (sql, values = []) => (await client.query(sql, values)).rows;
+        const { ask, served } = fresh(read);
+        await ask(path);
+        await client.query("RESET ROLE");
+        const seen = (await client.query(
+          `SELECT DISTINCT n.nspname||'.'||c.relname AS t FROM pg_stat_xact_user_tables s
+           JOIN pg_class c ON c.oid = coalesce(pg_partition_root(s.relid), s.relid) JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE s.seq_scan + coalesce(s.idx_scan, 0) > 0`)).rows.map((r) => r.t);
+        if (!served.length) continue; // a 400 before any read
+        const declared = new Set(served.flatMap((s) => s.reads).flatMap((relation) => [...(sources.get(relation) || [])]));
+        const outside = seen.filter((t) => !declared.has(t) && !t.startsWith("ops.data_") && t !== "ops.schema_migrations");
+        assert.deepEqual(outside, [], `${path}: read outside its declared closure`);
+      } finally {
+        await client.query("ROLLBACK").catch(() => {});
+      }
     }
+  } finally {
+    await client.end();
   }
 });
 
