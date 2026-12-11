@@ -336,32 +336,29 @@ test("GH137A-n: every base table PostgreSQL reads for a route is in its declared
      WHERE g.tgname IN ('vega_change_insert','vega_change_update','vega_change_delete','vega_change_truncate') AND NOT g.tgisinternal AND NOT c.relispartition
      GROUP BY 1 HAVING count(DISTINCT g.tgname) = 4`)).rows.map((r) => r.t));
   for (const set of sources.values()) for (const table of set) assert.ok(triggers.has(table), `${table}: the four triggers`);
-  const client = new pg.Client({ connectionString: DSN });
-  await client.connect();
-  try {
-    for (const path of [...ANSWERS, ...ERRORS.map(([p]) => p)]) {
+  for (const path of [...ANSWERS, ...ERRORS.map(([p]) => p)]) {
+    const client = new pg.Client({ connectionString: DSN });
+    await client.connect();
+    try {
       await client.query("BEGIN READ ONLY");
-      try {
-        await client.query("SET LOCAL ROLE vega_read");
-        await client.query("SET LOCAL search_path = api");
-        const read = async (sql, values = []) => (await client.query(sql, values)).rows;
-        const { ask, served } = fresh(read);
-        await ask(path);
-        await client.query("RESET ROLE");
-        const seen = (await client.query(
-          `SELECT DISTINCT n.nspname||'.'||c.relname AS t FROM pg_stat_xact_user_tables s
-           JOIN pg_class c ON c.oid = coalesce(pg_partition_root(s.relid), s.relid) JOIN pg_namespace n ON n.oid = c.relnamespace
-           WHERE s.seq_scan + coalesce(s.idx_scan, 0) > 0`)).rows.map((r) => r.t);
-        if (!served.length) continue; // a 400 before any read
-        const declared = new Set(served.flatMap((s) => s.reads).flatMap((relation) => [...(sources.get(relation) || [])]));
-        const outside = seen.filter((t) => !declared.has(t) && !t.startsWith("ops.data_") && t !== "ops.schema_migrations");
-        assert.deepEqual(outside, [], `${path}: read outside its declared closure`);
-      } finally {
-        await client.query("ROLLBACK").catch(() => {});
-      }
+      await client.query("SET LOCAL ROLE vega_read");
+      await client.query("SET LOCAL search_path = api");
+      const read = async (sql, values = []) => (await client.query(sql, values)).rows;
+      const { ask, served } = fresh(read);
+      await ask(path);
+      await client.query("RESET ROLE");
+      const seen = (await client.query(
+        `SELECT DISTINCT n.nspname||'.'||c.relname AS t FROM pg_stat_xact_user_tables s
+         JOIN pg_class c ON c.oid = coalesce(pg_partition_root(s.relid), s.relid) JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE s.seq_scan + coalesce(s.idx_scan, 0) > 0`)).rows.map((r) => r.t);
+      if (!served.length) continue; // a 400 before any read
+      const declared = new Set(served.flatMap((s) => s.reads).flatMap((relation) => [...(sources.get(relation) || [])]));
+      const outside = seen.filter((t) => !declared.has(t) && !t.startsWith("ops.data_") && t !== "ops.schema_migrations");
+      assert.deepEqual(outside, [], `${path}: read outside its declared closure`);
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      await client.end();
     }
-  } finally {
-    await client.end();
   }
 });
 
