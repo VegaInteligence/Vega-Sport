@@ -1321,8 +1321,9 @@ class IdentityCliAndDeHardcodeE2ETest(unittest.TestCase):
         from psycopg.conninfo import make_conninfo
         from vega.panna.__main__ import main as panna_main
         from vega.panna.ownership import repair_false_dob_merges
+        from vega.store import Store
 
-        sid = 2025
+        sid = Store(self.db).season("2025/2026")
         comp_id = self.db.execute(
             "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('Intl Cup', 'FRA', 'cup', 1) RETURNING id"
         ).fetchone()[0]
