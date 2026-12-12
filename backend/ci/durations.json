@@ -211,6 +211,7 @@
 "test_ml_observations": 1.0,
 "test_ml_prospective_ledger": 2.0,
 "test_ml_shadow_registry": 1.0,
+"test_ml_tacticrl_v31": 1.5,
 "test_models": 33.9,
 "test_nation_match_copies": 0.8,
 "test_normalize": 1.0,

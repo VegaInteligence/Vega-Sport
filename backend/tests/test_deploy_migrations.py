@@ -181,7 +181,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Phase 1 / PR 6: immutable prospective forecast ledger and separately permissioned outcome/benchmark tables (offline FKs).
          "234_ml_shadow_forecast_ledger.sql",
          # Phase 2 / PRs 11-16: Vega-LEM v5.1 isolated ml_shadow sidecar tables (offline FKs).
-         "235_ml_shadow_lem_v51.sql"]
+         "235_ml_shadow_lem_v51.sql",
+         # Phase 3 / PRs 20-21: Vega-TacticRL v3.1 isolated ml_shadow decision reports & repertoire tables (offline FKs).
+         "236_ml_shadow_tacticrl_v31.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

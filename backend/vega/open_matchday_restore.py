@@ -54,7 +54,8 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "ml_shadow.forecast_opportunities", "ml_shadow.match_outcomes",
                       "ml_shadow.forecast_benchmark_odds", "ml_shadow.forecast_benchmark_predictions",
                       "ml_shadow.shot_predictions", "ml_shadow.goalkeeper_match_evidence",
-                      "ml_shadow.representation_snapshots", "ml_shadow.live_probability_checkpoints"}
+                      "ml_shadow.representation_snapshots", "ml_shadow.live_probability_checkpoints",
+                      "ml_shadow.decision_reports"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -234,6 +235,10 @@ REFS = {
 # similarity_neighbors, live_probability_checkpoints); the four tables carrying match_id or (entity_type, entity_id)
 # are registered in ADDED_DEPENDENCIES and guarded by archive_removed_* triggers; none holds rows for the 35 restored
 # Open Matchday matches; no column of core.matches or agg.power_runs.
+# 236 (Phase 3 / PRs 20-21) adds Vega-TacticRL v3.1 isolated ml_shadow serving & caching tables (decision_reports,
+# decision_dimensions, repertoire_profiles); ml_shadow.decision_reports carries match_id, is registered in
+# ADDED_DEPENDENCIES, and is guarded by archive_removed_match_id; none holds rows for the 35 restored Open Matchday
+# matches; no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -272,7 +277,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "225_vega_models_v11_schema.sql",
                     "226_club_elo_runs.sql", "231_match_forecast_terms.sql", "232_ml_shadow_registry.sql",
                     "233_ml_shadow_observations.sql", "234_ml_shadow_forecast_ledger.sql",
-                    "235_ml_shadow_lem_v51.sql")
+                    "235_ml_shadow_lem_v51.sql", "236_ml_shadow_tacticrl_v31.sql")
 
 
 class Refusal(RuntimeError):
