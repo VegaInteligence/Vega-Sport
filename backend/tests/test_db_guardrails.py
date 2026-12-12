@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import urlparse
@@ -211,7 +212,48 @@ const sql = `
         self.assertEqual(db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", comment_only), [])
         self.assertIn("A1", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", "const q = `SELECT EXISTS(SELECT 1 FROM api.match_shots s WHERE s.match_id=w.id)`;")})
         self.assertIn("A2", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", "const q = `SELECT id FROM core.matches WHERE season_id=$1`;")})
+        self.assertIn("A2", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/demo.mjs", "const q = `SELECT id FROM ml_shadow.forecast_issues WHERE opportunity_id=$1`;")})
         self.assertIn("A3", {v.rule for v in db_guardrails.check_api_route_source("backend/api/src/routes/home.mjs", "async function homeVersion(r) { return 1; }")})
+
+    def test_09_ml_shadow_guardrails_m5_w2_a2_and_worker_auto_discovery(self):
+        # M5 protects ml_shadow from vega_read and protects odds/evaluation tables from vega_ml_inference/writer.
+        for label, bad_sql in (
+            ("vega_read_ml_table", "-- vega:online\nSET LOCAL lock_timeout='3s';\nGRANT SELECT ON ml_shadow.model_releases TO vega_read;\n"),
+            ("vega_read_ml_schema", "-- vega:online\nSET LOCAL lock_timeout='3s';\nGRANT USAGE ON SCHEMA ml_shadow TO vega_read;\n"),
+            ("inference_odds", "-- vega:online\nSET LOCAL lock_timeout='3s';\nGRANT SELECT ON core.match_odds TO vega_ml_inference;\n"),
+            ("inference_eval", "-- vega:online\nSET LOCAL lock_timeout='3s';\nGRANT SELECT ON ml_shadow.forecast_benchmark_odds TO vega_ml_inference;\n"),
+            ("inference_bulk_core", "-- vega:online\nSET LOCAL lock_timeout='3s';\nGRANT SELECT ON ALL TABLES IN SCHEMA core TO vega_ml_inference;\n"),
+            ("inference_bulk_ml", "-- vega:online\nSET LOCAL lock_timeout='3s';\nGRANT SELECT ON ALL TABLES IN SCHEMA ml_shadow TO vega_ml_inference;\n"),
+        ):
+            with self.subTest(m5=label):
+                self.assertIn("M5", {v.rule for v in db_guardrails.check_migration_text(f"backend/sql/240_{label}.sql", bad_sql)})
+
+        # W2 catches unguarded ml_shadow ON CONFLICT DO UPDATE SET, but permits append-only ON CONFLICT DO NOTHING.
+        bad_ml_w2 = 'SQL = "INSERT INTO ml_shadow.demo(id, val) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val"'
+        self.assertIn("W2", {v.rule for v in db_guardrails.check_calc_sql_text("backend/vega/ml_demo.py", bad_ml_w2)})
+        good_ml_append = 'SQL = "INSERT INTO ml_shadow.demo(id, val) VALUES (1, 2) ON CONFLICT (id) DO NOTHING"'
+        self.assertEqual(db_guardrails.check_calc_sql_text("backend/vega/ml_demo.py", good_ml_append), [])
+
+        # Worker auto-discovery scans newly created modules under backend/vega/ without manual registration.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            ml_file = tmp_root / "backend/vega/ml_brand_new.py"
+            ml_file.parent.mkdir(parents=True, exist_ok=True)
+            ml_file.write_text(
+                'Q1 = "SELECT * FROM core.shots WHERE match_id = 1"\n'
+                'Q2 = "INSERT INTO ml_shadow.demo(id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"\n'
+                'Q3 = "SELECT * FROM agg.team_match_stats_enriched"\n',
+                encoding="utf-8",
+            )
+            found_rules = {v.rule for v in db_guardrails.check_worker_files(tmp_root)}
+            self.assertEqual(found_rules, {"W1", "W2", "W3"})
+
+        # Legacy allowlist stays frozen: never exempts W1, calculator, preview_insights, or any ml_/shadow module.
+        for path, rules in db_guardrails.LEGACY_WORKER_SQL_ALLOWLIST.items():
+            self.assertNotIn("W1", rules, f"W1 must never be allowlisted ({path})")
+            self.assertFalse(Path(path).name.startswith("ml_"), f"ml_* modules must never be allowlisted ({path})")
+            self.assertNotIn("shadow", path, f"shadow modules must never be allowlisted ({path})")
+            self.assertNotIn(path, ("backend/vega/calculator.py", "backend/vega/preview_insights.py"))
 
 
 @unittest.skipUnless(DSN and psycopg, "requires disposable local agg DB and psycopg")
@@ -281,13 +323,13 @@ class LiveSchemaGuardrailsTest(unittest.TestCase):
                JOIN pg_rewrite rw ON rw.ev_class = c.oid
                JOIN pg_depend d ON d.objid = rw.oid AND d.refclassid = 'pg_proc'::regclass
                JOIN pg_proc p ON p.oid = d.refobjid AND p.prokind = 'f'
-               JOIN pg_namespace pn ON pn.oid = p.pronamespace AND pn.nspname IN ('api', 'agg', 'core', 'ops')
+               JOIN pg_namespace pn ON pn.oid = p.pronamespace AND pn.nspname IN ('api', 'agg', 'core', 'ops', 'ml_shadow')
                ORDER BY 1"""
         ).fetchall()
 
         missing_exec = []
         unsafe_invoker = []
-        table_read_re = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE|DELETE\s+FROM)\s+(?:core|agg|ops)\.[a-z_][a-z0-9_]*\b", re.I)
+        table_read_re = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE|DELETE\s+FROM)\s+(?:core|agg|ops|ml_shadow)\.[a-z_][a-z0-9_]*\b", re.I)
         for fn, provolatile, prosecdef, can_exec, def_sql in view_funcs:
             if not can_exec:
                 missing_exec.append(fn)
@@ -348,6 +390,39 @@ class LiveSchemaGuardrailsTest(unittest.TestCase):
                ORDER BY 1"""
         ).fetchall()
         self.assertEqual([r[0] for r in rows], [], f"Partitioned core.* tables missing leading (season_id, match_id) index: {rows}")
+
+    def test_4_ml_shadow_role_isolation_and_zero_odds(self):
+        # vega_read has zero access to ml_shadow schema or any relation inside it.
+        self.assertFalse(
+            self.db.execute("SELECT has_schema_privilege('vega_read', 'ml_shadow', 'USAGE')").fetchone()[0]
+        )
+        leaked_read = self.db.execute(
+            """SELECT c.relname
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'ml_shadow'
+                 AND c.relkind IN ('r', 'p', 'v', 'm')
+                 AND has_table_privilege('vega_read', c.oid, 'SELECT')
+               ORDER BY 1"""
+        ).fetchall()
+        self.assertEqual(leaked_read, [], f"vega_read must not read ml_shadow relations: {leaked_read}")
+
+        # vega_ml_inference and vega_ml_writer have zero access to bookmaker odds or evaluation tables.
+        forbidden = (
+            "core.match_odds",
+            "core.footballdata_matches",
+            "ml_shadow.match_outcomes",
+            "ml_shadow.forecast_benchmark_odds",
+            "ml_shadow.forecast_benchmark_predictions",
+            "ml_shadow.forecast_evaluations",
+        )
+        for role in ("vega_ml_inference", "vega_ml_writer"):
+            for tbl in forbidden:
+                if self.db.execute("SELECT to_regclass(%s) IS NOT NULL", (tbl,)).fetchone()[0]:
+                    self.assertFalse(
+                        self.db.execute("SELECT has_table_privilege(%s, %s, 'SELECT')", (role, tbl)).fetchone()[0],
+                        f"{role} must not have SELECT on {tbl}",
+                    )
 
 
 if __name__ == "__main__":

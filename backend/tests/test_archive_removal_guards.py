@@ -218,7 +218,7 @@ class GuardTest(unittest.TestCase):
         unprotected = self.x("""
             SELECT DISTINCT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-            WHERE n.nspname IN ('core', 'agg', 'ops') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+            WHERE n.nspname IN ('core', 'agg', 'ops', 'ml_shadow') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
               AND ((a.attname = 'match_id' OR a.attname LIKE '%%\\_match\\_id' ESCAPE '\\') AND a.atttypid IN ('integer'::regtype, 'bigint'::regtype)
                     AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.confrelid = 'core.matches'::regclass
                                       AND a.attnum = ANY(k.conkey))

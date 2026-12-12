@@ -379,7 +379,7 @@ def dependencies(conn):
         SELECT n.nspname||'.'||c.relname,a.attname,t.typname
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
           JOIN pg_type t ON t.oid=a.atttypid
-        WHERE n.nspname IN ('core','agg','ops') AND c.relkind IN ('r','p') AND NOT c.relispartition
+        WHERE n.nspname IN ('core','agg','ops','ml_shadow') AND c.relkind IN ('r','p') AND NOT c.relispartition
           AND a.attnum>0 AND NOT a.attisdropped
     """).fetchall()
     queries = {}
