@@ -35,6 +35,7 @@ import {
 } from "../publication.mjs";
 import { assembleMatch, matchRecordColumns } from "../match-record.mjs";
 import { FORECAST_COLUMN, fixture } from "./matches.mjs";
+import { playerScoreJoinSql } from "./rankings.mjs";
 import { appearanceRecord } from "./performance.mjs";
 
 const ACTOR = { player: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/, club: /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/ };
@@ -206,8 +207,7 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
           ? `
       (SELECT coalesce(jsonb_object_agg(sp.player_public_id, round(coalesce(lv.score, pp.score)::numeric, 1)), '{}'::jsonb)
        FROM (SELECT DISTINCT a.player_id AS player_key, a.player_key AS player_public_id FROM actor_appearances a) sp
-       LEFT JOIN api.player_levels_keys lv ON lv.season_id=${season} AND lv.player_key=sp.player_key
-       LEFT JOIN api.power_players_keys pp ON pp.season_id=${season} AND pp.player_key=sp.player_key
+       ${playerScoreJoinSql(season, "sp.player_key")}
        WHERE coalesce(lv.score, pp.score) IS NOT NULL) player_scores,`
           : ""
       }

@@ -95,13 +95,20 @@ class StakesTest(unittest.TestCase):
         levels = power.league_model(matches, {"A": 1, "B": 1, "C": 2, "D": 2}, weights={2: 1.3225})[0]
         self.assertEqual({round(v) for v in levels.values()}, {1500})
 
-    def test_a_player_s_match_counts_for_its_stakes(self):
-        role, minutes, c, team, shares, level = power.staked("winger", 90, 2.0, "T", {"finishing": 1.5, "creation": 0.5}, -0.4, 1.3)
-        self.assertEqual((role, minutes, team), ("winger", 90, "T"))
-        self.assertAlmostEqual(c, 2.6)
-        self.assertAlmostEqual(sum(shares.values()), c)  # the blocks still add up to the contribution
-        self.assertAlmostEqual(level, -0.52)  # "pénalités comprises": what counts against him counts more too
-        self.assertIsNone(power.staked("winger", 90, 2.0, "T", {}, None, 1.3)[5])
+    def test_roles_and_lineups_read_weighted_contributions_not_the_grade(self):
+        from vega.level import season_players
+
+        # The same two matches enter the grade unchanged and the lineup totals at their stakes.
+        rows = [(1, 7, 2, "winger", 90, 2.0, None, 1.3),
+                (2, 7, 10, "centre_forward", 90, -0.5, None, 1.0),
+                (3, 7, 2, "winger", 60, None, None, 1.0)]
+        players, threshold = season_players(rows, linked={10}, top={10}, women=set(), clubs={10})
+        r = players[7]
+        self.assertEqual((r["minutes"], r["matches"], threshold), (180, 2, 90))
+        self.assertEqual((r["role"], r["team"]), ("centre_forward", 10))  # ties by role and textual team id
+        self.assertEqual(r["roles"], {"winger": [1, 90, 2.6], "centre_forward": [1, 90, -0.5]})
+        self.assertAlmostEqual(r["own"], 2.1)
+        self.assertTrue(r["linked"] and r["top_division"] and r["eligible"] and r["club"])
 
     def test_the_level_is_measured_among_clubs_or_among_national_teams(self):
         rows = [{"own_elo": 1900, "minutes_played": 90, "national": False}, {"own_elo": 1500, "minutes_played": 270, "national": False},
@@ -493,156 +500,30 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(scores, {"finishing": 2.0, "creation": -0.5})
         self.assertAlmostEqual(c, (0.45 * 2.0 + 0.20 * -0.5) / 0.65)
 
-    def test_block_shares_add_up_to_the_contribution(self):
-        scores = {"finishing": 1.2, "creation": -0.4, "defence": 0.5}  # progression and retention not measured
-        shares = power.block_shares("centre_forward", scores)
-        weights = {"finishing": 0.45, "creation": 0.20, "defence": 0.10}
-        expected_c = sum(w * scores[b] for b, w in weights.items()) / sum(weights.values())
-        self.assertAlmostEqual(sum(shares.values()), expected_c, places=12)
-        self.assertAlmostEqual(shares["finishing"], 0.45 * 1.2 / 0.75, places=12)
+    def test_eligibility_precedes_filtering_to_the_club_universe(self):
+        from vega.level import season_players
 
-    def test_season_details_by_block_and_role(self):
-        detailed = {
-            1: [("winger", 90, 1.0, 9, {"creation": 0.7, "finishing": 0.3}), ("centre_forward", 60, -0.5, 9, {"finishing": -0.5})],
-            2: [("winger", 90, 0.2, 8, {"creation": 0.2})],
-        }
-        scored = {1: {"role": "winger", "eligible": True}, 2: {"role": "winger", "eligible": True}}
-        blocks, roles = power.season_details(detailed, scored)
-        self.assertAlmostEqual(blocks[1]["totals"]["finishing"], -0.2)
-        self.assertEqual(blocks[1]["percentiles"]["creation"], 75.0)
-        self.assertEqual(blocks[2]["percentiles"]["finishing"], 75.0)  # 0 against -0.2
-        self.assertEqual(set(blocks[1]["percentiles"]), set(power.blocks_of("winger")))
-        self.assertEqual(roles[1]["centre_forward"], {"matches": 1, "minutes": 60, "total": -0.5, "rate": 90 * -0.5 / (60 + 450)})
-        self.assertEqual(roles[1]["winger"]["minutes"], 90)
-
-    def test_award_race_numbers_ties_in_ranking_order(self):
-        # By the year's own index; equal indices by total, then minutes.
-        scored = {
-            1: {"eligible": True, "rank": 1, "total": 5.0, "minutes": 1000, "team": 9, "index": 2.0, "index_season": 2.4},
-            2: {"eligible": True, "rank": 2, "total": 4.0, "minutes": 1000, "team": 9, "index": 1.6, "index_season": 1.5},
-            3: {"eligible": True, "rank": 2, "total": 4.0, "minutes": 1200, "team": 8, "index": 1.6, "index_season": 1.5},
-            4: {"eligible": False, "rank": None, "total": 9.0, "minutes": 300, "team": 8, "index": 3.0, "index_season": 3.0},
-        }
-        self.assertEqual(power.award_race(scored), [(1, 1, 9, power.score_of(2.4)), (2, 3, 8, power.score_of(1.5)), (3, 2, 9, power.score_of(1.5))])
-        self.assertEqual(len(power.award_race({i: dict(scored[1], rank=i) for i in range(1, 50)})), 30)
-
-    def test_season_score_regularises_and_ranks_within_the_role(self):
-        contributions = {
-            1: [("winger", 900, 3.0, 10, None), ("winger", 900, 1.0, 10, None)],
-            2: [("winger", 1800, 2.0, 11, None)],
-            3: [("winger", 200, 9.0, 11, None)],  # not eligible: under 900 minutes
-            4: [("centre_back", 1000, -1.0, 12, None)],
-        }
-        out, settings = power.season_scores(contributions)
-        self.assertEqual(settings, {"eligibility": 900.0, "level_weight": 0.0, "level_weights": {"men": 0.0}})  # no club strength known: no level
-        self.assertAlmostEqual(out[1]["rate"], 90 * 4.0 / (1800 + 450))
-        self.assertFalse(out[3]["eligible"])
-        self.assertNotIn("total_percentile", out[3])  # percentiles stay among the eligible
-        self.assertEqual((out[1]["total_percentile"], out[2]["total_percentile"]), (75.0, 25.0))
-        # Two players of a role stand one standard deviation either side of its mean on both measures.
-        self.assertAlmostEqual(out[1]["index"], 1.0)
-        self.assertAlmostEqual(out[2]["index"], -1.0)
-        self.assertAlmostEqual(out[1]["score"], 100 / (1 + 10 ** (-1 / 4)))
-        self.assertEqual((out[4]["index"], out[4]["score"]), (0.0, 50.0))  # alone in his role
-        # Under the bar: from the role's floor (its 10th percentile, here the lower of two) to his own
-        # index, in proportion to his minutes. 200 of 900: two ninths of the way.
-        own = 0.75 * (9.0 - 3.0) / 1.0 + 0.25 * (90 * 9.0 / 650 - 0.12) / 0.04
-        self.assertAlmostEqual(out[3]["index"], -1.0 + 200 / 900 * (own + 1.0))
-        self.assertAlmostEqual(out[3]["score"], power.score_of(out[3]["index"]))
-        # Everyone is ranked; an extreme short run (nine times the regulars' output in a ninth of their minutes) can lead.
-        self.assertEqual([out[p]["rank"] for p in (3, 1, 4, 2)], [1, 2, 3, 4])
-        self.assertEqual([out[p]["role_rank"] for p in (3, 1, 2, 4)], [1, 2, 3, 1])
-        # A short run like the regulars' stays below them: half their rate over 100 minutes.
-        modest = power.season_scores({**contributions, 3: [("winger", 100, 0.1, 11, None)]})[0]
-        self.assertLess(modest[3]["index"], modest[2]["index"])
-
-    def test_a_young_year_asks_for_half_the_most_used_player_s_minutes(self):
+        rows = [(1, 1, 1, "winger", 600, 1., None, 1.),
+                (2, 2, 2, "winger", 300, 1., None, 1.),
+                (3, 3, 3, "winger", 299, 2., None, 1.),
+                (4, 4, 4, "winger", 100, None, None, 1.)]
+        args = dict(linked={2, 3}, top={2, 3}, women={2}, clubs={2, 3})
+        out, threshold = season_players(rows, **args)
+        self.assertEqual(threshold, 300)
+        self.assertEqual(list(out), [1, 2, 3])
+        self.assertEqual([x["eligible"] for x in out.values()], [True, True, False])
+        self.assertFalse(out[1]["club"] or out[1]["linked"])
+        self.assertEqual(out[2]["universe"], "women")
+        self.assertFalse(out[2]["linked"] or out[2]["top_division"])
+        self.assertTrue(out[3]["linked"] and out[3]["top_division"])
+        self.assertEqual(season_players([], **args), ({}, 0))
         self.assertEqual(power.eligibility_minutes([3000, 1200]), 900)
         self.assertEqual(power.eligibility_minutes([1000, 300]), 500)
-        self.assertEqual(power.eligibility_minutes([]), 0)
-        contributions = {1: [("winger", 600, 1.0, 10, None)], 2: [("winger", 320, 2.0, 11, None)], 3: [("winger", 200, 3.0, 11, None)]}
-        out, settings = power.season_scores(contributions)
-        self.assertEqual(settings["eligibility"], 300)
-        self.assertEqual([out[p]["eligible"] for p in (1, 2, 3)], [True, True, False])
 
-    def test_the_club_level_takes_its_share_of_the_spread(self):
-        # (role, rate of what the player does, rate of his club's level): the first centred by role.
-        players = [("winger", 0.2, 0.5), ("winger", -0.2, -0.5), ("centre_back", 1.1, 0.25), ("centre_back", 0.9, -0.25)]
-        own = (2 * 0.2**2 / 4 + 2 * 0.1**2 / 4) ** 0.5
-        level = ((2 * 0.5**2 + 2 * 0.25**2) / 4) ** 0.5
-        self.assertAlmostEqual(power.level_weight(players), own / level)
-        self.assertAlmostEqual(power.level_weight(players, share=0.8), 2 * own / level)
-        self.assertEqual(power.level_weight(players[:1]), 0.0)
-        self.assertEqual(power.level_weight([("winger", 0.2, 0.0), ("winger", -0.2, 0.0)]), 0.0)
-        # In a season: the same output in a stronger club ranks higher, and the total keeps its two parts.
-        contributions = {
-            1: [("winger", 1800, 2.0, 10, 4.0)], 2: [("winger", 1800, 2.0, 11, -4.0)],
-            3: [("winger", 1800, 3.0, 12, 0.0)], 4: [("winger", 1800, 1.0, 13, 0.0)],
-        }
-        out, settings = power.season_scores(contributions)
-        kappa = settings["level_weight"]
-        self.assertGreater(kappa, 0)
-        self.assertAlmostEqual(out[1]["total"], 2.0 + kappa * 4.0)
-        self.assertAlmostEqual(out[1]["own"] + kappa * out[1]["level"], out[1]["total"])
-        self.assertLess(out[1]["rank"], out[2]["rank"])
-
-    def test_a_provisional_league_s_player_is_ranked_and_out_of_the_award_race(self):
-        contributions = {
-            1: [("winger", 1800, 2.0, 10, None)], 2: [("winger", 1800, 1.0, 10, None)], 3: [("winger", 1800, 0.0, 10, None)],
-            4: [("winger", 1800, 9.0, 20, None)],  # the best output, in a league nothing ties to the others
-            5: [("winger", 1800, 3.0, 30, None)],  # on the scale, in a second division
-        }
-        out, _ = power.season_scores(contributions, linked={10, 30}, top={10})
-        # Ranked, marked provisional (linked false); the references stay those of measured leagues.
-        self.assertTrue(out[4]["eligible"] and not out[4]["linked"] and out[4]["score"] > out[5]["score"])
-        self.assertEqual([out[p]["rank"] for p in (4, 5, 1, 2, 3)], [1, 2, 3, 4, 5])
-        # A player of a team the base knows in no league (a national team, a club seen in European
-        # cups only) is ranked among the men all the same, provisionally (not linked), not in_league.
-        alone = power.season_scores(contributions, linked={10, 30}, top={10}, clubs={10, 20})[0]
-        self.assertEqual([alone[p]["rank"] for p in (4, 5, 1, 2, 3)], [1, 2, 3, 4, 5])
-        self.assertEqual([alone[p]["club"] for p in (4, 5)], [True, False])
-        self.assertEqual([out[p]["top_division"] for p in (1, 4, 5)], [True, False, False])
-        # The award race: the ranked players of a top division, numbered in their order.
-        self.assertEqual([(no, player) for no, player, _, _ in power.award_race(out)], [(1, 1), (2, 2), (3, 3)])
-
-    def test_last_season_is_a_prior_that_fades_with_the_minutes(self):
-        contributions = {p: [("winger", 1800, 1.0 + 0.1 * p, 10, None)] for p in range(1, 9)}
-        contributions[9] = [("winger", 180, 0.4, 10, None)]  # two matches so far
-        base, _ = power.season_scores(contributions)
-        previous = {9: (2.0, "winger", 10), 1: (-3.0, "winger", 10)}
-        out, _ = power.season_scores(contributions, previous=previous)
-        # The year's own index is kept; the index shown leans on last season while he has hardly played.
-        self.assertEqual(out[9]["index_season"], base[9]["index"])
-        m, w0 = 180, power.PRIOR_MINUTES
-        w = w0 / (m + w0) * (1 - m / power.PRIOR_FADE)
-        self.assertAlmostEqual(out[9]["index"], w * power.PRIOR_RHO * 2.0 + (1 - w) * base[9]["index"])
-        self.assertGreater(out[9]["index"], base[9]["index"])
-        self.assertAlmostEqual(out[9]["score"], power.score_of(out[9]["index"]))
-        # From PRIOR_FADE minutes on, the prior is gone.
-        self.assertEqual(out[1]["index"], base[1]["index"])
-        # A change of club or role halves its weight.
-        moved, _ = power.season_scores(contributions, previous={9: (2.0, "winger", 99)})
-        wh = (w0 / 2) / (m + w0 / 2) * (1 - m / power.PRIOR_FADE)
-        self.assertAlmostEqual(moved[9]["index"], wh * power.PRIOR_RHO * 2.0 + (1 - wh) * base[9]["index"])
-        # The award race reads the year's own index.
-        self.assertEqual(power.award_race(out), power.award_race(base))
-
-    def test_the_women_have_a_ranking_of_their_own_and_a_lone_role_is_placed(self):
-        contributions = {
-            1: [("winger", 1800, 2.0, 10, None)], 2: [("winger", 1800, 1.0, 10, None)],
-            3: [("winger", 1800, 3.0, 50, None)], 4: [("winger", 1800, 0.5, 50, None)],
-            5: [("goalkeeper", 300, 0.4, 50, None)],  # the only keeper of the women, under the bar
-        }
-        out, settings = power.season_scores(contributions, linked={10}, top={10}, women={50})
-        # Each universe is numbered from 1, and so is each role within it.
-        self.assertEqual([(out[p]["universe"], out[p]["rank"]) for p in (1, 2)], [("men", 1), ("men", 2)])
-        self.assertEqual(sorted(out[p]["rank"] for p in (3, 4, 5)), [1, 2, 3])
-        self.assertEqual(out[3]["rank"], 1)
-        self.assertEqual([out[p]["role_rank"] for p in (1, 3, 5)], [1, 1, 1])
-        # A role without an eligible player of its universe is placed against the universe's eligible
-        # players: between their floor and his own index, as any player under the bar.
-        self.assertIsNotNone(out[5]["index"])
-        self.assertIn("women", settings["level_weights"])
+    def test_projection_uses_one_ranking_and_preserves_role_cohorts(self):
+        players = {p: {"universe": "women" if p == 4 else "men", "role": "winger"} for p in range(1, 5)}
+        levels = {1: {"rank": 3, "position_rank": 1}, 3: {"rank": 1, "position_rank": 1}, 4: {"rank": 1}}
+        self.assertEqual(power.role_ranks(players, levels), {3: 1, 1: 2, 4: 1})
 
     def test_a_match_grade_reads_the_match_alone_against_its_role(self):
         # Reference year: wingers' full matches spread around 0 in two competitions, one wider; keepers' around 0.
@@ -803,7 +684,7 @@ class NationEloTest(unittest.TestCase):
         self.assertAlmostEqual(power.stakes("l_1XLtP0", None, "final", "final"), 1.495)
         self.assertEqual(power.stakes(None, "nations-results:internationals:2024/2025", None, "Friendly"), 1.0)
         self.assertEqual(power.stakes(None, "nations-results:internationals:2024/2025", None, "UEFA Nations League"), 1.0)
-        self.assertEqual(power.METHOD_VERSION, "power-ranking-v8")
+        self.assertEqual(power.ELO_METHOD_VERSION, "power-ranking-v8")
 
 
 if __name__ == "__main__":

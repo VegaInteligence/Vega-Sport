@@ -1,8 +1,8 @@
 """Players the ranking does not rank yet, already playing like its regulars (breakout-v3).
 
-Migrates from club-confounded `agg.player_power.rate` to Score Vega v10 `agg.player_level.own`
-(with explicit fallback to `agg.player_power.rate` only when no published level run exists),
-resolves unified birth dates `coalesce(core.players.birth_date, linked.birth_date)` across
+Uses Score Vega own within a season, falling back to the legacy rate only for seasons
+without Score Vega. The two scales must never mix, even for an underpopulated position.
+It resolves unified birth dates `coalesce(core.players.birth_date, linked.birth_date)` across
 Wikidata, Transfermarkt, and Opta, separates men's and women's cohorts by `universe`, and
 stores the normal-conjugate posterior exceedance probability `P(true_own >= threshold)`
 alongside the posterior mean and percentile.
@@ -32,33 +32,16 @@ def exceedance_probability(observed_own, minutes, threshold, *, noise_minutes=PO
 
 
 _SOURCE_CTE = """
-v10_roles AS (
-  SELECT universe, position AS role
-  FROM agg.player_level
-  WHERE season_id = %(season)s AND eligible AND linked AND own IS NOT NULL
-  GROUP BY universe, position
-  HAVING count(*) >= %(regulars)s
-),
 pool AS (
   SELECT lv.player_id, lv.position AS role, lv.team_id, lv.universe, lv.eligible, lv.linked,
     lv.minutes, lv.own::float8 AS rate
   FROM agg.player_level lv
-  JOIN v10_roles vr ON vr.universe = lv.universe AND vr.role = lv.position
-  WHERE lv.season_id = %(season)s AND lv.own IS NOT NULL
+  WHERE lv.season_id = %(season)s
   UNION ALL
-  SELECT p.player_id, p.role, p.team_id, coalesce(p.universe, 'men') AS universe, p.eligible, p.linked,
-    p.minutes, p.rate::float8 AS rate
+  SELECT p.player_id, p.role, p.team_id, coalesce(p.universe, 'men'), p.eligible, p.linked, p.minutes, p.rate::float8
   FROM agg.player_power p
   WHERE p.season_id = %(season)s AND p.rate IS NOT NULL
-    AND NOT EXISTS (
-      SELECT 1 FROM v10_roles vr
-      WHERE vr.universe = coalesce(p.universe, 'men') AND vr.role = p.role
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM agg.player_level lv2
-      JOIN v10_roles vr2 ON vr2.universe = lv2.universe AND vr2.role = lv2.position
-      WHERE lv2.season_id = %(season)s AND lv2.player_id = p.player_id AND lv2.own IS NOT NULL
-    )
+    AND NOT EXISTS (SELECT 1 FROM agg.player_level WHERE season_id = %(season)s)
 ),
 linked_dob AS (
   SELECT DISTINCT ON (i.entity_id) i.entity_id AS player_id, pp.birth_date
@@ -93,7 +76,12 @@ candidate AS (
   JOIN core.players pl ON pl.id = p.player_id
   LEFT JOIN linked_dob linked ON linked.player_id = p.player_id
   WHERE {_CANDIDATES} AND p.rate >= c.threshold
-    AND NOT EXISTS (SELECT 1 FROM agg.player_power e WHERE e.player_id = p.player_id AND e.season_id < %(season)s AND e.eligible)
+    AND NOT EXISTS (SELECT 1 FROM agg.player_level e
+                    WHERE e.player_id = p.player_id AND e.season_id < %(season)s AND e.eligible)
+    AND NOT EXISTS (SELECT 1 FROM agg.player_power e
+                    WHERE e.player_id = p.player_id AND e.season_id < %(season)s AND e.eligible
+                      AND NOT EXISTS (SELECT 1 FROM agg.player_level l
+                                      WHERE l.season_id = e.season_id AND l.player_id = e.player_id))
     AND coalesce(pl.birth_date, linked.birth_date) > make_date(%(season)s - %(age)s, 8, 1)),
 placed AS (
   SELECT c.*,

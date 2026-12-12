@@ -408,7 +408,7 @@ try {
     const liveRowText = await page.locator(`[data-fixture-id="${MATCH_ID}"] .calendar-mid`).textContent();
     assert.ok(liveRowText.includes("2 – 1") && liveRowText.includes("67’"), `Calendar live row expected '2 – 1' & '67’', got: ${liveRowText}`);
 
-    const liveFilterBtn = page.locator("[data-live-filter]");
+    const liveFilterBtn = page.getByRole("button", { name: "En direct (1)", exact: true });
     assert.ok(await liveFilterBtn.isVisible(), "En direct (1) filter pill must be visible");
     assert.ok((await liveFilterBtn.textContent()).includes("(1)"), `Filter pill expected (1), got: ${await liveFilterBtn.textContent()}`);
 
@@ -444,7 +444,15 @@ try {
       });
       throw err;
     }
-    await page.locator(`[data-match-tile="${SIBLING_ID}"]`).waitFor({ timeout: 12_000 });
+    // Mobile uses the round picker instead of the desktop carousel (GH #457).
+    const sibling = page.locator(`[data-match-tile="${SIBLING_ID}"]`);
+    await sibling.waitFor({ state: "attached", timeout: 12_000 });
+    if (label === "mobile") {
+      assert.equal(await sibling.isVisible(), false);
+      await page.locator("[data-match-picker]").waitFor();
+    } else {
+      await sibling.waitFor();
+    }
     await page.waitForFunction(
       (id) => (document.querySelector(`[data-match-tile="${id}"]`)?.textContent || "").includes("54’"),
       SIBLING_ID,
@@ -452,7 +460,7 @@ try {
     );
 
     // PL-75: MatchNav recovered after 409 and shows sibling live score/clock
-    const siblingTileText = await page.locator(`[data-match-tile="${SIBLING_ID}"]`).textContent();
+    const siblingTileText = await sibling.textContent();
     assert.ok(siblingTileText.includes("54’") && siblingTileText.includes("1"), `Sibling live tile expected 54’ & score, got: ${siblingTileText}`);
 
     // PL-76: Clean live tab bar hides Résumé, Statistiques, Analyses
@@ -523,6 +531,24 @@ try {
     if (label === "desktop") {
       await page.screenshot({ path: join(out, `${label}-match-lineups.png`), fullPage: true });
     }
+
+    // A stoppage-time equaliser on the published live model. Reload with a new
+    // revision so the readout cannot depend on the previously selected point.
+    const late = {
+      ...LIVE_DETAIL, revision: 7, minute: 90, minuteAdded: 3, score: { home: 2, away: 2 },
+      events: [...LIVE_DETAIL.events, { ...LIVE_DETAIL.events[1], seq: 5, revision: 7, minute: 90, minuteAdded: 2 }],
+    };
+    await context.route("**/live/matches/" + MATCH_ID + "*", (route) => reply(route, late));
+    await context.route("**/api/forecasts/live*", (route) => reply(route, { ...WIN_PROB, model: { version: "inplay-v3" } }));
+    await page.goto(`${base}/matchs/?id=${MATCH_ID}&competition=${LEAGUE_L1}&sourceSeason=2026%2F2027`, { waitUntil: "domcontentloaded" });
+    const readout = page.locator("[data-readout]");
+    await readout.getByText(/90\+3.*2–2/).waitFor();
+    const latePcts = await readout.locator("dd").allTextContents();
+    assert.equal(latePcts.length, 3);
+    assert.ok(latePcts.every(p => !p.includes("100")), JSON.stringify(latePcts));
+    await page.locator("figure").filter({ has: readout }).screenshot({
+      path: join(out, `${label}-added-time.png`),
+    });
 
     const matchOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.ok(matchOverflow <= 0, `Match detail horizontal overflow on ${label}: ${matchOverflow}px`);

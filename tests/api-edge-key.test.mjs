@@ -5,7 +5,8 @@
 // - no key configured (today) -> no header at all: the reads are as before;
 // - a malformed key (short, odd characters) -> no header: the web ACL would not match it,
 //   and a half-set secret must not be sent around;
-// - a key configured -> the home's initial reads and the report's reads send it;
+// - a key configured -> the home's initial reads and the report's reads send it, and so does the
+//   cards' question to the API about where an image's copy is (src/server/safe-card-image.js);
 // - the site's /api proxy, which forwards a visitor's request -> never sends it (it would
 //   lend the exemption to any visitor);
 // - the key reaching the browser -> it is read from VEGA_API_EDGE_KEY (no NEXT_PUBLIC_
@@ -132,5 +133,6 @@ test("the key stays on the server", async () => {
     "src/server/entity-bootstrap.js",
     "src/server/home-bootstrap.js",
     "src/server/report-data.js",
+    "src/server/safe-card-image.js",
   ]);
 });

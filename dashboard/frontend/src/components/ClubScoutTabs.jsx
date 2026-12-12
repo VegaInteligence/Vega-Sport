@@ -19,6 +19,7 @@ import { useClubRanking } from "../services/power-ranking.js";
 import {
   liveForecast,
   share,
+  shareTriplet,
   useMatchForecast,
 } from "../services/forecasts.js";
 import {
@@ -1019,13 +1020,14 @@ function UpcomingChances({
   const own = useMatchForecast(matchId, !carried)?.forecast;
   const forecast = matchForecast(carried ? supplied : own);
   if (!forecast) return null;
+  const pct = supplied?.isLive ? shareTriplet(forecast.home, forecast.draw, forecast.away, true) : null;
   const parts = [
-    ["V", td("club.upcoming.win"), home ? forecast.home : forecast.away],
-    ["N", td("club.upcoming.draw"), forecast.draw],
-    ["D", td("club.upcoming.loss"), home ? forecast.away : forecast.home],
+    ["V", td("club.upcoming.win"), home ? forecast.home : forecast.away, home ? pct?.home : pct?.away],
+    ["N", td("club.upcoming.draw"), forecast.draw, pct?.draw],
+    ["D", td("club.upcoming.loss"), home ? forecast.away : forecast.home, home ? pct?.away : pct?.home],
   ];
   const label = parts
-    .map(([, word, value]) => `${word} ${share(value)}`)
+    .map(([, word, value, text]) => `${word} ${text ?? share(value)}`)
     .join(", ");
   return (
     <span
@@ -1044,9 +1046,9 @@ function UpcomingChances({
         ))}
       </span>
       <span className={c.chancesShares}>
-        {parts.map(([key, , value]) => (
+        {parts.map(([key, , value, text]) => (
           <b key={key} data-result={key}>
-            {share(value)}
+            {text ?? share(value)}
           </b>
         ))}
       </span>

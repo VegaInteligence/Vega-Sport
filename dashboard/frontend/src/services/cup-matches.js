@@ -114,6 +114,24 @@ export function matchForecast(value) {
   return total > 0.98 && total < 1.02 ? { home: value.home, draw: value.draw, away: value.away } : null;
 }
 
+/** Largest remainder for 1X2 labels. The finite live model can give exactly 1,
+ * but only the final whistle warrants displaying a certain outcome. */
+export function forecastPercentages({ home, draw, away }, live = false) {
+  const total = home + draw + away;
+  const exact = [home, draw, away].map(v => (v / total) * 100);
+  const whole = exact.map(Math.floor);
+  let left = 100 - (whole[0] + whole[1] + whole[2]);
+  for (const i of [0, 1, 2].sort((a, b) => exact[b] - whole[b] - (exact[a] - whole[a]) || a - b)) {
+    if (left-- > 0) whole[i] += 1;
+  }
+  const label = i => {
+    if (live && exact[i] > 99) return "> 99";
+    if (live && exact[i] > 0 && exact[i] < 1) return "< 1";
+    return whole[i];
+  };
+  return { home: label(0), draw: label(1), away: label(2) };
+}
+
 /**
  * A row's own sides (the API's `sides`, VI-30): each side's team id and crest reference, under the names the bracket
  * reads (homeImage, awayImage). A side comes only from its row's foreign key, never from a name; a malformed one is

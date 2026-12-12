@@ -2,9 +2,7 @@
 docs/calculs/09-audit-2026-11/FAILURE_MODES.md §60, docs/calculs/10-score-vega-v9/04).
 
 The owner's weights: individual performance 60 %, collective performances and trophies 30 %,
-class and fair play 10 %. Stage 1 computes the race and stores it beside the v8 race
-(power.award_race, agg.player_award_ranking, /api/rankings/power?kind=players), which it never
-writes; the new race is served by its own reads (/api/rankings/award).
+class and fair play 10 %. This is the only published race (/api/rankings/award).
 
 - I, the individual part: the award year's v9.1 level alone (no year before), each match's block
   values times its stakes, the national teams' matches included (level.read(..., stakes=)).
@@ -2180,7 +2178,7 @@ def _store(conn, season, started, level_run, reference_season, people, rows, hon
 
 def people_of(individual_rows, level_rows, scored):
     """The race's men's players: those with an individual part and a level row of the year, at the
-    level's main position and club, with the v8 ranking's flags (minutes bar, measured league, top
+    level's main position and club, with the season's flags (minutes bar, measured league, top
     division). No row for a player without a level row (national-team matches alone) or of another
     universe (§60, 60ac)."""
     out = {}
@@ -2188,10 +2186,10 @@ def people_of(individual_rows, level_rows, scored):
         mine = level_rows.get(p)
         if mine is None or mine.get("universe", "men") != "men":
             continue
-        v8 = scored.get(p, {})
-        eligible, linked = bool(v8.get("eligible")), bool(v8.get("linked"))
+        flags = scored.get(p, {})
+        eligible, linked = bool(flags.get("eligible")), bool(flags.get("linked"))
         out[p] = {"individual": r["level"], "position": mine["position"], "team": mine.get("team"), "universe": "men", "reference": eligible and linked,
-                  "eligible": eligible, "linked": linked, "top_division": bool(v8.get("top_division")),
+                  "eligible": eligible, "linked": linked, "top_division": bool(flags.get("top_division")),
                   "measured": bool(r.get("measured", mine.get("measured", True)))}
     return out
 

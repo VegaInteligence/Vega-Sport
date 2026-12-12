@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  DEFAULT_FROM_EMAIL,
   MAX_BODY,
   RATE_MAX_PER_IP,
   RATE_WINDOW_MS,
@@ -47,8 +46,8 @@ test("parseRecipients and resolveFromEmail validate, trim, and deduplicate addre
     ["Alice@Example.com", "bob@example.com"],
   );
   assert.deepEqual(parseRecipients(""), []);
-  assert.equal(resolveFromEmail(""), DEFAULT_FROM_EMAIL);
-  assert.equal(resolveFromEmail("bad\r\nheader@example.com"), DEFAULT_FROM_EMAIL);
+  assert.equal(resolveFromEmail(""), null);
+  assert.equal(resolveFromEmail("bad\r\nheader@example.com"), null);
   assert.equal(
     resolveFromEmail("Vega Sport <feedback@example.com>"),
     "Vega Sport <feedback@example.com>",
@@ -153,6 +152,52 @@ test("POST /api/feedback validates payload, respects honeypot, and surfaces 503 
   assert.equal(missingKey.status, 503);
   assert.equal((await missingKey.json()).error.code, "FEEDBACK_UNAVAILABLE");
   assert.equal(calls.length, 0);
+});
+
+test("the public feedback form and the server require a usable sender and recipients", async () => {
+  const saved = { ...process.env };
+  try {
+    let calls = 0;
+    const fetch = async () => {
+      calls++;
+      return Response.json({ id: "email" });
+    };
+    for (const [i, override] of [
+      { RESEND_API_KEY: " " },
+      { FEEDBACK_TO_EMAILS: "no-address" },
+      { FEEDBACK_FROM_EMAIL: "" },
+      { FEEDBACK_FROM_EMAIL: "bad" },
+      { FEEDBACK_FROM_EMAIL: "Vega <onboarding@Resend.dev>" },
+      {},
+    ].entries()) {
+      __resetFeedbackRateLimitForTests();
+      const env = { ...VALID_ENV, ...override };
+      Object.assign(process.env, env);
+      const config = (await import(`../dashboard/frontend/next.config.mjs?feedback=${i}`)).default;
+      const enabled = Object.keys(override).length === 0;
+      assert.equal(config.env.NEXT_PUBLIC_VEGA_FEEDBACK, enabled ? "1" : "");
+      assert.doesNotMatch(JSON.stringify(config.env), /re_test_123456|owner1@|feedback@/);
+      const response = await handleFeedbackRequest(makeRequest({ message: "Wrong date" }), { env, fetch });
+      assert.equal(response.status, enabled ? 200 : 503);
+    }
+    assert.equal(calls, 1);
+  } finally {
+    for (const key of Object.keys(VALID_ENV)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+});
+
+test("feedback needs a Resend message ID before confirming submission", async () => {
+  __resetFeedbackRateLimitForTests();
+  for (const reply of [{}, { id: " " }, { id: null }]) {
+    const res = await handleFeedbackRequest(makeRequest({ message: "Missing goal" }), {
+      env: VALID_ENV, fetch: async () => Response.json(reply),
+    });
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).error.code, "FEEDBACK_SEND_FAILED");
+  }
 });
 
 test("POST /api/feedback sends one Resend email to both configured recipients and escapes HTML", async () => {

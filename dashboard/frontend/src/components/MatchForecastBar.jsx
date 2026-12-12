@@ -13,7 +13,7 @@ export default function MatchForecastBar({ home, away, forecast }) {
   const { t } = useI18n();
   const f = matchForecast(forecast);
   if (!f) return null;
-  const pct = shareTriplet(f.home, f.draw, f.away);
+  const pct = shareTriplet(f.home, f.draw, f.away, forecast.isLive);
   const parts = [
     [home, f.home, pct.home, "home"],
     [t("filters.result.draw"), f.draw, pct.draw, "draw"],

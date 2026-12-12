@@ -121,3 +121,14 @@ test("92k–92p on the base: a match's minute-by-minute read starts from the for
     await owner.end();
   }
 });
+
+test("the API carries live stoppage through the latest clock or goal, suspending after the model horizon", async () => {
+  const state = { version: "inplay-v3", status: "in_play", clock_minute: 90, home_score: 0, away_score: 0 };
+  const at90 = await live(state);
+  assert.ok(at90.points.at(-1).draw < 1);
+  const later = await live({ ...state, away_score: 1, events: [{ minute: 92, period: "second_half", kind: "goal", side: "away" }] });
+  assert.deepEqual(later.points[91].score, [0, 0]);
+  assert.deepEqual(later.points[92].score, [0, 1]);
+  assert.deepEqual((await live({ ...state, clock_minute: 98 })).points, []);
+  assert.deepEqual((await live({ ...state, home_score: 1 })).points, []);
+});
