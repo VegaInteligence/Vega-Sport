@@ -140,7 +140,7 @@ class VeikkausliigaPhases(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        cls.db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         cls.db.close()
 
     def test_43a_the_captured_answer_is_refused_and_the_stored_rows_stay(self):
@@ -283,7 +283,7 @@ class MigrationOverStoredRows(unittest.TestCase):
         if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_classements_test":
             raise RuntimeError("dedicated local test DB required")
         with connect_local(DSN) as db:
-            db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+            db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
             try:
                 for text in statements(upto="159"):
                     with db.transaction():
@@ -295,7 +295,7 @@ class MigrationOverStoredRows(unittest.TestCase):
                         db.execute(text)
                 self.assertEqual((version(db), version(db, PREVIOUS)), (before[0] + 1, before[1]))
             finally:
-                db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+                db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
 
 
 if __name__ == "__main__":

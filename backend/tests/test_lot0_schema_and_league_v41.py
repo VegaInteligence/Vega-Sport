@@ -396,7 +396,7 @@ class Lot0LivePgE2ETest(unittest.TestCase):
                     conn.execute("DELETE FROM core.competitions WHERE id = ANY(%s)", ([c_pl, c_ch, c_cup, c_wom],))
         finally:
             if own_fresh:
-                conn.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+                conn.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
             conn.close()
 
     def test_l0_8_e2e_a_season_barely_begun_is_read_on_the_league_s_clubs(self):
@@ -471,7 +471,7 @@ class Lot0LivePgE2ETest(unittest.TestCase):
                     conn.execute("DELETE FROM core.competitions WHERE id = %s", (league,))
         finally:
             if own_fresh:
-                conn.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+                conn.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
             conn.close()
 
 

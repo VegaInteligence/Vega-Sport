@@ -113,7 +113,7 @@ class WriterReplay(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        cls.db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         cls.db.close()
 
     def setUp(self):
@@ -924,12 +924,12 @@ class InjuryReadsMigrationTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        cls.db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         cls.db.close()
 
     def test_46g_160_clears_read_at_only_where_no_read_was_accepted(self):
         x = self.db.execute
-        x("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        x("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         files = sorted(p for p in (ROOT / "sql").glob("*.sql") if "vector_optional" not in p.name)
         for path in [p for p in files if p.name < "160_"]:
             with self.db.transaction():
