@@ -5,6 +5,7 @@ import {
   supportsCompactRead,
 } from "../services/compact-reads.js";
 import { actorReadKey, actorReadParams } from "../services/actor-reads.js";
+import { normalizePlayerLevel, playerLevelKey, playerRecordKey } from "../services/player-resources.js";
 import { matchResourceKey } from "../services/match-resources.js";
 import { finishedAppearances } from "../services/season-player.js";
 import { API_ORIGIN } from "../api-origin.js";
@@ -31,7 +32,7 @@ export function resolveEntityId(kind, value) {
   return re && re.test(raw) ? raw : null;
 }
 
-async function serverJson(path, { revalidate = 60, signal } = {}) {
+async function serverJson(path, { revalidate = 60, signal, onHeaders } = {}) {
   const response = await fetch(origin + path, {
     next: { revalidate },
     headers: { Accept: "application/json", ...edgeKeyHeaders() },
@@ -40,6 +41,7 @@ async function serverJson(path, { revalidate = 60, signal } = {}) {
   if (response.status === 404) return null;
   if (!response.ok)
     throw new Error(`Initial entity data unavailable (${response.status})`);
+  onHeaders?.(response.headers);
   return response.json();
 }
 
@@ -342,21 +344,27 @@ export async function prepareEntityBootstrap(
             signal: budget,
           }),
         );
+        // A cached HTTP response can predate the static page that uses it.
+        const resourceTimes = {};
+        const readPlayer = (key, path) => quiet(fetchJson(path, {
+          revalidate: 300,
+          signal: budget,
+          onHeaders(headers) {
+            const date = Date.parse(headers.get("date"));
+            const age = Number(headers.get("age") || 0);
+            if (Number.isFinite(date) && Number.isFinite(age) && age >= 0)
+              resourceTimes[key] = Math.min(date, now - age * 1000);
+          },
+        }));
+        const readLevel = (season) => readPlayer(
+          playerLevelKey(season, id),
+          `/api/rankings/level/player?${compactQuery({ season, player: id })}`,
+        );
         const extraPromises =
           kind === "player"
             ? [
-                quiet(
-                  fetchJson(`/api/players/${encodeURIComponent(id)}`, {
-                    revalidate: 300,
-                    signal: budget,
-                  }),
-                ),
-                quiet(
-                  fetchJson(
-                    `/api/rankings/level/player?${compactQuery({ season: optimisticSeason, player: id })}`,
-                    { revalidate: 300, signal: budget },
-                  ),
-                ),
+                readPlayer(playerRecordKey(id), `/api/players/${encodeURIComponent(id)}`),
+                readLevel(optimisticSeason),
               ]
             : [
                 quiet(
@@ -440,21 +448,20 @@ export async function prepareEntityBootstrap(
 
         if (kind === "player") {
           const [profile, optimisticPower] = extras;
-          const power =
-            season === optimisticSeason
-              ? optimisticPower
-              : await quiet(
-                  fetchJson(
-                    `/api/rankings/level/player?${compactQuery({ season, player: id })}`,
-                    { revalidate: 300, signal: budget },
-                  ),
-                );
+          const power = season === optimisticSeason ? optimisticPower : await readLevel(season);
+          const recordKey = playerRecordKey(id);
+          const levelKey = playerLevelKey(season, id);
+          if (profile?.data?.id === id && resourceTimes[recordKey] != null)
+            resources[recordKey] = profile.data;
+          if (power?.season === season && power?.player?.id === id && resourceTimes[levelKey] != null)
+            resources[levelKey] = normalizePlayerLevel(power.player);
           const seo = summarizePlayer(id, season, summarySource, profile, power, {
             partial: !complete,
           });
           if (!seo) return null;
           return {
             resources,
+            resourceTimes,
             state: { page: ENTITY_PAGE.player, season },
             now,
             createdAt: now,

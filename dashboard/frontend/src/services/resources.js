@@ -35,7 +35,7 @@ export function seedBootstrapResources(bootstrap) {
   const updatedAt = bootstrap.createdAt || Date.now();
   for (const [key, value] of Object.entries(bootstrap.resources)) {
     if (value === undefined) continue;
-    cache.seed(key, value, { updatedAt });
+    cache.seed(key, value, { updatedAt: bootstrap.resourceTimes?.[key] ?? updatedAt });
     if (key === "manifest") acceptMediaPayload("/api/dashboard/manifest", value);
   }
   const catKey = compactCatalogueSeedKey(bootstrap.compactCatalogueSeed);
@@ -94,6 +94,7 @@ export function useResource(key, loader, enabled = true) {
   }, [key, loader]);
   const store = useMemo(() => {
     const seededValue = resolveBootstrapResource(bootstrap, key);
+    const updatedAt = bootstrap?.resourceTimes?.[key] ?? bootstrap?.createdAt;
     const seeded =
       seededValue !== undefined
         ? {
@@ -112,7 +113,7 @@ export function useResource(key, loader, enabled = true) {
         // well as values; a seed must never hide a live refresh or publication.
         if (committed) return cache.peek(key) || unavailable;
         return seeded
-          ? cache.peekSince(key, bootstrap.createdAt) || seeded
+          ? cache.peekSince(key, updatedAt) || seeded
           : cache.peek(key) || unavailable;
       },
       // SSR/hydration must only see this request's bootstrap, never a value
@@ -121,7 +122,7 @@ export function useResource(key, loader, enabled = true) {
       subscribe(listener) {
         if (!enabled) return () => {};
         if (seeded) {
-          cache.seed(key, seeded.value, { updatedAt: bootstrap.createdAt });
+          cache.seed(key, seeded.value, { updatedAt });
           acceptMediaPayload(
             key === "manifest" ? "/api/dashboard/manifest" : "",
             seeded.value,

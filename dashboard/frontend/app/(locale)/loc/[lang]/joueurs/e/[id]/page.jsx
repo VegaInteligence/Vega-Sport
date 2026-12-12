@@ -1,5 +1,5 @@
 import "../../../../../../../src/research.css";
-import Page from "../../../../../../../src/views/PlayersPage.jsx";
+import Page from "../../../../../../../src/views/PlayerPage.jsx";
 import {
   buildStaticEntityMetadata,
   renderEntityRoute,
@@ -19,5 +19,5 @@ export async function generateMetadata({ params }) {
 
 export default async function PlayerEntityPage({ params }) {
   const { lang, id } = await params;
-  return renderEntityRoute("player", Page, { lang, id });
+  return renderEntityRoute("player", Page, { lang, id, isStatic: true });
 }

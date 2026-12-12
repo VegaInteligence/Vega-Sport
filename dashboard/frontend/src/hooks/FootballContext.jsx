@@ -142,6 +142,12 @@ const metricBasis = (value) =>
   value === "per90" || value === "total" ? value : "perMatch";
 const FILTER_QUERY_KEYS = ["q", "league", "minutes", "basis", "ranking", "leagues"];
 const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "smin", "from", "to", "stats"];
+// These dialogs follow the shared performance selection. One lazy entry in
+// the persistent provider avoids a separate copy of their code per route.
+export const PlayerDialog = React.lazy(() => import("../components/PlayerDetails.jsx"));
+export const Comparison = React.lazy(() =>
+  import("../components/PlayerDetails.jsx").then((mod) => ({ default: mod.Comparison })),
+);
 const Context = FootballContext;
 export const useFootball = () => useContext(Context);
 export const useFootballData = () => useContext(FootballDataContext) || useContext(Context);
@@ -268,8 +274,12 @@ export function FootballProvider({
       ...advancedQuery(next.advanced || EMPTY_ADVANCED),
     });
   }
-  const [selectedPerformances, setSelectedPerformances] = useState([]),
-    [player, setPlayer] = useState(null),
+  // The initial server-rendered page can have its own data provider. Keep
+  // performance selections in the persistent one so they follow links.
+  const parentUI = useContext(FootballUIContext);
+  const ownSelection = useState([]);
+  const [selectedPerformances, setSelectedPerformances] = parentUI?.performanceSelection ?? ownSelection;
+  const [player, setPlayer] = useState(null),
     [comparing, setComparing] = useState(false),
     [notice, setNotice] = useState("");
   const currentManifest = useResource(
@@ -389,10 +399,7 @@ export function FootballProvider({
     clubDetail
       ? clubDataTeam(initial, { playerOpen: Boolean(player), comparing })
       : null;
-  // A profile's code, and a club's own reads, leave with the page's read of the actor.
-  // The page is shown once that read has answered: the code was asked for then, and the
-  // club's reads once the profile had rendered (0.3 s, then 0.3 s more, on 11 November
-  // 2026).
+  // Start the club profile and its dossier with the club read.
   const actorGeneration = compactGeneration(manifest.value);
   // A versioned link (?v=) holds its publication: its reads are never recovered at
   // another one (compact-reads.js).
@@ -402,28 +409,20 @@ export function FootballProvider({
     [explicitGeneration],
   );
   useEffect(() => {
-    if (!actorId || !actorGeneration) return;
+    if (!clubDetail || !actorGeneration || !/^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId)) return;
     const quiet = (start) => start().catch(() => {});
-    if (/^\/joueurs\/?$/.test(pathname) && /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId))
-      quiet(() =>
-        import("../components/PlayerSeasonProfile.jsx").then((profile) =>
-          profile.preloadProfileParts?.(),
-        ),
-      );
-    if (clubDetail && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId)) {
-      quiet(() => import("../components/ClubScoutProfile.jsx"));
-      quiet(() =>
-        import("../services/club-scout.js").then((scout) =>
-          scout.startClubDossier(actorId, {
-            manifest: manifest.value,
-            season: chosen,
-          }),
-        ),
-      );
-    }
+    quiet(() => import("../components/ClubScoutProfile.jsx"));
+    quiet(() =>
+      import("../services/club-scout.js").then((scout) =>
+        scout.startClubDossier(actorId, {
+          manifest: manifest.value,
+          season: chosen,
+        }),
+      ),
+    );
     // `manifest.value` is what the generation names.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [actorId, actorGeneration, chosen, clubDetail, pathname]);
+  }, [actorId, actorGeneration, chosen, clubDetail]);
   // A profile can span competitions outside the directory's discovery focus.
   const dataFocus = clubDetail || playerDetail ? "all" : focus;
   const pagedMatches = pagedMatchList(
@@ -1189,12 +1188,16 @@ export function FootballProvider({
     });
   }
   function toggle(id) {
+    if (comparison.length >= 3 && !comparison.includes(id)) {
+      setNotice(translateActive("errors.compareMax3"));
+      return;
+    }
     setComparison((list) =>
       list.includes(id)
         ? list.filter((x) => x !== id)
         : list.length < 3
           ? [...list, id]
-          : (setNotice(translateActive("errors.compareMax3")), list),
+          : list,
     );
   }
   async function exportRows(mode = "total", selectedRows) {
@@ -1399,6 +1402,7 @@ export function FootballProvider({
       refreshManifest,
       refreshing: Boolean(refreshing),
       refreshError,
+      performanceSelection: [selectedPerformances, setSelectedPerformances],
       comparison,
       get comparisonRows() {
         return selectedPerformances.map(
@@ -1420,6 +1424,7 @@ export function FootballProvider({
       refreshing,
       refreshError,
       selectedPerformances,
+      setSelectedPerformances,
       appearanceIndex,
       player,
       comparing,
@@ -1499,42 +1504,25 @@ export function FootballProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [dataValue, filterValue, uiValue],
   );
-  if (passthroughWhileBootstrapping && !manifest.value && !manifest.error) {
-    return (
-      <FootballDataContext.Provider value={dataValue}>
-        <FootballFilterContext.Provider value={filterValue}>
-          <FootballUIContext.Provider value={uiValue}>
-            <Context.Provider value={value}>{children}</Context.Provider>
-          </FootballUIContext.Provider>
-        </FootballFilterContext.Provider>
-      </FootballDataContext.Provider>
-    );
-  }
+  // Keep the same tree while the page seeds the shared manifest. Inserting a
+  // loading boundary after hydration remounts the page and discards early input.
+  const passthrough = passthroughWhileBootstrapping && !manifest.value && !manifest.error;
+  const pageResource = passthrough
+    ? {}
+    : manifest.loading || manifest.error
+      ? manifest
+      : deferSeason
+        ? { value: data }
+        : displayedDataset;
   return (
     <FootballDataContext.Provider value={dataValue}>
       <FootballFilterContext.Provider value={filterValue}>
         <FootballUIContext.Provider value={uiValue}>
           <Context.Provider value={value}>
-            <AsyncState
-              resource={manifest}
-              loading={<LoadingPage href={navigationHref} />}
-            >
-              {() => (
-                <AsyncState
-                  resource={deferSeason ? { value: data } : displayedDataset}
-                  loading={<LoadingPage href={navigationHref} />}
-                >
-                  {(value) =>
-                    value ? (
-                      <>
-                        {children}
-                      </>
-                    ) : (
-                      <Skeleton label={translateActive("ui.loadingSeason")} />
-                    )
-                  }
-                </AsyncState>
-              )}
+            <AsyncState resource={pageResource} loading={<LoadingPage href={navigationHref} />}>
+              {(value) =>
+                passthrough || value ? children : <Skeleton label={translateActive("ui.loadingSeason")} />
+              }
             </AsyncState>
           </Context.Provider>
         </FootballUIContext.Provider>

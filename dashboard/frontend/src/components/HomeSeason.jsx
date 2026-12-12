@@ -272,7 +272,7 @@ export function TitleRace({ tables, competitions, initial }) {
                     setFocus(null);
                   }}
                 >
-                  <Media
+                  <Media defer
                     name={c?.name || ""}
                     url={c?.imageUrl}
                     className="crest home-crest-xs"
@@ -306,7 +306,7 @@ export function TitleRace({ tables, competitions, initial }) {
                 onBlur={() => setFocus(null)}
               >
                 <i style={{ background: RACE_COLORS[i] }} />
-                <Media name={team.name} url={team.imageUrl} className="crest" />
+                <Media defer name={team.name} url={team.imageUrl} className="crest" />
                 <span>
                   <strong>{team.name}</strong>
                   <small>
@@ -356,7 +356,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
     const rank = ranks.get(team.id);
     return (
       <span className="home-next-team">
-        <Media
+        <Media defer
           name={team.name}
           url={team.image_url}
           className="crest home-crest-md"
@@ -397,7 +397,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
       >
         <span className="home-next-when">
           <span className="home-meta">
-            <Media
+            <Media defer
               name={c.name || ""}
               url={c.imageUrl}
               className="crest home-crest-xs"
@@ -423,7 +423,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
               <span className="home-next-teams">
                 {[fixture.home_team, fixture.away_team].map((team, i) => (
                   <span key={i}>
-                    <Media
+                    <Media defer
                       name={team.name}
                       url={team.image_url}
                       className="crest home-crest-xs"
@@ -463,7 +463,7 @@ export function WinStreak({ streak, competitions, next, now }) {
         <span>
           <strong>{t("home.winsInARow")}</strong>
           <Link href={f.href("/clubs/", { id: streak.id })} prefetch={false}>
-            <Media
+            <Media defer
               name={streak.name}
               url={streak.imageUrl}
               className="crest home-crest-xs"
@@ -500,7 +500,7 @@ export function WinStreak({ streak, competitions, next, now }) {
           </span>
           <span>
             <span>
-              <Media
+              <Media defer
                 name={next.fixture.home_team.name}
                 url={next.fixture.home_team.image_url}
                 className="crest"
@@ -510,7 +510,7 @@ export function WinStreak({ streak, competitions, next, now }) {
             <span>–</span>
             <span>
               <strong>{next.fixture.away_team.name}</strong>
-              <Media
+              <Media defer
                 name={next.fixture.away_team.name}
                 url={next.fixture.away_team.image_url}
                 className="crest"
@@ -548,7 +548,7 @@ export function BestDefence({ defence, contenders = [], competitions }) {
           <span>
             <strong>{t("home.goalsConcededPerMatch")}</strong>
             <span className="home-meta">
-              <Media
+              <Media defer
                 name={defence.name}
                 url={defence.imageUrl}
                 className="crest home-crest-xs"
@@ -590,7 +590,7 @@ export function BestDefence({ defence, contenders = [], competitions }) {
             <li key={team.id}>
               <Link href={f.href("/clubs/", { id: team.id })} prefetch={false}>
                 <span className="home-defence-rank">{index + 2}</span>
-                <Media
+                <Media defer
                   name={team.name}
                   url={team.imageUrl}
                   className="crest home-crest-md"
@@ -689,7 +689,7 @@ export function BallonDorRace({ ranking }) {
         href={f.href("/classement-joueurs/")}
       >
         <span className="home-pod-medal">{rank}</span>
-        <Media
+        <Media defer
           name={p.name}
           url={p.imageUrl}
           className={`player-avatar${rank === 1 ? " home-avatar-xl" : " home-avatar-lg"}`}
@@ -733,7 +733,7 @@ export function BallonDorRace({ ranking }) {
               href={f.href("/classement-joueurs/")}
             >
               <span>{p.rank}</span>
-              <Media
+              <Media defer
                 name={p.name}
                 url={p.imageUrl}
                 className="player-avatar home-avatar-sm"

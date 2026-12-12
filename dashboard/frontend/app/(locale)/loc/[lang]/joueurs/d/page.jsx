@@ -1,5 +1,5 @@
 import "../../../../../../src/research.css";
-import Page from "../../../../../../src/views/PlayersPage.jsx";
+import Page from "../../../../../../src/views/PlayerPage.jsx";
 import {
   buildDynamicEntityMetadata,
   renderEntityRoute,

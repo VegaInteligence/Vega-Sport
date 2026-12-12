@@ -3,7 +3,7 @@ import "../home.css";
 import "../home-pills.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
@@ -36,7 +36,7 @@ import {
 import { chooseUpcoming } from "../services/home-upcoming.js";
 import { favouriteSets, titleRaceOpening } from "../services/preference-effects.js";
 import { fixtureWeek, parisDay } from "../services/fixtures.js";
-const HomeSettings = lazy(() => import("../components/HomeSettings.jsx"));
+import HomeSettings from "../components/HomeSettings.jsx";
 import PageFeedback from "../components/PageFeedback.jsx";
 import {
   HomeTicker,
@@ -688,9 +688,7 @@ function CompactOverview() {
               )}
             </div>
             <div className="home-toolbar-filters">
-              <Suspense fallback={null}>
-                <HomeSettings f={f} />
-              </Suspense>
+              <HomeSettings f={f} />
             </div>
           </div>
           <AsyncState
@@ -771,9 +769,7 @@ function OverviewContent({
           <div className="home-toolbar">
             <h1 className="page-title">{t("nav.home")}</h1>
             <div className="home-toolbar-filters">
-              <Suspense fallback={null}>
-                <HomeSettings f={f} />
-              </Suspense>
+              <HomeSettings f={f} />
             </div>
           </div>
         )}
@@ -803,11 +799,7 @@ function OverviewContent({
       <Layout
         path="/"
         title={t("nav.home")}
-        actions={
-          <Suspense fallback={null}>
-            <HomeSettings f={f} />
-          </Suspense>
-        }
+        actions={<HomeSettings f={f} />}
       >
         {emptyBody}
       </Layout>
@@ -855,9 +847,7 @@ function OverviewContent({
           </div>
         )}
         <div className="home-toolbar-filters">
-          <Suspense fallback={null}>
-            <HomeSettings f={f} />
-          </Suspense>
+          <HomeSettings f={f} />
         </div>
       </div>
       {!results.length &&

@@ -21,7 +21,7 @@ function getSharedObserver(rootMargin) {
           }
         }
       },
-      { rootMargin },
+      { rootMargin, scrollMargin: "0px 480px" },
     );
     observerPool.set(rootMargin, observer);
   }
@@ -29,7 +29,7 @@ function getSharedObserver(rootMargin) {
 }
 
 /** Prepare images one viewport ahead without starting optional data reads. */
-export default function useImageIntent(key, enabled = true) {
+export default function useImageIntent(key, enabled = true, margin) {
   const [node, setNode] = useState(null);
   const [seen, setSeen] = useState(null);
   const ref = useCallback((element) => setNode(element), []);
@@ -39,8 +39,7 @@ export default function useImageIntent(key, enabled = true) {
       setSeen(key);
       return;
     }
-    const margin = `${Math.max(400, Math.round((window.innerHeight || 800) / 100) * 100)}px 0px`;
-    const observer = getSharedObserver(margin);
+    const observer = getSharedObserver(margin ?? `${Math.max(400, Math.round((window.innerHeight || 800) / 100) * 100)}px 0px`);
     const onVisible = () => setSeen(key);
     callbackMap.set(node, onVisible);
     observer.observe(node);
@@ -48,6 +47,6 @@ export default function useImageIntent(key, enabled = true) {
       if (callbackMap.get(node) === onVisible) callbackMap.delete(node);
       observer.unobserve(node);
     };
-  }, [node, key, enabled, seen]);
+  }, [node, key, enabled, seen, margin]);
   return [ref, enabled && seen === key];
 }

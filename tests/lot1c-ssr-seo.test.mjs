@@ -650,3 +650,38 @@ test("LOT1C-12: unobserved player stats stay null (matching seasonMetric) while 
   const zMeta = entityMetadata("player", "p_2e0FPo", zBoot.entityReady);
   assert.match(zMeta.description, /0 buts, 0 passes décisives/, `description should keep explicitly observed zeros: ${zMeta.description}`);
 });
+
+test("player page seeds only the requested player's identity and season level, preserving response age", async () => {
+  const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
+  const { playerPowerResource } = await import("../dashboard/frontend/src/services/ballon-dor.js");
+  const { playerRecordResource } = await import("../dashboard/frontend/src/services/player-prefetch.js");
+  const id = "p_2e0FPo", season = MANIFEST.defaultSeason;
+  const now = Date.parse("2026-11-29T12:00:00Z");
+  const [recordKey] = playerRecordResource(id);
+  const [levelKey] = playerPowerResource(season, id);
+  const run = (profile, power, headers) =>
+    prepareEntityBootstrap("player", new URLSearchParams({ id, season }), async (path, opts) => {
+      if (path.startsWith("/api/dashboard/manifest")) return MANIFEST;
+      if (path.startsWith("/api/read/player?"))
+        return { data: { appearances: [{ playerId: id, name: "Player" }], matches: [], teams: [] } };
+      opts.onHeaders?.(new Headers(headers));
+      if (path.startsWith("/api/players/")) return profile;
+      if (path.startsWith("/api/rankings/level/player?")) return power;
+      throw new Error(path);
+    }, now);
+  const profile = { data: { id, name: "Player", height_cm: 180 } };
+  const level = { season, player: { id, score: 0, positionKey: "winger", positionRank: 4, own: 0, club: 2 } };
+  const seeded = await run(profile, level, { date: new Date(now - 45_000).toUTCString(), age: "20" });
+  assert.deepEqual(seeded.resources[recordKey], profile.data);
+  assert.equal(seeded.resources[levelKey].role, "winger");
+  assert.equal(seeded.resources[levelKey].ownContribution, 0);
+  assert.equal(seeded.resources[levelKey].clubLevel, 2);
+  assert.equal(seeded.resourceTimes[recordKey], now - 45_000);
+  assert.equal(seeded.resourceTimes[levelKey], now - 45_000);
+  const wrong = await run({ data: { id: "p_000002", name: "Other" } }, { ...level, season: "2025/2026" }, { date: new Date(now).toUTCString() });
+  assert.equal(wrong.resources[recordKey], undefined);
+  assert.equal(wrong.resources[levelKey], undefined);
+  const missing = await run(profile, null, {});
+  assert.equal(missing.resources[recordKey], undefined);
+  assert.equal(missing.resources[levelKey], undefined);
+});

@@ -263,7 +263,7 @@ const OFF_KEYS = {
   abandoned: "calendar.abandoned",
   suspended: "calendar.suspended",
 };
-function Row({ entry, now, day, favourite, liveData = null, fantasyBadges = null, fantasyPlayerIds = null }) {
+function Row({ entry, now, day, deferImages, favourite, liveData = null, fantasyBadges = null, fantasyPlayerIds = null }) {
   const f = useFootball(),
     { t, locale } = useI18n(),
     timeZone = useVisitorTimeZone(),
@@ -337,6 +337,7 @@ function Row({ entry, now, day, favourite, liveData = null, fantasyBadges = null
         {info.name || t("calendar.teamTbd")}
       </span>
       <Media
+        defer={deferImages}
         name={info.name || t("calendar.team")}
         url={info.image_url || info.imageUrl}
         className="crest calendar-crest"
@@ -518,6 +519,7 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
       }),
     [entries, followed, favouriteClubs, isEntryLive, index],
   );
+  let firstRow = 0;
   const roundOrdinal = (r) =>
     ["en", "es", "nl"].includes(lang) ? r : formatOrdinal(Number(r), lang);
   return (
@@ -528,6 +530,8 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
       })}
     >
       {groups.map(({ id, entries: list }, position) => {
+        const start = firstRow;
+        firstRow += list.length;
         const competition = fixtureCompetition(list[0].fixture, index),
           round = sharedRound(list),
           isFolded = foldedIds.has(id),
@@ -544,6 +548,7 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
               <Media
                 name={competition.name}
                 url={competition.imageUrl}
+                defer={start >= 10}
                 className="crest calendar-group-logo"
               />
               <span className="calendar-group-name">{competition.name}</span>
@@ -597,8 +602,9 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
               )}
             </header>
             <div className="calendar-rows" id={rowsId}>
-              {list.map((entry) => (
+              {list.map((entry, index) => (
                 <Row
+                  deferImages={start + index >= 10}
                   key={entry.fixture.id}
                   entry={entry}
                   now={now}

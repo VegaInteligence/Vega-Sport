@@ -6,7 +6,6 @@ import { createPortal } from "react-dom";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { SCOUT_METRICS, SCOUTING_VERSION } from "../services/scouting.js";
-import { explain } from "../services/glossary.js";
 import {
   comparisonKey,
   playerSelection,
@@ -164,7 +163,7 @@ export function MetricInfo({ metric, observed, total }) {
   const definition = SCOUT_METRICS[metric];
   if (!definition) return null;
   const label = localizeMetricLabel(metric, t, definition.label);
-  const description = localizeMetricDescription(metric, definition, t, glossary, lang, explain);
+  const description = localizeMetricDescription(metric, definition, t, glossary, lang);
   return (
     <>
       <button

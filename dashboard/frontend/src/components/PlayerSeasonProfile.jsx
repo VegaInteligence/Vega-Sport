@@ -16,6 +16,7 @@ import React, {
 } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import useActorRead from "../hooks/useActorRead.js";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
@@ -55,20 +56,20 @@ import PlayerScoutRail, {
   usePlayerScoutData,
 } from "./PlayerScoutRail.jsx";
 import BackLink from "./BackLink.jsx";
-import PlayerAdvancedStats from "./PlayerAdvancedStats.jsx";
+const PlayerAdvancedStats = lazy(() => import("./PlayerAdvancedStats.jsx"));
 import PlayerScoutOverview, {
   PlayerGames,
   PlayerScoutCompare,
   PlayerScoutStats,
 } from "./PlayerScoutOverview.jsx";
-import PlayerScoutCareer from "./PlayerScoutCareer.jsx";
-import PlayerPhysical from "./PlayerPhysical.jsx";
+const PlayerScoutCareer = lazy(() => import("./PlayerScoutCareer.jsx"));
+const PlayerPhysical = lazy(() => import("./PlayerPhysical.jsx"));
 import PlayerPresenceCard from "./PlayerPresenceCard.jsx";
 import PlayerPassPartners from "./PlayerPassPartners.jsx";
-import PlayerNeighbours from "./PlayerNeighbours.jsx";
+const PlayerNeighbours = lazy(() => import("./PlayerNeighbours.jsx"));
 import PlayerHalves from "./PlayerHalves.jsx";
 import PlayerReturn from "./PlayerReturn.jsx";
-import PlayerActionValues from "./PlayerActionValues.jsx";
+const PlayerActionValues = lazy(() => import("./PlayerActionValues.jsx"));
 import PlayerFaced from "./PlayerFaced.jsx";
 import { chartTokens } from "./PlayerScoutCharts.jsx";
 import scout from "./PlayerScout.module.css";
@@ -106,13 +107,8 @@ import {
 const Similarity = lazy(() => import("./PlayerSimilarity.jsx"));
 const Projection = lazy(() => import("./PlayerProjection.jsx"));
 const SeasonShots = lazy(() => import("./SeasonShots.jsx"));
-const loadSeasonStats = () => import("./PlayerSeasonStats.jsx");
-const loadCareerStats = () => import("./PlayerCareerStats.jsx");
-const SeasonStats = lazy(loadSeasonStats);
-const CareerStats = lazy(loadCareerStats);
-/** The code of what the overview shows at once, for the page to ask for early. */
-export const preloadProfileParts = () =>
-  Promise.all([loadSeasonStats(), loadCareerStats()]);
+const SeasonStats = lazy(() => import("./PlayerSeasonStats.jsx"));
+const CareerStats = lazy(() => import("./PlayerCareerStats.jsx"));
 const PerformanceStats = lazy(() =>
   import("./PlayerSeasonStats.jsx").then(({ PlayerPerformanceStats }) => ({
     default: PlayerPerformanceStats,
@@ -364,7 +360,7 @@ export default function PlayerSeasonProfile({
 }) {
   const f = useFootballData(),
     { t, td, locale } = useI18n(),
-    params = useSearchParams();
+    params = useStaticQuery(useSearchParams());
   const tabs = useMemo(
     () => TAB_KEYS.map(([key, msgKey]) => [key, td(msgKey)]),
     [td],

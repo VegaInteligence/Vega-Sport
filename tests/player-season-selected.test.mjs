@@ -207,3 +207,63 @@ test("the season index includes the stored national-team supplement and is reusa
   });
   assert.equal(cached, entry);
 });
+
+test("the header reads only national seasons, shares them with Career and keeps the UEFA supplement", async () => {
+  const id = "p_2e0FPo";
+  const routes = {
+    "2026/2027": ["l_0ErfuF"],
+    "2025/2026": ["l_0ErfuF", "l_1XLtP0"],
+    "2024/2025": ["l_0ErfuF"],
+    "2023/2024": ["l_0ErfuF"],
+  };
+  const manifest = {
+    storage: "aws-relational",
+    publicationVersion: "77",
+    capabilities: { compactReads: { player: true } },
+  };
+  const calls = [];
+  const fetcher = async (path) => {
+    const url = new URL(path, "https://example.test");
+    if (url.pathname === "/api/scouting/routes")
+      return Response.json({ routes: { [id]: routes } });
+    calls.push([url.searchParams.get("season"), url.searchParams.get("leagues")]);
+    return Response.json({
+      data: { appearances: [], matches: [], fixtures: [], teams: [], competitions: [] },
+      pagination: { page: 1, pages: 1, total: 0, limit: 100, generation: manifest.publicationVersion },
+      meta: { generation: manifest.publicationVersion },
+    });
+  };
+  const header = await loadPlayerHistory(manifest, id, { fetcher, selectionOnly: true });
+  assert.deepEqual(header.map((r) => r.season), ["2026/2027", "2025/2026", "2024/2025"]);
+  assert.deepEqual(calls.map(([season]) => season).sort(), ["2024/2025", "2025/2026", "2026/2027"]);
+  assert.equal(calls.find(([season]) => season === "2025/2026")[1], "l_0ErfuF,l_1XLtP0");
+  assert.equal(header[0].profile.matches, 4);
+  assert.equal(header[2].profile.matches, 7);
+  const all = await loadPlayerHistory(manifest, id, { fetcher });
+  assert.deepEqual(all.slice(0, 3), header);
+  assert.equal(all.length, 4);
+  assert.equal(calls.length, 4);
+  const supplied = { routes: { [id]: routes } };
+  await loadPlayerHistory(manifest, id, { fetcher, routing: supplied });
+  assert.equal(calls.length, 4, "the stats tab supplies the routing index");
+  routes["2023/2024"] = ["l_3FJFUl"];
+  await loadPlayerHistory(manifest, id, { fetcher, routing: supplied });
+  assert.equal(calls.length, 5, "a different set of leagues has its own read");
+  manifest.publicationVersion = "78";
+  await Promise.all([
+    loadPlayerHistory(manifest, id, { fetcher, selectionOnly: true }),
+    loadPlayerHistory(manifest, id, { fetcher }),
+  ]);
+  assert.equal(calls.length, 9, "one read per season for the new publication");
+});
+
+test("the header keeps a complete current season even if the routing index has not caught up", async () => {
+  const id = "p_000007", season = "2026/2027";
+  const entry = { season, data: { appearances: [] }, profile: { matches: 1 } };
+  const routing = { routes: { [id]: { [season]: ["l_0ErfuF"] } } };
+  const rows = await loadPlayerHistory({}, id, {
+    selectionOnly: true, routing, cachedSeason: () => entry,
+    fetcher: () => { throw new Error("already in the page"); },
+  });
+  assert.deepEqual(rows, [entry]);
+});

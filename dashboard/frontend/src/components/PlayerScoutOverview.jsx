@@ -4,6 +4,7 @@ import { Segments, Skeleton } from "./UI.jsx";
 import Icon from "./Icon.jsx";
 import { useCardFold } from "./PhoneFold.jsx";
 import {
+  advancedMetric,
   cohortTraits,
   rankMetric,
   roleAssessments,
@@ -19,7 +20,6 @@ import {
 } from "../services/season-player.js";
 import { number } from "../services/format.js";
 import { gradeTone, matchGrade10, seasonGrade } from "../services/grades.js";
-import { advancedMetric } from "./PlayerAdvancedStats.jsx";
 import {
   fmt,
   LineChart,

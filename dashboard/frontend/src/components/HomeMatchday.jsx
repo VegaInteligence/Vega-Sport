@@ -123,6 +123,10 @@ export function HomeTicker({
     anchorTicker(nav);
   }, [anchor]);
   if (!days.length) return null;
+  // The strip opens up to two matches before the anchor. Keep those crests in the HTML.
+  const ids = days.flatMap(({ matches }) => matches.map((match) => match.id));
+  const start = Math.max(0, ids.indexOf(anchor) - 2);
+  const initial = new Set(ids.slice(start, start + 10));
   const range = `${period ? weekPeriodLabel(period, lang) : t("home.tickerOfWeek")}${period?.current === false ? t("common.archivesSuffix") : ""}`;
   return (
     <>
@@ -143,6 +147,7 @@ export function HomeTicker({
                 <ComingTick
                   key={m.id}
                   match={m}
+                  deferImages={!initial.has(m.id)}
                   competitions={competitions}
                   f={f}
                   anchor={m.id === anchor}
@@ -154,6 +159,7 @@ export function HomeTicker({
                 <ClubTick
                   key={m.id}
                   match={m}
+                  deferImages={!initial.has(m.id)}
                   competitions={competitions}
                   f={f}
                 />
@@ -183,7 +189,7 @@ export function HomeTicker({
  * Each team row carries its win probability inline on the right (before any live score, matching played results'
  * inline xG) so every card in the strip shares the same compact three-line height with zero bottom gap.
  */
-function ComingTick({ match: m, competitions, f, anchor, now }) {
+function ComingTick({ match: m, competitions, f, anchor, now, deferImages }) {
   const { t } = useI18n();
   const { fixture } = m,
     live = m.tick === "live",
@@ -316,6 +322,7 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
               prefetch={false}
             >
               <Media
+                defer={deferImages}
                 name={team.name}
                 url={team.image_url}
                 className="crest home-crest-xs"
@@ -379,7 +386,7 @@ function NationalTick({ match: m }) {
   );
 }
 
-function ClubTick({ match: m, competitions, f }) {
+function ClubTick({ match: m, competitions, f, deferImages }) {
   const { t } = useI18n();
   const hx = Number.isFinite(m.home.xg) ? m.home.xg : null,
     ax = Number.isFinite(m.away.xg) ? m.away.xg : null,
@@ -413,6 +420,7 @@ function ClubTick({ match: m, competitions, f }) {
               prefetch={false}
             >
               <Media
+                defer={deferImages}
                 name={team.name}
                 url={team.imageUrl}
                 className="crest home-crest-xs"

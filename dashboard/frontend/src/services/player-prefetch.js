@@ -5,6 +5,7 @@
  * computer and on a phone alike, so nothing is read that the page would not have read. The page holds them, and lets
  * them go when it leaves (GH129-j): a read no component holds is then cancelled, its slot freed.
  */
+import { playerRecordKey } from "./player-resources.js";
 import { apiUrl } from "../data-url.js";
 import { publicApiFetch } from "./public-api-fetch.js";
 import { holdResource } from "./resources.js";
@@ -17,7 +18,7 @@ import { playerRoutes } from "./scouting-history.js";
 /** The player's published record (/api/players/{id}, as FootballDataClient.request reads it): null for a player the API
  * does not know. It needs no client: it starts with the page (the client exists once his season is read). */
 export const playerRecordResource = (id) => [
-  `player-record:${id}`,
+  playerRecordKey(id),
   async ({ signal } = {}) => {
     const response = await publicApiFetch(apiUrl(`/api/pitchapi/players/${encodeURIComponent(id)}`), { headers: { Accept: "application/json" }, signal });
     if (response.status === 404) return null;

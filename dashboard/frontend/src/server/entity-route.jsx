@@ -46,7 +46,7 @@ export async function buildDynamicEntityMetadata(kind, params, searchParams) {
   return entityMetadata(kind, id, bootstrap?.entityReady || null, lang);
 }
 
-export async function renderEntityRoute(kind, Page, { lang, id, season = "", v = "" }) {
+export async function renderEntityRoute(kind, Page, { lang, id, season = "", v = "", isStatic = false }) {
   const safeLang = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
   const parsed = splitEntitySegment(id);
   const safeId = resolveEntityId(kind, parsed.rawId);
@@ -56,8 +56,19 @@ export async function renderEntityRoute(kind, Page, { lang, id, season = "", v =
     safeLang !== "fr" ? loadServerDetails(safeLang) : null,
   ]);
   const ld = entityJsonLd(kind, safeId, bootstrap?.entityReady || null);
+  // Only the id and season belong to the cached route. A tab or date filter
+  // from the request that regenerated the page must not be served to later visits.
+  const staticQuery = isStatic && safeId
+    ? new URLSearchParams({ id: safeId, ...(safeSeason ? { season: safeSeason } : {}) }).toString()
+    : "";
   const content = (
-    <Providers scoped entity={Boolean(parsed.rawId)} bootstrap={bootstrap}>
+    <Providers
+      scoped
+      entity={Boolean(parsed.rawId)}
+      bootstrap={bootstrap}
+      renderedAt={isStatic ? bootstrap?.createdAt ?? Date.now() : null}
+      staticQuery={staticQuery}
+    >
       <Page />
     </Providers>
   );

@@ -5,6 +5,7 @@
  * ({ rank, playerId, name, imageUrl, team, teamImageUrl, position, score }), or null
  * for a season without a published ranking.
  */
+import { normalizePlayerLevel, playerLevelKey } from "./player-resources.js";
 import { useResource, json } from "./resources.js";
 import { archiveSeason } from "./home-insights.js";
 
@@ -59,18 +60,6 @@ const tagRankingRows = (rows, rankingSource) =>
 
 const isNotFound = (error) => error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "");
 
-const normalizePlayerLevel = (p) =>
-  p
-    ? {
-        ...p,
-        role: p.positionKey ?? p.role ?? null,
-        roleRank: p.positionRank ?? p.roleRank ?? null,
-        roleCount: p.positionCount ?? p.roleCount ?? null,
-        ownContribution: p.own ?? p.ownContribution ?? null,
-        clubLevel: p.club ?? p.clubLevel ?? null,
-      }
-    : null;
-
 export function useBallonDorRanking(season, enabled = true) {
   const resource = useResource(
     `power-ranking:players:${season || "none"}`,
@@ -96,7 +85,7 @@ export function useBallonDorRanking(season, enabled = true) {
  */
 /** The player's ranking read of a season: its key and loader, shared by the hook and the page's first reads. */
 export const playerPowerResource = (season, id) => [
-  `power-ranking:player:${season || "none"}:${id || "none"}`,
+  playerLevelKey(season, id),
   ({ signal } = {}) =>
     json("/api/rankings/level/player?" + new URLSearchParams({ season, player: id }), { signal })
       .then((body) => normalizePlayerLevel(body?.player || null))
