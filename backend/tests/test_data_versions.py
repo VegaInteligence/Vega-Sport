@@ -82,7 +82,7 @@ class DataVersionsTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        cls.db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         cls.db.close()
 
     def setUp(self):
