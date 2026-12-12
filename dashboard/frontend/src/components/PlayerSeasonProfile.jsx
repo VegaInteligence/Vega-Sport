@@ -16,6 +16,7 @@ import React, {
 } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import useActorRead from "../hooks/useActorRead.js";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
@@ -106,13 +107,8 @@ import {
 const Similarity = lazy(() => import("./PlayerSimilarity.jsx"));
 const Projection = lazy(() => import("./PlayerProjection.jsx"));
 const SeasonShots = lazy(() => import("./SeasonShots.jsx"));
-const loadSeasonStats = () => import("./PlayerSeasonStats.jsx");
-const loadCareerStats = () => import("./PlayerCareerStats.jsx");
-const SeasonStats = lazy(loadSeasonStats);
-const CareerStats = lazy(loadCareerStats);
-/** The code of what the overview shows at once, for the page to ask for early. */
-export const preloadProfileParts = () =>
-  Promise.all([loadSeasonStats(), loadCareerStats()]);
+const SeasonStats = lazy(() => import("./PlayerSeasonStats.jsx"));
+const CareerStats = lazy(() => import("./PlayerCareerStats.jsx"));
 const PerformanceStats = lazy(() =>
   import("./PlayerSeasonStats.jsx").then(({ PlayerPerformanceStats }) => ({
     default: PlayerPerformanceStats,
@@ -364,7 +360,7 @@ export default function PlayerSeasonProfile({
 }) {
   const f = useFootballData(),
     { t, td, locale } = useI18n(),
-    params = useSearchParams();
+    params = useStaticQuery(useSearchParams());
   const tabs = useMemo(
     () => TAB_KEYS.map(([key, msgKey]) => [key, td(msgKey)]),
     [td],

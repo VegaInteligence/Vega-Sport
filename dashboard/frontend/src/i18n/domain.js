@@ -1,4 +1,5 @@
 // Shared domain label translators for metrics, presets, and position buckets (#111 / VI-62).
+import { explain } from "../services/glossary.js";
 import { SEASON_METRICS } from "../services/season-player.js";
 
 const POSITION_BUCKET_KEYS = Object.freeze({
@@ -40,14 +41,14 @@ const METRIC_DESCRIPTION_KEYS = Object.freeze({
 });
 
 /** Resolves a scouting metric's modal description by metric key (preserving ratio formulas and FR definitions). */
-export function localizeMetricDescription(metric, definition, t, glossary, lang = "fr", explainFn) {
+export function localizeMetricDescription(metric, definition, t, glossary, lang = "fr") {
   const descKey = METRIC_DESCRIPTION_KEYS[metric];
   if (descKey && t) {
     const translated = t(descKey);
     if (translated && translated !== descKey) return translated;
   }
   if (lang === "fr" && definition?.description) return definition.description;
-  return (explainFn ? explainFn(definition?.label, glossary) : "") || "";
+  return explain(definition?.label, glossary) || "";
 }
 
 /** Translates a SEASON_METRICS / SCOUT_METRICS key via `metrics.<key>`. */

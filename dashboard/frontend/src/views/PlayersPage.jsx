@@ -2,6 +2,7 @@
 import "../players-pills.css";
 import { Skeleton } from "../components/UI.jsx";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import React, {
   lazy,
   Suspense,
@@ -20,7 +21,7 @@ import {
   useFootballData,
   useFootballFilters,
 } from "../hooks/FootballContext.jsx";
-const PlayerSeasonProfile = lazy(
+const LazyProfile = lazy(
   () => import("../components/PlayerSeasonProfile.jsx"),
 );
 import PlayerWorkspace from "../components/PlayerWorkspace.jsx";
@@ -76,9 +77,18 @@ const OTHER_PROFILE_VIEWS = [
 // The pages of the directory's cohort read at once, after the first.
 const DIRECTORY_COHORT_PAGES = 4;
 
-export default function PlayersPage() {
+function DeferredProfile(props) {
   const { t } = useI18n();
-  const params = useSearchParams();
+  return (
+    <Suspense fallback={<Skeleton data-page-loading="" label={t("players.loadingProfile")} lines={2} />}>
+      <LazyProfile {...props} />
+    </Suspense>
+  );
+}
+
+export default function PlayersPage({ Profile = DeferredProfile }) {
+  const { t } = useI18n();
+  const params = useStaticQuery(useSearchParams());
   const profileView = params.get("playerView") || "overview";
   const directoryView = playerDirectoryView(params.get("playersView"));
   const f = useFootball(),
@@ -532,34 +542,24 @@ export default function PlayersPage() {
           </p>
         )}
         {id && (
-          <Suspense
-            fallback={
-              <Skeleton
-                data-page-loading=""
-                label={t("players.loadingProfile")}
-                lines={2}
-              />
+          <Profile
+            id={id}
+            backHref={f.href("/joueurs/", { id: "", q: "" })}
+            rows={playerRows}
+            summaryProfile={subject}
+            scopeRows={summaryRows}
+            profiles={profiles}
+            comparisonsReady={
+              !f.compactMode ||
+              (overview && !radarEligible) ||
+              Boolean(cohort.value)
             }
-          >
-            <PlayerSeasonProfile
-              id={id}
-              backHref={f.href("/joueurs/", { id: "", q: "" })}
-              rows={playerRows}
-              summaryProfile={subject}
-              scopeRows={summaryRows}
-              profiles={profiles}
-              comparisonsReady={
-                !f.compactMode ||
-                (overview && !radarEligible) ||
-                Boolean(cohort.value)
-              }
-              onNeedComparisons={requestComparisons}
-              onCohortHints={updateCohortHints}
-              radarComparison={
-                overview && f.compactMode && radarEligible ? cohort : null
-              }
-            />
-          </Suspense>
+            onNeedComparisons={requestComparisons}
+            onCohortHints={updateCohortHints}
+            radarComparison={
+              overview && f.compactMode && radarEligible ? cohort : null
+            }
+          />
         )}
         {!id && (
           <PlayerWorkspace

@@ -35,6 +35,11 @@
 //      directory, bar « tab root »; the browser's back button returns to the player, bar « detail »; no page error.
 //      (Not through the home: with `next start` the home breaks after a link from a player's page, before this
 //      change as after it — « Cannot read properties of null (reading 'competitions') », 11 loads of 12.)
+//  S4  A performance selected on a match survives the link to the player.
+//  S5  A match-log link and the bare player link share the same initial profile, then draw their own view.
+//  M1  One mount per cold visit, including the home page. Replacing the already interactive workspace when
+//      the shared manifest arrives discards focus and local state without raising a hydration error.
+//  M2  The player name served in the document stays in the page while it hydrates.
 //  X1  No page error anywhere in the run (#418 included). Console errors are kept in the evidence, not judged: the
 //      public API's own 404 and 5xx answers show there.
 //
@@ -61,6 +66,7 @@ const ids = {
   player: process.env.ENTITY_PLAYER || "p_2ud1kC",
   club: process.env.ENTITY_CLUB || "t_4XayA9",
   match: process.env.ENTITY_MATCH || "m_v0792951",
+  withPerformances: process.env.ENTITY_PERFORMANCE_MATCH || "m_0DyXWr",
 };
 const season = "2026/2027";
 const routes = {
@@ -85,6 +91,8 @@ function playwright() {
 
 const results = [];
 const pageErrors = [];
+const mounts = {};
+const profiles = {};
 const consoleLog = [];
 const check = (id, expected, actual, pass) => {
   results.push({ id, expected, actual, pass: Boolean(pass) });
@@ -120,6 +128,16 @@ async function newPage(name, viewport = { width: 1280, height: 900 }) {
   await page.addInitScript(() =>
     localStorage.setItem("vega.consent.v1", JSON.stringify({ measurement: false, at: "2026-11-25T12:00:00Z" })),
   );
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      const heading = document.querySelector("main[data-server-entity] .player-profile-name");
+      if (heading) {
+        window.firstPlayerHeading = heading;
+        observer.disconnect();
+      }
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
   page.__errors = [];
   page.on("pageerror", (e) => {
     const line = `pageerror ${String(e).slice(0, 200)}`;
@@ -171,6 +189,10 @@ const drawnBar = (page) =>
 async function visit(name, route, { asVercel = false, viewport, shot = false } = {}) {
   const page = await newPage(name, viewport);
   const html = await load(page, route, { asVercel });
+  mounts[name] = await page.evaluate(() => performance.getEntriesByName("vega:content", "mark").length);
+  if (html.includes('class="player-profile-name"')) {
+    profiles[name] = await page.evaluate(() => Boolean(window.firstPlayerHeading?.isConnected));
+  }
   const served = servedBars(html);
   const drawn = await drawnBar(page);
   const backVisible = await page
@@ -224,6 +246,11 @@ try {
     check("S2", "The players' directory from next start: no page error; served and drawn « tab root »", run, isState(run, "tab root", false));
   }
   {
+    await visit("home", "/", { viewport: { width: 390, height: 844 } });
+    check("M1", "Each cold page mounts its workspace once", mounts, Object.values(mounts).every((count) => count === 1));
+    check("M2", "The initial player heading stays mounted", profiles, Object.keys(profiles).length > 0 && Object.values(profiles).every(Boolean));
+  }
+  {
     const page = await newPage("S3", { width: 390, height: 844 });
     await load(page, routes.player, { asVercel: true });
     const place = () => new URL(page.url()).pathname + (new URL(page.url()).searchParams.get("id") ? "?id" : "");
@@ -247,6 +274,47 @@ try {
         steps[1].bar?.state === "tab root" &&
         steps[2].at === "/joueurs?id" &&
         steps[2].bar?.state === "detail",
+    );
+    await page.context().close();
+  }
+  {
+    const page = await newPage("S4");
+    await load(page, `/matchs?id=${ids.withPerformances}`);
+    await page.locator("button.match-player-row").first().click();
+    await page.locator('[role="dialog"] button.button-secondary, dialog button.button-secondary').first().click();
+    const selection = page.locator("aside.compare-tray .compare-pill");
+    const before = await selection.first().textContent();
+    await page.locator('.performance-links a[href*="joueurs"]').first().click();
+    await page.waitForURL((url) => url.pathname === "/joueurs" && url.searchParams.has("id"));
+    await page.locator("main.player-page h1").first().waitFor();
+    const after = await selection.allTextContents();
+    if (after.includes(before)) {
+      await selection.first().getByRole("button").click();
+      await page.goBack();
+      await page.locator("button.match-player-row").first().waitFor();
+    }
+    const onReturn = await selection.allTextContents();
+    check(
+      "S4",
+      "A performance follows the player link and stays removed on return",
+      { before, after, onReturn },
+      before && after.includes(before) && !onReturn.includes(before),
+    );
+    await page.context().close();
+  }
+  {
+    const page = await newPage("S5");
+    const profile = `/joueurs?id=${process.env.ENTITY_HISTORY_PLAYER || "p_1mZO3B"}`;
+    const logHtml = await load(page, `${profile}&playerView=matches`);
+    const log = await page.locator("main .player-fixture-list").count();
+    const profileHtml = await load(page, profile);
+    const heading = await page.locator("main .player-profile-name").first().textContent();
+    const served = [logHtml, profileHtml].map((html) => html.includes('class="player-profile-name"'));
+    check(
+      "S5",
+      "The match log opens without replacing the cached player profile",
+      { profile, served, log, heading, errors: page.__errors },
+      served.every(Boolean) && log === 1 && heading && !page.__errors.length,
     );
     await page.context().close();
   }
