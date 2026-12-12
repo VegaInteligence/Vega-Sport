@@ -25,7 +25,7 @@ def load(name):
 
 def main(dsn):
     db = connect_local(dsn)
-    db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+    db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
     migrate(db)
     store = Store(db)
     calendar = load("date")

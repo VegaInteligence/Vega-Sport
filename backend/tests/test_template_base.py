@@ -31,7 +31,7 @@ import template_base
 
 DSN = os.environ.get("VEGA_V2_CLONE_TEST_DSN")
 HERE = Path(__file__).resolve().parent
-SCHEMAS = "('core','agg','ops','api')"
+SCHEMAS = "('core','agg','ops','api','ml_shadow')"
 
 
 def probe(log=None):

@@ -112,7 +112,7 @@ class AccountMigrationsTest(unittest.TestCase):
     @classmethod
     def wipe(cls):
         x = cls.db.execute
-        x("DROP SCHEMA IF EXISTS api,ops,agg,core,account,account_admin CASCADE")
+        x("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core,account,account_admin CASCADE")
         x("DROP ROLE IF EXISTS vega_v2_account")
 
     def records_now(self):
@@ -237,7 +237,7 @@ class AccountMigrationsTest(unittest.TestCase):
         self.addCleanup(x, "DELETE FROM account.accounts WHERE account_id = 'm9-person'")
         x("INSERT INTO account.accounts (account_id) VALUES ('m9-person')")
         # What some sixty football suites do on their own base, then the task as it runs today.
-        x("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        x("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         self.assertIsNotNone(LINE.fullmatch(last_line(run(ROOT))))
         self.assertEqual(x("SELECT count(*) FROM account.accounts WHERE account_id = 'm9-person'").fetchone()[0], 1)
         self.assertEqual(self.records_now(), self.records)

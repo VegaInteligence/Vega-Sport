@@ -230,7 +230,7 @@ class LiveSchemaGuardrailsTest(unittest.TestCase):
 
     @staticmethod
     def _drop(db):
-        db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
+        db.execute("DROP SCHEMA IF EXISTS ml_shadow,api,ops,agg,core CASCADE")
         db.close()
 
     def test_1_every_security_definer_function_pins_safe_search_path(self):
@@ -239,7 +239,7 @@ class LiveSchemaGuardrailsTest(unittest.TestCase):
                       coalesce(p.proconfig, ARRAY[]::text[])
                FROM pg_proc p
                JOIN pg_namespace n ON n.oid = p.pronamespace
-               WHERE n.nspname IN ('api', 'agg', 'core', 'ops')
+               WHERE n.nspname IN ('api', 'agg', 'core', 'ops', 'ml_shadow')
                  AND p.prosecdef IS TRUE
                ORDER BY 1"""
         ).fetchall()

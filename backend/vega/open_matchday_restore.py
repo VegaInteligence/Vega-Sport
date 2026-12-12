@@ -210,6 +210,11 @@ REFS = {
 # 223 rewrites api.match_preview_bundle(integer) as PL/pgSQL with explicit season_id partition pruning (function-only,
 # no table or column changes).
 # 224 updates league detection inside api.match_preview_bundle(integer) when core.competitions.kind IS NULL (function-only).
+# 232 (Phase 0 / PR 3) adds the isolated ml_shadow schema, dedicated roles (vega_ml_writer, vega_ml_inference,
+# vega_ml_evaluator), and six shared release/provenance registry tables (model_releases, release_artifacts,
+# release_gate_results, input_snapshots, snapshot_sources, release_events — none carries a match_id or edition column),
+# and extends ops.archive_match_dependents/ops.archive_edition_dependents to scan ml_shadow; no column of core.matches
+# or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -246,7 +251,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "223_match_preview_bundle_perf.sql",
                     "224_match_preview_league_detection.sql",
                     "225_vega_models_v11_schema.sql",
-                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql")
+                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql", "232_ml_shadow_registry.sql")
 
 
 class Refusal(RuntimeError):
