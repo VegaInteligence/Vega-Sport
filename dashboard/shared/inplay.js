@@ -196,40 +196,46 @@ export function ctmcOutcome(rateHome, rateAway, minute, scoreHome, scoreAway, re
   return [hw, dw, aw];
 }
 
-/** Minute-by-minute CTMC timeline from minute 0 to `last`. */
-export function ctmcTimeline(rateHome, rateAway, events, model, last = 90) {
-  const ordered = [...events].sort((a, b) => Math.min(a.minute, last) - Math.min(b.minute, last) || (a.added || 0) - (b.added || 0));
-  const state = [0, 0, 0, 0];
-  const points = [];
-  let index = 0;
-  for (let minute = 0; minute <= last; minute++) {
-    while (index < ordered.length && Math.min(ordered[index].minute, last) <= minute) {
-      const e = ordered[index++];
-      state[(e.kind === "goal" ? 0 : 2) + (e.side === "home" ? 0 : 1)]++;
-    }
-    const [home, draw, away] = ctmcOutcome(rateHome, rateAway, minute, state[0], state[1], state[2], state[3], model, minute < 90 ? 0 : ADDED);
-    points.push({ minute, home, draw, away, score: [state[0], state[1]] });
-  }
-  return points;
+/** Regulation stoppage can arrive as either minute 93 or minute 90 plus 3. */
+export function regulationMinute(minute, added = 0) {
+  return minute === 90 && added > 0 ? 90 + added : minute;
 }
 
-export function timeline(rateHome, rateAway, events, model, rho = 0, last = 90, extra = false) {
-  const ordered = [...events].sort((a, b) => Math.min(a.minute, last) - Math.min(b.minute, last) || (a.added || 0) - (b.added || 0));
+/** One calculation for the chart and the ticker. No forecast once the live clock runs out of model time. */
+export function minuteOutcome(rateHome, rateAway, minute, state, model, rho, extra, live) {
+  if (extra && (minute > 90 || (live && minute === 90))) {
+    const share = extraRemaining(minute);
+    return outcome(rateHome, rateAway, share, ...state, model, 0, share);
+  }
+  if (live && minute >= 90 + ADDED) return null;
+  if (model.version === "inplay-v3") {
+    const added = minute < 90 ? 0 : live ? minute - 90 : ADDED;
+    return ctmcOutcome(rateHome, rateAway, Math.min(90, minute), ...state, model, added);
+  }
+  return outcome(rateHome, rateAway, remaining(model.profile, minute), ...state, model, rho, lateShare(model.profile, minute));
+}
+
+export function ctmcTimeline(rateHome, rateAway, events, model, last = 90) {
+  return timeline(rateHome, rateAway, events, { ...model, version: "inplay-v3" }, 0, last);
+}
+
+/** Keep completed matches on the historical 90/120-minute axis. While regulation is
+ * running, plot stoppage goals on their own minutes and retain the pre-goal score. */
+export function timeline(rateHome, rateAway, events, model, rho = 0, last = 90, extra = false, { live = false, reds } = {}) {
+  if (live && !extra && last >= 90 + ADDED) return [];
+  const time = e => live && !extra ? regulationMinute(e.minute, e.added) : e.minute;
+  const ordered = [...events].sort((a, b) => time(a) - time(b));
   const state = [0, 0, 0, 0];
   const points = [];
-  const useCtmc = model?.version === "inplay-v3";
   let index = 0;
   for (let minute = 0; minute <= last; minute++) {
-    while (index < ordered.length && Math.min(ordered[index].minute, last) <= minute) {
+    while (index < ordered.length && Math.min(time(ordered[index]), last) <= minute) {
       const e = ordered[index++];
       state[(e.kind === "goal" ? 0 : 2) + (e.side === "home" ? 0 : 1)]++;
     }
-    const extraShare = extra && minute > 90 ? extraRemaining(minute) : null;
-    const [home, draw, away] = extraShare !== null
-      ? outcome(rateHome, rateAway, extraShare, state[0], state[1], state[2], state[3], model, 0, extraShare)
-      : useCtmc
-        ? ctmcOutcome(rateHome, rateAway, minute, state[0], state[1], state[2], state[3], model, minute < 90 ? 0 : ADDED)
-        : outcome(rateHome, rateAway, remaining(model.profile, minute, 0), state[0], state[1], state[2], state[3], model, rho, lateShare(model.profile, minute, 0));
+    // A summary can carry dismissals before we get their individual timestamps.
+    if (minute === last && reds) [state[2], state[3]] = reds;
+    const [home, draw, away] = minuteOutcome(rateHome, rateAway, minute, state, model, rho, extra, live && (!extra || minute === last));
     points.push({ minute, home, draw, away, score: [state[0], state[1]] });
   }
   return points;

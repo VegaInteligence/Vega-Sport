@@ -308,7 +308,8 @@ class GradesOnArrivalTest(unittest.TestCase):
         with self.db.transaction():
             self.db.execute("DELETE FROM agg.player_match_grades WHERE season_id=2026 AND match_id=%s", (self.M,))
             self.db.execute("DELETE FROM core.player_match_stats WHERE season_id=2026 AND match_id=%s", (self.M,))
-        original, seen = self.power.season_scores, {}
+        from vega import level
+        original, seen = level.season_players, {}
 
         def arrive_then_score(*args, **kwargs):
             # After the run's read, before its write.
@@ -319,7 +320,7 @@ class GradesOnArrivalTest(unittest.TestCase):
             seen["step"] = self.step_now()
             return original(*args, **kwargs)
 
-        with mock.patch.object(self.power, "season_scores", arrive_then_score):
+        with mock.patch.object(level, "season_players", arrive_then_score):
             self.power.refresh_players(self.calc, 2026)
         later = self.one("SELECT id FROM agg.power_runs WHERE kind='players' AND season_id=2026 AND status='published'")[0]
         try:

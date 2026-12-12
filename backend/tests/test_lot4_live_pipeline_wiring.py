@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 from vega import award, level, power, rounds, unified_engine as ue  # noqa: E402
 
-DSN = os.environ.get("VEGA_V2_LOT0_TEST_DSN")
+MODELS_DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
+DSN = MODELS_DSN or os.environ.get("VEGA_V2_LOT0_TEST_DSN")
 
 
 class Lot4LiveWiringUnitTest(unittest.TestCase):
@@ -261,7 +262,7 @@ class Lot4LiveWiringUnitTest(unittest.TestCase):
         self.assertAlmostEqual(100.0 / (1.0 + 10.0 ** (-z0 / 4.0)), sc0, places=9)
 
 
-@unittest.skipUnless(DSN, "VEGA_V2_LOT0_TEST_DSN not set")
+@unittest.skipUnless(DSN, "requires the local models test database")
 class Lot4LivePgE2ETest(unittest.TestCase):
     """Live PostgreSQL E2E verification of write_match_grades v2 columns, rounds.publish v11 columns,
     and award prev_won_digest + back-to-back invalidation."""
@@ -270,9 +271,14 @@ class Lot4LivePgE2ETest(unittest.TestCase):
         import psycopg
         from psycopg.types.json import Jsonb
 
-        with psycopg.connect(DSN, autocommit=False) as conn:
+        from template_base import fresh
+
+        # CI starts with an empty disposable database. A manually supplied Lot 0 database already has the schema.
+        with (fresh(MODELS_DSN) if MODELS_DSN else psycopg.connect(DSN)) as conn:
+            conn.autocommit = False
             try:
                 cur = conn.cursor()
+                cur.execute("INSERT INTO core.countries(code, name_fr) VALUES ('FRA', 'France') ON CONFLICT DO NOTHING")
                 cur.execute("INSERT INTO core.seasons(id, label) VALUES (2024, '2024/2025'), (2025, '2025/2026') ON CONFLICT DO NOTHING")
                 cur.execute("SELECT core.ensure_season_partitions(2024)")
                 cur.execute("SELECT core.ensure_season_partitions(2025)")

@@ -2,16 +2,16 @@
 
 Six commands, around one input schema and one report:
   evaluate_forecast.py from-log --write-input FILE
-      the forecasts kept before each kick-off (agg.match_forecast_log, 194) of the matches played since, read from
-      the base named by VEGA_EVALUATE_DSN (the read role is enough): what was published;
+      the last pre-kick-off base forecasts (agg.match_forecast_log, 194) for completed matches, read from
+      VEGA_EVALUATE_DSN with the read role. The confirmed line-up update lives separately;
   evaluate_forecast.py from-api --base URL --from YYYY-MM-DD --to YYYY-MM-DD --write-input FILE [--league ID=DIV ...]
       the played matches of the leagues asked (the seven of models.EUROPE_LEAGUES without --league) and each one's
-      kick-off point of /api/forecasts/live: the forecast rebuilt from the two strengths before the match with the
-      coefficients in service today. No form, and coefficients fitted on a base that holds the matches judged. A
+      kick-off point of /api/forecasts/live: the curve computed with the current in-play model.
+      This may read a kept forecast or rebuild one without a timestamp. A
       match whose point starts from the forecast read again with the line-ups is another forecast: left out and
       counted. A played match whose goal events do not give its score has no point (404): counted missing;
   evaluate_forecast.py backtest --cutoff YYYY-MM-DD --write-input FILE [--no-form] [--observed FILE | --write-observed FILE]
-      the model (forecast.fit) and the form's coefficients (forecast.fit_form) fitted on the matches strictly before
+      the Elo baseline (not the published v4 attack/defence hybrid) and the form's coefficients (forecast.fit_form) fitted on the matches strictly before
       the cutoff, then every match from it forecast with them. The matches come from the base (VEGA_EVALUATE_DSN, the
       calculation role: core and agg are read) or from a file --write-observed wrote;
   evaluate_forecast.py add-odds --input FILE --odds CSV [CSV ...] --write-input FILE
@@ -27,11 +27,15 @@ Six commands, around one input schema and one report:
 
 The input, schema vega-forecast-evaluation-input/1, is a JSON object:
   {"schema": "vega-forecast-evaluation-input/1",
-   "provenance": {"kind": "log" | "kickoff-point" | "backtest" | "synthetic", "description": str, ...},
+   "provenance": {"kind": "log" | "snapshot" | "kickoff-point" | "backtest" | "synthetic", "description": str, ...},
    "matches": [{"match": str, "date": "YYYY-MM-DD", "competition": str, "home_goals": int, "away_goals": int,
                 "forecast": {"home": p, "draw": p, "away": p[, "home_goals": rate, "away_goals": rate, "rho": number]},
                 ["market": {"home": p, "draw": p, "away": p[, "over25": p]},]
                 ["division": football-data's code, "home": name, "away": name]}, ...]}
+The report separates model versions and competitions (including country where known). A snapshot is an archived
+API forecast with computed_at set to capture time, kickoff set to the fixture time (both ISO with zone, date in UTC),
+and model_version only when known. Only a dated log or snapshot can count as real_performance. It is the caller's
+responsibility to verify the capture source. Legacy logs without kickoff remain readable, marked unverified.
 The scores are those after ninety minutes. Three chances may be 0.01 away from 1 (the API rounds them): they are
 divided by their sum. An input that breaks the schema is rejected with exit code 2, no report, and a message that
 starts with the reason: schema, date, duplicate, probability, score or partition (no match to judge, or a cutoff
@@ -65,7 +69,7 @@ from vega.sources import footballdata  # noqa: E402
 
 SCHEMA = "vega-forecast-evaluation-input/1"
 REPORT = "vega-forecast-evaluation-report/1"
-KINDS = ("log", "kickoff-point", "backtest", "synthetic")
+KINDS = ("log", "snapshot", "kickoff-point", "backtest", "synthetic")
 TOLERANCE = 0.01  # how far three chances may be from 1
 MAX_LEAD = timedelta(days=15)  # a kept forecast older than this at the kick-off is stale (a postponed match)
 RESAMPLES, SEED = 1000, 89  # the bootstrap of a difference
@@ -111,6 +115,20 @@ def _chances(value, where):
     return [p / total for p in trio]
 
 
+def _published(item, kind):
+    if kind not in ("log", "snapshot") or (kind == "log" and "kickoff" not in item):
+        return False
+    try:
+        start, saved = (datetime.fromisoformat(item[k]) for k in ("kickoff", "computed_at"))
+    except (KeyError, TypeError, ValueError):
+        raise Rejected("date", f"{item['match']}: missing or invalid forecast timing") from None
+    if not start.tzinfo or not saved.tzinfo or not timedelta(0) < start - saved <= MAX_LEAD:
+        raise Rejected("date", f"{item['match']}: need a dated forecast strictly before kick-off within 15 days")
+    if start.astimezone(timezone.utc).date().isoformat() != item["date"]:
+        raise Rejected("date", f"{item['match']}: date does not match kick-off in UTC")
+    return True
+
+
 def validate(data):
     """The matches of an input, checked: [{match, date, competition, actual (0 home, 1 draw, 2 away), goals, p,
     rates (home, away, rho) or None, market or None, market_over or None}]. Raises Rejected."""
@@ -145,7 +163,12 @@ def validate(data):
         over = market.get("over25") if isinstance(market, dict) else None
         if over is not None and not (isinstance(over, (int, float)) and 0 < over < 1):
             raise Rejected("probability", f"{key}: the market's chance of more than 2.5 goals")
+        version = item.get("model_version")
+        if version is not None and (not isinstance(version, str) or not version.strip()):
+            raise Rejected("schema", f"{key}: invalid model version")
         out.append({"match": key, "date": day, "competition": str(item.get("competition") or ""), "goals": score[0] + score[1],
+                    "country": str(item.get("country") or ""), "competition_id": str(item.get("competition_id") or ""),
+                    "model_version": version, "published": _published(item, provenance["kind"]),
                     "actual": 0 if score[0] > score[1] else 1 if score[0] == score[1] else 2, "p": p, "rates": rates,
                     "market": _chances(market, f"{key} (market)") if market is not None else None, "market_over": over})
     if not out:
@@ -228,6 +251,27 @@ def _buckets(rows, edges, value):
         yield low, high, [r for r in rows if low <= value(r) < high or (last and value(r) == high)]
 
 
+def _paired(priced):
+    """Both scores use exactly the same matches."""
+    return {"matches": len(priced), "forecast": _scores(priced, "p"), "market": _scores(priced, "market")}
+
+
+def _groups(rows, *keys):
+    groups = {}
+    for row in rows:
+        groups.setdefault(tuple(row[key] for key in keys), []).append(row)
+    for values, part in sorted(groups.items(), key=lambda pair: tuple(v or "" for v in pair[0])):
+        entry = {**dict(zip(keys, values)), "matches": len(part), "forecast": _scores(part, "p")}
+        priced = [row for row in part if row["market"]]
+        if priced:
+            entry["market"] = _paired(priced)
+        yield entry, part
+
+
+def _competitions(rows):
+    return [entry for entry, _ in _groups(rows, "competition", "country", "competition_id")]
+
+
 def report(data):
     rows = validate(data)
     n = len(rows)
@@ -236,7 +280,7 @@ def report(data):
     out = {
         "schema": REPORT,
         "provenance": data["provenance"],
-        "real_performance": data["provenance"]["kind"] != "synthetic",
+        "real_performance": all(r["published"] for r in rows),
         "matches": n,
         "from": min(r["date"] for r in rows).isoformat(),
         "to": max(r["date"] for r in rows).isoformat(),
@@ -253,22 +297,12 @@ def report(data):
         },
     }
     priced = [r for r in rows if r["market"]]
-    competitions = {}
-    for r in rows:
-        competitions.setdefault(r["competition"], []).append(r)
-    out["by_competition"] = []
-    for name in sorted(competitions):
-        part = competitions[name]
-        with_market = [r for r in part if r["market"]]
-        entry = {"competition": name, "matches": len(part), "forecast": _scores(part, "p")}
-        if with_market:
-            entry["market"] = {"matches": len(with_market), "forecast": _scores(with_market, "p"), "market": _scores(with_market, "market")}
-        out["by_competition"].append(entry)
+    out["by_competition"] = _competitions(rows)
+    out["by_model"] = [{**entry, "by_competition": _competitions(part)}
+                       for entry, part in _groups(rows, "model_version")]
     if priced:
         out["market"] = {
-            "matches": len(priced),
-            "forecast": _scores(priced, "p"),
-            "market": _scores(priced, "market"),
+            **_paired(priced),
             "difference": _interval([_loss(r["p"], r["actual"]) - _loss(r["market"], r["actual"]) for r in priced]),
             "draws": [{"from": low, "to": high, "matches": len(part), "forecast": _mean(r["p"][1] for r in part), "market": _mean(r["market"][1] for r in part),
                        "played": _mean(float(r["actual"] == 1) for r in part)}
@@ -466,6 +500,7 @@ def from_api(get, leagues, start, end, workers=1):
             chances = {"home": first["home"], "draw": first["draw"], "away": first["away"],
                        "home_goals": rates["home"], "away_goals": rates["away"], "rho": body["rho"]}
             return {"match": match["id"], "date": match["date"], "competition": match["league"]["name"], "division": division,
+                    "competition_id": match["league"].get("id"), "country": match["league"].get("country"),
                     "home": match["home_team"]["name"], "away": match["away_team"]["name"], "home_goals": match["score_home"],
                     "away_goals": match["score_away"], "forecast": chances}
         except (KeyError, IndexError, TypeError) as error:
@@ -480,10 +515,8 @@ def from_api(get, leagues, start, end, workers=1):
     return {"schema": SCHEMA,
             "provenance": {"kind": "kickoff-point", "generated_by": "backend/tools/evaluate_forecast.py from-api", "from": start, "to": end, "leagues": leagues,
                            "api": {"played": len(fixtures), "missing": sum(1 for p in points if p is None), "with_lineups": sum(1 for p in points if p is LINEUPS)},
-                           "description": "Each played match's kick-off point of /api/forecasts/live: the forecast rebuilt from the two strengths before the "
-                                          "match with the coefficients in service at the reading. No form; coefficients fitted on a base that holds these "
-                                          "matches. Left out: the matches whose point starts from the line-up forecast (with_lineups), and those without a "
-                                          "point, whose goal events do not give their score (missing)."},
+                           "description": "Kick-off points from the current in-play model, using stored or reconstructed rates. "
+                                          "They cannot establish when a forecast was published. Missing curves and confirmed line-ups are excluded."},
             "matches": matches}
 
 
@@ -539,7 +572,7 @@ def observed_rows(conn):
     """The fitted matches that have a day, in kick-off order, their day as text and football-data's division."""
     rows = [r for r in _rows(conn, OBSERVED) if r["date"] is not None]
     for r in rows:
-        r["date"], r["division"] = r["date"].isoformat(), DIVISION_OF.get((r["competition"], r.pop("country")))
+        r["date"], r["division"] = r["date"].isoformat(), DIVISION_OF.get((r["competition"], r["country"]))
     return rows
 
 
@@ -548,9 +581,10 @@ def from_log(rows):
     MAX_LEAD before it (a postponed match never forecast again), is stale: left out and counted."""
     matches = []
     for r in rows:
-        if r["kickoff"] is None or not timedelta(0) < r["kickoff"] - r["computed_at"] <= MAX_LEAD:
+        if not r["kickoff"] or not r["computed_at"] or not timedelta(0) < r["kickoff"] - r["computed_at"] <= MAX_LEAD:
             continue
         matches.append({"match": r["match"], "date": r["kickoff"].astimezone(timezone.utc).date().isoformat(), "competition": r["competition"],
+                        "kickoff": r["kickoff"].isoformat(), "country": r["country"],
                         "division": DIVISION_OF.get((r["competition"], r["country"])), "home": r["home"], "away": r["away"],
                         "home_goals": r["home_goals"], "away_goals": r["away_goals"], "computed_at": r["computed_at"].isoformat(), "model_version": r["model_version"],
                         "forecast": {"home": r["home_win"], "draw": r["draw"], "away": r["away_win"], "home_goals": r["expected_home"], "away_goals": r["expected_away"],
@@ -558,7 +592,7 @@ def from_log(rows):
     return {"schema": SCHEMA,
             "provenance": {"kind": "log", "generated_by": "backend/tools/evaluate_forecast.py from-log",
                            "log": {"rows": len(rows), "judged": len(matches), "stale": len(rows) - len(matches)},
-                           "description": "The last forecast written before each kick-off (agg.match_forecast_log), form included, before the line-ups: what was published."},
+                           "description": "The last base forecast saved before kick-off. Excludes the separate forecast using confirmed line-ups."},
             "matches": matches}
 
 
@@ -582,14 +616,15 @@ def backtest(rows, cutoff, form=True):
         if r["date"] < cutoff:
             continue
         f = forecast.forecast(model, r["elo_home"] + forecast.form_shift(weights, h), r["elo_away"] + forecast.form_shift(weights, a), r["neutral"])
-        matches.append({"match": r["match"], "date": r["date"], "competition": r["competition"], "division": r.get("division"), "home": r["home"], "away": r["away"],
+        matches.append({"match": r["match"], "date": r["date"], "competition": r["competition"], "country": r.get("country"),
+                        "division": r.get("division"), "home": r["home"], "away": r["away"],
                         "home_goals": r["home_goals"], "away_goals": r["away_goals"],
                         "forecast": {"home": f["home"], "draw": f["draw"], "away": f["away"], "home_goals": f["home_goals"], "away_goals": f["away_goals"], "rho": model["rho"]}})
     return {"schema": SCHEMA,
             "provenance": {"kind": "backtest", "generated_by": "backend/tools/evaluate_forecast.py backtest", "cutoff": cutoff,
                            "fit": {"matches": len(before), "home": list(model["home"]), "away": list(model["away"]), "rho": model["rho"],
                                    "form": list(weights) if form else None, "form_matches": len(cases)},
-                           "description": "Model fitted strictly before the cutoff, each later match forecast from its two strengths before it"
+                           "description": "Elo baseline, not the published v4 hybrid. Fitted before the cutoff, each later match forecast from its pre-match strengths"
                                           + (" and both sides' form." if form else ", without the form.")
                                           + " The strengths' starting levels are those of the whole history."},
             "matches": matches}
@@ -665,8 +700,9 @@ def main(argv=None):
         elif args.command == "report":
             result = report(_read(args.input))
             Path(args.output).write_bytes(canonical(result) + b"\n")
-            print(f"matches={result['matches']} log_loss={result['forecast']['log_loss']} base_rate={result['base_rate']['log_loss']}"
-                  + (f" market={result['market']['market']['log_loss']} on {result['market']['matches']}" if "market" in result else ""))
+            print(f"source={result['provenance']['kind']} real_performance={result['real_performance']} matches={result['matches']} log_loss={result['forecast']['log_loss']} base_rate={result['base_rate']['log_loss']}"
+                  + (f" paired={result['market']['matches']} paired_log_loss={result['market']['forecast']['log_loss']}"
+                     f" market={result['market']['market']['log_loss']}" if "market" in result else " paired=0"))
         elif args.command == "add-odds":
             result = add_odds(_read(args.input), [(name, Path(name).read_bytes()) for name in args.odds])
             _write(args.write_input, result)

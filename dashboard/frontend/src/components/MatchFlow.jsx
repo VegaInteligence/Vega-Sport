@@ -33,15 +33,16 @@ export const hasXgLine = (match) =>
   (match?.shots || []).some((s) => isNumber(s.xg) && isNumber(s.minute) && !s.isOwnGoal);
 
 /** `live`: the feed's state while it runs the match (drawn by the probability view). */
-export default function MatchFlow({ match, live = null, extraTime = false }) {
+export default function MatchFlow({ match, live = null, now, minMinute, extraTime = false }) {
   const f = useFootballData();
   const { td } = useI18n();
   const answer = useMatchWinProbability(match.id);
   const momentum = useMatchSection(match, "momentum");
   const events = useMatchSection(match, "events");
   const [choice, setChoice] = useState(null);
+  const chart = probabilityLines(withLive(answer, live, match, { now, minMinute }));
   const has = {
-    probability: Boolean(probabilityLines(withLive(answer, live, match))),
+    probability: Boolean(chart),
     xg: hasXgLine(match),
     momentum: Boolean(momentumPanels(momentum.data?.points, events.data?.events, { homeId: match.home.id })),
   };
@@ -58,7 +59,7 @@ export default function MatchFlow({ match, live = null, extraTime = false }) {
         )
       }
     >
-      {view === "probability" && <MatchWinProbability match={match} live={live} bare />}
+      {view === "probability" && <MatchWinProbability match={match} chart={chart} bare />}
       {view === "xg" && (
         <XgTimeline match={match} onPlayer={f.setPlayer} maxHeight={290} extraTime={extraTime} />
       )}

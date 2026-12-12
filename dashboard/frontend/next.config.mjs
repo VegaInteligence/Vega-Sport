@@ -2,13 +2,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { securityHeaders } from "./security-headers.mjs";
 import { buildFlags } from "./src/services/account-switch.js";
+import { feedbackConfigured } from "./src/server/feedback.js";
 const directory = path.dirname(fileURLToPath(import.meta.url));
 /** @type {import('next').NextConfig} */
 const config = {
   distDir: process.env.NODE_ENV === "development" ? ".next-dev" : ".next",
   poweredByHeader: false,
   // Accounts (VI-38): two flags frozen into the bundle, never a setting's value (account-switch.js).
-  env: buildFlags(),
+  env: { ...buildFlags(), NEXT_PUBLIC_VEGA_FEEDBACK: feedbackConfigured() ? "1" : "" },
   // « Données & méthode » was removed (VI-41): old links land on the home page.
   // /calendrier redirects to /matchs at the edge (eliminates dynamic SSR hop).
   // When NEXT_PUBLIC_API_ORIGIN is set, also redirect public read-API routes at the CDN edge

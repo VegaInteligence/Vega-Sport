@@ -1,8 +1,7 @@
 /**
  * GET /api/read/players — player directory and rankings, same parameters and same
  * response as the previous backend's relational-players.js on main. Added here:
- * each player record has `power`, its power ranking of the season read
- * (api.power_players), or null.
+ * each player record has `power`, its Score Vega for the season, or null.
  *
  * Two reads give the same response:
  * - the season's rows per player and edition (api.player_list_editions, _teams,
@@ -25,7 +24,7 @@
  */
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
-import { formatPlayerPower, levelReason, POSITION_LABEL } from "./rankings.mjs";
+import { formatPlayerPower, levelReason, playerScoreJoinSql, POSITION_LABEL } from "./rankings.mjs";
 import {
   bindValue,
   finiteSql,
@@ -472,20 +471,20 @@ const formatPlayerLevelPower = (lv) => ({
   provisionalReason: levelReason(lv),
 });
 
-const vegaScoreJoinSql = (sidBind, idExpr) =>
-  `\n LEFT JOIN (SELECT coalesce(lv.player_key,pp.player_key) player_key,coalesce(lv.score,pp.score) score FROM (SELECT player_key,score FROM api.player_levels_keys WHERE season_id=${sidBind}::smallint) lv FULL OUTER JOIN (SELECT player_key,score FROM api.power_players_keys WHERE season_id=${sidBind}::smallint) pp USING(player_key)) vs ON vs.player_key=${idExpr}`;
-
 const inlinePlayerPowerSql = (sidBind) => `,
- coalesce((SELECT jsonb_agg(jsonb_build_object('level',to_jsonb(lv),'row',to_jsonb(pp),'roles',coalesce(pr.roles,'[]'::jsonb)))
-   FROM (SELECT internal_id FROM page) pg
+ coalesce((SELECT jsonb_agg(jsonb_build_object('level',lv,'row',pp,'roles',pr.roles))
+   FROM page pg
    LEFT JOIN api.player_levels lv ON lv.season_id=${sidBind}::smallint AND lv.player_key=pg.internal_id
-   LEFT JOIN api.power_players pp ON pp.season_id=${sidBind}::smallint AND pp.player_key=pg.internal_id
-   LEFT JOIN (
-     SELECT r.player_key,jsonb_agg(to_jsonb(r) ORDER BY r.minutes DESC,r.role) roles
+   LEFT JOIN LATERAL (
+     SELECT * FROM api.power_players
+     WHERE lv.player_key IS NULL AND season_id=${sidBind}::smallint AND player_key=pg.internal_id
+     LIMIT 1
+   ) pp ON true
+   LEFT JOIN LATERAL (
+     SELECT jsonb_agg(r ORDER BY r.minutes DESC,r.role) roles
      FROM api.power_player_roles r
-     WHERE r.season_id=${sidBind}::smallint AND r.player_key=ANY(ARRAY(SELECT internal_id FROM page))
-     GROUP BY r.player_key
-   ) pr ON pr.player_key=pg.internal_id AND lv.player_key IS NULL
+     WHERE r.season_id=${sidBind}::smallint AND r.player_key=pp.player_key
+   ) pr ON true
    WHERE lv.player_key IS NOT NULL OR pp.player_key IS NOT NULL),'[]'::jsonb) power`;
 
 /** The read on the appearances: any filter. editions is the scope resolved to ids. */
@@ -562,11 +561,11 @@ source AS MATERIALIZED (
  coalesce(a.total_minutes,0) total_minutes,coalesce(a.starts,0) starts,coalesce(a.known_starts,0) known_starts,
  coalesce(u.amount,0) unknown_minutes,a.grade,coalesce(a.grade_count,0) grade_count,
  coalesce(a.internal_team_ids,'{}'::int[]) internal_team_ids,coalesce(a.league_ids,'{}'::text[]) league_ids,
- al.search_aliases${scored ? ",vs.score vega_score" : ""}${earlyProfile ? `,\n${earlyProfile}` : ""}
+ al.search_aliases${scored ? ",coalesce(lv.score,pp.score) vega_score" : ""}${earlyProfile ? `,\n${earlyProfile}` : ""}
  FROM identities i LEFT JOIN aggregates a USING(player_id) LEFT JOIN latest l USING(player_id)
  LEFT JOIN unknown u USING(player_id) LEFT JOIN teams t USING(player_id) LEFT JOIN leagues le USING(player_id)
  LEFT JOIN main_role r USING(player_id) LEFT JOIN api.player_search_aliases al ON al.player_id=i.player_id${
-   scored ? vegaScoreJoinSql(bindValue(values, editions.seasonId), "i.player_id") : ""
+   scored ? playerScoreJoinSql(`${bindValue(values, editions.seasonId)}::smallint`, "i.player_id") : ""
  }
 ), filtered AS MATERIALIZED (SELECT d.* FROM averages d WHERE ${thresholds}${teamThreshold}),
 ${pageSql(filters, order, limit, offset)},
@@ -1022,7 +1021,7 @@ ${detailSql(true)}averages AS (
  -- The stored folded name (the folding of normalizedSql); 'Joueur' folds to 'joueur'.
  CASE WHEN k.name IS NULL OR k.name='' THEN 'joueur' ELSE k.search_name END sort_name,
  a.matches,CASE WHEN a.matches>0 THEN a.total_minutes/a.matches WHEN a.unknown_minutes>0 THEN NULL ELSE 0 END minutes,
- a.total_minutes,a.starts,a.known_starts,a.unknown_minutes,a.grade,a.grade_count${scored ? ",vs.score vega_score" : ""}${
+ a.total_minutes,a.starts,a.known_starts,a.unknown_minutes,a.grade,a.grade_count${scored ? ",coalesce(lv.score,pp.score) vega_score" : ""}${
    earlyIdentity && !fromAppearances
      ? ",\n i.player_id i_player_id,i.match_id i_match_id,i.date i_date,i.team_id i_team_id,i.league_id i_league_id,i.league i_league,i.position_number i_position_number"
      : ""
@@ -1033,7 +1032,7 @@ ${detailSql(true)}averages AS (
    needsRole ? "\n LEFT JOIN main_role mr ON mr.player_id=a.player_id" : ""
  }${lazyRoleFallbackJoin()}
  JOIN api.player_keys k ON k.player_id=a.player_id${
-   scored ? vegaScoreJoinSql(bindValue(values, editions.seasonId), "a.player_id") : ""
+   scored ? playerScoreJoinSql(`${bindValue(values, editions.seasonId)}::smallint`, "a.player_id") : ""
  }${
    earlyIdentity ? "\n LEFT JOIN identities i ON i.player_id=a.player_id" : ""
  }${

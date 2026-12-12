@@ -155,53 +155,40 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual({r[1] for r in ranked}, {"goalkeeper", "full_back", "centre_back", "defensive_midfielder", "central_midfielder", "winger", "centre_forward"})
         self.assertTrue(all(0 <= r[5] <= 100 for r in ranked))
         self.assertEqual(ranked[0][6], 1)
-        weight = self.db.execute("SELECT level_weight FROM agg.power_runs WHERE kind='players' AND status='published'").fetchone()[0]
-        self.assertGreater(weight, 0)
-        own_of = {}
+        # The legacy profile keeps raw weighted contributions. Only Score Vega ranks the player.
+        difference = self.one("""WITH expected AS (
+            SELECT p.player_id, l.score, l.rank,
+              row_number() OVER (PARTITION BY p.universe, p.role ORDER BY l.rank) AS role_rank
+            FROM agg.player_power p JOIN agg.player_level l USING (player_id, season_id) WHERE p.season_id=2025
+        ), projected AS (
+            SELECT player_id, score, rank, role_rank FROM agg.player_power WHERE season_id=2025 AND score IS NOT NULL
+        ) SELECT count(*) FROM ((TABLE expected EXCEPT ALL TABLE projected)
+                               UNION ALL (TABLE projected EXCEPT ALL TABLE expected)) differences""")
+        self.assertEqual(difference, (0,))
+        self.assertEqual(self.one("""SELECT count(index), count(index_season), count(total_percentile), count(rate_percentile)
+                                   FROM agg.player_power WHERE season_id=2025"""), (0, 0, 0, 0))
         for player, role, minutes, total, rate, *_ in ranked:
-            own, level, index, linked, top = self.db.execute(
-                "SELECT own_total, level_total, index, linked, top_division FROM agg.player_power WHERE season_id=2025 AND player_id=%s", (player,)
+            own, linked, top = self.db.execute(
+                "SELECT own_total, linked, top_division FROM agg.player_power WHERE season_id=2025 AND player_id=%s", (player,)
             ).fetchone()
-            own_of[player] = own
             self.assertTrue(linked and top)
-            self.assertAlmostEqual(own + level, total, places=3)  # what he does, and the level of his club
+            self.assertAlmostEqual(own, total, places=3)
             self.assertAlmostEqual(rate, 90 * total / (minutes + 450), places=3)
             summed = self.db.execute(
-                "SELECT sum(contribution), sum(level), sum(minutes) FROM agg.player_power_matches WHERE season_id=2025 AND player_id=%s", (player,)
+                "SELECT sum(contribution * stakes), sum(minutes), count(*) FROM agg.player_power_matches WHERE season_id=2025 AND player_id=%s AND contribution IS NOT NULL", (player,)
             ).fetchone()
             self.assertAlmostEqual(summed[0], own, places=3)
-            self.assertAlmostEqual(weight * summed[1], level, places=3)
-            self.assertEqual(summed[2], minutes)
-        # The rank is the index's; the score shown follows it.
-        indexes = [r[0] for r in self.db.execute("SELECT index FROM agg.player_power WHERE season_id=2025 AND eligible ORDER BY rank").fetchall()]
-        self.assertEqual(indexes, sorted(indexes, reverse=True))
-        self.assertEqual([r[5] for r in ranked], sorted((r[5] for r in ranked), reverse=True))
-        # Each block's share of T: they add up to T; percentiles within the role for its blocks.
-        blocks = ("finishing", "creation", "progression", "defence", "retention", "shot_stopping", "aerial", "depth", "distribution")
-        for player, role, minutes, total, *_ in ranked:
-            row = self.db.execute(
-                f"SELECT {', '.join(b + '_total' for b in blocks)}, {', '.join(b + '_percentile' for b in blocks)} FROM agg.player_power WHERE season_id=2025 AND player_id=%s",
-                (player,),
-            ).fetchone()
-            totals, percentiles = row[:9], row[9:]
-            self.assertAlmostEqual(sum(v or 0 for v in totals), own_of[player], places=3)
-            mine = dict(zip(blocks, percentiles))
-            self.assertEqual({b for b, v in mine.items() if v is not None}, set(power.blocks_of(role)))
-            self.assertTrue(all(0 <= v <= 100 for v in mine.values() if v is not None))
-            # One row per role played; they add up to the season.
+            self.assertEqual(summed[1], minutes)
             roles = self.db.execute("SELECT sum(minutes), sum(total), sum(matches) FROM agg.player_power_roles WHERE season_id=2025 AND player_id=%s", (player,)).fetchone()
-            self.assertEqual(roles[0], minutes)
-            self.assertAlmostEqual(roles[1], own_of[player], places=3)
-        # The best of each role is first of his role.
-        for role in {r[1] for r in ranked}:
-            mine = [r for r in ranked if r[1] == role]
-            self.assertEqual(min(r[7] for r in mine), 1)
+            self.assertEqual((roles[0], roles[2]), (minutes, summed[2]))
+            self.assertAlmostEqual(roles[1], own, places=3)
+        self.assertEqual([r[5] for r in ranked], sorted((r[5] for r in ranked), reverse=True))
         run = self.db.execute(
             """SELECT method_version, elo_k, regularisation_minutes, eligibility_minutes, eligibility_share, level_share, score_scale, year_start, year_end
                FROM agg.power_runs WHERE kind='players' AND status='published'"""
         ).fetchone()
         # 14 matches of 90 minutes: the year is young, half the most used player's minutes make a player eligible.
-        self.assertEqual(run[:7], ("power-ranking-v8", 20.0, 450.0, 630.0, 0.5, 0.5, 4.0))
+        self.assertEqual(run[:7], ("score-vega-v11", 20.0, 450.0, 630.0, 0.5, None, None))
         self.assertEqual([d.isoformat() for d in run[7:]], ["2025-08-01", "2026-07-31"])
         elo = self.db.execute("SELECT seed_rounds, level_exchange, measured_se FROM agg.power_runs WHERE kind='elo' AND status='published'").fetchone()
         self.assertEqual(elo[0], 1)  # nothing ties the league to another: its level does not move
@@ -232,16 +219,8 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT level_se, tier, universe, movers FROM agg.league_levels").fetchone(), (0.0, 1, "men", 0))
         # The season before has no statistics: its award year is not computed from this season's first months.
         self.assertFalse(power.previous_year_changed(self.db, 2025))
-        # The award race: the first 30 of the ranking, numbered 1..30, with its calc run.
-        race = self.db.execute(
-            """SELECT a.rank, a.player_id, a.score, r.kind, r.status FROM agg.player_award_ranking a JOIN agg.calc_runs r ON r.id=a.calc_run_id
-               WHERE a.season_id=2025 AND a.award='ballon_dor' ORDER BY a.rank"""
-        ).fetchall()
-        self.assertEqual([r[0] for r in race], list(range(1, 31)))
-        rank_of = {r[0]: r[6] for r in ranked}
-        self.assertEqual([rank_of[r[1]] for r in race], [r[6] for r in ranked[:30]])  # ties may come in either order
-        self.assertTrue(all(r[3] == "award" and r[4] == "published" for r in race))
-        self.assertAlmostEqual(race[0][2], ranked[0][5], places=3)
+        self.assertEqual(self.one("SELECT count(*) FROM agg.player_award_ranking WHERE season_id=2025"), (0,))
+        self.assertEqual(self.one("SELECT count(*) FROM agg.player_award WHERE season_id=2025"), (88,))
 
     def level_run(self, season=2025):
         return self.one("""SELECT id, version, reference_season, players, settings, measured FROM agg.level_runs
@@ -682,7 +661,7 @@ class ModelsTest(unittest.TestCase):
         # keeps its own), none for a run of another kind.
         self.assertEqual(self.one("""SELECT r.method_version, n.version, n.k, n.start_date, n.seed_edition FROM agg.power_runs r
                                      JOIN agg.nation_elo_runs n ON n.run_id = r.id WHERE r.kind='elo' AND r.status='published'"""),
-                         (power.METHOD_VERSION, "nations-elo-v1", 30.0, date(2021, 7, 1), None))
+                         (power.ELO_METHOD_VERSION, "nations-elo-v1", 30.0, date(2021, 7, 1), None))
         self.assertEqual(self.one("""SELECT count(*) FROM agg.nation_elo_runs n JOIN agg.power_runs r ON r.id = n.run_id
                                      WHERE r.kind <> 'elo'""")[0], 0)
         self.assertEqual(x("SELECT team_id, matches, rank, provisional FROM agg.team_power WHERE scope='nations' AND season_id=2025 ORDER BY 1").fetchall(),
@@ -1073,8 +1052,7 @@ class ModelsTest(unittest.TestCase):
                 x(statement)
             x("DELETE FROM core.teams WHERE id = %s", (unrated,))
 
-    # §60 (issue #105): the Ballon d'Or race on the Score Vega v9.1 with the three criteria, stage 1, computed by the
-    # ranking's run beside the v8 race. The cases are named test_60*: they run before the cases that add a World Cup
+    # §60: the Ballon d'Or is published alongside Score Vega. These cases run before the tests adding a World Cup
     # final or matches to play (test_zzz*), and each puts the base back as it found it.
 
     AWARD = """SELECT player_id, team_id, position, universe, eligible, linked, top_division, measured, individual, collective, card_points,
@@ -1405,25 +1383,21 @@ class ModelsTest(unittest.TestCase):
         power.refresh_players(self.db, 2025)
         self.assertEqual(power.stale_rankings(self.db), [])
 
-    def test_60s_the_v8_race_is_what_the_v8_gives(self):
+    def test_60s_only_the_current_race_is_published(self):
         from vega import award, power
 
-        x = self.db.execute
-        v8 = self.snapshot({"award": self.V8_AWARD, "runs": self.V8_AWARD_RUNS})
-        scored = {}
-        for p, eligible, rank, index_season, index, total, minutes, team in x(
-                "SELECT player_id, eligible, rank, index_season, index, total, minutes, team_id FROM agg.player_power WHERE season_id = 2025").fetchall():
-            scored[p] = {"eligible": eligible, "rank": rank, "index": index, "total": total, "minutes": minutes, "team": team}
-            if index_season is not None:
-                scored[p]["index_season"] = index_season
-        race = power.award_race(scored)
-        stored = [r for r in v8["award"] if r[0] == 2025]
-        self.assertEqual([(r[2], r[3], r[4]) for r in stored], [(rank, p, team) for rank, p, team, _ in race])
-        self.assertEqual(len(stored), 30)
-        self.assertEqual([r[2] for r in v8["runs"] if r[1] == "published"], [power.METHOD_VERSION])
-        award.refresh(self.db, 2025)
-        award.reread(self.db, 2025)
-        self.assertEqual(self.snapshot({"award": self.V8_AWARD, "runs": self.V8_AWARD_RUNS}), v8)
+        with self.db.transaction(force_rollback=True):
+            x = self.db.execute
+            run = x("""INSERT INTO agg.calc_runs(kind, model_version, formula_version, data_revision, cohort_definition, cutoff_at)
+                        VALUES ('award', 'v8', 'v8', 1, 'ballon_dor:2025', now()) RETURNING id""").fetchone()[0]
+            x("""INSERT INTO agg.player_award_ranking(season_id, award, rank, player_id, team_id, score, calc_run_id)
+                 VALUES (2025, 'ballon_dor', 1, 100, 1, 12, %s)""", (run,))
+            old = self.snapshot({"award": self.V8_AWARD, "runs": self.V8_AWARD_RUNS})
+            power.refresh_players(self.db, 2025)
+            award.refresh(self.db, 2025)
+            award.reread(self.db, 2025)
+            self.assertEqual(self.snapshot({"award": self.V8_AWARD, "runs": self.V8_AWARD_RUNS}), old)
+            self.assertEqual(self.one("SELECT count(*) FROM agg.player_award WHERE season_id=2025"), (88,))
 
     def test_60t_the_level_and_the_ranking_are_not_touched_by_the_race(self):
         from vega import award
@@ -2196,8 +2170,8 @@ class ModelsTest(unittest.TestCase):
         )
         self.assertEqual(self.one("SELECT count(*) FROM agg.team_squad_profile")[0], 1)
         self.assertEqual(self.one("SELECT count(*) FROM agg.player_projections")[0], 0)
-        # The award race is written by the power ranking (test_power_rankings_of_players).
-        self.assertEqual(self.one("SELECT count(*) FROM agg.player_award_ranking")[0], 30)
+        self.assertEqual(self.one("SELECT count(*) FROM agg.player_award_ranking")[0], 0)
+        self.assertEqual(self.one("SELECT count(*) FROM agg.player_award WHERE season_id = 2025")[0], 88)
 
     def test_historical_squad_value_uses_only_estimates_available_at_the_matches(self):
         with self.db.transaction(force_rollback=True):
@@ -2959,20 +2933,49 @@ class ModelsTest(unittest.TestCase):
                           (2025, 7757, 'test_role', 1, 8, 600, 1, 0.39, false, false, %(r)s), (2024, 7754, 'test_role', 1, 30, 2500, 1, 0.30, true, true, %(r)s),
                           (2025, 7758, 'test_role', 1, 8, 600, 1, 0.39, false, true, %(r)s), (2025, 7759, 'test_role', 1, 8, 600, 1, 0.39, false, true, %(r)s)""", {"r": run})
         try:
-            candidates, flagged = breakout.refresh(self.db, 2025)
-            self.assertEqual(flagged, 2)
-            self.assertGreaterEqual(candidates, 5)
-            # Too low a rate, too few minutes, a regular of an earlier season, a league off the scale, an age unknown,
-            # 23 on the first of August or older: not flagged.
-            rows = x("SELECT player_id, rank, minutes, percentile, regulars FROM agg.player_breakouts WHERE season_id=2025 ORDER BY rank").fetchall()
-            self.assertEqual(rows, [(7751, 1, 600, 90.0, 40), (7756, 2, 500, 87.5, 40)])
-            self.assertEqual(self.one("SELECT version, candidates, flagged FROM agg.breakout_runs WHERE season_id=2025"), (breakout.MODEL_VERSION, candidates, 2))
-            self.assertEqual(self.one("SELECT name, role, percentile FROM api.player_breakouts WHERE season_id=2025 AND player_key=7751"), ("Révélation", "test_role", 90.0))
-            # A second pass replaces the first; a season without anyone to flag still records its run.
-            self.assertEqual(breakout.refresh(self.db, 2025), (candidates, 2))
-            self.assertEqual(self.one("SELECT count(*) FROM agg.player_breakouts WHERE season_id=2025")[0], 2)
-            self.assertEqual(breakout.refresh(self.db, 2024), (0, 0))
-            self.assertEqual(self.one("SELECT flagged FROM api.breakout_runs WHERE season_id=2024")[0], 0)
+            with self.db.transaction(force_rollback=True):
+                # Historical season: only the legacy ranking is available.
+                x("DELETE FROM agg.player_level WHERE season_id=2025")
+                candidates, flagged = breakout.refresh(self.db, 2025)
+                self.assertEqual(flagged, 2)
+                self.assertGreaterEqual(candidates, 5)
+                # Too low a rate, too few minutes, a regular of an earlier season, a league off the scale, an age unknown,
+                # 23 on the first of August or older: not flagged.
+                rows = x("SELECT player_id, rank, minutes, percentile, regulars FROM agg.player_breakouts WHERE season_id=2025 ORDER BY rank").fetchall()
+                self.assertEqual(rows, [(7751, 1, 600, 90.0, 40), (7756, 2, 500, 87.5, 40)])
+                self.assertEqual(self.one("SELECT version, candidates, flagged FROM agg.breakout_runs WHERE season_id=2025"), (breakout.MODEL_VERSION, candidates, 2))
+                self.assertEqual(self.one("SELECT name, role, percentile FROM api.player_breakouts WHERE season_id=2025 AND player_key=7751"), ("Révélation", "test_role", 90.0))
+                # A second pass replaces the first; a season without anyone to flag still records its run.
+                self.assertEqual(breakout.refresh(self.db, 2025), (candidates, 2))
+                self.assertEqual(self.one("SELECT count(*) FROM agg.player_breakouts WHERE season_id=2025")[0], 2)
+                self.assertEqual(breakout.refresh(self.db, 2024), (0, 0))
+                self.assertEqual(self.one("SELECT flagged FROM api.breakout_runs WHERE season_id=2024")[0], 0)
+            with self.db.transaction(force_rollback=True):
+                # Same players measured today, with deliberately contradictory old values.
+                # A position without enough regulars cannot borrow the unrelated old scale.
+                self.assertEqual(breakout.refresh(self.db, 2025)[1], 0)
+                x("""INSERT INTO agg.player_level(season_id, player_id, position, team_id, universe, eligible, linked, minutes,
+                          level, own, blocks, starts, club, start_share, club_level, score, rank, position_rank, run_id)
+                     SELECT p.season_id, p.player_id, 'winger', 1, 'men', p.eligible, p.linked, p.minutes,
+                         0, p.rate * 10, 0, 0, 0, 0, 0, 50, p.player_id, p.player_id,
+                         (SELECT id FROM agg.level_runs WHERE season_id=2025 AND status='published')
+                     FROM agg.player_power p WHERE p.run_id=%s AND p.season_id=2025""", (run,))
+                x("UPDATE agg.player_power SET rate=0 WHERE run_id=%s AND player_id=7751", (run,))
+                # 7756 was a regular only in Score Vega. 7754 has only a legacy prior.
+                # 7751 was not a regular in Score Vega, despite an older contradictory flag.
+                x(row + "VALUES (2024, 7751, 'test_role', 1, 25, 1900, 1, 0.3, true, true, %s)", (run,))
+                x("""INSERT INTO agg.player_level(season_id, player_id, position, team_id, universe, eligible, linked, minutes,
+                          level, own, blocks, starts, club, start_share, club_level, score, rank, position_rank, run_id)
+                     SELECT 2024, player_id, position, team_id, universe, player_id=7756, true, CASE WHEN player_id=7756 THEN 2500 ELSE 180 END,
+                          level, own, blocks, starts, club, start_share, club_level, score, rank, position_rank, run_id
+                     FROM agg.player_level WHERE season_id=2025 AND player_id IN (7751, 7756)""")
+                self.assertEqual(breakout.refresh(self.db, 2025)[1], 1)
+                self.assertEqual(x("SELECT player_id, role, round(rate::numeric, 2)::float8 FROM agg.player_breakouts WHERE season_id=2025").fetchall(),
+                                 [(7751, "winger", 3.60)])
+                params = dict(season=2025, minutes=270, top=0.8, regulars=30, age=23)
+                plan = x("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + breakout.FLAG, params).fetchone()[0][0]["Plan"]
+                self.assertEqual(plan["Temp Written Blocks"], 0)
+                self.assertEqual(plan["Actual Rows"], 1)
         finally:
             x("DELETE FROM agg.player_breakouts")
             x("DELETE FROM agg.breakout_runs")

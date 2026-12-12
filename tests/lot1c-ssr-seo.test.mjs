@@ -582,6 +582,13 @@ test("LOT1C-12: unobserved player stats stay null (matching seasonMetric) while 
     if (typeof node.type === "function") return walkText(node.type(node.props));
     return walkText(node.props?.children);
   };
+  const mls = { season: "2026/2027", seo: { name: "Lionel Messi", club: "Inter Miami", league: "MLS", powerScore: 59.7, powerRank: 204 } };
+  for (const lang of ["fr", "en", "es", "de", "it", "nl", "pt", "ru"]) {
+    const text = walkText(ogMod.ogCard("player", mls, {}, lang));
+    assert.match(text, /#204/);
+    assert.doesNotMatch(text, /Europ[ae]|Европа/u);
+  }
+
   const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
 
   // Case 1: finished appearance with goals=2, minutes=90, but assists/xg/xa unobserved (null/undefined)

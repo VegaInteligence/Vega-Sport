@@ -16,9 +16,8 @@
  * body's `provider`.
  *
  * GET /api/rankings/power?kind=players|clubs|nations&season=&limit=[&page= for nations] — Vega's power
- * rankings (docs/METHODE_CLASSEMENT_BALLON_D_OR.md on main, vega/power.py): players by
- * their standardised index, the ranked players of a top division (the site's
- * `ballonDorRanking(season)` entries), clubs and national teams by their Elo strength
+ * rankings. Player rows retain the legacy format with Score Vega ranks on refreshed
+ * seasons. Clubs and national teams are ordered by their Elo strength
  * after their last match of the season.
  *
  * GET /api/rankings/leagues — the league strength index: each league's level on the
@@ -54,7 +53,7 @@
  * keeps its tenth; `gradeExact` is the visible, finite grade read from the same SQL row.
  *
  * GET /api/rankings/power/player?season=&player= — one player's power ranking of a
- * season, for his page: the object of the player reads (powerOf) and `roleCount`, the
+ * season, for his page: the legacy ranking fields and `roleCount`, the
  * number of ranked players of his role.
  *
  * GET /api/rankings/level?season=&universe=&position=&limit=&page= — the players' level of a
@@ -79,7 +78,7 @@
  */
 import { reject, validateParams } from "../http.mjs";
 import { createDataVersions } from "../data-versions.mjs";
-import { rates as inplayRates, scoreGrid, timeline as inplayTimeline } from "../../../../dashboard/shared/inplay.js";
+import { rates as inplayRates, regulationMinute, scoreGrid, timeline as inplayTimeline } from "../../../../dashboard/shared/inplay.js";
 import { ownRate, replace as replacePlayer } from "../lineup.mjs";
 
 const TEAM = /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/;
@@ -105,7 +104,7 @@ const READS = {
   "/api/rankings/power/history": ["api.power_players", ID],
   "/api/rankings/level": ["api.player_levels", "api.player_levels_keys", "api.level_run_times", SEASON],
   "/api/rankings/level/player": ["api.player_levels", "api.player_levels_keys", "api.player_level_positions", "api.player_breakouts", "api.breakout_runs", SEASON, ID],
-  "/api/rankings/level/history": ["api.player_levels", ID],
+  "/api/rankings/level/history": ["api.player_levels", "api.power_players", SEASON, ID],
   "/api/rankings/award": ["api.award_race", "api.award_race_keys", "api.award_run_times", SEASON],
   "/api/rankings/award/player": ["api.award_race", "api.award_honours", SEASON, ID],
   "/api/rankings/leagues": ["api.league_levels", "api.league_level_seasons"],
@@ -267,26 +266,6 @@ const clubSeason = (r) => ({
 // internal ids, which the tables index. Filtered on the public ids, a view computed them
 // for every row of the season first.
 const SEASON_KEY = "(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)";
-const keysOf = (kind) => `ARRAY(SELECT api.internal_id('${kind}',k) FROM unnest($2::text[]) k)`;
-
-/** Each role a player played in the season (§ 8), most played first. */
-async function rolesOf(read, season, ids) {
-  const out = new Map();
-  if (!ids.length) return out;
-  for (const r of await read(`SELECT * FROM api.power_player_roles WHERE season_id=${SEASON_KEY} AND player_key=ANY(${keysOf("player")}) ORDER BY minutes DESC, role`, [season, ids])) {
-    if (!out.has(r.player_id)) out.set(r.player_id, []);
-    out.get(r.player_id).push({ role: r.role, position: ROLE_LABEL[r.role] ?? r.role, matches: r.matches, minutes: r.minutes,
-      contribution: round(r.total, 2), rate: round(r.rate, 3) });
-  }
-  return out;
-}
-
-/**
- * The power ranking of each club or player of a page, for one season (the club and
- * player reads carry it): clubs { rank, elo, eloChange, matches, and the season in Elo
- * terms }, players { rank, score, role, position, roleRank, blocks, roles }. A club or
- * player without one (not ranked) has none.
- */
 /** Why a player's rank is provisional, the first that holds: « minutes » (under the season's
  * bar), « national » (known by his national team alone), « no_league » (his club plays in no
  * league of the base), « league » (his league's level is still measured roughly); else null. */
@@ -309,7 +288,6 @@ export const outOf100 = (elo, reference = FIXED_ELO_ANCHOR) =>
   (elo == null || reference == null ? null : round(100 / (1 + 10 ** (-(elo - reference) / 400)), 1));
 export const REFERENCE_LEVEL_SQL = `SELECT ${FIXED_ELO_ANCHOR}.0::float8 AS level`;
 const REFERENCE_LEVEL = REFERENCE_LEVEL_SQL;
-const referenceLevel = async () => FIXED_ELO_ANCHOR;
 
 export const formatClubPower = (r, reference = FIXED_ELO_ANCHOR) => ({
   rank: r.rank, score: outOf100(r.elo, reference), elo: round(r.elo, 1), eloChange: round(r.elo_change, 1), matches: r.matches, ...clubSeason(r),
@@ -330,22 +308,15 @@ export const formatPlayerPower = (r, roleRows = []) => ({
   blocks: blocksOf(r), roles: roleRows.map(formatRoleEntry),
 });
 
-export async function powerOf(read, kind, season, ids) {
-  const out = new Map();
-  if (!season || !ids.length) return out;
-  if (kind === "clubs") {
-    const [rows, reference] = await Promise.all([
-      read(`SELECT * FROM api.power_clubs WHERE season_id=${SEASON_KEY} AND scope='clubs' AND team_key=ANY(${keysOf("team")})`, [season, ids]),
-      referenceLevel(read),
-    ]);
-    for (const r of rows) out.set(r.team_id, formatClubPower(r, reference));
-  } else {
-    const rows = await read(`SELECT * FROM api.power_players WHERE season_id=${SEASON_KEY} AND player_key=ANY(${keysOf("player")})`, [season, ids]);
-    const roles = await rolesOf(read, season, rows.map((r) => r.player_id));
-    for (const r of rows) out.set(r.player_id, { ...formatPlayerPower(r), roles: roles.get(r.player_id) ?? [] });
-  }
-  return out;
-}
+// Keep historical scores for players without a level. The correlated lookup is skipped
+// for ranked players, even when a whole season is sorted by score.
+export const playerScoreJoinSql = (season, player) => `
+ LEFT JOIN api.player_levels_keys lv ON lv.season_id=${season} AND lv.player_key=${player}
+ LEFT JOIN LATERAL (
+   SELECT score FROM api.power_players_keys
+   WHERE lv.player_key IS NULL AND season_id=${season} AND player_key=${player}
+   LIMIT 1
+ ) pp ON true`;
 
 async function leagueLevels(read, params) {
   validateParams(params, []);
@@ -583,7 +554,7 @@ function normalizeEventClock(e) {
  * minute (the source gives no extra-time score, and added time is the 90th plus `added`), runs
  * to the 120th (`extraTime`), its last point the result, level when a shoot-out decided it
  * (`penalties`: the shoot-out's score, outside the model, null when the base has none). The base does not say a match in play is in extra time (no period, a clock past the
- * 90th being added time as well): it stops at the 90th, the live feed's period carrying it on. A match
+ * 90th being added time as well): the live feed identifies extra time. A match
  * the base has not read yet (still "not_started" there, though it may be under way) gets
  * its kick-off point only; `inplay` and `rho` are the model the points were drawn with,
  * which the site carries on with the live feed's goals and red cards. The expected goals and `rho` are the
@@ -604,7 +575,7 @@ async function liveProbability(read, params) {
   const goals = (side) => events.filter((e) => e.kind === "goal" && e.side === side).length;
   // A finished match whose goal events do not give its score has no timeline to show.
   if (finished && (goals("home") !== s.home_score || goals("away") !== s.away_score)) reject(404, "Donnée indisponible.");
-  const seen = Math.max(s.clock_minute ?? 0, ...events.map((e) => e.minute), 0);
+  const seen = Math.max(s.clock_minute ?? 0, ...events.map((e) => regulationMinute(e.minute, e.added)), 0);
   // Opta encodes 2H stoppage time as period='second_half', minute=94: only treat minute > 90 as extra time
   // when period === 'extra_time' or period is unknown (legacy PitchAPI rows without extra-time scores).
   const extra = finished && (
@@ -612,10 +583,14 @@ async function liveProbability(read, params) {
     || (s.home_penalty_score ?? null) !== null
     || rawEvents.some((e) => e.period === "extra_time" || (e.period == null && e.minute > 90))
   );
-  const last = extra ? 120 : finished ? 90 : s.status === "not_started" ? 0 : Math.max(0, Math.min(90, Math.floor(seen)));
+  const last = extra ? 120 : finished ? 90 : s.status === "not_started" ? 0 : Math.floor(seen);
   const { rates: [rateHome, rateAway], rho } = publishedStart(s, forecast, lineups);
   const inplay = { profile: [model.q1, model.q2, model.q3, model.q4, model.q5, model.q6, model.after_90], down: model.down, up: model.up, ahead: model.ahead ?? 1, behind: model.behind ?? 1 };
-  const points = inplayTimeline(rateHome, rateAway, events, { ...inplay, version: model.version }, rho, last, extra);
+  const live = s.status === "in_play";
+  const incomplete = live && ((s.home_score != null && goals("home") !== s.home_score)
+    || (s.away_score != null && goals("away") !== s.away_score));
+  // Keep the published rates available to the feed even if the core events lag the score.
+  const points = incomplete ? [] : inplayTimeline(rateHome, rateAway, events, { ...inplay, version: model.version }, rho, last, extra, { live });
   if (finished) {
     const end = points.at(-1), [h, a] = end.score;
     Object.assign(end, { home: h > a ? 1 : 0, draw: h === a ? 1 : 0, away: h < a ? 1 : 0 });
@@ -1037,12 +1012,9 @@ async function powerRanking(read, params) {
   if (paged && !/^[1-9]\d{0,3}$/.test(params.get("page"))) reject(400, "Paramètre invalide.");
   const page = paged ? Number(params.get("page")) : 1;
   if (kind === "players") {
-    // The award race: the eligible players of a measured top division, numbered in their
-    // order (`powerRank` is the player's rank among every ranked player; since
-    // power-ranking-v5 every player who played has one, provisional below the minutes bar or
-    // in a provisional league, and the race keeps the others).
+    // Compatibility list for eligible players of a measured top division. New runs
+    // leave both legacy indices null and use the Score Vega rank. /award owns the race.
     const rows = await read(
-      // By the year's own index (index_season): last season's prior plays no part in the award race (power-ranking-v8).
       // Pick top-N keys via lean api.power_players_keys (agg.player_power_award_race) before joining display views.
       `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
        page_keys AS MATERIALIZED (
@@ -1310,18 +1282,40 @@ async function levelHistory(read, params) {
   const id = params.get("player");
   if (!PLAYER.test(id || "")) reject(400, "Paramètre invalide.");
   const rows = await read(
-    `SELECT season, rank, position_rank, position, team, score, minutes, eligible, linked, measured, universe
-     FROM api.player_levels WHERE player_key=api.internal_id('player',$1) AND score IS NOT NULL ORDER BY season`,
+    `WITH k AS MATERIALIZED (SELECT api.internal_id('player',$1) AS id)
+     SELECT s.season, coalesce(l.rank,p.rank) AS rank,
+       l.position_rank, l.position, p.role_rank, p.role, coalesce(l.team,p.team) AS team,
+       coalesce(l.score,p.score) AS score, coalesce(l.minutes,p.minutes) AS minutes,
+       coalesce(l.eligible,p.eligible) AS eligible, coalesce(l.linked,p.linked) AS linked,
+       coalesce(l.universe,p.universe) AS universe, l.measured, p.team_is_national, p.in_league
+     FROM k CROSS JOIN api.season_keys s
+     LEFT JOIN LATERAL (
+       SELECT rank, position_rank, position, team, score, minutes, eligible, linked, universe, measured
+       FROM api.player_levels WHERE season_id=s.season_id AND player_key=k.id
+       LIMIT 1
+     ) l ON true
+     LEFT JOIN LATERAL (
+       SELECT rank, role_rank, role, team, score, minutes, eligible, linked, universe, team_is_national, in_league
+       FROM api.power_players
+       WHERE l.score IS NULL AND season_id=s.season_id AND player_key=k.id AND score IS NOT NULL
+       LIMIT 1
+     ) p ON true
+     WHERE k.id IS NOT NULL AND (l.score IS NOT NULL OR p.score IS NOT NULL) ORDER BY s.season`,
     [id],
   );
   if (!rows.length) reject(404, "Donnée indisponible.");
   return {
     id,
-    seasons: rows.map((r) => ({
-      season: r.season, score: round(r.score, 1), rank: r.rank ?? null, positionRank: r.position_rank ?? null, roleRank: r.position_rank ?? null,
-      position: POSITION_LABEL[r.position] ?? r.position ?? null, positionKey: r.position ?? null, team: r.team ?? null,
-      minutes: r.minutes != null ? Math.round(r.minutes) : null, provisional: levelReason(r) !== null, provisionalReason: levelReason(r),
-    })),
+    seasons: rows.map((r) => {
+      const reason = r.position ? levelReason(r) : provisionalReason(r);
+      return {
+        season: r.season, score: round(r.score, 1), rank: r.rank ?? null, positionRank: r.position_rank ?? null,
+        roleRank: r.position_rank ?? r.role_rank ?? null, positionKey: r.position ?? null,
+        position: r.position ? POSITION_LABEL[r.position] ?? r.position : ROLE_LABEL[r.role] ?? r.role ?? null,
+        team: r.team ?? null, minutes: r.minutes != null ? Math.round(r.minutes) : null,
+        provisional: reason !== null, provisionalReason: reason,
+      };
+    }),
   };
 }
 

@@ -1310,6 +1310,8 @@ export default function MatchDetail({ match: initialMatch }) {
               <MatchFlow
                 match={match}
                 live={liveScore ? live : null}
+                now={now}
+                minMinute={activeMinFloor}
                 extraTime={past?.extraTime === true}
               />
               {match.summaryVersion ? (
