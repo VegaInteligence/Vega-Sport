@@ -313,6 +313,19 @@ class Store:
         self._has_identity_review = bool(
             conn.execute("SELECT to_regclass('ops.identity_review')").fetchone()[0]
         )
+        self._has_ml_observations = bool(
+            conn.execute(
+                """SELECT CASE
+                     WHEN to_regnamespace('ml_shadow') IS NOT NULL
+                      AND to_regclass('ml_shadow.fixture_schedule_revisions') IS NOT NULL
+                      AND to_regclass('ml_shadow.lineup_observations') IS NOT NULL
+                     THEN has_schema_privilege(current_user, 'ml_shadow', 'USAGE')
+                      AND has_table_privilege(current_user, 'ml_shadow.fixture_schedule_revisions', 'INSERT')
+                      AND has_table_privilege(current_user, 'ml_shadow.lineup_observations', 'INSERT')
+                     ELSE false
+                   END"""
+            ).fetchone()[0]
+        )
 
     @contextlib.contextmanager
     def _tx_cache(self):
@@ -1924,6 +1937,7 @@ class Store:
                         if ins_ts:
                             split_check_teams.add(int(tid))
                 if changed:
+                    self._record_schedule_observation(sid, mid)
                     effective_status = row.get("status") if row.get("status") is not None else live_status
                     match_teams = old_scopes | {
                         (None, row.get("home_team_id")),
@@ -1962,6 +1976,32 @@ class Store:
             self._flush_dirty_scopes()
             self._flush_versions()
             return ids_out
+
+    def _record_schedule_observation(self, season_id, match_id):
+        if not self._has_ml_observations:
+            return
+        m = self.conn.execute(
+            """SELECT competition_season_id, source::text, status::text,
+                      match_date, kickoff_at, home_team_id, away_team_id
+               FROM core.matches WHERE id=%s""",
+            (match_id,),
+        ).fetchone()
+        if m is None:
+            return
+        from . import ml_observations
+
+        ml_observations.record_schedule_revision(
+            self.conn,
+            season_id=season_id,
+            match_id=match_id,
+            competition_season_id=m[0],
+            source=m[1],
+            status=m[2],
+            match_date=m[3],
+            scheduled_kickoff_at=m[4],
+            home_team_id=m[5],
+            away_team_id=m[6],
+        )
 
     PRE_MATCH_FAMILIES = ("lineups", "h2h")
 
@@ -2141,6 +2181,15 @@ class Store:
                     "UPDATE core.matches SET revision=revision+1,updated_at=now() WHERE id=%s",
                     (mid,),
                 )
+                if self._has_ml_observations and family == "lineups" and batch.coverage == "ok":
+                    from . import ml_observations
+
+                    ml_observations.capture_match_lineup_snapshot(
+                        self.conn,
+                        season_id=sid,
+                        match_id=mid,
+                        source="pitchapi",
+                    )
                 self._dirty(
                     mid,
                     eid,
