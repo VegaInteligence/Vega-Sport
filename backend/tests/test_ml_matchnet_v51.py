@@ -140,6 +140,14 @@ class MatchNetV51OfflineTests(unittest.TestCase):
             verified = ml_matchnet_v51.verify_matchnet_bundle(root, expected_manifest_sha256=manifest_sha)
             self.assertEqual(verified.native_models, 27)
             self.assertEqual(verified.manifest_sha256_hex, manifest_sha)
+            # Validate full Gate A ReleaseManifest + constituent ArtifactSpec tuple offline
+            manifest = ml_matchnet_v51.build_matchnet_v51_release_manifest(
+                verified,
+                release_id=_REL_M2,
+                frozen_at=datetime(2026, 12, 12, 3, 0, tzinfo=timezone.utc),
+            )
+            validated = ml_registry.validate_release_manifest(manifest)
+            self.assertEqual(len(validated["artifacts"]), 3)
 
             # Wrong out-of-band digest rejected before any artifact inspection
             with self.assertRaises(ml_matchnet_v51.MatchNetBundleError):

@@ -252,8 +252,7 @@ def verify_matchnet_bundle(
     )
 
 
-def admit_matchnet_v51_release(
-    conn: Any,
+def build_matchnet_v51_release_manifest(
     verified: VerifiedMatchNetBundle,
     *,
     release_id: UUID,
@@ -262,33 +261,17 @@ def admit_matchnet_v51_release(
     frozen_at: datetime | None = None,
     scientific_status: str = "prospective_active",
     permitted_uses: Sequence[str] = ("prospective_shadow",),
-) -> UUID:
-    """Admit a Gate-A-verified MatchNet v5.1 bundle into `ml_shadow.model_releases` + `release_artifacts`.
-
-    Forbids admitting directly to `public_serving` without completing the 2027 H1 prospective gate.
-    """
+) -> ml_registry.ReleaseManifest:
+    """Build a Gate-A-validated `ReleaseManifest` for a verified MatchNet v5.1 bundle."""
     if "public_serving" in permitted_uses or scientific_status == "promoted":
         raise MatchNetBundleError(
             "MatchNet v5.1 is frozen strictly for 2027 H1 prospective shadow comparison; "
             "public_serving/promoted admission is prohibited until H1 gate completion"
         )
+    through_date = date.fromisoformat(verified.trained_through)
     through_dt = datetime.fromisoformat(f"{verified.trained_through}T23:59:59+00:00")
     frozen_ts = _require_utc(frozen_at or datetime.now(timezone.utc), "frozen_at")
 
-    artifacts = tuple(
-        ml_registry.ArtifactSpec(
-            artifact_name=name,
-            artifact_role="model_bundle",
-            uri=f"{artifact_uri.rstrip('/')}/{name}",
-            sha256=digest,
-            byte_size=(verified.bundle_root / name).stat().st_size,
-            schema_version="5.1",
-            row_count=None,
-            covered_from=None,
-            covered_through=through_dt,
-        )
-        for name, digest in sorted(verified.file_hashes.items())
-    )
     feature_schema_sha = _canonical_sha256({
         "model": "vega-matchnet-5.1",
         "native_models": verified.native_models,
@@ -301,7 +284,23 @@ def admit_matchnet_v51_release(
     })
     runtime_digest = "sha256:" + _canonical_sha256(verified.runtime_pins).hex()
 
-    manifest = ml_registry.ReleaseManifest(
+    artifacts = tuple(
+        ml_registry.ArtifactSpec(
+            artifact_name=name,
+            object_uri=f"{artifact_uri.rstrip('/')}/{name}",
+            object_version=verified.manifest_sha256_hex[:16],
+            sha256=digest,
+            schema_sha256=feature_schema_sha,
+            regime="prospective_shadow",
+            available_after=frozen_ts,
+            row_count=None,
+            minimum_date=None,
+            maximum_date=through_date,
+        )
+        for name, digest in sorted(verified.file_hashes.items())
+    )
+
+    return ml_registry.ReleaseManifest(
         release_id=release_id,
         program="m2_matchnet",
         model_version="vega-matchnet-v5.1",
@@ -318,6 +317,32 @@ def admit_matchnet_v51_release(
         scientific_status=scientific_status,
         permitted_uses=tuple(permitted_uses),
         artifacts=artifacts,
+    )
+
+
+def admit_matchnet_v51_release(
+    conn: Any,
+    verified: VerifiedMatchNetBundle,
+    *,
+    release_id: UUID,
+    git_sha: str = MATCHNET_V51_COMMIT_SHA,
+    artifact_uri: str = MATCHNET_V51_BUNDLE_URI,
+    frozen_at: datetime | None = None,
+    scientific_status: str = "prospective_active",
+    permitted_uses: Sequence[str] = ("prospective_shadow",),
+) -> UUID:
+    """Admit a Gate-A-verified MatchNet v5.1 bundle into `ml_shadow.model_releases` + `release_artifacts`.
+
+    Forbids admitting directly to `public_serving` without completing the 2027 H1 prospective gate.
+    """
+    manifest = build_matchnet_v51_release_manifest(
+        verified,
+        release_id=release_id,
+        git_sha=git_sha,
+        artifact_uri=artifact_uri,
+        frozen_at=frozen_at,
+        scientific_status=scientific_status,
+        permitted_uses=permitted_uses,
     )
     ml_registry.admit_release(conn, manifest)
     return release_id
