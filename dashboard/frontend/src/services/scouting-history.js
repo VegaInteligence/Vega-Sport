@@ -2,6 +2,7 @@ import { apiUrl } from "../data-url.js";
 import { publicApiFetch } from "./public-api-fetch.js";
 import { loadSeason, readPages } from "../season_data.js";
 import { aggregateSeason, finishedAppearances } from "./season-player.js";
+import { isNationalTeamCompetition } from "./player-team-seasons.js";
 import { actorReadParams } from "./actor-reads.js";
 import { createResourceCache } from "./resource-cache.js";
 import {
@@ -17,6 +18,11 @@ import {
   uefaSnapshotSeasons,
 } from "./uefa-nations-snapshot.js";
 const routeCaches = new WeakMap();
+function historyCache(fetcher) {
+  if (!routeCaches.has(fetcher))
+    routeCaches.set(fetcher, createResourceCache({ maxEntries: 64 }));
+  return routeCaches.get(fetcher);
+}
 export async function playerRoutes(
   manifest,
   { players = [], teams = [] } = {},
@@ -33,10 +39,8 @@ export async function playerRoutes(
     if (unique.length) params.set(key, unique.join(","));
   }
   if (!params.size) return { routes: {}, clubRoutes: {} };
-  if (!routeCaches.has(fetcher))
-    routeCaches.set(fetcher, createResourceCache({ maxEntries: 64 }));
   const key = `${compactGeneration(manifest) || manifest?.retrievedAt || "legacy"}:${params}`;
-  return routeCaches.get(fetcher).read(
+  return historyCache(fetcher).read(
     key,
     async ({ signal: sharedSignal }) => {
       const response = await publicApiFetch(
@@ -210,6 +214,7 @@ export async function loadPlayerHistory(
     signal,
     fetcher = fetch,
     season: selectedSeason = null,
+    selectionOnly = false,
     competition = "all",
     routing,
     cachedSeason,
@@ -225,11 +230,14 @@ export async function loadPlayerHistory(
     (directSeason
       ? null
       : await playerRoutes(manifest, { players: [id] }, fetcher, { signal }));
+  // A selection total needs the complete seasons containing a national match,
+  // including the UEFA supplement, but no club-only seasons.
   const seasons = directSeason
     ? [requestedSeason]
     : playerHistorySeasons(index, id, competition).filter(
         (season) => !requestedSeason || season === requestedSeason,
       );
+  const supplemental = selectionOnly ? uefaSnapshotSeasons(id) : [];
   const results = new Array(seasons.length);
   let cursor = 0;
   await Promise.all(
@@ -239,13 +247,21 @@ export async function loadPlayerHistory(
         const position = cursor++,
           season = seasons[position];
         const cached = cachedSeason?.(season);
-        const entry =
-          cached?.season === season
-            ? cached
-            : await loadPlayerSeason(manifest, id, season, competition, index, {
-                signal,
-                fetcher,
-              });
+        if (selectionOnly && !directSeason && cached?.season !== season &&
+            !supplemental.includes(season) && !index.routes[id]?.[season]?.some(isNationalTeamCompetition))
+          continue;
+        const load = ({ signal }) =>
+          loadPlayerSeason(manifest, id, season, competition, index, { signal, fetcher });
+        // The header and the full career can request the same edition concurrently.
+        const entry = cached?.season === season
+          ? cached
+          : !requestedSeason && competition === "all" && compactGeneration(manifest)
+            ? await historyCache(fetcher).read(
+                `${playerHistoryKey(manifest, id, season)}:${compactScope(index.routes[id]?.[season])}`,
+                load,
+                { signal },
+              )
+            : await load({ signal });
         const data = addUefaNationsSnapshot(entry.data, id, season);
         const combined =
           data === entry.data
@@ -259,7 +275,7 @@ export async function loadPlayerHistory(
       }
     }),
   );
-  return results;
+  return selectionOnly ? results.filter(Boolean) : results;
 }
 /**
  * A club's season with what a match preview needs: every match of the club with its

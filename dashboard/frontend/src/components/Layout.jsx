@@ -2,7 +2,6 @@ import Link from "next/link";
 import Icon from "./Icon.jsx";
 import { pages } from "../../../shared/pages.js";
 import React, {
-  lazy,
   Suspense,
   useEffect,
   useId,
@@ -11,6 +10,8 @@ import React, {
   useState,
 } from "react";
 import {
+  PlayerDialog,
+  Comparison,
   useFootball,
   useFootballData,
   useFootballFilters,
@@ -19,10 +20,6 @@ import {
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
 import { AdvancedPanel, AdvancedToggle } from "./AdvancedFilters.jsx";
-const PlayerDialog = lazy(() => import("./PlayerDetails.jsx"));
-const Comparison = lazy(() =>
-  import("./PlayerDetails.jsx").then((mod) => ({ default: mod.Comparison })),
-);
 import { advancedChips, countAdvanced } from "../services/advanced-filters.js";
 import SiteHeader from "./SiteHeader.jsx";
 import SiteFooter from "./SiteFooter.jsx";

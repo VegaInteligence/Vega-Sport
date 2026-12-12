@@ -333,7 +333,7 @@ export function AlsoShone({ performances, matches, period }) {
           const body = (
             <>
               <span className="home-list-rank">{i + 1}</span>
-              <Media
+              <Media defer
                 name={p.name}
                 url={p.imageUrl}
                 kind="player"
@@ -439,7 +439,7 @@ export function Finishing({ leaders, scopeIds, favourites = null }) {
               data-followed={favourites?.has(p.playerId) || undefined}
             >
               <button type="button" onClick={() => f.setPlayer(p.lastId)}>
-                <Media
+                <Media defer
                   name={p.name}
                   url={p.imageUrl}
                   className="player-avatar home-avatar-sm"
@@ -521,7 +521,7 @@ export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
           >
             <Link prefetch={false} href={f.href("/joueurs/", { id: p.playerId })}>
               <span className="home-scorer-rank">{i + 1}</span>
-              <Media
+              <Media defer
                 name={p.name}
                 url={p.imageUrl}
                 className="player-avatar home-avatar-sm"
@@ -585,7 +585,7 @@ export function YourPlayers({ players, period, now }) {
                 href={f.href("/joueurs/", { id: p.playerId })}
                 prefetch={false}
               >
-                <Media
+                <Media defer
                   name={p.name}
                   url={p.imageUrl}
                   kind="player"

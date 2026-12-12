@@ -85,7 +85,7 @@ export default function PlayerScoutCareer({
     Boolean(id) && marketServed,
   );
   const valuation = localizeMarketValuation(values, record, locale, td);
-  // The same key as the rail's history: the same loader, the page's season taken as it is (GH129).
+  // The complete career reuses the seasons already read for the international record.
   const history = useResource(playerHistoryKey(f.manifest, id), ({ signal }) =>
     loadPlayerHistory(f.manifest, id, { signal, cachedSeason: (value) => currentPlayerSeason(f, id, value) }),
   );

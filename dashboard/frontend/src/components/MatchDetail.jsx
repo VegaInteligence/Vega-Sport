@@ -39,7 +39,7 @@ import {
 } from "./UI.jsx";
 import Icon from "./Icon.jsx";
 import { normalizeShots } from "./MatchSections.jsx";
-import MatchTable from "./MatchTable.jsx";
+const MatchTable = lazy(() => import("./MatchTable.jsx"));
 import MatchShotMap from "./MatchShotMap.jsx";
 import { StatRow } from "./StatRows.jsx";
 const MatchContext = lazy(() => import("./MatchContext.jsx"));
@@ -59,9 +59,9 @@ import {
   useCompetitionTable,
 } from "../services/match-preview.js";
 import MatchKpis from "./MatchKpis.jsx";
-import MatchLineups from "./MatchLineups.jsx";
+const MatchLineups = lazy(() => import("./MatchLineups.jsx"));
 import MatchPlayersBoard, { MatchLeaders } from "./MatchPlayersBoard.jsx";
-import MatchAnalyses from "./MatchAnalyses.jsx";
+const MatchAnalyses = lazy(() => import("./MatchAnalyses.jsx"));
 const MatchLive = lazy(() => import("./MatchLive.jsx"));
 const MatchBroadcastStrip = lazy(() =>
   import("./MatchBroadcast.jsx").then((m) => ({ default: m.MatchBroadcastStrip })),
@@ -1375,36 +1375,36 @@ export default function MatchDetail({ match: initialMatch }) {
             )}
           </Suspense>
         )}
-        {view === "standings" && <MatchTable match={match} />}
-        {view === "stats" && <MatchStatistics match={match} />}
-        {view === "lineups" &&
-          (liveProbePending ? (
-            <Skeleton data-page-loading="" label={td("match.loadingContext")} />
-          ) : (
-            <div className="match-lineups-view">
-              <MatchLineups
-                key={`${match.id}:lineups`}
-                match={match}
-                before={upcoming}
-                now={now}
-                live={live}
-              />
-              {!upcoming && <MatchAbsences match={match} started />}
-              {!upcoming &&
-                ((!running && !inPlayNoCore) ||
-                  (live?.families?.events === "core" &&
-                    live?.families?.stats === "core") ||
-                  match.status === "finished") && (
-                  <MatchPlayersBoard
-                    key={`${match.id}:players`}
-                    match={match}
-                  />
-                )}
-            </div>
-          ))}
-        {view === "analyses" && (
-          <MatchAnalyses key={`${match.id}:analyses`} match={match} />
-        )}
+        <Suspense fallback={<Skeleton data-page-loading="" label={td("match.loadingContext")} />}>
+          {view === "standings" && <MatchTable match={match} />}
+          {view === "stats" && <MatchStatistics match={match} />}
+          {view === "lineups" &&
+            (liveProbePending ? (
+              <Skeleton data-page-loading="" label={td("match.loadingContext")} />
+            ) : (
+              <div className="match-lineups-view">
+                <MatchLineups
+                  key={`${match.id}:lineups`}
+                  match={match}
+                  before={upcoming}
+                  now={now}
+                  live={live}
+                />
+                {!upcoming && <MatchAbsences match={match} started />}
+                {!upcoming &&
+                  ((!running && !inPlayNoCore) ||
+                    (live?.families?.events === "core" &&
+                      live?.families?.stats === "core") ||
+                    match.status === "finished") && (
+                    <MatchPlayersBoard
+                      key={`${match.id}:players`}
+                      match={match}
+                    />
+                  )}
+              </div>
+            ))}
+          {view === "analyses" && <MatchAnalyses key={`${match.id}:analyses`} match={match} />}
+        </Suspense>
       </div>
     </div>
   );

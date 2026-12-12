@@ -6,7 +6,7 @@
  */
 import React from "react";
 import Link from "next/link";
-import { Card, Media } from "./UI.jsx";
+import { Card, Media, NearbyImage } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import { Term } from "./Hint.jsx";
 import { useFootballData } from "../hooks/FootballContext.jsx";
@@ -270,7 +270,7 @@ export function NationsRankingView({
                   </td>
                 </tr>
               ) : (
-                tableRows.map((n) => {
+                tableRows.map((n, index) => {
                   const r = n.ranking;
                   const elo = ranked ? r?.elo : n.elo;
                   const diff =
@@ -291,7 +291,13 @@ export function NationsRankingView({
                           href={f.href("/nations/", { id: n.id })}
                           prefetch={false}
                         >
-                          <NationCrest nation={n} size={24} />
+                          {index < 16 ? (
+                            <NationCrest nation={n} />
+                          ) : (
+                            <NearbyImage className="power-nation-flag" size={24}>
+                              <NationCrest nation={n} />
+                            </NearbyImage>
+                          )}
                           <strong>{name}</strong>
                         </Link>
                       </th>

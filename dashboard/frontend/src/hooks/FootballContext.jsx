@@ -142,6 +142,12 @@ const metricBasis = (value) =>
   value === "per90" || value === "total" ? value : "perMatch";
 const FILTER_QUERY_KEYS = ["q", "league", "minutes", "basis", "ranking", "leagues"];
 const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "smin", "from", "to", "stats"];
+// These dialogs follow the shared performance selection. One lazy entry in
+// the persistent provider avoids a separate copy of their code per route.
+export const PlayerDialog = React.lazy(() => import("../components/PlayerDetails.jsx"));
+export const Comparison = React.lazy(() =>
+  import("../components/PlayerDetails.jsx").then((mod) => ({ default: mod.Comparison })),
+);
 const Context = FootballContext;
 export const useFootball = () => useContext(Context);
 export const useFootballData = () => useContext(FootballDataContext) || useContext(Context);

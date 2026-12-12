@@ -5,11 +5,11 @@ import SelectPill from "./SelectPill.jsx";
 import { Hint } from "./Hint.jsx";
 import { explain } from "../services/glossary.js";
 import {
-  rankMetric,
+  advancedMetric,
   roleAssessments,
   SCOUT_METRICS,
 } from "../services/scouting.js";
-import { seasonMetric, seasonSections } from "../services/season-player.js";
+import { seasonSections } from "../services/season-player.js";
 import {
   DistributionStrip,
   fmt,
@@ -44,53 +44,12 @@ const UNIT_KEYS = [
   ["total", "player.mode.total"],
 ];
 const MINUTES = [450, 900, 1350, 1800];
-const QUANTILES = [0.1, 0.25, 0.5, 0.75, 0.9];
-
-function quantile(sorted, p) {
-  const index = (sorted.length - 1) * p,
-    low = Math.floor(index),
-    high = Math.ceil(index);
-  return sorted[low] + (sorted[high] - sorted[low]) * (index - low);
-}
-
-const metricLabel = (key) => {
-  const definition = SCOUT_METRICS[key];
-  return definition.ratio ? `${definition.label} (%)` : definition.label;
-};
 
 const localizedMetricLabel = (key, t) => {
   const definition = SCOUT_METRICS[key];
   const base = localizeMetricLabel(key, t, definition?.label || key);
   return definition?.ratio ? `${base} (%)` : base;
 };
-
-/** One ranked metric against the player's position cohort, or null when the
- *  coverage or the cohort size does not allow a reliable rank. */
-export function advancedMetric(profile, key, cohorts) {
-  const definition = SCOUT_METRICS[key];
-  const values = cohorts.groups.get(profile.role?.group)?.distributions[key];
-  if (!definition?.rankable || !values?.length) return null;
-  const ranked = rankMetric(profile, key, cohorts);
-  if (ranked.percentile == null) return null;
-  const inverted = Boolean(definition.lowerIsBetter);
-  const better = values.filter((value) =>
-    inverted ? value < ranked.value : value > ranked.value,
-  ).length;
-  const unit = definition.unit || "";
-  return {
-    key,
-    label: metricLabel(key),
-    value: ranked.value,
-    total: seasonMetric(profile, key, "total").value,
-    percentile: inverted ? 100 - ranked.percentile : ranked.percentile,
-    rank: better + 1,
-    peers: values.length,
-    dist: QUANTILES.map((p) => quantile(values, p)),
-    decimals: unit ? 1 : 2,
-    unit,
-    inverted,
-  };
-}
 
 function DistRow({ metric }) {
   const { t, td, lang, locale } = useI18n();

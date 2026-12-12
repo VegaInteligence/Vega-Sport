@@ -151,8 +151,12 @@ export function usePlayerScoutData({ id, profile, record, season, team, playingT
   );
   // The season the page has just read is not read again (GH129): the history takes it, as PlayerSeasonStats does.
   const history = useResource(
-    playerHistoryKey(f.manifest, id),
-    ({ signal }) => loadPlayerHistory(f.manifest, id, { signal, cachedSeason: (value) => currentPlayerSeason(f, id, value) }),
+    `${playerHistoryKey(f.manifest, id)}:selection`,
+    ({ signal }) => loadPlayerHistory(f.manifest, id, {
+      signal,
+      selectionOnly: true,
+      cachedSeason: (value) => currentPlayerSeason(f, id, value),
+    }),
     historyReady,
   );
   const nation = useMemo(

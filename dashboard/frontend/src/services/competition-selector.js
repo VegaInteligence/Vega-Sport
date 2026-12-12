@@ -15,6 +15,31 @@ export function mergeCompetitionSeasons(provider = [], archived = []) {
     .reverse();
 }
 
+/** Index the archive once for the whole directory. Its first country corrects the provider's label. */
+export function competitionDirectory(catalog, seasons) {
+  const countries = new Map();
+  const editions = new Map();
+  for (const season of seasons) {
+    for (const chunk of season.chunks) {
+      const id = chunk.leagueId;
+      for (const item of chunk.competitions || []) {
+        if (item.id && item.country && !countries.has(item.id))
+          countries.set(item.id, item.country);
+      }
+      const league = chunk.competitions?.find((item) => item.id === id);
+      const years = league?.seasons || chunk.meta?.catalogSeasons || chunk.meta?.seasons;
+      if (!years?.length) continue;
+      if (!editions.has(id)) editions.set(id, new Set());
+      for (const year of years) editions.get(id).add(year);
+    }
+  }
+  return catalog.map((item) => ({
+    ...item,
+    country: countries.get(item.id) || item.country,
+    seasons: mergeCompetitionSeasons(item.seasons || [], [...(editions.get(item.id) || [])]),
+  }));
+}
+
 export const FEATURED_LEAGUE_IDS = EUROPE_FOCUS.slice(0, 7).map(
   (item) => item.id,
 );

@@ -1,5 +1,6 @@
 import Icon from "./Icon.jsx";
 import { useCardFold } from "./PhoneFold.jsx";
+import useImageIntent from "../hooks/useImageIntent.js";
 import ApiImage from "./ApiImage.jsx";
 import DirectMediaImage from "./DirectMediaImage.jsx";
 import { useResolvedMedia } from "./MediaContext.jsx";
@@ -16,6 +17,15 @@ import {
   MEDIA_SIZES,
   title,
 } from "../services/format.js";
+/** Keep the same space for later list rows, including flags drawn as CSS backgrounds. */
+export function NearbyImage({ children, className, size }) {
+  const [ref, nearby] = useImageIntent(true, true, "400px 480px");
+  return nearby ? children : (
+    <span ref={ref} aria-hidden="true" className={className}
+      style={size ? { width: size, height: size, flex: "none" } : undefined} />
+  );
+}
+
 const MEDIA_CLASS = { player: "player-avatar", club: "crest" };
 /**
  * A crest or portrait (dashboard/frontend/AGENTS.md, « Images »). `kind`: "player" (round,
@@ -34,6 +44,7 @@ export function Media({
   label,
   initials = true,
   priority = false,
+  defer = false,
 }) {
   const person =
     kind === "player" ||
@@ -47,7 +58,7 @@ export function Media({
       .filter(Boolean)
       .join(" ");
   // Source changes remount the attempt state, including a deferred first reveal.
-  return (
+  const image = (
     <MediaSource
       key={`${url || ""}\n${fallbackUrl || ""}`}
       name={name}
@@ -61,6 +72,9 @@ export function Media({
       priority={priority}
     />
   );
+  return defer && !priority && !label
+    ? <NearbyImage className={classes} size={size}>{image}</NearbyImage>
+    : image;
 }
 /** A club's crest from its read ({ name, imageUrl }). */
 export function ClubCrest({ club, ...props }) {

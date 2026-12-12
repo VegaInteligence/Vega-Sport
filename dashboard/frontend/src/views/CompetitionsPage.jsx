@@ -36,7 +36,7 @@ import {
   FEATURED_LEAGUE_IDS,
   orderedFeatured,
   orderedCompetitions,
-  mergeCompetitionSeasons,
+  competitionDirectory,
 } from "../services/competition-selector.js";
 import {
   PREFERRED_COMPETITION_KEY,
@@ -205,57 +205,23 @@ export default function CompetitionsPage() {
     fetchVisitorCountry({ signal: controller.signal });
     return () => controller.abort();
   }, []);
-  // The archived catalogue corrects a few provider country codes even while
-  // the full season is still loading (for example Turkey's 1. Lig).
-  const referenceCountries = useMemo(() => {
-    const countries = new Map();
-    for (const season of f.manifest.seasons) {
-      for (const chunk of season.chunks) {
-        for (const competition of chunk.competitions || []) {
-          if (
-            competition.id &&
-            competition.country &&
-            !countries.has(competition.id)
-          )
-            countries.set(competition.id, competition.country);
-        }
-      }
-    }
-    return countries;
-  }, [f.manifest]);
-  const legacyCupIndex = useResource("supplemental-cup-index", () =>
-    loadCupIndex("supplemental"),
-  );
+  const hasWorker = servesCupWorkerIndex(f.manifest);
   const workerCupIndex = useResource(
     "cup-worker-index",
     () => loadCupIndex("worker"),
-    servesCupWorkerIndex(f.manifest),
+    hasWorker,
   );
-  const cupIndex = workerCupIndex.value?.competitions?.length
-    ? workerCupIndex
-    : legacyCupIndex;
+  const fallback = !hasWorker || (!workerCupIndex.loading && !workerCupIndex.value?.competitions?.length);
+  const legacyCupIndex = useResource(
+    "supplemental-cup-index",
+    () => loadCupIndex("supplemental"),
+    fallback,
+  );
+  const cupIndex = fallback ? legacyCupIndex : workerCupIndex;
   const catalogSource = f.allCatalog || f.catalog;
   const nativeCatalog = useMemo(
-    () =>
-      catalogSource.map((c) => ({
-        ...c,
-        country: referenceCountries.get(c.id) || c.country,
-        seasons: mergeCompetitionSeasons(
-          c.seasons || [],
-          f.manifest.seasons.flatMap((s) =>
-            s.chunks
-              .filter((chunk) => chunk.leagueId === c.id)
-              .flatMap(
-                (chunk) =>
-                  chunk.competitions?.find((item) => item.id === c.id)?.seasons ||
-                  chunk.meta?.catalogSeasons ||
-                  chunk.meta?.seasons ||
-                  [],
-              ),
-          ),
-        ),
-      })),
-    [catalogSource, referenceCountries, f.manifest.seasons],
+    () => competitionDirectory(catalogSource, f.manifest.seasons),
+    [catalogSource, f.manifest.seasons],
   );
   const expandedCatalog = useMemo(
     () =>

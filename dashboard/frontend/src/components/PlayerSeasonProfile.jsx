@@ -56,20 +56,20 @@ import PlayerScoutRail, {
   usePlayerScoutData,
 } from "./PlayerScoutRail.jsx";
 import BackLink from "./BackLink.jsx";
-import PlayerAdvancedStats from "./PlayerAdvancedStats.jsx";
+const PlayerAdvancedStats = lazy(() => import("./PlayerAdvancedStats.jsx"));
 import PlayerScoutOverview, {
   PlayerGames,
   PlayerScoutCompare,
   PlayerScoutStats,
 } from "./PlayerScoutOverview.jsx";
-import PlayerScoutCareer from "./PlayerScoutCareer.jsx";
-import PlayerPhysical from "./PlayerPhysical.jsx";
+const PlayerScoutCareer = lazy(() => import("./PlayerScoutCareer.jsx"));
+const PlayerPhysical = lazy(() => import("./PlayerPhysical.jsx"));
 import PlayerPresenceCard from "./PlayerPresenceCard.jsx";
 import PlayerPassPartners from "./PlayerPassPartners.jsx";
-import PlayerNeighbours from "./PlayerNeighbours.jsx";
+const PlayerNeighbours = lazy(() => import("./PlayerNeighbours.jsx"));
 import PlayerHalves from "./PlayerHalves.jsx";
 import PlayerReturn from "./PlayerReturn.jsx";
-import PlayerActionValues from "./PlayerActionValues.jsx";
+const PlayerActionValues = lazy(() => import("./PlayerActionValues.jsx"));
 import PlayerFaced from "./PlayerFaced.jsx";
 import { chartTokens } from "./PlayerScoutCharts.jsx";
 import scout from "./PlayerScout.module.css";

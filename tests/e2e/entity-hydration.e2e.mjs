@@ -130,7 +130,9 @@ async function newPage(name, viewport = { width: 1280, height: 900 }) {
   );
   await page.addInitScript(() => {
     const observer = new MutationObserver(() => {
-      const heading = document.querySelector("main[data-server-entity] .player-profile-name");
+      // React may discard a hidden streaming buffer before it is ever shown.
+      const heading = [...document.querySelectorAll("main[data-server-entity] .player-profile-name")]
+        .find((node) => !node.closest("[hidden]"));
       if (heading) {
         window.firstPlayerHeading = heading;
         observer.disconnect();
@@ -191,7 +193,8 @@ async function visit(name, route, { asVercel = false, viewport, shot = false } =
   const html = await load(page, route, { asVercel });
   mounts[name] = await page.evaluate(() => performance.getEntriesByName("vega:content", "mark").length);
   if (html.includes('class="player-profile-name"')) {
-    profiles[name] = await page.evaluate(() => Boolean(window.firstPlayerHeading?.isConnected));
+    profiles[name] = await page.evaluate(() => Boolean(window.firstPlayerHeading?.isConnected) &&
+      window.firstPlayerHeading === document.querySelector("main[data-server-entity] .player-profile-name"));
   }
   const served = servedBars(html);
   const drawn = await drawnBar(page);
