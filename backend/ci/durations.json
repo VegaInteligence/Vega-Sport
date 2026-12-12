@@ -204,6 +204,7 @@
 "test_match_highlights": 0.0,
 "test_media": 0.6,
 "test_migration_manifest": 0.0,
+"test_ml_forecast_ledger_schema": 1.0,
 "test_ml_observations": 1.0,
 "test_ml_shadow_registry": 1.0,
 "test_models": 33.9,
