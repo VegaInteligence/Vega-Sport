@@ -147,12 +147,12 @@ class XgV3Test(unittest.TestCase):
         bx, by = xg.opta_to_meters(83.0, 21.1)
         self.assertAlmostEqual(bx, 88.5, places=6)
         self.assertAlmostEqual(by, 13.84, places=6)
-        # Pre-shot qualifier extractor strips ALL post-shot qualifiers (goalmouth 102/103, blocked 82, woodwork 138, saved 100/101)
-        q = xg.extract_preshot_qualifiers("214:1,15:1,108:1,102:51.2,103:18.4,82:1,138:1")
-        self.assertTrue(q["big_chance"])
+        # Pre-shot qualifier extractor strips ALL post-shot & hindsight-leaked qualifiers (214, 113, 154, 146, 147, 230, 231, 102, 103, 82, 138)
+        q = xg.extract_preshot_qualifiers("214:1,113:1,154:1,15:1,108:1,102:51.2,103:18.4,82:1,138:1")
         self.assertTrue(q["header"])
         self.assertTrue(q["volley"])
-        for leaked in ("102", "103", "82", "138", "goalmouth_y", "goalmouth_z", "blocked", "woodwork"):
+        for leaked in ("214", "113", "154", "big_chance", "strong", "intentional_assist",
+                       "102", "103", "82", "138", "goalmouth_y", "goalmouth_z", "blocked", "woodwork"):
             self.assertNotIn(leaked, q)
         # Monotone convex basis includes log_distance with non-positive constraint
         self.assertIn("log_distance", xg.TERMS)

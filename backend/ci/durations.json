@@ -270,5 +270,6 @@
 "test_webhooks": 0.3,
 "test_worker": 15.2,
 "test_writer_replays": 9.6,
-"test_xg": 0.4
+"test_xg": 0.4,
+"test_xg_qualifiers": 0.1
 }
