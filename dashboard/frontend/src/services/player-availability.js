@@ -1,6 +1,6 @@
 /**
  * A player's injuries (/api/players/{id}/injuries) and his Vega score season by season
- * (/api/rankings/power/history): the career tab's injuries and index, and the rail's
+ * (/api/rankings/level/history): the career tab's injuries and index, and the rail's
  * availability. A player without any has none (HTTP 404 or an empty list: null).
  */
 import { useResource, json } from "./resources.js";
@@ -25,16 +25,10 @@ export function usePlayerInjuries(id) {
 export function usePowerHistory(id) {
   return useResource(
     `power-history:${id || "none"}`,
-    () =>
-      json("/api/rankings/level/history?" + new URLSearchParams({ player: id }))
+    ({ signal } = {}) =>
+      json("/api/rankings/level/history?" + new URLSearchParams({ player: id }), { signal })
         .then((body) => body?.seasons || null)
-        .catch((error) =>
-          error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "")
-            ? json("/api/rankings/power/history?" + new URLSearchParams({ player: id }))
-                .then((body) => body?.seasons || null)
-                .catch(missing)
-            : Promise.reject(error),
-        ),
+        .catch(missing),
     Boolean(id),
   );
 }

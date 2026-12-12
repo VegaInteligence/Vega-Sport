@@ -72,6 +72,8 @@ export default function PageFeedback({
     el.setSelectionRange(end, end);
   }, [open, sent]);
 
+  if (process.env.NEXT_PUBLIC_VEGA_FEEDBACK !== "1") return null;
+
   const handleOpen = () => {
     const resolved = resolveFeedbackPagePath(fallbackPath);
     const initial = buildFeedbackPrefill(t, resolved);
@@ -119,7 +121,7 @@ export default function PageFeedback({
         payload = await response.json();
       } catch {}
       if (seqRef.current !== seq) return;
-      if (response.ok && payload?.ok) {
+      if (response.ok && payload?.ok && typeof payload.id === "string" && payload.id.trim()) {
         setSent(true);
       } else {
         setError(t(errorKeyForCode(payload?.error?.code)));

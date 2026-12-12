@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 from vega import award, rounds, unified_engine as ue  # noqa: E402
 
-DSN = os.environ.get("VEGA_V2_LOT0_TEST_DSN")
+MODELS_DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
+DSN = MODELS_DSN or os.environ.get("VEGA_V2_LOT0_TEST_DSN")
 
 
 class Lot3BallonDorV3Test(unittest.TestCase):
@@ -181,7 +182,7 @@ class Lot3PlayerOfTheSeasonTest(unittest.TestCase):
         self.assertEqual(ranked[0]["rank"], 1)
 
 
-@unittest.skipUnless(DSN, "VEGA_V2_LOT0_TEST_DSN not set")
+@unittest.skipUnless(DSN, "requires the local models test database")
 class Lot3LivePgE2ETest(unittest.TestCase):
     """Live PostgreSQL E2E verification of api.award_race.run_settings, api.round_season_race scale compat,
     and agg.player_match_grades v2 columns under vega_read privileges (rolled back cleanly)."""
@@ -190,9 +191,14 @@ class Lot3LivePgE2ETest(unittest.TestCase):
         import psycopg
         from psycopg.types.json import Jsonb
 
-        with psycopg.connect(DSN, autocommit=False) as conn:
+        from template_base import fresh
+
+        # CI starts with an empty disposable database. A manually supplied Lot 0 database already has the schema.
+        with (fresh(MODELS_DSN) if MODELS_DSN else psycopg.connect(DSN)) as conn:
+            conn.autocommit = False
             try:
                 cur = conn.cursor()
+                cur.execute("INSERT INTO core.countries(code, name_fr) VALUES ('FRA', 'France') ON CONFLICT DO NOTHING")
                 # Verify vega_read privileges & additive columns on all 3 views/tables
                 for view in ("api.award_race", "api.round_season_race", "api.league_level_seasons"):
                     self.assertTrue(

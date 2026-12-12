@@ -358,8 +358,8 @@ export default function MatchLive({ match, live, now = null, minMinute = null })
   );
   const rawProb = useMatchWinProbability(match?.id);
   const probChart = useMemo(
-    () => probabilityLines(withLive(rawProb, live, match)),
-    [rawProb, live, match],
+    () => probabilityLines(withLive(rawProb, live, match, { now, minMinute })),
+    [rawProb, live, match, now, minMinute],
   );
   const insights = useMemo(
     () => liveInsights(live, match, { chart: probChart, lineups: lineups.data }),
@@ -473,7 +473,7 @@ export default function MatchLive({ match, live, now = null, minMinute = null })
       >
         {probChart && (
           <div className={s.probCol}>
-            <MatchWinProbability match={match} live={live} />
+            <MatchWinProbability match={match} chart={probChart} />
           </div>
         )}
         <LiveInsightsCard

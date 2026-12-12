@@ -208,7 +208,7 @@ export function ogCard(kind, entityReady, images = {}, lang = "fr") {
     const tileColor = gradeColor(hasScore ? seo.powerScore : seo.grade);
     const gradeSub =
       hasScore && seo.powerRank != null
-        ? cardFormat(copy.rankEurope, { rank: seo.powerRank })
+        ? `#${num(seo.powerRank)}`
         : copy.currentSeason;
     return (
       <Frame kicker={season ? `${copy.playerKicker} · ${season}` : copy.playerKicker}>

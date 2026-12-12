@@ -1,10 +1,7 @@
-"""Score Vega v9, a player's level: docs/calculs/10-score-vega-v9/01-proposition.md.
+"""Score Vega v11, the single player ranking.
 
-The v8 ranking (power.py) says how far a player's season stands from what is expected of
-his role; the level says how many Elo points his club gains with him rather than with the
-ordinary player of his position. It is computed beside the v8 ranking, from the same
-player-matches and in the same run (power.refresh_players; FAILURE_MODES §49), and changes
-nothing in it.
+The level estimates the Elo points a club gains with the player relative to an ordinary
+player at his position. The match grades use the same observations independently.
 
   position   eight outfield positions and the goalkeeper: a v8 winger's slot is an attacking
              midfielder, a wide midfielder or a winger (judge);
@@ -37,7 +34,7 @@ from statistics import NormalDist
 
 from . import power, unified_engine
 
-LEVEL_VERSION = "score-vega-v11"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = power.METHOD_VERSION  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -1819,11 +1816,48 @@ def unpack(kept):
     return out
 
 
+def season_players(matches, *, linked, top, women, clubs, eligibility=power.ELIGIBILITY):
+    """Aggregate the same appearances used for grades, before restricting Score Vega to clubs.
+
+    The minutes threshold includes national-only players. A missing contribution does not
+    count as a zero. The lineup models use the weighted sum, the grades the original value.
+    """
+    players = {}
+    for match in matches:
+        # power.refresh_players constructs the COPY rows before appending the grade.
+        player, team, role, minutes = match[1:5]
+        contribution, stakes = match[-3], match[-1]
+        if contribution is None:
+            continue
+        if player not in players:
+            players[player] = {"minutes": 0, "amounts": [], "teams": defaultdict(int), "roles": {}}
+        row = players[player]
+        amount = contribution * stakes
+        row["minutes"] += minutes
+        row["amounts"].append(amount)
+        row["teams"][team] += minutes
+        role_row = row["roles"].setdefault(role, [0, 0, 0.])
+        role_row[0] += 1
+        role_row[1] += minutes
+        role_row[2] += amount
+    threshold = power.eligibility_minutes((r["minutes"] for r in players.values()), eligibility=eligibility)
+    for row in players.values():
+        teams = row.pop("teams")
+        amounts = row.pop("amounts")
+        team = max(sorted(teams, key=str), key=teams.get)
+        men = team not in women
+        row.update(team=team, own=sum(amounts), matches=len(amounts),
+                   role=max(sorted(row["roles"]), key=lambda role: row["roles"][role][1]),
+                   universe="men" if men else "women", eligible=row["minutes"] >= threshold and row["minutes"] > 0,
+                   linked=men and team in linked, top_division=men and team in top, club=team in clubs)
+    return players, threshold
+
+
 def people_of(reading, scored, *, before_league_elo=None):
     """levels()'s players of a reading: those with a club cell, each with his start share,
     his 2-index club context (league_level + dominance), effective league_elo & per-league minute
     buckets (plus prior-season league_elo when available) for asymmetric competition translation
-    tau(league_elo), universe and v8 eligibility flags."""
+    tau(league_elo), universe and eligibility flags."""
     players = {p for p, _, _ in reading["cells"]}
     league_levels = reading.get("league_level") or {}
     league_elos = reading.get("league_elo") or {}
@@ -1859,7 +1893,7 @@ def people_of(reading, scored, *, before_league_elo=None):
 def season(reading, before, kept, scored, *, before_components=None, before_league_elo=None):
     """A season's levels from its reading, the season before's cells (and per-component
     sufficient statistics / prior league context when available), the references kept by a
-    finished year (None: measure them on this one) and the v8 ranking's rows. -> ({player: level}, references)."""
+    finished year (None: measure them on this one) and the year's appearance totals. -> ({player: level}, references)."""
     people = people_of(reading, scored, before_league_elo=before_league_elo)
     before = {key: c for key, c in before.items() if key[0] in people}
     before_comp = {key: c for key, c in (before_components or {}).items() if key[0] in people}

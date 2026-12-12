@@ -21,6 +21,7 @@ import {
   isProvisionalFallbackWindow,
 } from "../services/live-client.js";
 import { liveTickState } from "../services/match-live.js";
+import { forecastPercentages, matchForecast } from "../services/cup-matches.js";
 import { liveForecast } from "../services/forecasts.js";
 import {
   PUBLICATION_UNAVAILABLE,
@@ -139,21 +140,6 @@ const OFF_STATUS_KEYS = {
 const offStatusLabel = (match, t) =>
   OFF_STATUS_KEYS[match?.status] ? t(OFF_STATUS_KEYS[match.status]) : null;
 
-/** Whole-percentage home / draw / away shares summing to 100 (largest remainder, matching HomeTicker). */
-function tileOdds(forecast) {
-  if (!forecast || typeof forecast !== "object") return null;
-  const parts = [forecast.home, forecast.draw, forecast.away];
-  if (!parts.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1)) return null;
-  const total = parts[0] + parts[1] + parts[2];
-  if (total <= 0.98 || total >= 1.02) return null;
-  const exact = parts.map((v) => (v / total) * 100);
-  const whole = exact.map(Math.floor);
-  let left = 100 - (whole[0] + whole[1] + whole[2]);
-  for (const i of [0, 1, 2].sort((a, b) => exact[b] - whole[b] - (exact[a] - whole[a]) || a - b)) {
-    if (left-- > 0) whole[i] += 1;
-  }
-  return { home: whole[0], draw: whole[1], away: whole[2] };
-}
 
 function Tile({
   match,
@@ -212,7 +198,7 @@ function Tile({
       : coreScore || offLabel
         ? null
         : match.forecast || null;
-  const odds = activeForecast ? tileOdds(activeForecast) : null;
+  const odds = matchForecast(activeForecast) ? forecastPercentages(activeForecast, activeForecast.isLive) : null;
   const isLiveOdds = Boolean(activeForecast?.isLive);
   const oddsAriaSuffix = odds
     ? `, ${t(isLiveOdds ? "home.liveForecastAria" : "home.preMatchForecastAria", {

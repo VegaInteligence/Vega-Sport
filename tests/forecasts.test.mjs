@@ -156,7 +156,7 @@ test("the live read route's state is what the chart reads", async () => {
 // Extra time on the site (#68). Failure modes and expected outcomes:
 //  X1 The feed says the match is in extra time: the chart runs past the 90th, to the feed's minute, by the
 //     read API's own calculation (timeline(..., extra)); the answer says `extraTime`.
-//  X2 Added time is not extra time: a second half at the 95th stops at the 90th, without `extraTime`.
+//  X2 Added time is not extra time: a second half at the 95th runs through 90+5, without `extraTime`.
 //  X3 Extra time's own break (half_time during extra_time) stops at the 105th, not at the 45th.
 //  X4 Extra time just started, no minute given: the 90 minutes played are drawn, nothing is invented after.
 //  X5 A result after extra time ends at the 120th on the result.
@@ -180,8 +180,8 @@ test("a feed in extra time carries the chart to the 120th minute", async () => {
   assert.deepEqual([drawn.extraTime, drawn.status, drawn.points.length, drawn.points.at(-1).score], [true, "in_play", 105, [2, 1]]);
   // X2
   const added = withLive(answer, { status: "in_play", period: "second_half", minute: 95, score: { home: 1, away: 1 }, families, events: regulation }, match);
-  assert.deepEqual([added.points.length, added.extraTime], [91, undefined]);
-  assert.deepEqual(added.points, timeline(1.6, 1.1, core, inplay, -0.03, 90));
+  assert.deepEqual([added.points.length, added.extraTime], [96, undefined]);
+  assert.deepEqual(added.points, timeline(1.6, 1.1, core, inplay, -0.03, 95, false, { live: true }));
   // X3
   const pause = withLive(answer, { status: "half_time", period: "extra_time", minute: 105, score: { home: 1, away: 1 }, families, events: regulation }, match);
   assert.deepEqual([pause.points.length, pause.extraTime], [106, true]);

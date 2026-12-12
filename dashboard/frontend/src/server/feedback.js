@@ -6,14 +6,13 @@
  * Environment variables (server-only, never NEXT_PUBLIC_):
  *   - RESEND_API_KEY: provisioned via the Vercel Resend integration
  *   - FEEDBACK_TO_EMAILS: comma-separated recipient email addresses
- *   - FEEDBACK_FROM_EMAIL: optional verified sender (defaults to Resend's onboarding sender)
+ *   - FEEDBACK_FROM_EMAIL: sender on a domain verified in Resend
  */
 
 import { resolveSiteUrl } from "../brand-config.js";
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "../i18n/config.js";
 
 export const RESEND_ENDPOINT = "https://api.resend.com/emails";
-export const DEFAULT_FROM_EMAIL = "Vega Sport <onboarding@resend.dev>";
 export const MAX_BODY = 16 * 1024;
 export const MIN_MESSAGE_LENGTH = 3;
 export const MAX_MESSAGE_LENGTH = 4000;
@@ -137,12 +136,20 @@ export function parseRecipients(raw) {
 }
 
 export function resolveFromEmail(raw) {
-  if (typeof raw !== "string") return DEFAULT_FROM_EMAIL;
-  const value = raw.trim();
-  if (!value || /[\r\n]/.test(value)) return DEFAULT_FROM_EMAIL;
-  if (SIMPLE_EMAIL.test(value) || DISPLAY_EMAIL.test(value)) return value;
-  return DEFAULT_FROM_EMAIL;
+  const value = typeof raw === "string" ? raw.trim() : "";
+  const address = DISPLAY_EMAIL.exec(value)?.[1] ?? value;
+  // Resend's test domain only delivers to the account owner.
+  return SIMPLE_EMAIL.test(address) && !/@resend\.dev$/i.test(address) ? value : null;
 }
+
+function delivery(env) {
+  const apiKey = (env.RESEND_API_KEY || "").trim();
+  const recipients = parseRecipients(env.FEEDBACK_TO_EMAILS);
+  const from = resolveFromEmail(env.FEEDBACK_FROM_EMAIL);
+  return apiKey && recipients.length && from ? { apiKey, recipients, from } : null;
+}
+
+export const feedbackConfigured = (env = process.env) => Boolean(delivery(env));
 
 function sanitizeSingleLine(value, maxLen) {
   if (typeof value !== "string") return "";
@@ -463,12 +470,9 @@ export async function handleFeedbackRequest(
     return failure("RATE_LIMITED", { "retry-after": String(rate.retryAfter) });
   }
 
-  const apiKey = (env.RESEND_API_KEY || "").trim();
-  const recipients = parseRecipients(env.FEEDBACK_TO_EMAILS || "");
-  if (!apiKey || recipients.length === 0) {
-    console.warn(
-      "[feedback] delivery unavailable: missing RESEND_API_KEY or FEEDBACK_TO_EMAILS",
-    );
+  const config = delivery(env);
+  if (!config) {
+    console.warn("[feedback] missing delivery configuration");
     recordMetric("feedback.submitted", 1, {
       outcome: "unconfigured",
       entity_type: entityTag,
@@ -476,7 +480,7 @@ export async function handleFeedbackRequest(
     return failure("FEEDBACK_UNAVAILABLE");
   }
 
-  const from = resolveFromEmail(env.FEEDBACK_FROM_EMAIL || "");
+  const { apiKey, recipients, from } = config;
   const email = buildFeedbackEmail({
     ...data,
     siteUrl: resolveSiteUrl(env),
@@ -534,15 +538,8 @@ export async function handleFeedbackRequest(
     resendBody = responseText ? JSON.parse(responseText) : null;
   } catch {}
 
-  if (!response.ok) {
-    console.error("[feedback] resend rejected email", {
-      status: response.status,
-      errorName: resendBody?.name || "unknown",
-      errorMessage:
-        typeof resendBody?.message === "string"
-          ? resendBody.message.slice(0, 200)
-          : undefined,
-    });
+  if (!response.ok || typeof resendBody?.id !== "string" || !resendBody.id.trim()) {
+    console.error("[feedback] no email confirmation", { status: response.status });
     recordMetric("feedback.submitted", 1, {
       outcome: "provider_error",
       entity_type: entityTag,
@@ -563,7 +560,7 @@ export async function handleFeedbackRequest(
   return new Response(
     JSON.stringify({
       ok: true,
-      id: typeof resendBody?.id === "string" ? resendBody.id : null,
+      id: resendBody.id,
     }),
     { status: 200, headers: BASE_HEADERS },
   );

@@ -3,7 +3,8 @@
  * clubs' strengths gives for a match still to play, and a league replayed to its end.
  */
 import { useResource, json } from "./resources.js";
-import { ctmcOutcome, extraRemaining, lateShare, outcome, remaining, timeline } from "../../../shared/inplay.js";
+import { minuteOutcome, regulationMinute, timeline } from "../../../shared/inplay.js";
+import { forecastPercentages, matchForecast } from "./cup-matches.js";
 import { effectiveLiveMinute, liveRunning } from "./match-live.js";
 
 const none = (error) =>
@@ -52,7 +53,7 @@ export function share(value) {
  * Three-way probabilities rounded via largest-remainder so displayed whole percentages always
  * sum to exactly 100 % (PL-77; prevents 95 % + 5 % + 1 % = 101 % or 33 % × 3 = 99 %).
  */
-export function shareTriplet(home, draw, away) {
+export function shareTriplet(home, draw, away, live = false) {
   const vals = [home, draw, away];
   if (vals.some((v) => !Number.isFinite(v) || v < 0)) {
     return { home: share(home), draw: share(draw), away: share(away) };
@@ -60,17 +61,12 @@ export function shareTriplet(home, draw, away) {
   const total = vals[0] + vals[1] + vals[2];
   if (total <= 0) return { home: "—", draw: "—", away: "—" };
   const norm = vals.map((v) => v / total);
-  if (norm.some((p) => (p > 0 && p < 0.005) || (p > 0.995 && p < 1))) {
+  if (!live && norm.some((p) => (p > 0 && p < 0.005) || (p > 0.995 && p < 1))) {
     const fmt = (p) => (p === 0 ? "0 %" : share(p));
     return { home: fmt(norm[0]), draw: fmt(norm[1]), away: fmt(norm[2]) };
   }
-  const exact = norm.map((p) => p * 100);
-  const whole = exact.map(Math.floor);
-  let left = 100 - (whole[0] + whole[1] + whole[2]);
-  for (const i of [0, 1, 2].sort((a, b) => exact[b] - whole[b] - (exact[a] - whole[a]) || a - b)) {
-    if (left-- > 0) whole[i] += 1;
-  }
-  return { home: `${whole[0]} %`, draw: `${whole[1]} %`, away: `${whole[2]} %` };
+  const pct = forecastPercentages({ home, draw, away }, live);
+  return { home: `${pct.home} %`, draw: `${pct.draw} %`, away: `${pct.away} %` };
 }
 
 /** True only while a match has not kicked off yet: prevents post-kickoff 404s on /api/forecasts/odds (PL-76). */
@@ -80,40 +76,34 @@ export function isUpcomingForOdds(match, now = Date.now()) {
   return !Number.isFinite(kickoff) || kickoff > now;
 }
 
-function validPreMatch(f) {
-  if (!f || typeof f !== "object") return null;
-  const parts = [f.home, f.draw, f.away];
-  if (!parts.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1)) return null;
-  const total = parts[0] + parts[1] + parts[2];
-  return total > 0.98 && total < 1.02 ? { home: f.home, draw: f.draw, away: f.away } : null;
+function liveClock(live, events, extra, now, minMinute) {
+  if (live.status === "half_time") return extra ? Math.max(90, Math.min(105, live.minute ?? 105)) : 45;
+  const { minute, minuteAdded } = effectiveLiveMinute(live, now, { minMinute });
+  // A confirmed event can arrive before the corresponding clock tick.
+  const latest = Math.max(-1, ...events.map(e => extra ? e.minute : regulationMinute(e.minute, e.added)));
+  if (minute === null && latest < 0) return null;
+  if (extra) return Math.max(90, Math.min(120, Math.max(minute, latest)));
+  const elapsed = Math.max(regulationMinute(minute, minuteAdded), latest);
+  return live.period === "first_half" ? Math.min(elapsed, 45) : elapsed;
 }
 
-function liveRedCounts(live) {
-  if (
-    Number.isInteger(live?.reds?.home) &&
-    live.reds.home >= 0 &&
-    Number.isInteger(live?.reds?.away) &&
-    live.reds.away >= 0
-  ) {
-    return [live.reds.home, live.reds.away];
-  }
-  if (Array.isArray(live?.events) && (live.homeTeam || live.awayTeam)) {
-    let home = 0;
-    let away = 0;
-    for (const e of live.events) {
-      if (e.type !== "red_card" || e.cancelled || e.period === "penalties") continue;
-      if (live.homeTeam && e.teamId === live.homeTeam) home += 1;
-      else if (live.awayTeam && e.teamId === live.awayTeam) away += 1;
-    }
-    return [home, away];
-  }
-  return [0, 0];
+function hasShootoutScore(live) {
+  return Number.isInteger(live.penalties?.home) && Number.isInteger(live.penalties?.away);
+}
+
+function inExtraTime(live) {
+  return live.period === "extra_time" || live.events?.some(e => !e.cancelled && e.period === "extra_time") === true;
+}
+
+function reportedReds(live) {
+  const { home, away } = live.reds || {};
+  return Number.isInteger(home) && home >= 0 && Number.isInteger(away) && away >= 0 ? [home, away] : null;
 }
 
 /**
  * Live win/draw/loss probabilities for ticker and calendar cards (GH #399, LP-06):
  * carries the match's pre-match expected-goal rates (`rates: { home, away }`) forward with
- * the live feed's score, effective clock, period and red cards using the shared `inplay-v2`
+ * the live feed's score, effective clock, period and red cards using the shared in-play
  * model (`dashboard/shared/inplay.js`) — exact numerical parity with `MatchWinProbability`
  * and zero per-match API requests.
  * - Returns `null` once finished, abandoned, or in a penalty shoot-out (1X2 settled).
@@ -121,10 +111,11 @@ function liveRedCounts(live) {
  * - Returns `{ home, draw, away, isLive: true }` while actively running with valid live scores.
  */
 export function liveForecast(preMatch, rates, liveData, inplayModel, { now = null, minMinute = null } = {}) {
-  const base = validPreMatch(preMatch);
+  const base = matchForecast(preMatch);
   if (!base) return null;
   if (!liveData) return { ...base, isLive: false };
-  if (liveData.status === "finished" || liveData.status === "abandoned" || liveData.period === "penalties") {
+  if (liveData.status === "finished" || liveData.status === "abandoned" || liveData.period === "penalties" || hasShootoutScore(liveData)
+      || liveData.events?.some(e => !e.cancelled && e.period === "penalties")) {
     return null;
   }
   if (!liveRunning(liveData)) return { ...base, isLive: false };
@@ -144,54 +135,20 @@ export function liveForecast(preMatch, rates, liveData, inplayModel, { now = nul
   ) {
     return { ...base, isLive: false };
   }
-  const [redsHome, redsAway] = liveRedCounts(liveData);
-  const extra = liveData.period === "extra_time";
-  let shareVal, lateVal, rhoVal;
-  let useCtmc = false;
-  let ctmcMinute = 0;
-  let ctmcAdded = 0;
-  if (liveData.status === "half_time") {
-    if (extra) {
-      const pauseMinute = Math.max(90, Math.min(105, liveData.minute ?? 105));
-      shareVal = extraRemaining(pauseMinute);
-      lateVal = shareVal;
-      rhoVal = 0;
-    } else if (inplayModel.version === "inplay-v3") {
-      useCtmc = true;
-      ctmcMinute = 45;
-      ctmcAdded = 0;
-    } else {
-      shareVal = remaining(profile, 45, 0);
-      lateVal = lateShare(profile, 45, 0);
-      rhoVal = inplayModel.rho ?? 0;
-    }
-  } else {
-    const eff = Number.isFinite(now)
-      ? effectiveLiveMinute(liveData, now, { minMinute })
-      : { minute: liveData.minute, minuteAdded: liveData.minuteAdded };
-    if (!Number.isInteger(eff.minute) || eff.minute < 0) {
-      return { ...base, isLive: false };
-    }
-    const minute = eff.minute;
-    const added = Number.isInteger(eff.minuteAdded) && eff.minuteAdded > 0 ? eff.minuteAdded : 0;
-    if (extra && minute >= 90) {
-      shareVal = extraRemaining(minute);
-      lateVal = shareVal;
-      rhoVal = 0;
-    } else if (inplayModel.version === "inplay-v3") {
-      useCtmc = true;
-      ctmcMinute = Math.min(90, minute);
-      ctmcAdded = added;
-    } else {
-      const clampedMin = Math.min(90, minute);
-      shareVal = remaining(profile, clampedMin, added);
-      lateVal = lateShare(profile, clampedMin, added);
-      rhoVal = inplayModel.rho ?? 0;
+  const extra = inExtraTime(liveData);
+  const events = liveEvents(liveData.events || [], liveData.homeTeam, liveData.awayTeam);
+  const minute = liveClock(liveData, events, extra, now, minMinute);
+  if (minute === null) return { ...base, isLive: false };
+  let reds = reportedReds(liveData);
+  if (!reds) {
+    reds = [0, 0];
+    for (const e of events) {
+      if (e.kind === "red" && e.side) reds[e.side === "home" ? 0 : 1]++;
     }
   }
-  const [home, draw, away] = useCtmc
-    ? ctmcOutcome(rh, ra, ctmcMinute, sh, sa, redsHome, redsAway, inplayModel, ctmcAdded)
-    : outcome(rh, ra, shareVal, sh, sa, redsHome, redsAway, inplayModel, rhoVal, lateVal);
+  const chances = minuteOutcome(rh, ra, minute, [sh, sa, ...reds], inplayModel, inplayModel.rho ?? 0, extra, true);
+  if (!chances) return null;
+  const [home, draw, away] = chances;
   return { home, draw, away, isLive: true };
 }
 
@@ -294,26 +251,9 @@ const cupStages = (stages) => Object.fromEntries(CUP_STAGES.map((stage) => [stag
 
 // The live feed's goals (any kind: each counts for the side whose score it raises) and dismissals.
 const LIVE_GOALS = new Set(["goal", "own_goal", "penalty_goal"]);
-// The feed's periods after the 90 minutes: a match that has one went to extra time.
-const LIVE_EXTRA = new Set(["extra_time", "penalties"]);
 
-/**
- * The match minute by minute from the live feed, while the base has not read it yet: the
- * API's kick-off point and model (`answer.inplay`, `answer.rho`, `answer.rates`) carried on
- * with the feed's goals and red cards, by the same calculation (shared/inplay.js). The
- * answer as it is when the base already has the match's events, when the feed has not
- * started, or when its goal events do not give its score (no chart is better than a wrong
- * one). A match the feed says went to extra time (its period, or an event's) runs past the
- * 90th, to the 120th (`extraTime`); a shoot-out's kicks are not its goals: they are counted
- * apart (`penalties`: the kicks scored), the match ending level. `live`: the state of
- * /live/matches/{id} (hooks/useLiveMatch.js); `match`: the match, for its two teams' ids.
- */
-export function withLive(answer, live, match) {
-  if (!answer || !live || !answer.inplay || !answer.rates) return answer;
-  if (live.families?.events === "core" || !["in_play", "half_time", "finished"].includes(live.status)) return answer;
-  const side = (teamId) => (teamId === match?.home?.id ? "home" : teamId === match?.away?.id ? "away" : null);
-  const all = live.events || [];
-  const kicks = all.filter((e) => e.period === "penalties" && !e.cancelled);
+function liveEvents(all, homeTeam, awayTeam) {
+  const side = id => id && id === homeTeam ? "home" : id && id === awayTeam ? "away" : null;
   const dismissedPlayers = new Set();
   const dismissedSlots = new Set();
   const events = [];
@@ -338,29 +278,40 @@ export function withLive(answer, live, match) {
     }
     events.push({ minute, added, kind: isRed ? "red" : "goal", side: side(e.teamId) });
   }
-  if (events.some((e) => !e.side)) return answer;
-  const goals = (name) => events.filter((e) => e.kind === "goal" && e.side === name).length;
-  if (goals("home") !== live.score?.home || goals("away") !== live.score?.away) return answer;
+  return events;
+}
+
+/** Carry the published rates forward with the feed. Hide a stale timeline while
+ * the score and goal details disagree, including during a VAR reversal. */
+export function withLive(answer, live, match, { now = null, minMinute = null } = {}) {
+  if (!answer || !live || !["in_play", "half_time", "finished"].includes(live.status)) return answer;
   const finished = live.status === "finished";
-  const hasLivePenalties =
-    Number.isInteger(live.penalties?.home) && Number.isInteger(live.penalties?.away);
+  const core = live.families?.events === "core";
+  const unavailable = answer.points?.length > 1 ? null : answer;
+  if (!answer.inplay || !answer.rates || (core && answer.status !== "in_play")) {
+    const score = answer.points?.at(-1)?.score;
+    return score && (score[0] !== live.score?.home || score[1] !== live.score?.away) ? unavailable : answer;
+  }
+  const all = live.events || [];
+  const kicks = all.filter((e) => e.period === "penalties" && !e.cancelled);
+  const events = core ? answer.events || [] : liveEvents(all, match?.home?.id, match?.away?.id);
+  if (events.some((e) => !e.side)) return unavailable;
+  const goals = (name) => events.filter((e) => e.kind === "goal" && e.side === name).length;
+  if (goals("home") !== live.score?.home || goals("away") !== live.score?.away) return unavailable;
+  const hasLivePenalties = hasShootoutScore(live);
   const shootout = live.period === "penalties" || kicks.length > 0 || hasLivePenalties;
-  const extra = shootout || LIVE_EXTRA.has(live.period) || all.some((e) => LIVE_EXTRA.has(e.period));
-  const top = extra ? 120 : 90;
-  // The break of extra time is at the 105th; a shoot-out comes after the 120th.
-  const clock = shootout
-    ? 120
-    : live.status === "half_time"
-      ? extra ? Math.max(90, Math.min(105, live.minute ?? 105)) : 45
-      : Math.max(live.minute ?? 0, ...events.map((e) => e.minute));
-  const last = finished ? top : Math.max(extra ? 90 : 0, Math.min(top, Math.floor(clock)));
+  const extra = shootout || inExtraTime(live);
+  const last = finished || shootout ? (extra ? 120 : 90)
+    : liveClock(live, events, extra, now, minMinute) ?? (extra ? 90 : 0);
   const model = answer.inplay.version ? answer.inplay : { ...answer.inplay, version: answer.model?.version };
-  const points = timeline(answer.rates.home, answer.rates.away, events, model, answer.rho ?? 0, last, extra);
+  const running = !finished && !shootout;
+  const points = timeline(answer.rates.home, answer.rates.away, events, model, answer.rho ?? 0, last, extra,
+    { live: running, reds: running ? reportedReds(live) : null });
   if (finished) {
     const end = points.at(-1), [h, a] = end.score;
     Object.assign(end, { home: h > a ? 1 : 0, draw: h === a ? 1 : 0, away: h < a ? 1 : 0 });
   }
-  const scored = (name) => kicks.filter((e) => e.type === "penalty_goal" && side(e.teamId) === name).length;
+  const scored = (name) => kicks.filter((e) => e.type === "penalty_goal" && e.teamId === match?.[name]?.id).length;
   const penalties = hasLivePenalties
     ? [live.penalties.home, live.penalties.away]
     : kicks.length
@@ -392,9 +343,12 @@ export function useMatchWinProbability(matchId, enabled = true) {
 export function probabilityLines(answer) {
   const points = answer?.points || [];
   if (points.length < 2) return null;
+  const events = answer.status === "in_play" && !answer.extraTime
+    ? (answer.events || []).map(e => ({ ...e, minute: regulationMinute(e.minute, e.added) }))
+    : answer.events || [];
   const byMinute = new Map(points.map((p) => [p.minute, p]));
   const score = [0, 0];
-  const goals = (answer.events || [])
+  const goals = events
     .filter((event) => event.kind === "goal")
     .map((event) => {
       score[event.side === "home" ? 0 : 1]++;
@@ -422,7 +376,7 @@ export function probabilityLines(answer) {
     lines,
     series: points.map(pick),
     goals,
-    reds: (answer.events || []).filter((event) => event.kind === "red").map((event) => ({ minute: event.minute, side: event.side })),
+    reds: events.filter((event) => event.kind === "red").map((event) => ({ minute: event.minute, side: event.side })),
     span: extra ? 120 : Math.max(90, points.at(-1).minute),
     extra,
     // The shoot-out's score, [home, away], or null without one.

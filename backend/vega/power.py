@@ -1,20 +1,9 @@
-"""Power rankings of clubs and players: docs/METHODE_CLASSEMENT_BALLON_D_OR.md (main).
+"""Club and national Elo, player-match contributions and grades.
 
-Club power ranking (§ 3): an Elo strength, updated chronologically over every finished
-match the base holds; a match is contextualised with the strengths *before* it. Clubs and
-national teams are ranked apart.
+Score Vega (level.py) is the only player ranking. Its players and Ballon d'Or (award.py)
+are computed from the same match observations. Legacy lineup and profile readers still
+need stakes-weighted contributions and minutes by role, independently of a player's score.
 
-Player power ranking (§§ 4–8), the role-relative method:
-  x̂ = expected value for the role, the minutes and the opponent;
-  c = d · (x − x̂) / s           (§ 6.1)
-  C = Σ_b W_r,b · mean_k∈b(c)    (§ 6.2, over the blocks the match has)
-  T = Σ_m I_m (C + κ L),  R* = 90 T / (M + λ)                              (§ 8, annex A.4)
-
-The method leaves points open (its § 12). Each choice is a named setting below, stored
-with every run (agg.power_runs) and listed in backend/README.md. Version 2 (12 November
-2026) answers four of them from what version 1 gave on the base (docs/calculs/05-joueurs/
-08-audit-classement-puissance.md): the leagues' common scale, the role of a slot, the
-period, and the comparison between roles.
 - Stakes (version 3, 12 November 2026; § 9 leaves a match's stakes out "au départ" and
   calls a bonus "un choix de récompense à expliciter": this is that choice). A match
   counts for I_m = its competition's prestige × its round's (PRESTIGE, CUP_PRESTIGE,
@@ -22,9 +11,8 @@ period, and the comparison between roles.
   match, 1.30 for a World Cup match; ×1.05 from the first knockout round, ×1.10 in a
   semi-final, ×1.15 in a final. So a Champions League final (1.32) outweighs any other
   club final and the World Cup final (1.50) every match. The clubs' Elo (and the national
-  teams' before 2021/22) moves by K × I_m; a player's match adds I_m (C + κ L), "pénalités comprises"
-  (A.5). The World Cup's matches therefore enter the players' ranking: their level L is
-  that of the national team among the national teams, the clubs' among the clubs.
+  teams' before 2021/22) moves by K × I_m. Lineup totals use I_m × C, while each
+  match is graded on C alone, including national-team matches.
 - Elo: K 20, home advantage 60 points (none on neutral ground), expected score
   1 / (1 + 10^((R_opp − R_own − h) / 400)), result after extra time (a shoot-out is a
   draw), every finished club or national-team match of the PitchAPI era, and the matches
@@ -52,7 +40,7 @@ period, and the comparison between roles.
   World Cup) with the clubs' since version 3; a calendar-year league gives the second
   half of one edition and the first half of the next. A player-match counts when the
   player played. A player is ranked through his club: one the base knows by his
-  national team alone has a score and no rank.
+  national team alone has match grades but no club ranking.
 - Roles: the line-up slot of the match read with its formation (role_of); a substitute
   takes his most played role of the season, else his line's default.
 - Volume indicators: x̂ = (t / 90) · exp(α + β Δ), Δ = (Elo_opp − Elo_own) / 400 before
@@ -72,20 +60,8 @@ period, and the comparison between roles.
   carries statistics (his touches are known) and the source shows it publishes that
   statistic: in the same match for the common ones, in the same edition for the rare.
 - Blocks: the indicators below, with equal weights inside a block.
-- Club level: C measures a player against what is expected of his role in his club's
-  situation, so it says how far he stands from his club's own level, not where that
-  level is. L = (t / 90) · (Elo_own − mean) / 400 puts it back, and κ gives the two
-  parts the same spread among the eligible players (LEVEL_SHARE: half of what separates
-  two players is the level they play at, half what they do there).
-- Main role: the role with the most minutes; eligibility 900 minutes, or half the
-  minutes of the most used player while the period is young; percentiles are the site's
-  "rang moyen" (#below + ½ #equal) / n within the main role.
-- The award race (the site's Ballon d'Or): the ranked players of a top division, the
-  highest league of its country on the common scale.
-- Ranking between roles: the percentile score B of § 8.3 reaches its ceiling for the
-  first players of every role, and a larger role gave a higher ceiling. The rank is that
-  of the standardised index Z = 0.75 z_r(T) + 0.25 z_r(R*), z within the main role; the
-  score shown is 100 / (1 + 10^(−Z / 4)).
+- Main role: the role with the most minutes. Eligibility is 900 minutes, or half the
+  minutes of the most used player while the period is young.
 """
 
 from collections import defaultdict
@@ -96,27 +72,14 @@ from bisect import bisect_left, bisect_right
 from math import exp, log, sqrt
 from statistics import NormalDist
 
-METHOD_VERSION = "power-ranking-v8"
+ELO_METHOD_VERSION = "power-ranking-v8"  # unchanged for clubs and nations
+METHOD_VERSION = "score-vega-v11"
 ELO_INITIAL = 1500.0
 ELO_K = 20.0
 ELO_HOME = 60.0
 LAMBDA = 450.0
 ELIGIBILITY = 900.0
 ELIGIBILITY_SHARE = 0.5  # of the most used player's minutes, while that is less than ELIGIBILITY
-TOTAL_WEIGHT = 0.75
-RATE_WEIGHT = 0.25
-LEVEL_SHARE = 0.5  # of the spread between players given to the level of their club
-BELOW_BAR_FLOOR = 0.10  # below the minutes bar, an index starts at this percentile of the role's ranked players
-# Last season's index as a prior (version 8, 15 November 2026): Z = w·ρ·Z_prev + (1 − w)·Z_cur,
-# w = W / (M + W) · max(0, 1 − M / B): it weighs W minutes and fades out at B minutes; W is
-# halved for a player whose club or role changed. ρ is the index's correlation between two
-# years among players eligible in both (measured: 0.809 on 11,070 players, 2024/25 → 2025/26).
-# Measured read-only on 2025/26 (docs/calculs/08-notes-vega): the rank correlation between the
-# index of the year's first weeks and the index of its rest rises from 0.49 to 0.69 (end of
-# August), 0.59 to 0.72 (September), 0.64 to 0.73 (October). The award race reads Z_cur alone.
-PRIOR_MINUTES = 450
-PRIOR_FADE = 1800
-PRIOR_RHO = 0.81
 SCORE_SCALE = 4.0  # standard deviations of the index for ten to one, as the Elo's 400 points
 MIN_REFERENCE = 30
 MIN_FIT = 200
@@ -178,7 +141,8 @@ def _start(conn, kind, season=None, *, started_at=None):
         """INSERT INTO agg.power_runs(kind, season_id, method_version, elo_initial, elo_k, elo_home_advantage, regularisation_minutes,
              eligibility_minutes, total_weight, rate_weight, min_reference_matches, started_at)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s, now())) RETURNING id""",
-        (kind, season, METHOD_VERSION, ELO_INITIAL, ELO_K, ELO_HOME, LAMBDA, ELIGIBILITY, TOTAL_WEIGHT, RATE_WEIGHT, MIN_REFERENCE, started_at),
+        (kind, season, ELO_METHOD_VERSION if kind == "elo" else METHOD_VERSION, ELO_INITIAL, ELO_K, ELO_HOME, LAMBDA, ELIGIBILITY,
+         0.75 if kind == "elo" else None, 0.25 if kind == "elo" else None, MIN_REFERENCE, started_at),
     ).fetchone()[0]
 
 
@@ -1995,72 +1959,10 @@ def match_contribution(r, refs, *, block_cov=None):
     return scores, raw * scale + _discipline_penalty(r)
 
 
-def block_shares(role, scores):
-    """Each block's part of C (weights renormalised over the measured blocks): they add up to C."""
-    weights = {b: w for b, w in WEIGHTS[role].items() if b in scores}
-    total = sum(weights.values())
-    return {b: w * scores[b] / total for b, w in weights.items()} if total else {}
-
-
-def season_details(contributions, scored, *, lam=LAMBDA):
-    """Block totals and block percentiles within the main role (eligible players), and one
-    row per role played. contributions: {player: [(role, minutes, C, team, shares)]}."""
-    blocks, roles = {}, {}
-    for player, items in contributions.items():
-        totals = defaultdict(float)
-        by_role = defaultdict(lambda: [0, 0.0, 0.0])
-        for role, minutes, c, _, shares, *_ in items:
-            for b, v in shares.items():
-                totals[b] += v
-            row = by_role[role]
-            row[0] += 1
-            row[1] += minutes
-            row[2] += c
-        blocks[player] = {"totals": dict(totals), "percentiles": {}}
-        roles[player] = {role: {"matches": n, "minutes": m, "total": t, "rate": 90 * t / (m + lam)} for role, (n, m, t) in by_role.items()}
-    for role in {r["role"] for r in scored.values()}:
-        group = [p for p, r in scored.items() if r["role"] == role and r["eligible"]]
-        for b in blocks_of(role):
-            values = sorted(blocks[p]["totals"].get(b, 0.0) for p in group)
-            for p in group:
-                blocks[p]["percentiles"][b] = _percentile_sorted(values, blocks[p]["totals"].get(b, 0.0))
-    return blocks, roles
-
-
-def _percentile_sorted(sorted_values, mine):
-    below = bisect_left(sorted_values, mine)
-    equal = bisect_right(sorted_values, mine) - below
-    return 100.0 * (below + 0.5 * equal) / len(sorted_values)
-
-
-def percentile(values, mine):
-    return _percentile_sorted(sorted(values), mine)
-
-
-def _spread(values):
-    mean = sum(values) / len(values)
-    return mean, sqrt(sum((v - mean) ** 2 for v in values) / len(values))
-
-
 def eligibility_minutes(minutes, *, eligibility=ELIGIBILITY, share=ELIGIBILITY_SHARE):
     """The minutes that make a player eligible: `eligibility` for a full season (§ 8.3),
     `share` of the most used player's minutes while the period is younger than that."""
     return min(eligibility, share * max(minutes, default=0.0))
-
-
-def level_weight(players, *, share=LEVEL_SHARE):
-    """κ: the weight of the club level that gives it `share` of the spread between the
-    eligible players. `players`: (role, regularised rate of C, regularised rate of L). The
-    rate of C is centred by role (the roles do not share a scale), the level is not."""
-    if len(players) < 2 or not 0 < share < 1:
-        return 0.0
-    by_role = defaultdict(list)
-    for role, rate, _ in players:
-        by_role[role].append(rate)
-    centre = {role: sum(v) / len(v) for role, v in by_role.items()}
-    own = sqrt(sum((rate - centre[role]) ** 2 for role, rate, _ in players) / len(players))
-    _, level = _spread([lv for _, _, lv in players])
-    return sqrt(share / (1 - share)) * own / level if level > 1e-9 else 0.0
 
 
 def score_of(index, *, scale=SCORE_SCALE):
@@ -2069,109 +1971,15 @@ def score_of(index, *, scale=SCORE_SCALE):
     return 100 / (1 + 10 ** (-index / scale))
 
 
-def season_scores(contributions, *, eligibility=ELIGIBILITY, lam=LAMBDA, linked=None, top=None, share=LEVEL_SHARE, women=None, clubs=None, previous=None):
-    """contributions: {player: [(role, minutes, C, team, level)]} -> ({player: row}, settings)
-    (§ 8). `level` is the club-level part of the match, (t / 90) · (Elo_own − mean) / 400,
-    or None; `linked` the teams whose league is measured and `top` those of a top division
-    (None: every team); `women` the teams of a women's league, scored among themselves
-    (their own κ and spreads) and ranked among themselves; `clubs` the teams that play in a
-    league of the base (None: every team), written as `in_league`: a club seen in European
-    cups only and a national team are not, and their players' ranks are provisional.
-
-    Every player who played has a score and a rank (version 5, 15 November 2026; version 6
-    the same day: also the players of a club without a league, those known by their national
-    team alone and the women, each universe numbered from 1). The
-    references (κ, the role's means and spreads) are the eligible players of measured
-    leagues', as before; an eligible player's index is unchanged. Below the minutes bar,
-    the index starts at the role's 10th percentile of ranked players (BELOW_BAR_FLOOR) and
-    reaches the player's own index at the bar: Z = Z_low + min(1, M / bar) (Z_own − Z_low).
-    A player who has hardly played sits low, never at the role's average; his own index
-    counts in proportion to his minutes. Measured on 2024/25 to 2026/27 before going live:
-    no player under 180 minutes in the top fifth, the eligible players' order unchanged.
-    `eligible` (above the bar) and `linked` (measured league) say which ranks are provisional."""
-    out = {}
-    for player, items in contributions.items():
-        minutes = sum(i[1] for i in items)
-        by_role, by_team = defaultdict(float), defaultdict(float)
-        for role, m, _, team, *_ in items:
-            by_role[role] += m
-            by_team[team] += m
-        role = max(sorted(by_role), key=lambda x: by_role[x])
-        team = max(sorted(by_team, key=str), key=lambda x: by_team[x])
-        universe = "women" if women and team in women else "men"
-        out[player] = {"role": role, "team": team, "matches": len(items), "minutes": minutes,
-                       "own": sum(i[2] for i in items), "level": sum(i[4] or 0.0 for i in items if len(i) > 4),
-                       "linked": (linked is None or team in linked) and universe == "men",
-                       "top_division": (top is None or team in top) and universe == "men", "universe": universe,
-                       "club": clubs is None or team in clubs}
-    threshold = eligibility_minutes([r["minutes"] for r in out.values()], eligibility=eligibility)
-    for r in out.values():
-        r["eligible"] = r["minutes"] >= threshold and r["minutes"] > 0
-    weight_of = {}
-    for universe in sorted({r["universe"] for r in out.values()}):
-        members = [r for r in out.values() if r["universe"] == universe]
-        ranked = [r for r in members if r["eligible"] and r["linked"]] or [r for r in members if r["eligible"]]
-        weight_of[universe] = level_weight(
-            [(r["role"], 90 * r["own"] / (r["minutes"] + lam), 90 * r["level"] / (r["minutes"] + lam)) for r in ranked], share=share)
-        for r in members:
-            r["total"] = r["own"] + weight_of[universe] * r["level"]
-            r["rate"] = 90 * r["total"] / (r["minutes"] + lam)
-    kappa = weight_of.get("men", 0.0)
-    for role, universe in {(r["role"], r["universe"]) for r in out.values()}:
-        group = [r for r in out.values() if r["role"] == role and r["universe"] == universe and r["eligible"]]
-        # A role with no eligible player of its universe yet (the first days of a year, a small
-        # women's league): its players are placed against the universe's eligible players of
-        # every role (C is already relative to the role's expectation, so its centre is common).
-        pool = group or [r for r in out.values() if r["universe"] == universe and r["eligible"]]
-        if not pool:
-            continue
-        scale = [r for r in pool if r["linked"]] or pool
-        (mt, st), (mr, sr) = _spread([r["total"] for r in scale]), _spread([r["rate"] for r in scale])
-        own_index = lambda r: TOTAL_WEIGHT * ((r["total"] - mt) / st if st > 1e-9 else 0.0) + RATE_WEIGHT * ((r["rate"] - mr) / sr if sr > 1e-9 else 0.0)
-        totals, rates = sorted(r["total"] for r in group), sorted(r["rate"] for r in group)
-        for r in group:
-            r["total_percentile"] = _percentile_sorted(totals, r["total"])
-            r["rate_percentile"] = _percentile_sorted(rates, r["rate"])
-            r["index"] = own_index(r)
-            r["score"] = score_of(r["index"])
-        # Below the bar: from the role's floor to the player's own index as his minutes reach the bar.
-        ranked = sorted(own_index(r) for r in scale)
-        floor = ranked[int(BELOW_BAR_FLOOR * len(ranked))]
-        for r in out.values():
-            if r["role"] == role and r["universe"] == universe and not r["eligible"] and r["minutes"] > 0:
-                r["index"] = floor + min(1.0, r["minutes"] / threshold) * (own_index(r) - floor)
-                r["score"] = score_of(r["index"])
-    # Last season's index as a prior (version 8): `previous` {player: (index, role, team)}. The
-    # year's own index stays as index_season (the award race reads it); the index shown blends
-    # in ρ·Z_prev with a weight that fades out with the minutes played (PRIOR_*).
-    for player, r in out.items():
-        r["index_season"] = r.get("index")
-        before = (previous or {}).get(player)
-        if r.get("index") is None or before is None or before[0] is None:
-            continue
-        z_prev, role, team = before
-        prior = PRIOR_MINUTES / 2 if (role != r["role"] or team != r["team"]) else PRIOR_MINUTES
-        w = prior / (r["minutes"] + prior) * max(0.0, 1 - r["minutes"] / PRIOR_FADE)
-        if w > 0:
-            r["index"] = w * PRIOR_RHO * z_prev + (1 - w) * r["index"]
-            r["score"] = score_of(r["index"])
-    # Every player with an index has a rank (version 6, 15 November 2026), numbered within his
-    # universe: the men's ranking and the women's ranking each start at 1. A club the base knows
-    # in no league (European cups only) and a player it knows by his national team alone are
-    # ranked among the men, provisionally (their league is not measured).
-    for universe in sorted({r["universe"] for r in out.values()}):
-        order = sorted((p for p, r in out.items() if r.get("index") is not None and r["universe"] == universe),
-                       key=lambda p: (-out[p]["index"], -out[p]["total"], -out[p]["minutes"], p))
-        role_seen = defaultdict(int)
-        previous = None
-        for i, p in enumerate(order, 1):
-            r = out[p]
-            key = (round(r["index"], 9), round(r["total"], 9))
-            r["rank"] = previous[1] if previous and previous[0] == key else i
-            previous = (key, r["rank"])
-            role_seen[r["role"]] += 1
-            r["role_rank"] = role_seen[r["role"]]
-    return out, {"eligibility": threshold, "level_weight": kappa, "level_weights": weight_of}
+def role_ranks(players, levels):
+    """Project the existing order into the legacy roles (one winger role spans three positions)."""
+    seen = defaultdict(int)
+    ranks = {}
+    for player in sorted(levels, key=lambda p: levels[p]["rank"]):
+        cohort = players[player]["universe"], players[player]["role"]
+        seen[cohort] += 1
+        ranks[player] = seen[cohort]
+    return ranks
 
 
 def team_leagues(rows, leagues):
@@ -2205,12 +2013,6 @@ def level_centres(rows):
             entry[0] += r["minutes_played"] * r["own_elo"]
             entry[1] += r["minutes_played"]
     return {k: (total / minutes if minutes else ELO_INITIAL) for k, (total, minutes) in sums.items()}
-
-
-def staked(role, minutes, c, team, shares, level, weight):
-    """A player-match as the season reads it, its contribution, its blocks' shares and its
-    level counted for the match's stakes (annex A.5: "l'enjeu multiplie l'ensemble")."""
-    return (role, minutes, weight * c, team, {b: weight * v for b, v in shares.items()}, None if level is None else weight * level)
 
 
 def previous_year_changed(conn, season):
@@ -2279,12 +2081,8 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     stays idle inside a transaction (60 s, infra/aws/database.yaml), and fitting the
     references of a large season takes longer than that.
 
-    The same run computes the players' level (Score Vega v9.1, level.py; FAILURE_MODES §49, §54)
-    beside the ranking, from the same player-matches, and writes it in the same transaction:
-    the ranking's own rows are those it wrote before the level existed. The Ballon d'Or race on
-    the level (award.py, FAILURE_MODES §60) is computed and written with it, beside the v8 race
-    (write_award), which it does not change. A failure of the race, at its read, its computation
-    or its write, is caught and kept as a failed run: it never blocks the ranking or the level."""
+    The Ballon d'Or race reads the same year's level. A failure of the race is recorded
+    separately so that it cannot block the grades or Score Vega."""
     from . import award
     from . import level as levels  # level.py reads this module's blocks and references
 
@@ -2305,9 +2103,6 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
                FROM agg.league_levels l"""
         ).fetchall()}
         weights = match_stakes(conn, [season, season + 1])
-        # Last season's own index of each player, his role and club then: the prior (version 8).
-        previous = {p: (z, role, team) for p, z, role, team in conn.execute(
-            "SELECT player_id, coalesce(index_season, index), role, team_id FROM agg.player_power WHERE season_id = %s", (season - 1,)).fetchall()}
         # The match grades' reference (grade_reference_year); a partial year's is the next
         # award year once that one is over (§47).
         partial = partial_year(conn, season)
@@ -2359,7 +2154,6 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades
     editions = []  # the edition's season of each player-match: where its grade is kept
     own_elos = []  # frozen pre-match own team Elo for Match Grade v2 metadata
-    detailed = defaultdict(list)
     for i, r in enumerate(rows):
         scores, c = match_contribution(r, refs, block_cov=block_cov)
         level = None if r["own_elo"] is None else r["minutes_played"] / 90 * (r["own_elo"] - centre[bool(r.get("national"))]) / 400
@@ -2369,10 +2163,11 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         own_elos.append(r["own_elo"])
         matches.append((r["match_id"], r["player_id"], r["team_id"], r["role"], int(r["minutes_played"]), r["opponent_elo"],
                         *[scores.get(b) for b in BLOCK_COLUMNS], c, level, weight))
-        if c is not None:
-            detailed[r["player_id"]].append(staked(r["role"], r["minutes_played"], c, r["team_id"], block_shares(r["role"], scores), level, weight))
         rows[i] = None  # the match's row is its tuple from here on: the year is not held twice
     del rows
+    scored, threshold = levels.season_players(
+        () if partial else matches, linked=linked, top=top, women=women, clubs=clubs, eligibility=eligibility,
+    )
     # Each match's grade (match_index): the year's own reference once it is over (kept), else the
     # year before's when it is over, kept or read from its player-matches (and then kept), else
     # this year's own rows (kept nowhere: a year in progress is no reference).
@@ -2393,10 +2188,6 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
             grade_refs = grade_references(graded)
     matches = [(*match, match_index(role, competition, c, grade_refs)) for match, (role, competition, _, c) in zip(matches, graded)]
     del graded, reference_rows
-    contributions = {p: [(role, m, c, team, level) for role, m, c, team, _, level in items] for p, items in detailed.items()}
-    scored, settings = season_scores(contributions, eligibility=eligibility, linked=linked, top=top, women=women, clubs=clubs, previous=previous)
-    # A partial year is never ranked (§47): its ranking, roles and award race are emptied below.
-    scored, (blocks, roles) = ({}, ({}, {})) if partial else (scored, season_details(detailed, scored))
     # The level: its references are a finished year's, kept by that year's run (the year itself once
     # it is over); a year in progress with no finished year before it measures its own, kept nowhere.
     level_rows, level_refs = ({}, None) if partial else levels.season(
@@ -2404,6 +2195,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         before_components=level_inputs.get("before_components"),
         before_league_elo=level_inputs.get("before_league_elo"),
     )
+    by_role_rank = role_ranks(scored, level_rows)
     level_reference = reference_season if not partial and (finished or level_inputs["kept"] is not None) else None
     level_cells = reading["cells"] if reading else {}
     level_components = reading.get("components") if reading else {}
@@ -2431,9 +2223,9 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     with conn.transaction():
         run = _start(conn, "players", season, started_at=started)
         conn.execute(
-            """UPDATE agg.power_runs SET eligibility_minutes=%s, eligibility_share=%s, level_share=%s, level_weight=%s, score_scale=%s,
+            """UPDATE agg.power_runs SET eligibility_minutes=%s, eligibility_share=%s,
                  year_start=%s, year_end=%s, linked_leagues=%s WHERE id=%s""",
-            (settings["eligibility"], ELIGIBILITY_SHARE, LEVEL_SHARE, settings["level_weight"], SCORE_SCALE, start, end - timedelta(days=1),
+            (threshold, ELIGIBILITY_SHARE, start, end - timedelta(days=1),
              sum(1 for on_scale, *_ in leagues.values() if on_scale), run),
         )
         conn.execute("DELETE FROM agg.player_power WHERE season_id=%s", (season,))
@@ -2444,22 +2236,21 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
             for match in matches:
                 copy.write_row((season, *match, run))
         conn.execute("DELETE FROM agg.player_power_roles WHERE season_id=%s", (season,))
+        # Compatibility projection. The lineup models use own_total, the weighted sum of
+        # appearances, not Score Vega's own (an Elo estimate). No second index or prior.
         with conn.cursor().copy(
-            f"""COPY agg.player_power(season_id, player_id, role, team_id, matches, minutes, total, rate, eligible, total_percentile,
-                 rate_percentile, score, rank, role_rank, run_id, own_total, level_total, index, linked, top_division, universe, in_league, index_season,
-                 {', '.join(b + '_total' for b in BLOCK_COLUMNS)}, {', '.join(b + '_percentile' for b in BLOCK_COLUMNS)}) FROM STDIN"""
+            """COPY agg.player_power(season_id, player_id, role, team_id, matches, minutes, total, rate, eligible,
+                 score, rank, role_rank, run_id, own_total, linked, top_division, universe, in_league) FROM STDIN"""
         ) as copy:
             for player, r in scored.items():
-                b = blocks[player]
-                copy.write_row((season, player, r["role"], r["team"], r["matches"], int(r["minutes"]), r["total"], r["rate"], r["eligible"],
-                                r.get("total_percentile"), r.get("rate_percentile"), r.get("score"), r.get("rank"), r.get("role_rank"), run,
-                                r["own"], settings["level_weights"].get(r["universe"], 0.0) * r["level"], r.get("index"), r["linked"], r["top_division"],
-                                r["universe"], r["club"], r.get("index_season"),
-                                *[b["totals"].get(k) for k in BLOCK_COLUMNS], *[b["percentiles"].get(k) for k in BLOCK_COLUMNS]))
+                lv = level_rows.get(player, {})
+                copy.write_row((season, player, r["role"], r["team"], r["matches"], r["minutes"], r["own"],
+                                90 * r["own"] / (r["minutes"] + LAMBDA), r["eligible"], lv.get("score"), lv.get("rank"),
+                                by_role_rank.get(player), run, r["own"], r["linked"], r["top_division"], r["universe"], r["club"]))
         with conn.cursor().copy("COPY agg.player_power_roles(season_id, player_id, role, matches, minutes, total, rate, run_id) FROM STDIN") as copy:
-            for player, by_role in roles.items():
-                for role, x in by_role.items():
-                    copy.write_row((season, player, role, x["matches"], int(x["minutes"]), x["total"], x["rate"], run))
+            for player, r in scored.items():
+                for role, (n, minutes, total) in r["roles"].items():
+                    copy.write_row((season, player, role, n, minutes, total, 90 * total / (minutes + LAMBDA), run))
         if write_refs:
             write_grade_references(conn, *write_refs)
         write_contribution_refs(conn, season, refs, run)
@@ -2478,7 +2269,6 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         )
         write_grade_exclusions(conn, season, excluded, run)
         _publish(conn, run, "players", season, count, len(scored))
-        write_award(conn, season, scored)
         level_run = levels.write(conn, season, started, level_rows, level_cells, level_refs, level_reference, components=level_components)
         if award_failed is None:
             try:
@@ -2721,39 +2511,6 @@ def read_grade_references(conn, season):
     return {"roles": roles, "spreads": spreads, "quantiles": dict(quantiles)}
 
 
-AWARD_SIZE = 30  # the race shown on the home (ballon-dor.js reads the first 30)
-
-
-def award_race(scored, size=AWARD_SIZE):
-    """The award race: the eligible players of a measured top division by the year's own
-    index (index_season: last season's prior plays no part in an award), numbered 1..size
-    (agg.player_award_ranking keys a season's award by rank)."""
-    ranked = sorted((p for p, r in scored.items() if r["eligible"] and r.get("rank") is not None and r.get("top_division", True) and r.get("linked", True)),
-                    key=lambda p: (-scored[p].get("index_season", scored[p]["index"]), -scored[p]["total"], -scored[p]["minutes"], p))
-    return [(i, p, scored[p]["team"], score_of(scored[p].get("index_season", scored[p]["index"]))) for i, p in enumerate(ranked[:size], 1)]
-
-
-def write_award(conn, season, scored):
-    """Store the season's Ballon d'Or race with the agg.calc_runs row that produced it."""
-    definition = f"ballon_dor:{season}"
-    run = conn.execute(
-        """INSERT INTO agg.calc_runs(kind, model_version, formula_version, data_revision, cohort_definition, cutoff_at)
-           VALUES ('award', %s, %s, (SELECT coalesce(max(revision), 0) FROM core.matches), %s, now()) RETURNING id""",
-        (METHOD_VERSION, METHOD_VERSION, definition),
-    ).fetchone()[0]
-    conn.execute("DELETE FROM agg.player_award_ranking WHERE season_id=%s AND award='ballon_dor'", (season,))
-    race = award_race(scored)
-    if race:
-        with conn.cursor().copy("COPY agg.player_award_ranking(season_id, award, rank, player_id, team_id, score, calc_run_id) FROM STDIN") as copy:
-            for rank, player, team, score in race:
-                copy.write_row((season, "ballon_dor", rank, player, team, score, run))
-    conn.execute(
-        "UPDATE agg.calc_runs SET status='superseded' WHERE kind='award' AND cohort_definition=%s AND status='published' AND id<>%s", (definition, run)
-    )
-    conn.execute("UPDATE agg.calc_runs SET status='published', finished_at=clock_timestamp() WHERE id=%s", (run,))
-    return len(race)
-
-
 # The years whose published ranking has players and read another national Elo than the one in service (§56). The Elo
 # run a ranking read is the last one, published or superseded, finished at or before the ranking's start (refresh_players
 # takes that time before its read); what a run was is its row of agg.nation_elo_runs (§53, §55): the national method and the
@@ -2794,7 +2551,7 @@ def stale_rankings(conn, *, include_award=True):
     own (an earlier rule's run, whatever its order: production ranked 2020 after 2021,
     FAILURE_MODES §48), most recent first. The partial run publishes players = 0 and
     deletes those references itself, so it is listed once. After them, oldest first, the
-    years whose level (Score Vega v9.1) is missing, of another version or other settings, or
+    years whose level (Score Vega) is missing, of another version or other settings, or
     older than the year before's (§49, §54), the years whose Ballon d'Or race on the level is
     missing or out of date (award.stale, §60, when include_award is true), and the years whose
     ranking read another national Elo than the published run's: other national teams, or
