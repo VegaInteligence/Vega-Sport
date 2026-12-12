@@ -768,29 +768,93 @@ def check_migration_text(path_label: str, raw_sql: str) -> list[Violation]:
                 )
             )
 
-    # M5: Never grant direct SELECT/table/schema access on core.* to vega_read.
+    # M5: Never grant direct SELECT/table/schema access on core.* or ml_shadow.* to vega_read,
+    # and enforce ZERO-ODDS / evaluation-table isolation on vega_ml_inference and vega_ml_writer.
+    forbidden_ml_tables = frozenset({
+        "core.match_odds",
+        "core.footballdata_matches",
+        "ml_shadow.match_outcomes",
+        "ml_shadow.forecast_benchmark_odds",
+        "ml_shadow.forecast_benchmark_predictions",
+        "ml_shadow.forecast_evaluations",
+    })
+    revoked_tables_by_role: dict[str, set[str]] = {}
+    for stmt in stmts:
+        rev_tbl = re.match(r"^\s*REVOKE\s+.+?\s+ON\s+(?:TABLE\s+)?(.+?)\s+FROM\s+(.+)$", stmt, re.I | re.S)
+        if not rev_tbl:
+            continue
+        tgt = rev_tbl.group(1).strip()
+        if re.match(r"^(?:FUNCTION|FUNCTIONS|PROCEDURE|PROCEDURES|ROUTINE|ROUTINES|SCHEMA|ALL|TYPE|DOMAIN|SEQUENCE)\b", tgt, re.I):
+            continue
+        roles = _parse_roles(rev_tbl.group(2))
+        names = {_norm_name(t) for t in _split_top_level_commas(tgt) if t.strip()}
+        for r in roles:
+            revoked_tables_by_role.setdefault(r, set()).update(names)
+
     for stmt in stmts:
         grant_m = re.match(r"^\s*GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+(.+)$", stmt, re.I | re.S)
-        if not grant_m or "vega_read" not in _parse_roles(grant_m.group(3)):
+        if not grant_m:
             continue
+        roles = _parse_roles(grant_m.group(3))
         targets = grant_m.group(2).strip()
         if re.match(r"^(?:FUNCTION|FUNCTIONS|PROCEDURE|PROCEDURES|ROUTINE|ROUTINES|TYPE|DOMAIN)\b", targets, re.I):
             continue
         m_sch = re.match(r"^(?:ALL\s+(?:TABLES|SEQUENCES)\s+IN\s+)?SCHEMA\s+(.+)$", targets, re.I | re.S)
-        if m_sch:
-            schemas = {_norm_ident(s).lower() for s in _split_top_level_commas(m_sch.group(1)) if s.strip()}
-            bad_core = "core" in schemas
-        else:
-            tbls = re.sub(r"^(?:TABLE|SEQUENCE)\s+", "", targets, flags=re.I)
-            bad_core = any(_norm_name(t).startswith("core.") for t in _split_top_level_commas(tbls))
-        if bad_core:
-            violations.append(
-                Violation(
-                    "M5",
-                    path_label,
-                    "Direct GRANT on `core.*` to `vega_read` violates split-role isolation; expose an `api.*` view or `SECURITY DEFINER` function instead.",
+        if "vega_read" in roles:
+            if m_sch:
+                schemas = {_norm_ident(s).lower() for s in _split_top_level_commas(m_sch.group(1)) if s.strip()}
+                bad_schemas = sorted(schemas & {"core", "ml_shadow"})
+            else:
+                tbls = re.sub(r"^(?:TABLE|SEQUENCE)\s+", "", targets, flags=re.I)
+                bad_schemas = sorted({
+                    _norm_name(t).split(".", 1)[0]
+                    for t in _split_top_level_commas(tbls)
+                    if _norm_name(t).startswith(("core.", "ml_shadow."))
+                })
+            if bad_schemas:
+                violations.append(
+                    Violation(
+                        "M5",
+                        path_label,
+                        f"Direct GRANT on `{'/'.join(bad_schemas)}.*` to `vega_read` violates split-role isolation; expose an `api.*` view or `SECURITY DEFINER` function instead.",
+                    )
                 )
-            )
+        for ml_role in sorted(roles & {"vega_ml_inference", "vega_ml_writer"}):
+            revoked = revoked_tables_by_role.get(ml_role, set())
+            if m_sch:
+                is_all_tables = bool(re.match(r"^ALL\s+TABLES\s+IN\s+SCHEMA\b", targets, re.I))
+                schemas = {_norm_ident(s).lower() for s in _split_top_level_commas(m_sch.group(1)) if s.strip()}
+                if is_all_tables and "core" in schemas and not {"core.match_odds", "core.footballdata_matches"} <= revoked:
+                    violations.append(
+                        Violation(
+                            "M5",
+                            path_label,
+                            f"Bulk GRANT on `core` tables to `{ml_role}` must revoke `core.match_odds` and `core.footballdata_matches` (ZERO-ODDS).",
+                        )
+                    )
+                if is_all_tables and "ml_shadow" in schemas:
+                    violations.append(
+                        Violation(
+                            "M5",
+                            path_label,
+                            f"Bulk GRANT on ALL TABLES IN SCHEMA `ml_shadow` to `{ml_role}` risks exposing evaluation/benchmark tables; grant explicitly per table.",
+                        )
+                    )
+            else:
+                tbls = re.sub(r"^(?:TABLE|SEQUENCE)\s+", "", targets, flags=re.I)
+                bad_tbls = sorted({
+                    _norm_name(t)
+                    for t in _split_top_level_commas(tbls)
+                    if _norm_name(t) in forbidden_ml_tables and _norm_name(t) not in revoked
+                })
+                if bad_tbls:
+                    violations.append(
+                        Violation(
+                            "M5",
+                            path_label,
+                            f"Direct GRANT on forbidden odds/evaluation table(s) `{', '.join(bad_tbls)}` to `{ml_role}` violates ZERO-ODDS / evaluator isolation.",
+                        )
+                    )
 
     return violations
 
@@ -872,8 +936,8 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
 
         scopes = [sc for s in split_sql_statements(clean) for sc in _split_sql_scopes(s)]
         for scope in scopes:
-            # W2: Every INSERT INTO agg.* ... ON CONFLICT ... DO UPDATE SET must guard in its WHERE clause.
-            if re.search(r"\bINSERT\s+INTO\s+agg\.[a-z_][a-z0-9_]*\b", scope, re.I) and re.search(
+            # W2: Every INSERT INTO agg.* or ml_shadow.* ... ON CONFLICT ... DO UPDATE SET must guard in its WHERE clause.
+            if re.search(r"\bINSERT\s+INTO\s+(?:agg|ml_shadow)\.[a-z_][a-z0-9_]*\b", scope, re.I) and re.search(
                 r"\bON\s+CONFLICT\b.*\bDO\s+UPDATE\s+SET\b", scope, re.I | re.S
             ):
                 if not _has_conflict_update_distinct_guard(scope):
@@ -881,7 +945,7 @@ def check_calc_sql_text(path_label: str, source: str) -> list[Violation]:
                         Violation(
                             "W2",
                             path_label,
-                            "Upsert `INSERT INTO agg.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
+                            "Upsert `INSERT INTO agg.*|ml_shadow.* ... ON CONFLICT DO UPDATE SET` is missing a `WHERE ... IS DISTINCT FROM` no-op guard.",
                         )
                     )
             # W5: core.opta_lineup_details probes must gate on `match_source = 'opta'` (or `source = 'opta'`).
@@ -1044,12 +1108,45 @@ def check_store_source(path_label: str, source: str) -> list[Violation]:
     return violations
 
 
+# Frozen pre-existing per-file/per-rule legacy debt on main (never add new modules or W1 here).
+LEGACY_WORKER_SQL_ALLOWLIST: dict[str, frozenset[str]] = {
+    "backend/vega/actions.py": frozenset({"W2"}),
+    "backend/vega/api_schema.py": frozenset({"W3"}),
+    "backend/vega/archive_attestations.py": frozenset({"W3"}),
+    "backend/vega/archives.py": frozenset({"W3"}),
+    "backend/vega/arrival_grades.py": frozenset({"W2", "W5"}),
+    "backend/vega/breakout.py": frozenset({"W2"}),
+    "backend/vega/forecast.py": frozenset({"W2"}),
+    "backend/vega/inplay.py": frozenset({"W3"}),
+    "backend/vega/lineup.py": frozenset({"W2"}),
+    "backend/vega/models.py": frozenset({"W2"}),
+    "backend/vega/panna/identity_cli.py": frozenset({"W3"}),
+    "backend/vega/panna/ingest.py": frozenset({"W3", "W5"}),
+    "backend/vega/panna/ownership.py": frozenset({"W3", "W5"}),
+    "backend/vega/panna/reconcile.py": frozenset({"W3", "W5"}),
+    "backend/vega/panna/reep.py": frozenset({"W3", "W5"}),
+    "backend/vega/panna/repair_outfield_and_uefa.py": frozenset({"W3", "W5"}),
+    "backend/vega/power.py": frozenset({"W2", "W5"}),
+    "backend/vega/probable.py": frozenset({"W5"}),
+    "backend/vega/scope.py": frozenset({"W3"}),
+    "backend/vega/sources/international_goals.py": frozenset({"W3"}),
+    "backend/vega/sources/wikidata.py": frozenset({"W3"}),
+    "backend/vega/transfermarkt.py": frozenset({"W3"}),
+    "backend/vega/worker.py": frozenset({"W3"}),
+    "backend/vega/xg.py": frozenset({"W3"}),
+}
+
+
 def check_worker_files(root: Path = ROOT) -> list[Violation]:
     violations: list[Violation] = []
-    for rel in ("backend/vega/calculator.py", "backend/vega/preview_insights.py"):
-        p = root / rel
-        if p.is_file():
-            violations.extend(check_calc_sql_text(rel, p.read_text()))
+    vega_dir = root / "backend/vega"
+    if vega_dir.is_dir():
+        for p in sorted(vega_dir.rglob("*.py")):
+            rel = p.relative_to(root).as_posix()
+            exempt = LEGACY_WORKER_SQL_ALLOWLIST.get(rel, frozenset())
+            for v in check_calc_sql_text(rel, p.read_text()):
+                if v.rule not in exempt:
+                    violations.append(v)
     for rel, checker in (
         ("backend/vega/probable.py", check_probable_source),
         ("backend/vega/models.py", check_models_source),
@@ -1116,8 +1213,8 @@ def check_api_route_source(path_label: str, source: str) -> list[Violation]:
             )
         )
 
-    # A2: Strict split-role boundary — Read API must only query api.*, never core.* or agg.* directly.
-    m_raw = re.search(r"\b(?:FROM|JOIN)\s+(core|agg)\.[a-z_][a-z0-9_]*\b", clean, re.I)
+    # A2: Strict split-role boundary — Read API must only query api.*, never core.*, agg.*, or ml_shadow.* directly.
+    m_raw = re.search(r"\b(?:FROM|JOIN)\s+(core|agg|ml_shadow)\.[a-z_][a-z0-9_]*\b", clean, re.I)
     if m_raw:
         violations.append(
             Violation(
