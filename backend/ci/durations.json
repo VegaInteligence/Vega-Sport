@@ -210,6 +210,7 @@
 "test_ml_lem_v51_shots": 1.5,
 "test_ml_observations": 1.0,
 "test_ml_prospective_ledger": 2.0,
+"test_ml_score_v12_scouting": 1.5,
 "test_ml_shadow_registry": 1.0,
 "test_ml_tacticrl_v31": 1.5,
 "test_models": 33.9,
