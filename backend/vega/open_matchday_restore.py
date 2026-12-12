@@ -49,7 +49,8 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
                       "agg.match_forecast_log", "core.match_redirects", "ops.reep_links",
                       "ops.position_repair_212", "core.match_highlights", "core.match_ties",
-                      "agg.match_forecast_terms"}
+                      "agg.match_forecast_terms",
+                      "ml_shadow.fixture_schedule_revisions", "ml_shadow.lineup_observations"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -215,6 +216,10 @@ REFS = {
 # release_gate_results, input_snapshots, snapshot_sources, release_events — none carries a match_id or edition column),
 # and extends ops.archive_match_dependents/ops.archive_edition_dependents to scan ml_shadow; no column of core.matches
 # or agg.power_runs.
+# 233 (Phase 1 / PR 5) adds append-only ml_shadow.fixture_schedule_revisions (match_id, competition_season_id) and
+# ml_shadow.lineup_observations (match_id), both registered in ADDED_DEPENDENCIES and guarded by archive_removed_*
+# triggers (zero FKs onto core.*); none holds rows for the 35 restored Open Matchday matches; no column of core.matches
+# or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -251,7 +256,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "223_match_preview_bundle_perf.sql",
                     "224_match_preview_league_detection.sql",
                     "225_vega_models_v11_schema.sql",
-                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql", "232_ml_shadow_registry.sql")
+                    "226_club_elo_runs.sql", "231_match_forecast_terms.sql", "232_ml_shadow_registry.sql",
+                    "233_ml_shadow_observations.sql")
 
 
 class Refusal(RuntimeError):

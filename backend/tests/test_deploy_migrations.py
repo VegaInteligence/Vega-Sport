@@ -175,7 +175,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # no other table changes; -- vega:online).
          "231_match_forecast_terms.sql",
          # Phase 0 / PR 3: isolated ml_shadow schema, least-privilege roles, and Gate A release/provenance registry (-- vega:online).
-         "232_ml_shadow_registry.sql"]
+         "232_ml_shadow_registry.sql",
+         # Phase 1 / PR 5: append-only schedule revision and lineup observation history (-- vega:online).
+         "233_ml_shadow_observations.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
