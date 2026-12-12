@@ -32,9 +32,14 @@ SITUATIONS = ("from_corner", "set_piece", "fast_break", "free_kick", "throw_in_s
 _OPTA_X_KNOTS = ((0.0, 0.0), (5.8, 5.5), (11.5, 11.0), (17.0, 16.5), (50.0, 52.5), (83.0, 88.5), (88.5, 94.0), (94.2, 99.5), (100.0, 105.0))
 _OPTA_Y_KNOTS = ((0.0, 0.0), (21.1, 13.84), (36.8, 24.84), (45.2, 30.34), (50.0, 34.0), (54.8, 37.66), (63.2, 43.16), (78.9, 54.16), (100.0, 68.0))
 
-# Strictly PRE-SHOT Opta qualifiers allowed in xg-opta; post-shot qualifiers are explicitly blacklisted.
+# Strictly PRE-SHOT Opta qualifiers allowed in pre-shot xG; post-shot & hindsight-leaked qualifiers are blacklisted.
+# Quarantined Opta hindsight leaks (Vega-LEM paired StatsBomb 360° audit):
+#   - "214" (big_chance):         Opta Leak #6 (7.03x outcome-dependent annotator hindsight, p=0.0012)
+#   - "113" (strong):             Subjective post-strike execution descriptor
+#   - "154" (intentional_assist): Retroactive assist asymmetry on shots
+#   - "146"/"147":                Blocked/saved coordinates (0% goals vs 100% saves)
+#   - "230"/"231":                GK coordinates (93.5% goals vs 0.2% saves)
 PRESHOT_QUALIFIER_MAP = {
-    "214": "big_chance",
     "15": "header",
     "72": "left_foot",
     "20": "right_foot",
@@ -45,11 +50,16 @@ PRESHOT_QUALIFIER_MAP = {
     "26": "free_kick",
     "9": "penalty",
     "108": "volley",
-    "113": "strong",
     "29": "assisted",
-    "154": "intentional_assist",
 }
-POSTSHOT_QUALIFIER_IDS = frozenset({"82", "100", "101", "102", "103", "138", "139", "140", "141", "230", "231", "233"})
+LEAKED_PRESHOT_QUALIFIER_IDS = frozenset({"214", "113", "154"})
+POSTSHOT_GOALMOUTH_QUALIFIER_MAP = {
+    "102": "goalmouth_y",
+    "103": "goalmouth_z",
+}
+POSTSHOT_QUALIFIER_IDS = frozenset(
+    {"82", "100", "101", "102", "103", "138", "139", "140", "141", "146", "147", "230", "231", "233"}
+) | LEAKED_PRESHOT_QUALIFIER_IDS
 
 
 def _piecewise(val, knots):
@@ -66,32 +76,57 @@ def opta_to_meters(x, y):
     return _piecewise(x, _OPTA_X_KNOTS), _piecewise(y, _OPTA_Y_KNOTS)
 
 
+def _iter_qualifier_items(raw_qualifiers):
+    """Yield normalized `(qid, raw_val)` pairs from dict or delimited Opta qualifier string."""
+    if not raw_qualifiers:
+        return
+    if isinstance(raw_qualifiers, dict):
+        for k, v in raw_qualifiers.items():
+            yield str(k).strip(), v
+        return
+    for token in str(raw_qualifiers).replace(";", ",").split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if ":" in part:
+            k, v = part.split(":", 1)
+            yield k.strip(), v.strip()
+        else:
+            yield part, ""
+
+
 def extract_preshot_qualifiers(raw_qualifiers):
     """Parse Opta qualifier strings (`id:val,id:val,...` or JSON/dict) keeping ONLY strictly
     pre-shot qualifiers. Post-shot qualifiers (goalmouth 102/103, blocked 82, saved 100/101,
-    woodwork 138, etc.) are unconditionally discarded to prevent target leakage."""
+    woodwork 138, blocked/GK coords 146/147/230/231) and hindsight-leaked qualifiers (214, 113,
+    154) are unconditionally discarded to prevent target leakage."""
     out = {}
-    if not raw_qualifiers:
-        return out
-    if isinstance(raw_qualifiers, dict):
-        items = [(str(k), v) for k, v in raw_qualifiers.items()]
-    else:
-        items = []
-        for token in str(raw_qualifiers).replace(";", ",").split(","):
-            part = token.strip()
-            if not part:
-                continue
-            if ":" in part:
-                k, v = part.split(":", 1)
-                items.append((k.strip(), v.strip()))
-            else:
-                items.append((part, "1"))
-    for qid, val in items:
+    for qid, val in _iter_qualifier_items(raw_qualifiers):
         if qid in POSTSHOT_QUALIFIER_IDS:
             continue
         name = PRESHOT_QUALIFIER_MAP.get(qid)
         if name is not None:
-            out[name] = True if str(val).lower() not in ("0", "false", "") else False
+            if isinstance(val, bool):
+                out[name] = val
+            else:
+                out[name] = str(val).strip().lower() not in ("0", "false")
+    return out
+
+
+def extract_postshot_goalmouth_qualifiers(raw_qualifiers):
+    """Extract permitted post-shot goalmouth coordinates (`102` -> `goalmouth_y`, `103` -> `goalmouth_z`)
+    exclusively for post-shot (PSxG) paths. Non-goalmouth and non-numeric values are ignored."""
+    out = {}
+    for qid, val in _iter_qualifier_items(raw_qualifiers):
+        name = POSTSHOT_GOALMOUTH_QUALIFIER_MAP.get(qid)
+        if name is None or val is None or isinstance(val, bool):
+            continue
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            continue
+        if isfinite(fval):
+            out[name] = fval
     return out
 
 
