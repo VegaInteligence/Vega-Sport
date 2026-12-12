@@ -205,6 +205,7 @@
 "test_media": 0.6,
 "test_migration_manifest": 0.0,
 "test_ml_forecast_ledger_schema": 1.0,
+"test_ml_lem_profiles_reps": 1.5,
 "test_ml_lem_v51_shots": 1.5,
 "test_ml_observations": 1.0,
 "test_ml_prospective_ledger": 2.0,
